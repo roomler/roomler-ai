@@ -83,6 +83,9 @@ pub struct AgentDetect {
     /// FR-129 C — the tunnel card may be shown: not to an elevated wizard on
     /// another account, where it would land in that account's profile.
     pub tunnel_offered: bool,
+    /// #3660 — "this user only" is closed here, in the words the page shows
+    /// ([`crate::role::PER_USER_CLOSED`]); `daemon_roles` is without it then.
+    pub per_user_closed: Option<String>,
     /// FR-129 C1 — the role the Welcome page preselects
     /// ([`crate::role::default_role`]): the background service on a machine
     /// with nothing installed, an existing install's own flavour otherwise.
@@ -171,7 +174,10 @@ fn detect_windows(os: crate::role::HostOs, tunnel_installed: bool) -> AgentDetec
     let mut d = detect_windows_install(os);
     d.role_limit = crate::launch::role_limit_here();
     d.tunnel_offered = d.role_limit != crate::role::RoleLimit::AnotherAccount;
-    d.daemon_roles = crate::role::roles_open_here(os, d.role_limit);
+    d.daemon_roles = crate::role::roles_open_here(os, d.role_limit, &d.kind);
+    // Another account's window has a note of its own for the same missing card.
+    let closed = d.tunnel_offered && crate::role::per_user_closed(os, &d.kind);
+    d.per_user_closed = closed.then(|| crate::role::PER_USER_CLOSED.to_string());
     d.default_role = crate::role::default_role(
         &crate::role::WelcomeFacts {
             os,
@@ -202,6 +208,7 @@ fn detect_windows_install(os: crate::role::HostOs) -> AgentDetect {
         features_answered: true,
         role_limit: crate::role::RoleLimit::None,
         tunnel_offered: true,
+        per_user_closed: None,
         default_role: None,
         one_row_stop: None,
         one_row_open: false,
@@ -301,6 +308,7 @@ fn detect_unix(
         features_answered: asked.answered,
         role_limit: crate::role::RoleLimit::None,
         tunnel_offered: true,
+        per_user_closed: None,
         // FR-129 C1: the switch is Windows-only and never asked here.
         // FR-141 P3: a one-row Mac preselects nothing, not even the tunnel
         // client: the person reads the note and picks.
@@ -406,23 +414,41 @@ pub struct LaunchView {
 /// in front of: a run resumed on the Token page, or a role that reached Rust
 /// any other way. Before a pairing is asked for and before a token is spent.
 fn refuse_a_role_this_run_cannot_install(role: Role) -> Result<(), String> {
-    use crate::role::RoleLimit;
+    let os = crate::role::HostOs::current();
     let limit = crate::launch::role_limit_here();
-    if crate::role::role_open_here(crate::role::HostOs::current(), role, limit) {
-        return Ok(());
+    match refusal(os, role, limit, &detect_windows_install(os).kind) {
+        None => Ok(()),
+        Some(words) => Err(words.to_string()),
     }
-    Err(match limit {
+}
+
+/// Why this run cannot install `role`, or `None` when it can.
+fn refusal(
+    os: crate::role::HostOs,
+    role: Role,
+    limit: crate::role::RoleLimit,
+    kind: &str,
+) -> Option<&'static str> {
+    use crate::role::RoleLimit;
+    if crate::role::role_open_here(os, role, limit, kind) {
+        return None;
+    }
+    Some(match limit {
         RoleLimit::AnotherAccount => {
             "This window runs as the administrator who approved the prompt, so it can only \
              install the background service for the whole computer. Close it and start Roomler \
              Setup again to install anything for your own account."
         }
+        _ if role == Role::DaemonUser => crate::role::PER_USER_CLOSED,
+        _ if crate::role::per_user_closed(os, kind) => {
+            "This computer's policy refuses administrator prompts for your account, so this \
+             role cannot be installed from it. Ask your administrator."
+        }
         _ => {
             "This computer's policy refuses administrator prompts for your account, so this \
              role cannot be installed from it. Pick \"this user only\", or ask your administrator."
         }
-    }
-    .to_string())
+    })
 }
 
 /// FR-129 C3 — this run's own command line, parsed and validated.
@@ -1349,6 +1375,36 @@ mod tests {
         format!("{FAKE_HEADER}.eyJpc3MiOiJyb29tbGVyLWFpIiwiZXhwIjoxMDAwMDAwfQ.sig")
     }
 
+    /// #3660 — the words for a run that got past the cards say what is in the
+    /// way: an install for the whole computer, never a policy.
+    #[test]
+    fn a_refused_role_says_what_stands_in_its_way() {
+        use crate::role::{HostOs, PER_USER_CLOSED, RoleLimit};
+        let said = |role, limit, kind| refusal(HostOs::Windows, role, limit, kind);
+        for limit in [RoleLimit::None, RoleLimit::NoElevation] {
+            assert_eq!(said(Role::DaemonUser, limit, "clean"), None);
+            assert_eq!(said(Role::DaemonUser, limit, "peruser"), None);
+            for kind in ["permachine", "ambiguous"] {
+                assert_eq!(said(Role::DaemonUser, limit, kind), Some(PER_USER_CLOSED));
+            }
+        }
+        assert_eq!(
+            said(Role::DaemonSystem, RoleLimit::None, "permachine"),
+            None
+        );
+        let policy = said(Role::DaemonSystem, RoleLimit::NoElevation, "clean").unwrap();
+        assert!(policy.contains("policy"), "{policy}");
+        assert!(policy.contains("Pick \"this user only\""), "{policy}");
+        // Beside an install for the whole computer that card is closed too.
+        for kind in ["permachine", "ambiguous"] {
+            let policy = said(Role::DaemonSystem, RoleLimit::NoElevation, kind).unwrap();
+            assert!(policy.contains("Ask your administrator."), "{policy}");
+            assert!(!policy.contains("this user only"), "{policy}");
+        }
+        let other = said(Role::DaemonUser, RoleLimit::AnotherAccount, "permachine").unwrap();
+        assert!(other.contains("administrator who approved"), "{other}");
+    }
+
     #[test]
     fn detect_result_serialises_camel_case() {
         let r = DetectResult {
@@ -1365,6 +1421,7 @@ mod tests {
                 features_answered: true,
                 role_limit: crate::role::RoleLimit::NoElevation,
                 tunnel_offered: true,
+                per_user_closed: Some("words".to_string()),
                 default_role: Some(Role::DaemonUser),
                 one_row_stop: None,
                 one_row_open: false,
@@ -1384,6 +1441,7 @@ mod tests {
         none.agent.default_role = None;
         let json_none = serde_json::to_string(&none).unwrap();
         assert!(json_none.contains(r#""defaultRole":null"#), "{json_none}");
+        assert!(json.contains(r#""perUserClosed":"words""#), "{json}");
         assert!(json.contains(r#""agent""#), "{json}");
         assert!(json.contains(r#""tunnel""#), "{json}");
         assert!(json.contains("peruserVersion"), "{json}");

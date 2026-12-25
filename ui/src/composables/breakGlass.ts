@@ -3,6 +3,7 @@
 // #3258 — where the viewer's ended page offers Force control (admin
 // break-glass), as a plain function so the rule can be tested without
 // mounting the viewer. The dialog and the request live in RemoteControl.vue.
+import type { RcEndedBy } from './useRemoteControl'
 
 /**
  * Does the ended page offer Force control (admin break-glass)?
@@ -15,6 +16,6 @@
  *   An outsider's session starts from `rc:extauth.session` and never sends
  *   that frame, so the button could only ever do nothing there.
  */
-export function offersBreakGlass(s: { external: boolean; endedBy: 'host' | null }): boolean {
+export function offersBreakGlass(s: { external: boolean; endedBy: RcEndedBy | null }): boolean {
   return !s.external && s.endedBy !== 'host'
 }

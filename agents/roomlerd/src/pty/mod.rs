@@ -25,7 +25,7 @@
 //!   screen from the caller's task; `ssh.rs` awaits it there alone)
 //! * [`PtyProcess::read`]  — one chunk of output; `Ok(0)` = session over
 //! * [`PtyProcess::wait`]  — the exit status, in SSH's unsigned form
-//! * [`PtyProcess::kill_group`] / `Drop` — nothing outlives the session
+//! * [`PtyProcess::end`] / `Drop` — nothing outlives the session
 //! * [`PtyHandle::write_all`] / [`PtyHandle::resize`] — the input + control
 //!   half, usable from a different task than the output pump
 //!

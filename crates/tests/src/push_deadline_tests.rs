@@ -86,7 +86,7 @@ pub(crate) async fn beat(ws: &mut AgentWs, caps: Value) {
 }
 
 /// POST a push under the org's device routes: the status and the answer.
-async fn push(app: &TestApp, t: &SeededTenant, path: &str, body: Value) -> (u16, Value) {
+pub(crate) async fn push(app: &TestApp, t: &SeededTenant, path: &str, body: Value) -> (u16, Value) {
     let resp = app
         .auth_post(
             &format!("/api/tenant/{}/agent/{path}", t.tenant_id),
@@ -102,7 +102,7 @@ async fn push(app: &TestApp, t: &SeededTenant, path: &str, body: Value) -> (u16,
 
 /// The device as the admin API shows it: the answer's status and its body
 /// (`Null` for a body that is not JSON, as a rate limit's is).
-async fn device(app: &TestApp, t: &SeededTenant, agent_id: &str) -> (u16, Value) {
+pub(crate) async fn device(app: &TestApp, t: &SeededTenant, agent_id: &str) -> (u16, Value) {
     let resp = app
         .auth_get(
             &format!("/api/tenant/{}/agent/{agent_id}", t.tenant_id),
@@ -119,7 +119,7 @@ async fn device(app: &TestApp, t: &SeededTenant, agent_id: &str) -> (u16, Value)
 /// word), or fail with the last answer. A read every 200 ms for 5 s stays
 /// inside the per-address request budget, so a word that never comes fails
 /// as that, never as a refused read.
-async fn word_until(app: &TestApp, t: &SeededTenant, agent_id: &str, want: &Value) {
+pub(crate) async fn word_until(app: &TestApp, t: &SeededTenant, agent_id: &str, want: &Value) {
     let mut last = (0, Value::Null);
     for _ in 0..25 {
         let (status, row) = device(app, t, agent_id).await;

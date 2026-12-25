@@ -9,7 +9,7 @@
 
 use async_trait::async_trait;
 use bson::oid::ObjectId;
-use roomler_core::{WsCtx, WsHandler, ws::dispatcher::broadcast_with_redis};
+use roomler_core::{WsCtx, WsHandler, ws::dispatcher::broadcast_from_read_loop};
 
 use crate::ChatState;
 
@@ -63,7 +63,7 @@ impl WsHandler for Typing {
                 "user_id": ctx.principal.to_hex(),
             }
         });
-        broadcast_with_redis(
+        broadcast_from_read_loop(
             &self.state.ws_storage,
             &self.state.redis_pubsub,
             &recipients,

@@ -206,6 +206,7 @@ import {
 import { modsOf, type ControlsSink, type MouseBtn } from './touchControls'
 import { parseFeaturesRefused } from './useSessionFeatures'
 import { ctrlAltDelFrames } from './ctrlAltDel'
+import { agentTakesReliableKeys, createInputNumbers, type InputNumbers } from './inputChannels'
 import { FOLDER_MAX_DEPTH, FOLDER_MAX_FILES, missingBytes, type FolderEntry } from './fileTransfers'
 
 /**
@@ -384,10 +385,57 @@ export type RcDegradedReason =
  * #2251 - one `error` is final: `limit: 'no_common_codec'`, the device finding
  * no codec in common with this browser's offer. Asking again would send the
  * same offer into the same refusal, so it is said, never retried.
+ * #2781 - the two that name no network path (`endedForNoPath`) are asked again
+ * within bounds of their own (`noPathRetryMs`).
  */
 export function isRetryableTerminateReason(reason: unknown, limit?: unknown): boolean {
   if (limit === 'no_common_codec') return false
   return reason === 'agent_disconnect' || reason === 'error'
+}
+
+/**
+ * #2781 - the device ended the session because no network path can carry it:
+ * it reached no relay server, and the mesh is shut by its policy
+ * (`no_path_mesh_off`) or carried nothing (`no_path`). Only the device names
+ * these, and the server passes on nothing else about its network. An older
+ * device never says it, and an older server drops the word: both leave the
+ * plain `error` this page retries.
+ */
+export function endedForNoPath(reason: unknown, limit: unknown): boolean {
+  return reason === 'error' && (limit === 'no_path_mesh_off' || limit === 'no_path')
+}
+
+/** #2781 - how soon a connect that never stood asks again after the FIRST
+ *  verdict (`noPathRetryMs`): a device whose network is still coming up. */
+export const RC_NO_PATH_FIRST_RECHECK_MS = 5_000
+
+/** #2781 - the longest any connect waits after a verdict (`noPathRetryMs`):
+ *  the relays and the mesh of a device that just woke or moved to another
+ *  network can take that long to come back. */
+export const RC_NO_PATH_RECHECK_MS = 30_000
+
+/**
+ * #2781 - how long to wait before asking a device again that has named no
+ * network path `run` times in a row (1 = the first), or null to stop asking.
+ *
+ * The device asks its relays once an attempt, so each verdict is about one
+ * moment, and a short fault on a good network reads the same as a network that
+ * blocks everything. So:
+ * - a connect that never stood asks again after `RC_NO_PATH_FIRST_RECHECK_MS`,
+ *   once more after `RC_NO_PATH_RECHECK_MS`, and the third verdict ends it: on
+ *   a network that does block everything that is three requests, where the page
+ *   used to ask for good;
+ * - one that once connected had a path, so no verdict ends it. Two tries that
+ *   wait for nothing, then one every `RC_NO_PATH_RECHECK_MS`, and it comes back
+ *   by itself with the path. Not the dead-air ladder's later steps, minutes
+ *   long: nothing but the next try tells this page that the path is back;
+ * - an external session never asks again: its login opened one session (FR-52).
+ */
+export function noPathRetryMs(run: number, s: { everConnected: boolean; external: boolean }): number | null {
+  if (s.external) return null
+  if (s.everConnected) return Math.min(deadAirDelayMs(run), RC_NO_PATH_RECHECK_MS)
+  if (run <= 1) return RC_NO_PATH_FIRST_RECHECK_MS
+  return run === 2 ? RC_NO_PATH_RECHECK_MS : null
 }
 
 /**
@@ -954,11 +1002,15 @@ export function awaitingConsentLabel(asks: ConsentAsks | null): string {
  * person. `null` (an `auto` grant, or an older server) keeps the host
  * wording, which is also right for a device whose own floor prompts its host
  * under an `auto` directive.
+ *
+ * #2781 - `external` is a viewer from outside the organization (FR-52): no
+ * advice about the device's settings or its mesh, which that person cannot use.
  */
 export function friendlyEndReason(
   reason: unknown,
   limit?: unknown,
   asks?: ConsentAsks | null,
+  external = false,
 ): string | null {
   // FR-101 P4b — a limit the organization set ended it (`rc:terminate`'s
   // `limit`). Said as such: "idle" would be the wrong story for someone who
@@ -979,6 +1031,17 @@ export function friendlyEndReason(
   // session's path, so the text names both sides and blames neither.
   if (reason === 'error' && limit === 'no_common_codec') {
     return "This device and this browser have no video format in common: the browser can't decode what the device sends, or the device can't send what the browser decodes. Try Chrome, Edge or Safari, or turn on the OpenH264 plugin in Firefox's add-ons."
+  }
+  // #2781 - no network path from the device can carry a session: why, and the
+  // way out the device's own policy leaves. The setting reads as the Devices
+  // page shows it (`RC_OVERLAY_ITEMS`), and the words fit a viewer who may not
+  // change it. "Seems": the device cannot tell a relay that is down.
+  if (endedForNoPath(reason, limit)) {
+    const cause = "This device can't reach a relay server: its network seems to block them."
+    if (external) return cause
+    return limit === 'no_path_mesh_off'
+      ? `${cause} Whoever manages the device can set it to "Mesh: on" under Devices; then connect from a computer on the same mesh. Moving the device to another network works too.`
+      : `${cause} The mesh did not connect it to this computer either. Connect from a computer on the same mesh, or move the device to another network.`
   }
   switch (reason) {
     // FR-138 §2.5 — an admin's end said nothing; so did a resume the server
@@ -1015,6 +1078,10 @@ export function idleSecondsLeft(endsAt: number | null, nowMs: number): number | 
   if (endsAt === null) return null
   return Math.max(0, Math.ceil((endsAt - nowMs) / 1000))
 }
+
+/** What ended the last session when it was neither this viewer nor the server
+ *  (`endedBy`). */
+export type RcEndedBy = 'host' | 'no_path'
 
 /** Degraded classification — pure so the priority order is testable. */
 export function classifyDegraded(inp: {
@@ -5541,8 +5608,22 @@ export function useRemoteControl(
    * `'host'` after a `host_disconnect` (the person at the device clicked
    * Disconnect on their screen). The view renders it as a notice with an
    * explicit Reconnect; cleared by the next user-initiated connect().
+   * #2781 - `'no_path'` when the device's network did (`endedForNoPath`): the
+   * reason is in `error`, and the view offers the next try as a button.
    */
-  const endedBy = ref<'host' | null>(null)
+  const endedBy = ref<RcEndedBy | null>(null)
+  /** #2781 - how many attempts in a row the device ended for want of a network
+   *  path, while this page goes on asking (`noPathRetryMs`), and what the notice
+   *  says meanwhile. Any other end of an attempt, a connection, this page's own
+   *  socket coming back and the person's own click start the count over. */
+  const noPathRun = ref(0)
+  let noPathNotice: string | null = null
+  const noPathRetrying = computed(() => noPathRun.value > 0)
+  function endNoPathRun() {
+    noPathRun.value = 0
+    if (noPathNotice !== null && notice.value === noPathNotice) notice.value = null
+    noPathNotice = null
+  }
   /** FR-22 - ms from `rc:session.request` to the first painted frame on
    *  the attempt that succeeded. Null until one does. Exposed so the
    *  viewer HUD and the field can read a NUMBER instead of an anecdote:
@@ -5560,6 +5641,10 @@ export function useRemoteControl(
    *  request was never answered", which the attempt counter alone cannot.
    *  Cleared by a fresh user-initiated connect, not by a retry. */
   let sessionEverPainted = false
+  /** #2781 - has ANY attempt in this connect cycle reached `connected`? Then a
+   *  path stood. Not `sessionEverPainted`: a `<video>` session marks no first
+   *  frame, and never sets that one. */
+  let everConnected = false
 
   /** FR-22 - per-attempt connect timing. Null outside an attempt; a
    *  retry replaces it wholesale so the ladder's second attempt cannot
@@ -6807,6 +6892,9 @@ export function useRemoteControl(
   /** Data channels we open proactively (per docs §5). Labels match the
    *  agent's expected routing: input/control/clipboard/files. */
   const channels: Record<string, RTCDataChannel> = {}
+  /** #3316 — set while `channels.keys` carries this session's keys and
+   *  buttons; `null` when everything goes on `channels.input`. */
+  let inputNumbers: InputNumbers | null = null
   // #2638 - a display-match request made before the control channel opened,
   // sent from its `onopen` (see `sendDisplayMatch`).
   const heldDisplayMatch = new HeldRequest<{ width: number; height: number } | null>()
@@ -7815,6 +7903,7 @@ export function useRemoteControl(
     width: () => controlsSink?.width() ?? 0,
   }
 
+  /** Ahead of each press and release: it names what just went (`inputChannels.ts`). */
   function flushRel() {
     if (relTimer !== null) {
       clearTimeout(relTimer)
@@ -7887,13 +7976,18 @@ export function useRemoteControl(
     // input DC is in drop-only mode anyway; suppressing here saves the
     // wire and makes the state observable (`inputGranted` export).
     if (!inputGranted.value) return
-    const ch = channels.input
+    // #3316 — one road for each kind, for the whole session: never a press on
+    // one channel and its release on the other. Until its channel is open a
+    // frame is dropped, as it always was.
+    const { keys, frame } = inputNumbers?.route(msg) ?? { keys: false, frame: msg }
+    const ch = keys ? channels.keys : channels.input
     if (!ch || ch.readyState !== 'open') return
     // FR-101 P4b-2b — this input is activity: the device withdraws its idle
     // warning on its next look, and the countdown goes now, not seconds later.
     if (idleEndsAt.value !== null) idleEndsAt.value = null
     try {
-      ch.send(JSON.stringify(msg))
+      ch.send(JSON.stringify(frame))
+      inputNumbers?.sent(frame)
     } catch {
       /* channel may have closed between the check and send — drop */
     }
@@ -10131,20 +10225,34 @@ export function useRemoteControl(
       // auto-re-create the session instead of dumping the operator
       // to a dead viewer. Deliberate endings stay terminal. And a session
       // this page already failed keeps its error (`terminateAction`).
+      const noPath = endedForNoPath(msg.reason, msg.limit)
       const action = terminateAction({
         phase: phase.value,
-        retryable: isRetryableTerminateReason(msg.reason, msg.limit),
+        retryable:
+          isRetryableTerminateReason(msg.reason, msg.limit)
+          && (!noPath || noPathRetryMs(noPathRun.value + 1, { everConnected, external: externalMode }) !== null),
         canReplay: !!lastConnectArgs,
       })
       if (action === 'keep-error') return
       if (action === 'reconnect') {
-        console.info('[rc] session ended (', msg.reason, ') — auto-reconnecting')
+        console.info('[rc] session ended (', msg.reason, msg.limit ?? '', ') — auto-reconnecting')
         // Server already ended the session — don't send a redundant
         // terminate for it.
-        scheduleReconnect({ why: 'session_ended', notifyServer: false })
+        scheduleReconnect({
+          why: 'session_ended',
+          notifyServer: false,
+          noPath: noPath ? friendlyEndReason(msg.reason, msg.limit) : null,
+        })
         return
       }
       phase.value = 'closed'
+      if (noPath) {
+        // #2781 - the page asks no more by itself, so nothing is left to replay:
+        // an error still in flight must not start the ladder again.
+        endedBy.value = 'no_path'
+        cancelReconnect()
+        lastConnectArgs = null
+      }
       if (endedByHost(msg.reason)) {
         // FR-27 P10 - the person at the device ended it. Said as such (the
         // view renders `endedBy`), never as an error, and never retried on
@@ -10162,7 +10270,7 @@ export function useRemoteControl(
         // FR-27 - a non-nominal end gets a sentence, not the enum name. The
         // mapping returns null for every nominal reason, so the set of
         // reasons that surface is the set that has something to say.
-        const friendly = friendlyEndReason(msg.reason, msg.limit, consentAsks.value)
+        const friendly = friendlyEndReason(msg.reason, msg.limit, consentAsks.value, externalMode)
         if (friendly) error.value = friendly
       }
       teardown()
@@ -10289,8 +10397,6 @@ export function useRemoteControl(
     // terminator to release. teardown() bumps `connectGen`, so a connect()
     // still in its pre-flight stops at its next check.
     requestSent = false
-    // FR-52 P4e — a failed external session's login is spent either way.
-    forgetExternalAuth()
     teardown()
   }
 
@@ -10307,6 +10413,7 @@ export function useRemoteControl(
       reconnectTimer = null
     }
     if (opts?.keepAttempts) return
+    endNoPathRun()
     reconnectAttempt.value = 0
     deadAirStreak.value = 0
     rehomeStreak = 0
@@ -10324,7 +10431,7 @@ export function useRemoteControl(
    * lingering ICE / track listeners don't fire on the dead PC while
    * the timer is pending.
    */
-  function scheduleReconnect(opts: { why: RcRecreateReason; notifyServer?: boolean }) {
+  function scheduleReconnect(opts: { why: RcRecreateReason; notifyServer?: boolean; noPath?: string | null }) {
     // Replace any prior schedule.
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer)
@@ -10389,6 +10496,13 @@ export function useRemoteControl(
     endHold('transport')
     if (!externalMode && sessionId.value && hold.resumable(sessionId.value)) replacesId = sessionId.value
     sessionId.value = null
+    // #2781 - what the device said for want of a path, counted only in a row.
+    // A redial a reload hands back made no attempt, so its wait stands.
+    if (opts.noPath) {
+      noPathRun.value += 1
+      noPathNotice = opts.noPath
+    } else if (opts.why !== 'redial_released') endNoPathRun()
+    const noPathWait = noPathRun.value > 0 ? noPathRetryMs(noPathRun.value, { everConnected, external: externalMode }) : null
     const attemptIdx = reconnectAttempt.value
     // rc.23 — nextReconnectDelayMs always returns a positive delay
     // now; the loop only exits when the operator clicks Disconnect
@@ -10424,7 +10538,7 @@ export function useRemoteControl(
       deadAirStreak.value += 1
     }
     const deadAir = afterCellBan ? 0 : deadAirDelayMs(deadAirStreak.value)
-    const delay = Math.max(nextReconnectDelayMs(attemptIdx), deadAir)
+    const delay = Math.max(nextReconnectDelayMs(attemptIdx), deadAir, noPathWait ?? 0)
     if (deadAir > 0) {
       // This attempt's plan, not one the redial kept: the path has to be working now.
       const planKnown = mediaPlanEpoch > 0
@@ -10439,10 +10553,12 @@ export function useRemoteControl(
       )
       notice.value = deadAirNotice(deadAirStreak.value, delay, planKnown)
     }
+    if (noPathNotice !== null) notice.value = noPathNotice
     reconnectAttempt.value = attemptIdx + 1
     phase.value = 'reconnecting'
     // FR-93 P5j — a computer going to sleep keeps saying so through the redial.
-    const kept = waitKeptAcrossReconnect(mediaWaiting.value, Date.now())
+    // #2781 - until it names no network path: only one that is awake can.
+    const kept = opts.noPath ? null : waitKeptAcrossReconnect(mediaWaiting.value, Date.now())
     // FR-135 R2 — so is why this page has no picture, until one comes.
     const keptStop = mediaStop.value
     const keptSilent = mediaSilent.value
@@ -10483,6 +10599,16 @@ export function useRemoteControl(
     void connect(args.agentId, args.permissions, /* isReconnect */ true).catch(() => {
       scheduleReconnect({ why: 'connect_failed' })
     })
+  }
+
+  /** #2781 - the person asks now, while the ladder waits for its next try. It
+   *  is a start of their own, so the verdicts count from here. */
+  function retryNow() {
+    if (phase.value !== 'reconnecting' || reconnectTimer === null) return
+    clearTimeout(reconnectTimer)
+    reconnectTimer = null
+    endNoPathRun()
+    fireReconnectAttempt()
   }
 
   /**
@@ -10559,6 +10685,7 @@ export function useRemoteControl(
     replacesId = typeof args.replaces === 'string' && /^[0-9a-f]{24}$/.test(args.replaces) ? args.replaces : null
     endedBy.value = null
     sessionEverPainted = true
+    everConnected = true
     reconnectAttempt.value = Math.max(reconnectAttempt.value, 1)
     phase.value = 'reconnecting'
     fireReconnectAttempt()
@@ -10603,6 +10730,9 @@ export function useRemoteControl(
         clearTimeout(reconnectTimer)
         reconnectTimer = null
         console.info('[rc] signalling restored — retrying immediately')
+        // #2781 - this page's network may be another one now: what the device
+        // found about the old pair of them does not count.
+        endNoPathRun()
         fireReconnectAttempt()
       }
     },
@@ -10626,6 +10756,9 @@ export function useRemoteControl(
     // longer one to hold.
     endHold('teardown')
     hold.disarm()
+    // FR-52 P4e — and its login: an external session has no redial, so every
+    // teardown is its end, and the key is zeroed here, whatever ended it.
+    forgetExternalAuth()
     videoPaintMark.reset()
     // #1631 - invalidate any connect() still in its pre-flight (see
     // `connectGen`): the peer it would build belongs to a state that just
@@ -10762,6 +10895,7 @@ export function useRemoteControl(
       // New user-initiated connect - a later retry in THIS cycle must not
       // inherit "the session worked once" from the previous one.
       sessionEverPainted = false
+      everConnected = false
       // Fresh user-initiated connect → reset reconnect state.
       cancelReconnect()
     }
@@ -11102,6 +11236,10 @@ export function useRemoteControl(
       if (state === 'connected') {
         markConnect('pc_connected')
         phase.value = 'connected'
+        // #2781 - a path stands: the verdicts before it are over, and this
+        // cycle is never given up for want of one.
+        everConnected = true
+        endNoPathRun()
         // FR-138 — a resumable session that goes live while this page's socket
         // is down is held from here: its return asks for it back.
         if (ws.status !== 'connected') hold.socketDown()
@@ -11169,13 +11307,22 @@ export function useRemoteControl(
       pc.addTransceiver('audio', { direction: 'recvonly' })
     }
 
-    // Create the four data channels up front per architecture doc §5.
-    // Reliability profiles match the doc: unreliable+unordered for input,
-    // reliable+ordered for everything else.
+    // Create the data channels up front per architecture doc §5.
+    // Reliability profiles match the doc: unreliable+unordered for the
+    // pointer's motion, reliable+ordered for everything else.
     channels.input = pc.createDataChannel('input', {
       ordered: false,
       maxRetransmits: 0,
     })
+    // #3316 — keys and buttons on a channel of their own, where the agent says
+    // it takes one. The same label: an agent reads what a channel is for from
+    // its kind, and one that turns out older than its row takes both alike.
+    // Decided once a session: it is never closed and opened again.
+    inputNumbers = null
+    if (agentTakesReliableKeys(agent?.value?.capabilities?.input)) {
+      channels.keys = pc.createDataChannel('input', { ordered: true })
+      inputNumbers = createInputNumbers()
+    }
     channels.control = pc.createDataChannel('control', { ordered: true })
     // #2638 - a request held for an earlier session's channel never carries
     // over into this one.
@@ -11800,13 +11947,26 @@ export function useRemoteControl(
 
     // Flag the first open so the input pump can start queuing. FR-16 L4:
     // the bench probe rides this channel, so it starts and stops with it.
+    // #3316 — the session takes input once both of its channels are open.
+    const keysOpen = () => !channels.keys || channels.keys.readyState === 'open'
+    let motionOpen = false
     channels.input.onopen = () => {
-      inputChannelOpen.value = true
+      motionOpen = true
+      inputChannelOpen.value = keysOpen()
       startBench()
     }
     channels.input.onclose = () => {
+      motionOpen = false
       inputChannelOpen.value = false
       stopBench()
+    }
+    if (channels.keys) {
+      channels.keys.onopen = () => {
+        inputChannelOpen.value = motionOpen
+      }
+      channels.keys.onclose = () => {
+        inputChannelOpen.value = false
+      }
     }
 
     // Re-send the restored quality preference as soon as the control
@@ -12676,8 +12836,6 @@ export function useRemoteControl(
     // evidence a timeout would have produced.
     logConnectTiming('closed')
     lastConnectArgs = null
-    // FR-52 P4e — the operator hung up: the login's key goes with the session.
-    forgetExternalAuth()
     // End of this agent's session: later picker changes are global-only
     // until the next connect() names an agent again.
     codecAgentId = null
@@ -14927,19 +15085,20 @@ export function useRemoteControl(
    *  the lock and sign-in screens answer; to any other, the three keys
    *  in the native order (`ctrlAltDelFrames`). */
   function sendCtrlAltDel() {
-    const ch = channels.input
-    if (!ch || ch.readyState !== 'open') return
-    for (const frame of ctrlAltDelFrames(agent?.value?.capabilities?.input)) {
-      try { ch.send(JSON.stringify(frame)) } catch { /* dropped */ }
-    }
+    for (const frame of ctrlAltDelFrames(agent?.value?.capabilities?.input)) sendInput(frame)
   }
 
   return {
     phase,
     error,
     notice,
-    /** FR-27 P10 - `'host'` when the person at the device ended the last session. */
+    /** FR-27 P10 - `'host'` when the person at the device ended the last session.
+     *  #2781 - `'no_path'` when no network path from the device could carry it. */
     endedBy,
+    /** #2781 - the device named no network path and this page still asks again by
+     *  itself; `retryNow` is the person's own click for it. */
+    noPathRetrying,
+    retryNow,
     sessionId,
     overrideReason,
     remoteStream,

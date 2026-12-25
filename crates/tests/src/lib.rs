@@ -28,6 +28,11 @@ mod access_ends_with_membership_tests;
 /// address, both rate limits, and who can ever be mailed.
 #[cfg(test)]
 mod activation_resend_tests;
+/// #3959 — a log line with an `alert` field is also a row that outlives the
+/// log: its name, its time and its ids, counted whole in a burst and across a
+/// database outage.
+#[cfg(test)]
+mod alert_record_tests;
 #[cfg(test)]
 mod auth_tests;
 #[cfg(test)]
@@ -66,6 +71,11 @@ mod conference_view_tests;
 mod export_tests;
 #[cfg(test)]
 mod file_tests;
+/// #5056, #5059 — what a pod that is gone leaves behind: its sockets'
+/// analytics rows and its people's call sessions, ended by another pod at
+/// their pod's last sign of life, and a live or slow pod's left alone.
+#[cfg(test)]
+mod gone_pod_tests;
 /// FR-157 P2 — the server's read of a Mac's screen-worker word: the counts in
 /// both overviews, the device list's filter, and none of it while
 /// `rc.gui_worker_read` is off.
@@ -281,6 +291,15 @@ mod growth_setup_diagnostics_tests;
 /// the exclusion list and the set every growth number applies (AC4).
 #[cfg(test)]
 mod growth_tests;
+/// #5132 — a release that is installed on a device and waits for its file: its word
+/// and its answer to a push reach the row, and the server refuses it no push.
+#[cfg(test)]
+mod held_file_tests;
+/// #5125 — a release a device leaves alone: its word reaches the row, and a push
+/// that would bring it is refused until a newer one is out. A device from before
+/// the word is on the same server.
+#[cfg(test)]
+mod held_release_tests;
 /// FR-102 P3 — the install trace: the token ledger (AC11), the fetch
 /// counters by client class with the updater never counted (AC10), and the
 /// enroll's `install` claim as the row records it.
@@ -432,6 +451,11 @@ mod rc_session_policy_tests;
 /// response timeout, instead of hanging.
 #[cfg(test)]
 mod redis_bound_tests;
+/// #4062 — an error from Redis is not an answer: it ends nothing another pod
+/// serves, holds no socket's next frame, and a pod that booted during it has
+/// Redis once it answers.
+#[cfg(test)]
+mod redis_error_tests;
 /// #3952 — a Redis subscriber whose own connection goes deaf finds it within
 /// a stated bound and subscribes again; a subscribe that gets no answer gives
 /// up within #3840's bounds; a healthy subscriber never subscribes again.

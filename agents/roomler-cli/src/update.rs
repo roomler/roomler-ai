@@ -379,7 +379,7 @@ fn dpkg_owner(output: &str, path: &std::path::Path) -> Option<String> {
 /// build; with the 0.4.x scheme finals are the common case, so the
 /// comparator has to actually order them. Unparseable versions compare as
 /// not-newer, so a malformed manifest can't force anything.
-fn is_newer(latest: &str, current: &str) -> bool {
+pub(crate) fn is_newer(latest: &str, current: &str) -> bool {
     match (parse_version(latest), parse_version(current)) {
         (Some(l), Some(c)) => l > c,
         _ => false,

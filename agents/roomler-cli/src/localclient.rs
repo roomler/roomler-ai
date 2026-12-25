@@ -244,21 +244,16 @@ pub async fn peers(args: PeersArgs) -> Result<()> {
     // cannot say: which enrollments exist but contribute no peers, and why.
     // Human mode only — and BEFORE the name filter, so an unknown `--org` is
     // called that rather than "no peer named".
-    let orgs = if json {
-        Vec::new()
+    let status = if json {
+        None
     } else {
-        client
-            .status()
-            .await
-            .map(|s| s.orgs)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|o| org.as_deref().is_none_or(|w| o.label == w))
-            .collect::<Vec<_>>()
+        client.status().await.ok()
     };
     if !json
         && let Some(want) = &org
-        && orgs.is_empty()
+        && !status
+            .iter()
+            .any(|s| s.orgs.iter().any(|o| &o.label == want))
         && peers.is_empty()
     {
         println!("No enrollment labelled {want:?} — see `roomlerd org ls`.");
@@ -297,8 +292,16 @@ pub async fn peers(args: PeersArgs) -> Result<()> {
     }
     // An org with no rows is only worth explaining when nothing was asked
     // for by name — a filter narrows the screen to what was named.
-    if names.is_empty() {
-        print_dark_orgs(&orgs, &peers);
+    if names.is_empty()
+        && let Some(status) = &status
+    {
+        // #3762 — a root half that answered the peers and then not the status
+        // in time lends no name. That it runs is still known.
+        let second =
+            status.network_from.is_none() && localapi::other_daemon_socket().await.is_some();
+        for line in dark_org_lines(status, org.as_deref(), &peers, second) {
+            println!("{line}");
+        }
     }
     print_other_daemon_hint(crate::other_daemon::Hint::Network).await;
     Ok(())
@@ -481,23 +484,53 @@ async fn ping_target(
 /// The selection is [`dark_orgs`] so it can be locked by a test: the whole
 /// point is which orgs are and are not in it, and getting that wrong rebuilds
 /// the ambiguity this exists to remove.
-fn print_dark_orgs(orgs: &[tunnel_core::localapi::OrgStatus], peers: &[PeerInfo]) {
-    let dark = dark_orgs(orgs, peers);
-    if dark.is_empty() {
-        return;
-    }
-    for o in dark {
-        println!();
-        println!("  ── org: {} ──", o.label);
-        println!(
+///
+/// `org` is `--org`: the one enrollment to look at.
+///
+/// #3762 — a status with a [`NodeStatus::network_from`] (#2892) carries the
+/// network of a two-row Mac's root half, which has the machine's mesh. The
+/// per-user half's enrollment is then off it by design, so the lines name the
+/// root half and advise nothing: joining would put a second node on that Mac.
+/// `status` reads the same field ([`dark_orgs_line`]). With `second`, this host
+/// runs a second daemon that lent no network this time: whose mesh it is stays
+/// unsaid, and nothing is advised either.
+fn dark_org_lines(
+    status: &NodeStatus,
+    org: Option<&str>,
+    peers: &[PeerInfo],
+    second: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let dark = dark_orgs(&status.orgs, peers);
+    for o in dark
+        .into_iter()
+        .filter(|o| org.is_none_or(|w| o.label == w))
+    {
+        out.push(String::new());
+        out.push(format!("  ── org: {} ──", o.label));
+        if let Some(from) = &status.network_from {
+            out.push(format!(
+                "  (overlay OFF — this per-user half stays off the mesh by design. This \
+                 machine's mesh comes from the system half, the root daemon \"{}\", which is \
+                 on it already.)",
+                from.name
+            ));
+            continue;
+        }
+        out.push(
             "  (overlay OFF — this enrollment is not on a mesh, so it has no peers. \
              It is not \"no peers online\".)"
+                .to_string(),
         );
-        println!(
+        if second {
+            continue;
+        }
+        out.push(format!(
             "  join it with: roomlerd org overlay {} netstack   (then restart the daemon)",
             o.label
-        );
+        ));
     }
+    out
 }
 
 /// FR-84 D5b — the flags of `roomler devices`.
@@ -3074,8 +3107,14 @@ fn credentials_word(state: tunnel_core::localapi::Credentials) -> &'static str {
 /// the honest answer is "still at work".
 ///
 /// `running` is the daemon's own version: a verified install of a release
-/// other than the one running is worth a word, because it means either a
-/// later install left no record or this daemon never restarted onto it.
+/// other than the one running is worth a word, because it means this daemon
+/// never restarted onto it, or that somebody put an older one in by hand since.
+/// #3808 — a record of a release OLDER than the one running does not say how
+/// this version was installed: a later install left no record (one by hand, or
+/// by an update helper from before #3808), or the record is of a step down that
+/// failed. The line says so. A verified success is then not quoted. Every other
+/// verdict is, after that sentence: a step down that failed is told nowhere else.
+/// And an install that failed while its release runs all the same says that too.
 fn last_install_line(
     li: &tunnel_core::localapi::LastInstallStatus,
     running: &str,
@@ -3089,10 +3128,13 @@ fn last_install_line(
         .unwrap_or_else(|| "at an unknown time".to_string());
     let note = li.note.as_deref().unwrap_or("");
     let path = li.path.as_deref().unwrap_or("the log dir");
-    match li.status.as_str() {
-        s if s == L::ABSENT => {
-            "none recorded — this daemon's updater has not installed anything yet".to_string()
-        }
+    let runs_anyway = if expected_is_running(expected, running) {
+        format!("; this daemon runs {running} all the same")
+    } else {
+        String::new()
+    };
+    let verdict = match li.status.as_str() {
+        s if s == L::ABSENT => "none recorded — no update has left a record here yet".to_string(),
         s if s == L::IN_PROGRESS && li.never_reported(now_unix.max(0) as u64) => format!(
             "NEVER REPORTED — {expected} started {since} and no verdict followed: the watcher \
              was killed before it could write one ({path})"
@@ -3119,16 +3161,31 @@ fn last_install_line(
              did not confirm it ({note})"
         ),
         s if s == L::INSTALLER_FAILED => format!(
-            "FAILED — {expected} {since}: the installer exited {} ({note})",
+            "FAILED — {expected} {since}: the installer exited {} ({note}){runs_anyway}",
             li.installer_exit_code
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "with no code".to_string())
         ),
-        s if s == L::TIMEOUT => format!("TIMED OUT — {expected} {since}: {note}"),
+        s if s == L::TIMEOUT => {
+            format!("TIMED OUT — {expected} {since}: {note}{runs_anyway}")
+        }
         s if s == L::WATCHER_STOPPED => format!("WATCHER STOPPED — {expected} {since}: {note}"),
         s if s == L::UNREADABLE => format!("record UNREADABLE — {note} ({path})"),
         // A newer daemon's word: shown as it is, never an error.
         other => format!("{other} — {expected} {since} ({note})"),
+    };
+    let older = crate::update::is_newer(running, expected.trim_start_matches("agent-"));
+    if li.in_progress() || !older {
+        return verdict;
+    }
+    let none = format!(
+        "none recorded for {running} — the newest record here is about an older release, so it \
+         does not say how this one was installed"
+    );
+    if li.status == L::SUCCEEDED_VERIFIED {
+        none
+    } else {
+        format!("{none}. That record: {verdict}")
     }
 }
 
@@ -3224,8 +3281,8 @@ mod last_install_tests {
             ok,
             "ok — agent-v0.4.172 installed 2h ago, verified: roomlerd 0.4.172"
         );
-        let other = last_install_line(&record(L::SUCCEEDED_VERIFIED), "0.4.175", now);
-        assert!(other.ends_with("— but this daemon runs 0.4.175"), "{other}");
+        let other = last_install_line(&record(L::SUCCEEDED_VERIFIED), "0.4.171", now);
+        assert!(other.ends_with("— but this daemon runs 0.4.171"), "{other}");
         assert!(expected_is_running("agent-v0.4.172", "0.4.172"));
         assert!(expected_is_running("v0.4.172", "0.4.172"));
         assert!(!expected_is_running("agent-v0.4.17", "0.4.172"));
@@ -3233,6 +3290,76 @@ mod last_install_tests {
             !expected_is_running("agent-v", "0.4.172"),
             "an empty tag matches nothing"
         );
+    }
+
+    /// #3808 — the issue's record: the person's half of a Mac installed 0.4.93
+    /// itself, 65 days ago, and 0.4.217 runs. That record is not about the
+    /// version that runs: the line says so and quotes neither the old release
+    /// nor "ok".
+    #[test]
+    fn an_ok_older_than_the_running_version_is_not_quoted() {
+        let now = 1_792_967_966 + 65 * 86_400;
+        let mut old = record(L::SUCCEEDED_VERIFIED);
+        old.expected_version = Some("agent-v0.4.93".into());
+        old.new_binary_version = Some("roomlerd 0.4.93".into());
+        assert_eq!(last_install_line(&old, "0.4.217", now), NONE_FOR_217);
+        // Verified, and NEWER than what runs: this daemon never restarted onto it.
+        let mut newer = record(L::SUCCEEDED_VERIFIED);
+        newer.expected_version = Some("agent-v0.4.218".into());
+        let line = last_install_line(&newer, "0.4.217", now);
+        assert!(line.ends_with("— but this daemon runs 0.4.217"), "{line}");
+        // A record with no verdict stays the finding it is (FR-67).
+        let mut frozen = record(L::IN_PROGRESS);
+        frozen.expected_version = Some("agent-v0.4.16".into());
+        let line = last_install_line(&frozen, "0.4.217", now);
+        assert!(line.starts_with("NEVER REPORTED — agent-v0.4.16"), "{line}");
+    }
+
+    /// The new sentence, whole.
+    const NONE_FOR_217: &str = "none recorded for 0.4.217 — the newest record here is about an \
+                                older release, so it does not say how this one was installed";
+
+    /// #3808 — a step DOWN that failed (an older release an administrator
+    /// pushed, a rollback) leaves a record older than what runs, and this line
+    /// is where the person at the machine reads it: every verdict that is not a
+    /// success is told, with its release, its age and its reason.
+    #[test]
+    fn a_verdict_older_than_the_running_version_is_told_unless_it_is_a_success() {
+        let now = 1_792_967_966 + 120;
+        for (verdict, word) in [
+            (L::SUCCEEDED_UNVERIFIED, "UNVERIFIED"),
+            (L::INSTALLER_FAILED, "FAILED"),
+            (L::TIMEOUT, "TIMED OUT"),
+            (L::WATCHER_STOPPED, "WATCHER STOPPED"),
+            ("SomethingNew", "SomethingNew"),
+        ] {
+            let mut down = record(verdict);
+            down.expected_version = Some("agent-v0.4.216".into());
+            down.installer_exit_code = Some(1603);
+            down.note = Some("why it did not".into());
+            let line = last_install_line(&down, "0.4.217", now);
+            let told = format!("{NONE_FOR_217}. That record: {word} — agent-v0.4.216 2m ago");
+            assert!(line.starts_with(&told), "{verdict}: {line}");
+            assert!(line.contains("why it did not"), "{verdict}: {line}");
+        }
+    }
+
+    /// #3808 — an installer that failed after the new program was in place, or
+    /// whose release was put in by hand since: the line says that it runs. Where
+    /// it does not run, there is no such word.
+    #[test]
+    fn a_failed_install_of_the_release_that_runs_says_that_it_runs() {
+        let now = 1_792_967_966 + 600;
+        for verdict in [L::INSTALLER_FAILED, L::TIMEOUT] {
+            let failed = record(verdict);
+            let line = last_install_line(&failed, "0.4.172", now);
+            assert!(
+                line.ends_with("; this daemon runs 0.4.172 all the same"),
+                "{line}"
+            );
+            let line = last_install_line(&failed, "0.4.171", now);
+            assert!(!line.contains("all the same"), "{line}");
+        }
     }
 
     /// Every verdict that is not a verified success leads with its word in
@@ -3261,7 +3388,8 @@ mod last_install_tests {
         let line = last_install_line(&timed_out, "0.4.172", now);
         assert_eq!(
             line,
-            "TIMED OUT — agent-v0.4.172 10m ago: installer did not exit within 600s"
+            "TIMED OUT — agent-v0.4.172 10m ago: installer did not exit within 600s; this \
+             daemon runs 0.4.172 all the same"
         );
 
         let mut unreadable = record(L::UNREADABLE);
@@ -3422,7 +3550,7 @@ fn print_orgs(
     }
 }
 
-/// The orgs `print_dark_orgs` names: enabled, overlay explicitly `off`, and
+/// The orgs [`dark_org_lines`] names: enabled, overlay explicitly `off`, and
 /// contributing no peer rows.
 ///
 /// ⚠️ Four exclusions, each load-bearing:
@@ -4277,6 +4405,75 @@ mod tests {
             .map(|o| o.label.as_str())
             .collect();
         assert_eq!(dark, vec!["dark"]);
+    }
+
+    /// #3762 — the status a two-row Mac's per-user half answers: its own
+    /// enrollment is off the mesh and the root half's network is lent, so
+    /// `peers` says whose mesh this machine is on. The advice to join would
+    /// put a second node on a Mac that has one.
+    /// The whole status goes in, so this also fails if `network_from` is lost
+    /// on its way to the lines.
+    #[test]
+    fn a_two_row_macs_own_enrollment_is_never_told_to_join_a_mesh() {
+        let mut two_rows: NodeStatus = serde_json::from_str(
+            r#"{"node_id":"u","name":"mac-u","version":"0.4.216","mode":"service",
+                "privileged":false,"connected":true,"overlay_ip":"100.64.0.9",
+                "network_from":{"node_id":"d","name":"mac-d"},
+                "orgs":[{"label":"primary","server_url":"https://example.invalid",
+                         "primary":true,"enabled":true,"connected":true,
+                         "overlay_mode":"off"}]}"#,
+        )
+        .unwrap();
+        // The root half's peers, lent to this half: a one-org daemon's rows
+        // carry no org.
+        let peers = vec![peer("node-a", "")];
+        assert_eq!(
+            dark_org_lines(&two_rows, None, &peers, false),
+            vec![
+                "",
+                "  ── org: primary ──",
+                "  (overlay OFF — this per-user half stays off the mesh by design. This machine's \
+                 mesh comes from the system half, the root daemon \"mac-d\", which is on it \
+                 already.)",
+            ]
+        );
+
+        // The root half did not answer the status in time: no name, and still
+        // no advice, since a second daemon runs.
+        two_rows.network_from = None;
+        assert_eq!(
+            dark_org_lines(&two_rows, None, &peers, true),
+            vec![
+                "",
+                "  ── org: primary ──",
+                "  (overlay OFF — this enrollment is not on a mesh, so it has no peers. It is \
+                 not \"no peers online\".)",
+            ]
+        );
+    }
+
+    /// #3762 — with no network lent (Linux, Windows, a one-row Mac) every
+    /// word is the one it was. Written out here, so a change shows.
+    #[test]
+    fn a_daemon_with_its_own_network_keeps_the_words_about_joining() {
+        let mut status: NodeStatus = serde_json::from_str(
+            r#"{"node_id":"n","name":"node","version":"0.4.216","mode":"service",
+                "privileged":true,"connected":true}"#,
+        )
+        .unwrap();
+        status.orgs = vec![org("acme", "off", true), org("beta", "tun", true)];
+        assert_eq!(
+            dark_org_lines(&status, None, &[], false),
+            vec![
+                "",
+                "  ── org: acme ──",
+                "  (overlay OFF — this enrollment is not on a mesh, so it has no peers. It is \
+                 not \"no peers online\".)",
+                "  join it with: roomlerd org overlay acme netstack   (then restart the daemon)",
+            ]
+        );
+        // `--org` narrows the lines to the one it names.
+        assert!(dark_org_lines(&status, Some("beta"), &[], false).is_empty());
     }
 
     /// The single-org case must stay byte-identical: nothing to say, so

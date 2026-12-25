@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use dtls::extension::extension_use_srtp::SrtpProtectionProfile;
 use ice::agent::agent_config::{CarrierRank, InterfaceFilterFn, IpFilterFn, ServerSocketBind};
+use ice::agent::relay_report::RelayReport;
 use ice::mdns::MulticastDnsMode;
 use ice::network_type::NetworkType;
 use ice::udp_network::UDPNetwork;
@@ -52,6 +53,9 @@ pub struct Candidates {
     /// server-reflexive and relay gathers. `Unspecified`, the default, binds
     /// as upstream does.
     pub server_socket_bind: ServerSocketBind,
+    /// Roomler patch (#2781): where the ICE agent's relay gather notes what
+    /// each TURN URL came to. `None`, the default: nobody reads it.
+    pub relay_report: Option<Arc<RelayReport>>,
 }
 
 #[derive(Default, Clone)]
@@ -252,6 +256,13 @@ impl SettingEngine {
     /// `Loopback`; nothing else does.
     pub fn set_ice_server_socket_bind(&mut self, bind: ServerSocketBind) {
         self.candidates.server_socket_bind = bind;
+    }
+
+    /// Roomler patch (#2781): hands the ICE agent the report its relay gather
+    /// writes (`ice::agent::relay_report::RelayReport`), carried to the agent
+    /// the way the IP filter is.
+    pub fn set_ice_relay_report(&mut self, report: Arc<RelayReport>) {
+        self.candidates.relay_report = Some(report);
     }
 
     /// set_nat_1to1_ips sets a list of external IP addresses of 1:1 (D)NAT

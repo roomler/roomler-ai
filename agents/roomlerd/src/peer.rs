@@ -519,6 +519,8 @@ impl AgentPeer {
         }
         // FR-148 P4 — the carrier rank, when its switch is on (`rc_overlay`).
         rc_overlay.rank_ice(&mut setting);
+        // #2781 — what each TURN server's allocation comes to (`no_path`).
+        let relay_report = no_path::report_into(&mut setting);
         // FR-101 P1: GCM-only DTLS, replay windows at 64; FR-167 D36: the paths' SCTP packet.
         let transport = crate::rc_transport::Policy::from_env().for_paths(&media_paths);
         transport.apply(&mut setting);
@@ -1179,6 +1181,16 @@ impl AgentPeer {
                 }
             });
         }
+
+        // #2781 — a session no network path can carry ends by name, before the
+        // viewer gives it up.
+        no_path::watch(
+            &pc,
+            session_id,
+            relay_report,
+            rc_overlay.clone(),
+            outbound.clone(),
+        );
 
         // Spawn the lock-screen monitor BEFORE wiring the data-channel
         // callback so the input handler can subscribe to LockState
@@ -6720,8 +6732,8 @@ async fn lan_capture_reason(
     if !constrained {
         return None;
     }
-    let captures = tunnel_core::overlay::netstate::handle()
-        .map(|h| h.snapshot().lan_captures.clone())
+    let captures = tunnel_core::overlay::netstate::snapshot()
+        .map(|s| s.lan_captures.clone())
         .unwrap_or_default();
     if captures.is_empty() {
         return None;
@@ -11310,8 +11322,8 @@ fn attach_input_handler(
     // session (one fenced injection worker).
     session_id: bson::oid::ObjectId,
 ) {
-    let session_input =
-        Arc::new(crate::input::arbiter::global().session_input(session_id, lock_state_rx));
+    let (arbiter, keys) = (crate::input::arbiter::global(), input::is_keys_channel(&dc));
+    let session_input = Arc::new(arbiter.session_input(session_id, lock_state_rx, keys));
     // rc.57 — reset the per-process `to_pixels` diagnostic counter so
     // the FIRST 50 input events of THIS session land at INFO level
     // again. Without the reset, the static counter is exhausted after
@@ -11335,10 +11347,10 @@ fn attach_input_handler(
     // kill — paths where the viewer's blur-release can't run), release
     // exactly what THIS session still holds (keys AND mouse buttons — the
     // arbiter tracks them), superseding the old blanket 0xe0..=0xe7 sweep.
+    let closing = session_input.clone();
     dc.on_close(Box::new(move || {
-        Box::pin(async move {
-            crate::input::arbiter::global().release_held(session_id);
-        })
+        let closing = closing.clone();
+        Box::pin(async move { closing.closed() })
     }));
     dc.on_message(Box::new(move |msg| {
         let session_input = session_input.clone();
@@ -11353,7 +11365,7 @@ fn attach_input_handler(
             if crate::capture::synthetic_backend::probe::accept_json(text) {
                 return;
             }
-            let parsed: input::InputMsg = match serde_json::from_str(text) {
+            let parsed: input::Frame = match serde_json::from_str(text) {
                 Ok(v) => v,
                 Err(e) => {
                     debug!(e = ?e.to_string(), "input: parse failed");
@@ -16294,6 +16306,8 @@ mod encode_stage_ffmpeg;
 // FR-167 D33 row 4 (R10b) — the DataChannel dispatcher with `cell_table` on,
 // at the pump's spawn: the binding's pump, its pre-open, the binding held.
 mod dc_on;
+// #2781 — a session no network path can carry ends by name.
+mod no_path;
 // #5099 — the pumps' two reads of the constrained flag, on a relay learnt as
 // peer-reflexive, through real peers.
 #[cfg(all(test, any(feature = "vp9-444", feature = "ffmpeg-encoder")))]

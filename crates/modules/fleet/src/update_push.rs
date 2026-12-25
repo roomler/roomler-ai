@@ -74,7 +74,7 @@ use axum::{
 use bson::oid::ObjectId;
 use roomler_ai_db::models::{UpdateAuditEvent, role::permissions};
 use roomler_ai_remote_control::{
-    models::{Agent, AgentCaps, CliOrigin, RpcCap, UpdatePushResult},
+    models::{Agent, AgentCaps, CliOrigin, HeldRelease, RpcCap, UpdatePushResult},
     signaling::ServerMsg,
 };
 use roomler_ai_services::dao::{
@@ -90,7 +90,8 @@ use roomler_core::{
 
 use crate::FleetState;
 use crate::agent::{
-    PUSH_DEADLINE_MAX_SECS, Push, TriggerUpdateResult, device_refusal, release_ord,
+    PUSH_DEADLINE_MAX_SECS, Push, TriggerUpdateResult, device_refusal, newest_for_the_held,
+    release_ord,
 };
 
 /// One request per origin per this window (the spec's rate). A test sets
@@ -135,7 +136,7 @@ impl RequestLimiter {
 const NAME_LISTING: u64 = 500;
 
 /// The stable codes a caller branches on. A target's refusal from FR-67 P7
-/// keeps that refusal's own code (`primary_org`, `auto_update_off`).
+/// keeps that refusal's own code (`primary_org`, `auto_update_off`, `held_back`).
 pub mod code {
     pub const DISABLED: &str = "disabled";
     pub const FORBIDDEN: &str = "forbidden";
@@ -373,6 +374,7 @@ pub(crate) fn target_refusal(
     distinct_named: usize,
     agent: &Agent,
     pin: Option<&str>,
+    newest: Option<&str>,
     update_wait: bool,
 ) -> Option<(&'static str, String)> {
     if agent.id == Some(origin) && distinct_named > 1 {
@@ -389,8 +391,28 @@ pub(crate) fn target_refusal(
     {
         return Some(r);
     }
-    if let Some(r) = device_refusal(&agent.capabilities) {
-        return Some(r);
+    if let Some((refused, reason)) = device_refusal(&agent.capabilities, pin, newest) {
+        // #5125 — the pin is the way past a held release from here, and only where this
+        // very request, with it, would be sent: a Mac, or a Linux device whose root helper
+        // installs, takes no push from the CLI at all.
+        let by_pin = agent
+            .capabilities
+            .held_release
+            .as_ref()
+            .filter(|_| refused == HeldRelease::CODE)
+            .and_then(|held| cli_release_tag(&held.version).ok())
+            .filter(|tag| {
+                let named = Some(tag.as_str());
+                target_refusal(origin, distinct_named, agent, named, newest, update_wait).is_none()
+            });
+        let reason = match by_pin {
+            Some(tag) => format!(
+                "{reason}, or name it from here: `roomler update push <device> --pin {}`",
+                tag.trim_start_matches("agent-v")
+            ),
+            None => reason,
+        };
+        return Some((refused, reason));
     }
     live_work_refusal(update_wait, &agent.capabilities)
 }
@@ -1067,6 +1089,12 @@ pub async fn handle_request(
         .unwrap_or(CLI_PUSH_DEADLINE_SECS);
     let push = Push::with_deadline(pin.clone(), deadline);
     let resolved = resolve_all(&live, &named).await;
+    let newest = newest_for_the_held(
+        state,
+        pin.as_deref(),
+        resolved.iter().flatten().map(|a| &a.capabilities),
+    )
+    .await;
     let mut planned = Vec::with_capacity(named.len());
     let mut slots = Vec::with_capacity(named.len());
     let mut pushed = HashSet::new();
@@ -1098,6 +1126,7 @@ pub async fn handle_request(
             named.len(),
             &agent,
             pin.as_deref(),
+            newest.as_deref(),
             rc.update_wait,
         ) {
             row.refused_code = Some(c.to_string());
@@ -1549,7 +1578,7 @@ mod tests {
         let on = |version: &str| agent(ObjectId::new(), Some(version), &["update-wait"]);
         let leg = |pin: &str, a: &Agent| {
             let tag = cli_release_tag(pin).expect("a pin in the grammar");
-            target_refusal(origin, 1, a, Some(&tag), true)
+            target_refusal(origin, 1, a, Some(&tag), None, true)
         };
         let current = on("0.4.251");
         for pin in ["0.4.251", "v0.4.251", "agent-0.4.251", "agent-v0.4.251"] {
@@ -1579,6 +1608,62 @@ mod tests {
         );
     }
 
+    /// #5125 — a device that holds a release back is refused only a push that would
+    /// bring that one: it names none, and nothing newer is known. The release that
+    /// fixes it reaches the device by the same button, and a pin to the held one is
+    /// an admin's word that it is to be tried again.
+    #[test]
+    fn a_held_release_refuses_an_unpinned_push_until_a_newer_one_is_out() {
+        let origin = ObjectId::new();
+        let mut a = agent(ObjectId::new(), Some("0.4.255"), &["update-wait"]);
+        a.capabilities.update_mode = Some("self".into());
+        a.capabilities.held_release = serde_json::from_value(serde_json::json!({
+            "version": "0.4.256", "cause": "install_failed", "tries": 2,
+        }))
+        .ok();
+        let r = |pin: Option<&str>, newest: Option<&str>| {
+            target_refusal(origin, 1, &a, pin, newest, true)
+        };
+        let (c, reason) = r(None, Some("agent-v0.4.256")).expect("refused");
+        assert_eq!(c, "held_back");
+        assert!(reason.contains("0.4.256"), "{reason}");
+        assert_eq!(r(None, Some("agent-v0.4.257")), None, "a newer one is out");
+        assert_eq!(r(None, None), None, "not known here: the device answers");
+        assert_eq!(r(Some("agent-v0.4.256"), Some("agent-v0.4.256")), None);
+        assert_eq!(r(Some("agent-v0.4.257"), None), None);
+    }
+
+    /// #5125 — the refusal's way out works on that device. At the device always; by a pin
+    /// from the CLI only where this server would send one: not to a device whose root
+    /// helper installs (a Mac, a per-user Linux install), which advertises no
+    /// `update-wait`, nor anywhere while the server's update wait is off.
+    #[test]
+    fn a_held_release_names_the_pin_only_where_it_would_be_sent() {
+        let (origin, newest) = (ObjectId::new(), Some("agent-v0.4.256"));
+        let holding = |rpc: &[&str]| {
+            let mut a = agent(ObjectId::new(), Some("0.4.255"), rpc);
+            a.capabilities.held_release = serde_json::from_value(serde_json::json!({
+                "version": "0.4.256", "cause": "rolled_back",
+            }))
+            .ok();
+            a
+        };
+        for (rpc, update_wait, by_pin) in [
+            (&["exec", "update-wait"][..], true, true),
+            (&["exec", "update-wait"][..], false, false),
+            (&["exec"][..], true, false),
+        ] {
+            let a = holding(rpc);
+            let r = |pin| target_refusal(origin, 1, &a, pin, newest, update_wait);
+            let (code, said) = r(None).expect("refused");
+            assert_eq!(code, "held_back");
+            assert!(said.contains("roomlerd self-update --retry-held"), "{said}");
+            let named = said.contains("roomler update push <device> --pin 0.4.256");
+            assert_eq!(named, by_pin, "{rpc:?} {update_wait}: {said}");
+            assert_eq!(r(newest).is_none(), by_pin, "what it says is what is done");
+        }
+    }
+
     /// An `-rc.N` pin equals only the same rc: the same rc is `up_to_date`,
     /// a later rc or the final is pushed, an earlier rc is a downgrade, and
     /// an rc pin to the final of its release is a downgrade (the final ranks
@@ -1589,7 +1674,7 @@ mod tests {
         let leg = |pin: &str, version: &str| {
             let a = agent(ObjectId::new(), Some(version), &["update-wait"]);
             let tag = cli_release_tag(pin).expect("a pin in the grammar");
-            target_refusal(origin, 1, &a, Some(&tag), true).map(|(c, _)| c)
+            target_refusal(origin, 1, &a, Some(&tag), None, true).map(|(c, _)| c)
         };
         assert_eq!(leg("0.4.251-rc.2", "0.4.251-rc.2"), Some(code::UP_TO_DATE));
         assert_eq!(
@@ -1617,12 +1702,12 @@ mod tests {
         let origin = ObjectId::new();
         let pin = Some("agent-v0.4.251");
         let r = |n, a: &Agent, update_wait| {
-            target_refusal(origin, n, a, pin, update_wait).map(|(c, _)| c)
+            target_refusal(origin, n, a, pin, None, update_wait).map(|(c, _)| c)
         };
         let mut off = agent(ObjectId::new(), Some("0.4.251"), &["update-wait"]);
         off.capabilities.update_mode = Some("off".into());
         assert!(
-            device_refusal(&off.capabilities).is_some(),
+            device_refusal(&off.capabilities, pin, None).is_some(),
             "the device's own word would refuse a push"
         );
         assert_eq!(r(1, &off, true), Some(code::UP_TO_DATE));
@@ -1690,7 +1775,7 @@ mod tests {
         let origin = ObjectId::new();
         let other = ObjectId::new();
         let r = |id, n, pin: Option<&str>, a: &Agent| {
-            target_refusal(id, n, a, pin, true).map(|(c, _)| c)
+            target_refusal(id, n, a, pin, None, true).map(|(c, _)| c)
         };
         let me = agent(origin, Some("0.4.250"), &["update-wait"]);
         assert_eq!(r(origin, 2, None, &me), Some(code::SELF_NOT_ALONE));

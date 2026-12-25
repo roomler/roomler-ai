@@ -473,7 +473,7 @@ hV/0cAHGFizJ3Gl+qz5YZ4IEbnnXtgs=\n\
     /// because it needs release files this repo does not carry:
     ///
     /// ```text
-    /// gh release download agent-v0.3.0-rc.475 --repo gjovanov/roomler-ai \
+    /// gh release download agent-v0.3.0-rc.475 --repo roomler/roomler-ai \
     ///   --pattern 'roomler-agent-*aarch64-apple-darwin.pkg*' --dir /tmp/rel
     /// ROOMLER_TEST_ARTIFACT=/tmp/rel/roomler-agent-0.3.0-rc.475-aarch64-apple-darwin.pkg \
     ///   cargo test -p roomler-ai-tunnel-core --lib -- --ignored real_published_asc

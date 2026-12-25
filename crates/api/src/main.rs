@@ -5,7 +5,7 @@ use roomler_ai_config::{DEFAULT_FRONTEND_URL, Settings};
 use roomler_ai_db::{connect, indexes::ensure_indexes};
 use std::io::IsTerminal;
 use tracing::{error, info, warn};
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -28,6 +28,10 @@ async fn main() -> anyhow::Result<()> {
         std::io::stdout().is_terminal(),
         std::env::var_os("NO_COLOR").as_deref(),
     );
+    // #3959 — beside the log, a record of its alerts. Each layer has a filter
+    // of its own, so what the log leaves out does not decide what is recorded.
+    let alerts = roomler_ai_api::alert_record::Alerts::default();
+    let printed = roomler_ai_api::logging::layer(log_writer, log_colour);
     tracing_subscriber::registry()
         // ⚠️ The bare `warn` at the front is load-bearing, and it is the whole
         // point of this list's shape. Without it an `EnvFilter` built only from
@@ -50,7 +54,7 @@ async fn main() -> anyhow::Result<()> {
         // calls its line "the record that this removal happened and why", and
         // that record was going nowhere. A `warn` floor makes the next
         // omission merely quiet instead of invisible.
-        .with(
+        .with(printed.with_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
                 concat!(
                     "warn",
@@ -70,8 +74,8 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .into()
             }),
-        )
-        .with(roomler_ai_api::logging::layer(log_writer, log_colour))
+        ))
+        .with(alerts.layer())
         .init();
     roomler_ai_api::logging::report_dropped_lines(dropped_log_lines);
 
@@ -217,6 +221,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Ensure indexes
     ensure_indexes(&db, settings.overlay.multi_block_enabled).await?;
+    alerts.write_to(db.clone());
 
     // Build app state (async: spawns mediasoup workers)
     let app_state = AppState::new(db.clone(), settings.clone()).await?;
@@ -375,6 +380,7 @@ async fn main() -> anyhow::Result<()> {
         periodic.stop().await;
         info!("shutdown signal received — running presence cleanup");
         state::shutdown_cleanup(&shutdown_state).await;
+        alerts.write_the_last(&shutdown_state.db).await;
         let _ = cleanup_done_tx.send(());
     });
     tokio::select! {

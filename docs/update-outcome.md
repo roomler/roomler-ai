@@ -84,6 +84,8 @@ always lands in its own account's data dir. Where that lands:
 | Windows, the console-session worker (where the updater runs), attended perMachine | `%LOCALAPPDATA%\roomler\roomler\data\logs` of the signed-in user (§5) |
 | Windows, the SystemContext worker (LocalSystem) | its own log in `%PROGRAMDATA%\Roomler\roomler\service-logs`. The record is in SYSTEM's profile, `%LOCALAPPDATA%\roomler\roomler\data\logs` as SYSTEM: its watcher writes it there and the reader reads it there too (§5) |
 | Windows, the SCM host (`service-run`) | `%PROGRAMDATA%\Roomler\roomler\service-logs` — **never written**: it spawns no watcher (§5) |
+| macOS, root: the update helper, and `sudo roomlerd self-update` | not a log dir: `/var/db/roomler/last-install.json`, the machine's record (#3808, §5). Root writes it, 0644, and every account may read it |
+| macOS, a person's daemon | `~/Library/Application Support/…/logs` of the signed-in person. Nothing it runs installs an update any more, so a record there is from before the update helper took over |
 
 ## 3. The life of a verdict
 
@@ -308,15 +310,26 @@ say:
 
 | Word | Meaning | `roomler status` says | Startup log |
 |---|---|---|---|
-| `Absent` | no record: this daemon's updater has installed nothing yet, or the record sits in another process role's log dir (`path` says where this one looked, §5) | `none recorded — this daemon's updater has not installed anything yet` | INFO |
+| `Absent` | no record: this daemon's updater has installed nothing yet, or the record sits in another process role's log dir (`path` says where this one looked, §5) | `none recorded — no update has left a record here yet` | INFO |
 | `InProgress`, younger than 25 min | the watcher is still at work (Windows: waiting on msiexec, settling the service) | `in progress — agent-v0.4.172 started 17s ago; the post-install watcher has not reported yet` | INFO |
 | `InProgress`, older | an install that **never reported**: the watcher was killed before it could write a verdict. The bug FR-67 was opened on | `NEVER REPORTED — agent-v0.4.16 started 3d ago and no verdict followed: the watcher was killed before it could write one (<path>)` | **WARN** |
-| `SucceededVerified` | the new binary answers the expected tag: by the watcher's probe after an installer that went through (0, 3010, 1641) or was gone before its exit could be read, or, when the watcher left nothing, by the next daemon being that version (`docs/remote-control.md` §19.2) | `ok — agent-v0.4.172 installed 2h ago, verified: roomlerd 0.4.172` — and `— but this daemon runs 0.4.175` when the record is for another release than the one running | INFO |
-| `SucceededUnverified` | the installer went through, the version probe did not confirm it. On macOS the 0 is a stand-in: nothing there reads the installer's exit | `UNVERIFIED — … the installer exited 0 but the version probe did not confirm it (<note>)` | WARN |
-| `InstallerFailed` | the installer exited with anything else, or it was gone before its exit could be read and the expected version is not on disk: `installer_exit_code` is then null, never a stand-in 0 | `FAILED — … the installer exited 1603 (<note>)`, or `exited with no code` | WARN |
+| `SucceededVerified` | the new binary answers the expected tag: by the watcher's probe after an installer that went through (0, 3010, 1641) or was gone before its exit could be read, or, when the watcher left nothing, by the next daemon being that version (`docs/remote-control.md` §19.2) | `ok — agent-v0.4.172 installed 2h ago, verified: roomlerd 0.4.172` — and `— but this daemon runs 0.4.171` when the record is for a newer release than the one running: this daemon never restarted onto it, or somebody put an older one in by hand since | INFO |
+| `SucceededUnverified` | the installer went through, the version probe did not confirm it. After `sudo roomlerd self-update` on macOS the 0 is a stand-in: that watcher does not read the installer's exit. The update helper does | `UNVERIFIED — … the installer exited 0 but the version probe did not confirm it (<note>)` | WARN |
+| `InstallerFailed` | the installer exited with anything else, or it was gone before its exit could be read and the expected version is not on disk: `installer_exit_code` is then null, never a stand-in 0 | `FAILED — … the installer exited 1603 (<note>)`, or `exited with no code`; and `; this daemon runs 0.4.172 all the same` where the release it names is the one running, as after a Mac's package whose script failed with the new program in place | WARN |
 | `Timeout` | the installer did not exit within the watcher's budget (Windows: nor after the kill-and-retry) | `TIMED OUT — … (<note>)` | WARN |
 | `WatcherStopped` | nothing wrote a verdict in the watcher's whole life, and the daemon that settled the record is not the version it was for (#3302) | `WATCHER STOPPED — agent-v0.4.172 started 3d ago: <note>` | WARN |
 | `Unreadable` | a file is there and does not parse; `note` carries the error chain | `record UNREADABLE — <error> (<path>)` | WARN |
+
+**A record older than the version that runs does not say how this version came (#3808).** A
+later install left no record then: one by hand, or one a Mac's update helper made before it kept
+any. `roomler status` says `none recorded for 0.4.217 — the newest record here is about an older
+release, so it does not say how this one was installed` (`last_install_line`,
+`agents/roomler-cli/src/localclient.rs`), and quotes no `ok` of that release. Every other verdict
+follows the sentence (`That record: FAILED — agent-v0.4.216 2m ago: the installer exited 1603
+(…)`): it may be of a step down that failed, an older release somebody pushed or a rollback, and
+the person at the machine reads that nowhere else. A record that is still `InProgress` keeps its own
+sentence: its verdict never came, whatever was installed since. `--json` and the caps carry the
+record as it is.
 
 **A held file on Windows is `SucceededUnverified` with exit 3010 (#5122).** The new product is
 registered, and `roomlerd.exe` is the old one until the program that holds it lets go or Windows
@@ -352,7 +365,7 @@ daemon that is the reader's own `<log_dir>`. It reads two places
 (`post_install::last_install_status`, `post_install.rs:2451`, through
 `outcome_paths`, #3302): its own `<log_dir>` first, then its account's
 profile data dir. It reports the record written last, and `path` names that
-record's file. Two topologies split roles:
+record's file. On a Mac the machine's record speaks before both (#3808, below). Two topologies split roles:
 
 - **Windows perMachine host — an SCM service plus a console-session worker.**
   The SCM host (`roomlerd service-run`, session 0, SYSTEM) spawns a worker in
@@ -382,13 +395,27 @@ record's file. Two topologies split roles:
   that record, and `roomler status` read `ok` with `path` in SYSTEM's profile
   (§7). The SCM host reads nothing: it spawns no watcher, and `roomler status`
   reaches the worker.
-- **A two-half Mac.** The root half's installs are the root update helper's
-  (`com.roomler.update`, FR-96 / P4); the per-user half answers its own
-  `<log_dir>`, where no root install ever writes. `roomler status` as the
-  console user therefore reads `Absent` for the per-user half, and
-  `with_machine_network` (`agents/roomlerd/src/person_socket.rs:299`) lends it
-  the root half's **network** fields only, never its install record — the
-  verdict is per daemon, and the half that answers must not claim another's.
+- **A Mac, on every shape (#3808).** The root update helper (`com.roomler.update`)
+  installs every update, one package for both halves, and neither half's
+  `<log_dir>` is a place for its record: root's is closed to the person, and
+  root writes in nobody's home (FR-147). A per-user Mac has no root half to ask
+  either. So root's installs go into the machine's record,
+  `/var/db/roomler/last-install.json`, beside the release a device leaves alone
+  (§10): only root can write there, and every account can read.
+  - **Who writes it.** The helper, once, when `installer(8)` has ended: the verdict
+    of the new program's own `--version`, or the installer's exit code
+    (`helper_install_ended`, `agents/roomlerd/src/post_install/mac_record.rs`). It spawns no
+    watcher, so there is no `InProgress` from it, and a helper that is ended
+    first leaves the record of the install before. `sudo roomlerd self-update`
+    has a watcher, which runs as root and writes the same file.
+  - **Who reads it.** Both halves (`outcome_paths`). Where it is there, it speaks
+    alone: every install that leaves a record leaves it there, so a half's own is an
+    old one, whatever its file time says. Root reads nothing in a person's folder.
+  - **Before the release with #3808** the helper recorded nothing, and the update TO
+    that release is still the older helper's: the first record is of the update
+    after it. Until then `roomler status` says that none is recorded (§4).
+  - `with_machine_network` (`agents/roomlerd/src/person_socket.rs:299`) lends the
+    per-user half the root half's **network** fields only, as before.
 
 ## 6. Reading it
 
@@ -466,6 +493,7 @@ $ roomler status
 | 2026-11-23 | the same guest; candidate 0.4.305 updating itself to candidate 0.4.306 (#4302, GREEN) | the same reads | the watcher had a console host of its own, started 7 ms after it; the removal's Restart Manager session shut nothing down, and no event named it. It outlived the old worker and the installer, wrote `SucceededVerified` (exit code 0, `roomlerd 0.4.306`) with its `watcher` field, ran its service check (`verdict=running starts=0`) and exited 0 after 21.3 s. The 0.4.306 daemon settled nothing at its clean-run mark |
 | 2026-11-23 | the same guest; candidate 0.4.306 updating itself to candidate 0.4.307, the service stopped by a task on the installer's success event, MsiInstaller 1033 (#4302, GREEN) | the same reads, the service's states and process creation | the watcher saw the service Running, StopPending and Stopped, logged "the service is STOPPED after the install - starting it" 2.5 s into its check, and the service's new process was created 1 ms later. It saw it Running (`verdict=running starts=1`), wrote the start into the record's note and exited 0 after 24.3 s. The stop task ran one stop, the service manager logged no failure or recovery event, and the 0.4.307 daemon the watcher started read its verdict 1.3 s later |
 | — | the release that carries P3 — none yet: 0.4.198, the newest at this writing, predates #2924, and the three rows above are candidates | `roomler exec <host> -- roomler status`, `journalctl -g "last install"` | **owed**: the `last update` line and the startup line on a fleet host; then a synthetic stale `InProgress` and a deleted record on one host, to read `NEVER REPORTED` and `none recorded` apart in the field |
+| — | the release after the first one with #3808, on a Mac the root update helper updates to it | `roomler status` as the person, and `sudo roomler status` | **owed**: both read `ok — agent-v… installed … ago, verified: …` for the release that runs, from `/var/db/roomler/last-install.json`. On the update to the first release with #3808 both read `none recorded`, or `none recorded for …` where the person's half still has a record of its own |
 | — | the release that carries P5 (#4534) — none yet | the devices page, and `capabilities` in the org's device list | **owed**: a verified install with no marker; on a Windows host, the `updating` marker of the first hello after an update gone a beat after the verdict lands. #3332's cells: a Win11 SystemContext guest whose worker is force-ended three times in 10 min reads `crash loop: <version>` with its presence still online, and a newer release run 5 min clean drops it; a root `.deb` guest killed three times reads `rolled back to <version>` until the promotion clears it (the build it rolls back to must carry P5 too, or nothing reports); a row on the current release with no word shows no marker |
 
 ## 8. The fleet answer (P5)
@@ -473,7 +501,8 @@ $ roomler status
 Built 2026-11-27 (#4534), with #3332's crash word beside it. The daemon stamps
 two words into its caps at every announcement, the server stores them with the
 caps, and every device row the org's device list serves carries them, so "did
-this update succeed on each host" needs no SSH:
+this update succeed on each host" needs no SSH (two more came later the same way,
+`held_release` in §10 and `held_file` in §11):
 
 - `last_install`: this doc's verdict (§4), as the daemon's own reader reads
   the record (§5).
@@ -591,8 +620,280 @@ can name a person.
 ## 9. Not built
 
 - **P4 — macOS.** `com.roomler.update` sets no `AbandonProcessGroup`, so launchd
-  may reap the watcher where the installer genuinely is asynchronous. Open
-  question on a real Mac, in the FR.
+  may reap what the helper leaves behind. The helper spawns no watcher: it waits
+  for the installer and, since #3808, writes the record itself (§5).
 - **P6 — a transient systemd unit**, only if P1 leaves a measurable race. The
   10-26 reads say it does not on the `.deb` path: 17 of 17 on one host, and
   the last four on each of three.
+
+## 10. The release a device leaves alone (#5125, #3346)
+
+A release whose install fails on a device, or that the device rolled back from in a
+crash loop, used to be taken again at every check for as long as it was the newest: an
+outage every 4 h on Windows, and on Linux the same crash loop again after every
+rollback. Now the device keeps a short list of the releases it leaves alone, one record
+each (`agents/roomlerd/src/held_release.rs`), and everything that installs the newest
+release asks it first. A push that waits for live work asks it again right before its
+download.
+
+```mermaid
+flowchart TD
+    C["a check: the timer, a push that names no version,<br/>self-update, the root update helper"] --> N{"is the newest release<br/>newer than this daemon?"}
+    N -->|no| OK["up to date"]
+    N -->|yes| R{"does a record hold<br/>exactly this release?"}
+    R -->|no| I["install it"]
+    R -->|yes| L["leave it alone, and say why"]
+    P["a push that pins exactly it,<br/>or self-update --retry-held"] --> I
+    I -->|"it went in, or it is found running"| G["its record goes, and those of older releases"]
+    I -->|"its installer ran and failed"| T["count the try: held from the second on"]
+    B["a crash loop rolls the device back from it"] --> H["held at once"]
+```
+
+- ⚠️ **It is not a held file** (#5122, `docs/installation.md`): there the release IS
+  installed and one file waits. That is no failure, counts nothing, and keeps its own rule,
+  which is asked first.
+- ⚠️ **A record matches one version, by equality.** Only the newest release is ever offered,
+  so the next one always installs, and no content of the file can stop updates for good. A
+  file that is missing, torn or over 32 KiB holds nothing. One entry that says nothing (no
+  version, no cause) holds nothing either, and costs the others nothing. A cause that only a
+  later daemon knows holds, and its word stays in the file: the device can have gone back from
+  that daemon to this one.
+- The clean-run promotion does not touch it. The build the device went back to runs clean,
+  and that is no verdict on the one it left.
+- Who has to do something also differs: nobody here, somebody at that device there
+  ([§11](#11-a-release-that-is-installed-and-waits-for-its-file-5132)).
+- ⚠️ **What happens with one release never touches the record of another.** A release that
+  is pulled makes an older one the newest again. With one record for all, a newer release
+  that failed once and was pulled gave the held one its tries back, and so did a failed pin
+  on an older one. A rollback whose installer did not start takes back its own entry alone.
+- The file keeps the newest 8 (`KEPT`). An entry past the first matters only once every
+  release above it was pulled, so 8 is far more than one device should ever meet, and still
+  a file a person reads at a glance. The release that just failed always stays in it.
+- The record has no digest. **A release that is pulled and published again under the same
+  version stays held**; a pin on it or `roomlerd self-update --retry-held` is the way out,
+  and so is the next version.
+
+**What counts as a failed install** (`msi_try_counts`, `dpkg_refused`):
+
+| Platform | Counts | Does not count |
+|---|---|---|
+| Windows | exit 1603, in the first run or the one retry; the run and its retry both ended after 10 min each (20 min of outage) | 1618 (another install runs), 1602 and a declined prompt, every other code, no exit code read, a wait that failed, `WatcherStopped`; 3010 and a held file, which are installs; a download, digest or signature error, which starts no installer |
+| Linux, root | `dpkg -i` that ran as root and exited 1 | dpkg's 2 (its lock or database), an `apt-get`, `pkexec` or `sudo` code, which does not say which it was; a tarball install's error |
+| macOS, the root update helper | `installer(8)` that ended with a code other than 0 | an end by a signal; `sudo roomlerd self-update`, whose watcher reads no exit code there |
+
+`WatcherStopped` is not counted because nobody saw how that install ended: a restart of
+Windows in the middle of a good one reads the same.
+
+⚠️ **One loop remains.** An MSI that Windows Installer refuses so fast that the watcher reads
+no exit code (`verdict_with_no_exit_code`) counts nothing, so it is tried at every check for
+as long as it is the newest release; it replaced nothing by then, and each try is short.
+
+**What holds a release at once** is that this device left it, and the record says how:
+`rolled_back` where the daemon itself went back from a crash loop, `put_back` where the root
+update helper found an older release in the place of the one it had put in.
+
+**Where the file is.** `held-release.json`, with the account the updater runs as:
+
+| Who updates | Keeps its record in | Reads |
+|---|---|---|
+| Windows, SYSTEM or an administrator, a per-Machine install | `%ProgramData%\roomler\roomler\updates\` | that one, and only where nobody but SYSTEM and administrators can change it. They alone can read it too: each write seals the file and its folder, which holds nothing else |
+| Windows, a person (an attended worker, a per-user install) | the person's `%LOCALAPPDATA%\roomler\roomler\data\` | that one. ⚠️ On a per-Machine install it **cannot read the machine's beside it**, and says so (below) |
+| Linux and macOS, root: the system daemon, the update helper | `/var/lib/roomler/`, `/var/db/roomler/` on a Mac | that one, and only where root alone can change it |
+| Linux and macOS, a person's daemon | its own data folder | that one, and root's beside it |
+
+The write, and a read, are tried three times over 50 ms, as `last-install.json` is (#4302): a
+scanner that has the file open for a moment would otherwise cost a counted failure. A failed
+install and a rollback are told once, so while the file is in use (Windows) they go on trying
+for up to 2.5 s (`PATIENCE`): in the watcher once the installer is done, and in a daemon about
+to go back, off its runtime's threads. A check, the health words and the start never wait so long.
+⚠️ **Where the read is still refused then** (a Windows sharing violation), nothing is written
+over the file: the write could still get through, and would drop every hold that could not be
+read. That one failed install or rollback is then not counted, and the log says which. A file
+that IS read and is no record is replaced at the next write.
+
+A process that installs for the whole machine takes **no hold** from a file a person can
+write, so nobody without the right to it can stop a machine's updates. On an attended
+per-Machine host each account that signs in therefore counts for itself, and a release that
+fails there gets at most two tries an account. The other way round a person does have a say:
+`self-update --retry-held`, and the file it leaves for the root helper, are somebody at the
+device asking for that release once more. That file names no release, and the installer still
+takes the feed's newest one alone, with every check it always makes.
+
+⚠️ **An account that cannot read the machine's file does not know what the service leaves
+alone**, and says so. That is every account but an administrator's elevated one, on any
+per-Machine Windows host whose service has kept a record, or that Setup enrolled:
+`self-update` and `--check-only` never answer a plain "Update available" or "Up to date"
+there (`updater::check_says`). The service's own log and the devices page
+have the answer.
+
+**The root update helper** (FR-96, FR-151) goes by root's record. A per-user daemon that
+rolls back with `pkexec` or `sudo` keeps its record in its own folder, which root does not
+read. So the helper notes what it installed itself; where an older release is installed when
+it next starts, somebody put that back, and the noted one is held as `put_back`. A downgrade
+by hand reads the same: the helper does not undo it, and the next release installs.
+
+A pin on the newest release that is held back, or `--retry-held`, reaches the helper as one
+more empty file beside its trigger (`try_again_path`); the helper still picks the release
+itself, the feed's newest one. ⚠️ So a pin on an older release that is held back too does not
+cross (`pins_the_held_release`): it is ignored there as every other pin is, and the log says
+so. ⚠️ Where the newest held release was pulled, that goes the wrong way round: a pin on the
+older held one, which the feed offers then, is ignored, and a pin on the pulled one makes the
+helper try that older one, which nobody named. `--retry-held` on the device is the way there.
+The rule for the ask is `helper_rule`:
+
+- The ask has to be newer than all that is known of the held releases: the last failed try,
+  and the time the device left one. A record from a time that is still to come says nothing
+  about when it was, so a clock that was ahead then keeps no ask out. An ask dated later than
+  now is none: it would be newer than every try that follows it.
+- It is judged by the records from before this run. The hold that a run notes for a person's
+  own rollback is older than an ask that woke that run.
+- Whatever lies at that path goes at every run that looks for a release, also a folder or a
+  link that somebody else put there, so an ask never answers for a later release and never
+  keeps the next one out. A run that ends before it looks (opted out, an install in the last
+  five minutes, on Linux a system install that updates itself, on a Mac also a stop) leaves
+  it, and so does a Mac's helper that waits for live work. The next run judges it by its time.
+  An ask that is made while a Mac's helper looks is left for the next run too
+  (`take_ask_known_to`); an install that this run then makes answers it.
+- ⚠️ **An ask is good for one run, also for one that could not reach the feed** or whose
+  download failed. The helper's log says that the ask is used up; `--retry-held` asks again.
+
+**When a record goes.** At the install of that release or a newer one, or when the device is
+found running one: at the daemon's start, and again after its clean run. Records of newer
+releases stay. ⚠️ Not while Windows Installer is at work. An upgrade that fails starts the new release's service for a
+moment before its rollback, and clearing the record then would forget the failures so far at
+every try.
+
+**Who says it.**
+
+- `roomlerd self-update` and `--check-only`: `… 0.4.256 is held back: its install failed 2
+  times on this device. A newer release is not held back; to try this one all the same, run
+  `roomlerd self-update --retry-held` on this device`. No install is promised there, because a
+  device with automatic updates off says the same.
+- `last-install.json`'s note, and the daemon's log at each check.
+- `capabilities.held_release` (`HeldRelease`: `version`, `cause`, `tries`, `since_unix`):
+  the newest release the device holds back, stamped as §8's two words are. The devices page shows `0.4.256 held back` in place of
+  `update failed` for that release, says that the next one installs by itself only where the
+  device's `update_mode` is `self`, and the "Update all" dialog names such devices
+  (`ui/src/utils/heldRelease.ts`).
+- The answer to a push that names no version: the device ends it with the word `held_back`.
+  The server refuses it before that, with the same `refused_code`, only while the newest
+  release it knows is the held one. Where it knows none, it sends the push and the device
+  answers. Neither says to push again.
+
+⚠️ **The way out they name works on that device.** `roomlerd self-update --retry-held` on the
+device always does: where a root helper installs, it asks the helper. A pin from the CLI does
+not everywhere: a device whose root helper installs (a Mac, a per-user Linux install)
+advertises no `update-wait` and is sent no pin from there. So the server names
+`roomler update push <device> --pin 0.4.256` only where it would take that very push
+(`update_push::target_refusal`), and the page, which has no pin, names the command alone.
+
+An older server drops the caps' new field, sends the push and passes the device's word on.
+An older page shows that word as it came, and a cause it does not know as "held back".
+
+**Tests.** The rules are pure and run on every platform (`held_release_tests.rs`, `updater.rs`
+from `a_held_release_is_left_alone_and_the_next_one_installs` on). installer-smoke publishes a
+release whose install fails to the daemon's own updater (`scripts/installer-smoke/failed-release.ps1`):
+two tries, then two checks that start no installer and leave the service's process as it was;
+one more try when asked by name; a newer release that fails once and is pulled, after which
+the first is still left alone; the same version published again, which only `--retry-held`
+installs; and the next release, which installs by itself and ends the last record.
+Owed in the field: a failed update on a Windows guest, a push that pins the held release and
+installs it, and a rollback on Linux between two builds that both carry this.
+
+## 11. A release that is installed and waits for its file (#5132)
+
+On Windows another program can have `roomlerd.exe` open while an update runs. The update
+then ends 3010: the release is installed, the service goes on with the old file, and the new
+one goes in at the next restart of Windows, or at a check once the program let go
+([installation.md](installation.md#a-program-that-holds-our-file-through-the-update-5122)). The
+device used to say so only in `last-install.json`. A push was answered `dropped`, which the
+page explained with a check that failed. A push that named the release ran the installer
+again, for nothing but an outage. The desktop app offered the update again and again.
+
+Now every place that a person reads says that the release is installed and what puts it in, and
+nothing a person starts installs it again meanwhile.
+
+| Where | What it says or does |
+|---|---|
+| the answer to a push | the word `waits_for_restart` with the installed version, beside `held_back` and `dropped`. The push ends, the service is not stopped |
+| a push that names the release | looks first, as a check does (`left_to_a_restart`, `updater.rs`). Not where the release is held back (§10): that one is not installed, and naming it installs it. Where it names the version that runs and nothing waits, it stays the repair it was; while a newer release waits for its file, Windows Installer would refuse the older package after the service had stopped, so it starts nothing and says why |
+| `capabilities.held_file` | `HeldFile`: `version`, and `file`, which is `held`, `free` or `unknown`. On every row of the org's list, whether or not anybody pushed, because the person who can restart that computer has to learn of it from somewhere |
+| the devices page | the marker `0.4.256 waits for a restart` in place of `update unverified` and `not updating` for that release, the reason in its tooltip and in Details, and the devices named in the "Update all" dialog (`ui/src/utils/heldFile.ts`) |
+| `roomlerd self-update` and `--check-only` | `Staying on 0.4.255: 0.4.256 is installed, but …`, and nothing is started |
+| the desktop app | the same sentence, and the button reads **Restart Windows to finish**, disabled ([desktop-companion.md](desktop-companion.md#131-checking-for-updates-one-click-from-the-tray-2936)) |
+
+**Who can tell that a file is held.** Only a process that may delete it (`held_files::hold`). The
+service, its SystemContext worker and an administrator may. The worker of an attended install
+runs as the signed-in person, and so do the desktop app and a plain `self-update`: Windows
+refuses them the question, which used to read as "nobody holds it". That is now a third answer,
+`unknown`, and who asked decides what it means:
+
+| The file is | the timer | a push or `self-update` that names no release | a push that names it |
+|---|---|---|---|
+| held | leaves it | leaves it, and says why | leaves it, and says why |
+| free | finishes the update, at most once in 24 h | the same | finishes it |
+| unknown | tries, at most once in 24 h, as before | leaves it: a restart of Windows is the sure way | leaves it |
+
+The look never waits for another program. Where a person's `self-update` or the app asks the daemon, it is
+taken off the daemon's own threads, one at a time (`one_at_a_time`, `update_holds.rs`): a slow disk costs
+the asker an answer and the daemon nothing. A check and a push look in the updater's own task.
+
+**What is promised.** A free file is finished "at an update check within a day", because a finish that did
+not help is tried again only after 24 h. On a device that does not update itself (`auto_update = false`,
+or a package manager that does it) no check comes, so the device and the page name the restart alone.
+
+**One reason a release.** A release that failed twice (§10) and is older than the one that waits, or the
+same, is over with it: while one waits, the health words and the daemon's answer leave its record out
+(`held_release::beside`).
+
+**One question for both reasons.** `self-update` without administrator rights and the desktop app ask
+the running daemon over the LocalAPI why it does not install a release (`update_holds`,
+`agents/roomlerd/src/update_holds.rs`). The answer lists each such release with a state, `waits_for_restart` or
+`held_back` (§10), and the sentence for a person. On a SystemContext install the daemon is the
+service, which may look at the file and read its own record. A person may not look at the file, and
+Windows refuses them that record (§10).
+
+- ⚠️ On an attended install that daemon runs as the same person. It knows its own record of a release
+  held back, and of the file its answer stays `unknown`. Windows refuses it the machine's
+  record too (§10), so its answer says that (`closed`), and `self-update` and the app add that
+  sentence: a release may be held back there that they cannot name. A record that another program has
+  open for the moment is not that: the daemon tries it again for up to about a second, and then
+  answers nothing, as an older one does.
+- ⚠️ An elevated `self-update` does not ask. It can look for itself, and a process that installs for the
+  whole machine goes by nothing that a person's daemon says.
+- On Linux and on a Mac nobody asks: a person can read root's record there.
+
+**The push that met the held file.** Its own install ends 3010 and starts the old version again, so
+that start cannot say `done`. It says `waits_for_restart` for the push once the health words
+have read that the installed release is the one the push brought: the read is at most half a minute
+old and the word leaves with a beat, every 30 s, so within about a minute, and only while the push's record is less than an hour old. Without that the page would wait for a word
+that never comes.
+
+**The server refuses nothing.** The file can be let go at any moment, and only the device can
+look, so a push goes through and the device answers it or finishes the update.
+
+**Older ends.**
+
+| Older | What happens |
+|---|---|
+| page | shows the push's word as it came: `update: waits_for_restart` |
+| server | drops the caps' new field and passes the push's word on |
+| device | answers `dropped`, as before |
+| daemon under a newer desktop app or `self-update` | does not know the question. The app does as it did, and `self-update` adds that this account cannot read which releases the service leaves alone |
+| desktop app or `self-update` under a newer daemon | reads the answer without `closed` and shows what it showed |
+
+**Limits.** The sentence cannot name the program: Windows tells which one it is only to Restart
+Manager and to an administrator. A device whose `roomlerd.exe` is from before this says nothing new
+until it runs a release that has it, so the first update that brings it may still wait in silence.
+
+**Tests.** The table above is pure and runs on every platform (`held_files.rs`), and so are the
+push's look and its answer after the restart (`updater.rs`, from
+`a_push_that_names_the_installed_release_starts_nothing_over_a_held_file` on), the daemon's
+answer (`update_holds.rs`), the app's card for each of the two reasons and for an older daemon
+(`agents/roomler-desktop/src/commands.rs`) and the page's words. So are the connections: the
+question over the socket's own serving loop with the daemon's real state, the health word, the push's
+start and the start after it, and the app's ask before an install. installer-smoke holds
+the file with a program of its own, and asks as an administrator and as a plain user, that user once
+with no daemon and once over the real pipe of a running service
+(`scripts/installer-smoke/held-file.ps1`). Owed in the field: a push, a push that names the
+release and the desktop app on a Windows guest, for both reasons.
