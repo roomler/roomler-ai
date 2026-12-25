@@ -18,10 +18,10 @@
 //!   connection passes again. What the server answers reaches the client if
 //!   the client is still there.
 //!
-//! The forwarder runs on a runtime of its own, on a thread of its own. A
-//! `TestApp`'s teardown blocks the test's thread while it drops its database
-//! through the URL the app was given, so a forwarder driven by the test's
-//! runtime would not forward that drop, and the database would leak.
+//! The forwarder runs on a runtime of its own, on a thread of its own, so it
+//! forwards while the test's thread is busy. A `TestApp`'s teardown does not
+//! pass through it: it drops the database at the server's own address, so the
+//! two may be dropped in either order (#5238).
 //!
 //! Dropping the forwarder stops its runtime, which closes its sockets.
 

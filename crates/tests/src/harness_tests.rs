@@ -24,6 +24,7 @@
 //! protects that workflow. This one travels with the suite — build host, WSL,
 //! a laptop — wherever it is run.
 
+use crate::fixtures::mongo_stall::MongoStall;
 use crate::fixtures::test_app::{DropDatabase, TestApp, is_throwaway_test_server};
 use futures::TryStreamExt;
 use mongodb::{Client, IndexModel};
@@ -129,6 +130,106 @@ async fn testapp_teardown_drops_its_database() {
          task still queued. Left unfixed, each leaked database holds ~246 \
          WiredTiger files open and a full suite exhausts mongod's descriptors \
          mid-run."
+    );
+}
+
+async fn is_there(uri: &str, name: &str) -> bool {
+    let probe = Client::with_uri_str(uri).await.expect("probe client");
+    probe
+        .list_database_names()
+        .await
+        .expect("listDatabases should succeed")
+        .iter()
+        .any(|n| n == name)
+}
+
+/// A server whose `TestApp` is gone writes nothing more (#5238).
+///
+/// A test that builds several servers one after another drops each while its
+/// own runtime runs on, and with it every task those servers spawned. One of
+/// them, the process's beat (`roomler_core::cluster::process`), is an upsert
+/// every 15 s: it made the dropped database again, with one row in it.
+#[tokio::test]
+async fn a_server_whose_testapp_is_gone_does_not_make_its_database_again() {
+    let app = TestApp::spawn().await;
+    let (uri, name) = (app.settings.database.url.clone(), app.db.name().to_string());
+    let server = app.state.clone();
+    assert!(is_there(&uri, &name).await, "precondition: {name} exists");
+    drop(app);
+    assert!(!is_there(&uri, &name).await, "the teardown dropped {name}");
+
+    // The server's client is closed by a task of this runtime: let it run. A
+    // beat comes seconds after the drop, not in the same instant.
+    for _ in 0..60 {
+        if server
+            .db
+            .run_command(bson::doc! { "ping": 1 })
+            .await
+            .is_err()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // The beat itself, now rather than in 15 s.
+    roomler_core::cluster::process::stop(&server).await;
+
+    assert!(
+        !is_there(&uri, &name).await,
+        "{name} is back: a server went on writing after its TestApp was dropped"
+    );
+}
+
+/// An app that reached its database through a forwarder leaves none behind,
+/// also when the forwarder is dropped first (#5238), which is what taking the
+/// two out of a struct in the order `app, stall` does.
+#[tokio::test]
+async fn an_app_whose_forwarder_is_gone_first_leaves_no_database() {
+    let mut taken = None;
+    let app = TestApp::spawn_with_settings(|s| {
+        let forwarder = MongoStall::start(&s.database.url);
+        let uri = s.database.url.clone();
+        s.database.url = forwarder.url_for(&uri);
+        taken = Some((forwarder, uri));
+    })
+    .await;
+    let (forwarder, uri) = taken.expect("the forwarder");
+    let name = app.db.name().to_string();
+    assert!(is_there(&uri, &name).await, "precondition: {name} exists");
+
+    drop(forwarder);
+    drop(app);
+
+    assert!(
+        !is_there(&uri, &name).await,
+        "{name} was left behind: its teardown went through a forwarder that was gone"
+    );
+}
+
+/// A test that fails is cleaned up after like one that passes.
+#[tokio::test]
+async fn a_test_that_panics_leaves_no_database() {
+    let (tell, told) = std::sync::mpsc::channel();
+    let body = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async move {
+                let app = TestApp::spawn().await;
+                let (uri, name) = (app.settings.database.url.clone(), app.db.name().to_string());
+                let existed = is_there(&uri, &name).await;
+                tell.send((uri, name, existed)).expect("told");
+                panic!("the body failed with its app alive (deliberate, from this test)");
+            })
+    })
+    .join();
+    assert!(body.is_err(), "the body was meant to panic");
+    let (uri, name, existed) = told.recv().expect("the body's database");
+    assert!(existed, "precondition: {name} existed before the panic");
+    assert!(
+        !is_there(&uri, &name).await,
+        "{name} survived a test that panicked"
     );
 }
 

@@ -206,7 +206,7 @@ impl TestApp {
         }
         settings.database.name = db_name.clone();
         // Armed before the first write, so a panic anywhere below still drops it.
-        let drop_db = DropDatabase::new(&settings.database.url, &db_name);
+        let mut drop_db = DropDatabase::new(&settings.database.url, &db_name);
 
         let mut client_options = ClientOptions::parse(&settings.database.url)
             .await
@@ -214,6 +214,7 @@ impl TestApp {
         cap_pool(&mut client_options);
         let mongo_client =
             Client::with_options(client_options).expect("Failed to create MongoDB client");
+        drop_db.closes(&mongo_client);
         stop_ttl_monitor(&mongo_client, &settings.database.url).await;
         let db = mongo_client.database(&db_name);
 
@@ -322,11 +323,15 @@ impl TestApp {
         }
         settings.database.name = db_name.clone();
 
+        // The server's own address. A mutator may put a `MongoStall` in front
+        // of it, and that may be gone when the teardown runs (#5238).
+        let own_url = settings.database.url.clone();
+
         // Apply caller's customizations
         mutator(&mut settings);
         // After the mutator, which may point this app at another database
         // (`spawn_pair`), and before the first write to it.
-        let drop_db = DropDatabase::new(&settings.database.url, &settings.database.name);
+        let mut drop_db = DropDatabase::new(&own_url, &settings.database.name);
 
         let mut client_options = ClientOptions::parse(&settings.database.url)
             .await
@@ -334,6 +339,7 @@ impl TestApp {
         cap_pool(&mut client_options);
         let mongo_client =
             Client::with_options(client_options).expect("Failed to create MongoDB client");
+        drop_db.closes(&mongo_client);
         stop_ttl_monitor(&mongo_client, &settings.database.url).await;
         // Phase A-1: honor a mutator-overridden db name — `spawn_pair`
         // models two pods by pointing two TestApps at ONE database (+ the
@@ -410,7 +416,7 @@ impl TestApp {
         }
         settings.database.name = db_name.clone();
         // Armed before the first write, so a panic anywhere below still drops it.
-        let drop_db = DropDatabase::new(&settings.database.url, &db_name);
+        let mut drop_db = DropDatabase::new(&settings.database.url, &db_name);
 
         // Configure fake OAuth provider credentials
         settings.oauth.base_url = "http://localhost:5001".to_string();
@@ -431,6 +437,7 @@ impl TestApp {
         cap_pool(&mut client_options);
         let mongo_client =
             Client::with_options(client_options).expect("Failed to create MongoDB client");
+        drop_db.closes(&mongo_client);
         stop_ttl_monitor(&mongo_client, &settings.database.url).await;
         let db = mongo_client.database(&db_name);
 
@@ -515,17 +522,61 @@ impl TestApp {
 ///
 /// `spawn_pair`'s two apps each hold one for the SAME database; the second
 /// drop finds nothing to drop, which is fine.
+///
+/// It closes the app's own client too (#5238). A `TestApp` dropped while its
+/// test runs on leaves its server behind: every task the server spawned lives
+/// in the test's runtime, not in the `TestApp`. One of them writes the
+/// process's beat, an upsert every 15 s, and an upsert into a dropped database
+/// makes the database again. One test that builds seven servers in a row left
+/// two or three databases a run that way, more on a slow runner.
 pub(crate) struct DropDatabase {
     uri: String,
     name: String,
+    /// The client of the app that writes to the database, once there is one.
+    writer: Option<Client>,
+}
+
+/// One line per event of a test database's life, appended to the file that
+/// `ROOMLER_TEST_DB_LEDGER` names (#5238): the time in ms, the event, the
+/// database, the test. No variable, no ledger. The CI lane sets it, so a
+/// database left behind can be named together with the test that made it.
+///
+/// The test is the thread's name, which is what libtest gives a test's
+/// thread. A fixture built on another thread reads as that thread's name.
+fn ledger(event: &str, database: &str, test: &str) {
+    use std::io::Write as _;
+    let Some(path) = std::env::var_os("ROOMLER_TEST_DB_LEDGER") else {
+        return;
+    };
+    let at = bson::DateTime::now().timestamp_millis();
+    // One write a line, appended: the lines of two tests never mix.
+    let line = format!("{at}\t{event}\t{database}\t{test}\n");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+fn this_test() -> String {
+    std::thread::current().name().unwrap_or("?").to_string()
 }
 
 impl DropDatabase {
     pub(crate) fn new(uri: &str, name: &str) -> Self {
+        ledger("made", name, &this_test());
         Self {
             uri: uri.to_string(),
             name: name.to_string(),
+            writer: None,
         }
+    }
+
+    /// Close `writer`, every clone of it included, when the database goes.
+    fn closes(&mut self, writer: &Client) {
+        self.writer = Some(writer.clone());
     }
 }
 
@@ -552,10 +603,23 @@ impl Drop for DropDatabase {
     /// runtime stops driving its IO driver — and `TestApp::db`'s sockets are
     /// registered with exactly that driver, so their readiness would never be
     /// delivered. The cleanup must own every part of its own I/O.
+    ///
+    /// The app's client is the opposite case: its close is a task of the
+    /// test's runtime, since that runtime drives it. If the test runs on, the
+    /// task runs at its next await, long before a beat is due, and from then
+    /// on each write of the server left behind is refused. If the test is
+    /// over, the task never runs, and neither does the server.
     fn drop(&mut self) {
+        if let (Some(writer), Ok(runtime)) =
+            (self.writer.take(), tokio::runtime::Handle::try_current())
+        {
+            runtime.spawn(async move { writer.shutdown().immediate(true).await });
+        }
         let uri = self.uri.clone();
         let name = self.name.clone();
+        let test = this_test();
         let _ = std::thread::spawn(move || {
+            ledger("drop-begins", &name, &test);
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -576,7 +640,13 @@ impl Drop for DropDatabase {
                 opts.connect_timeout = Some(std::time::Duration::from_secs(3));
                 opts.max_pool_size = Some(1);
                 if let Ok(client) = Client::with_options(opts) {
-                    let _ = client.database(&name).drop().await;
+                    match client.database(&name).drop().await {
+                        Ok(()) => ledger("dropped", &name, &test),
+                        Err(e) => {
+                            let e = e.to_string().replace(['\t', '\n'], " ");
+                            ledger(&format!("drop-failed: {e}"), &name, &test);
+                        }
+                    }
                 }
             });
         })

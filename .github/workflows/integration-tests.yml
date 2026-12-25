@@ -159,6 +159,9 @@ jobs:
 
     env:
       ROOMLER__DATABASE__URL: mongodb://localhost:27019
+      # #5238: `TestApp` writes here which test made each database and how its
+      # teardown ended; "Assert the harness cleaned up after itself" reads it.
+      ROOMLER_TEST_DB_LEDGER: /tmp/test-dbs.tsv
       # File storage defaults to local disk in dev/test (see
       # crates/api/src/storage.rs), so no MinIO/S3 is needed here. Leaving
       # ROOMLER__S3__* unset is what selects that backend.
@@ -508,24 +511,47 @@ jobs:
         # ⚠️ Keep this a FAILURE, not a print. A teardown that silently stops
         # running is invisible until it takes the database server down with
         # it — which is precisely how this cost a day.
+        #
+        # #5238: it names what is left, from two sources. The server says
+        # which databases and which of their collections hold rows; the
+        # ledger (`ROOMLER_TEST_DB_LEDGER`) says which test made each and how
+        # its teardown ended. "dropped", and here all the same, is a database
+        # something wrote to after its teardown: the rows say what.
         if: always()
         run: |
           set -uo pipefail
-          n=$(docker exec roomler-test-mongo mongosh --quiet --eval \
-                'print(db.adminCommand({listDatabases:1,nameOnly:true}).databases.filter(d=>d.name.startsWith("roomler_ai_test")).length)' \
-                2>/dev/null) || n=""
+          touch "$ROOMLER_TEST_DB_LEDGER"
+          if left=$(docker exec roomler-test-mongo mongosh --quiet --eval \
+                'db.adminCommand({listDatabases:1,nameOnly:true}).databases.filter(d=>d.name.startsWith("roomler_ai_test")).forEach((d,i)=>{const x=db.getSiblingDB(d.name);const rows=i<20?x.getCollectionNames().map(c=>[c,x[c].countDocuments({})]).filter(r=>r[1]>0).map(r=>r.join("=")).join(" "):"(not read)";print(d.name+"\t"+rows)})' \
+                2>/dev/null); then
+            n=$(grep -c . <<< "$left") || true
+          else
+            n=""
+          fi
           peak=$(grep -oE 'leaked_dbs=[0-9]+' /tmp/mongo-watch.log 2>/dev/null \
-                 | grep -oE '[0-9]+' | sort -n | tail -1)
+                 | grep -oE '[0-9]+' | sort -n | tail -1) || true
           echo "test databases still present: ${n:-<unreadable>}   (peak during the run: ${peak:-<none>})"
+          # A teardown that failed, whether or not its database is still here.
+          awk -F'\t' '$2 ~ /^drop-failed/ { print "::warning::the teardown of " $4 " did not drop " $3 ": " substr($2, 14, 300) }' "$ROOMLER_TEST_DB_LEDGER"
           if [ -z "$n" ]; then
             echo "::notice::mongod did not outlive the suite, so the final count could not be read — the watch log above is the evidence. Not failing the job twice for one fault."
             exit 0
           fi
-          # A handful is fine: a test may hold a TestApp past the suite, and
-          # the count races the last teardown. Hundreds is the bug.
+          while IFS=$'\t' read -r name rows; do
+            [ -n "$name" ] || continue
+            awk -F'\t' -v d="$name" -v rows="$rows" '
+              $3 == d { test = $4; end = $2 }
+              END {
+                if (test == "") { test = "a test that is not in the ledger"; end = "unknown" }
+                sub(/^drop-failed.*/, "drop-failed", end)
+                print "::warning::" d " was left behind by " test " (its teardown: " end "). Rows in: " rows
+              }' "$ROOMLER_TEST_DB_LEDGER"
+          done <<< "$left"
+          # Every teardown is done before its test returns, so the count to
+          # expect is 0. A few harm nothing. Hundreds stop mongod.
           MAX=5
           if [ "$n" -gt "$MAX" ]; then
-            echo "::error::$n test databases were left behind (max $MAX). TestApp's teardown is not running — see impl Drop for TestApp in crates/tests/src/fixtures/test_app.rs. Left unchecked this exhausts mongod's file descriptors mid-suite."
+            echo "::error::$n test databases were left behind (max $MAX); the warnings above name them and their tests. Their teardown is impl Drop for DropDatabase in crates/tests/src/fixtures/test_app.rs. Left unchecked this exhausts mongod's file descriptors mid-suite."
             exit 1
           fi
 
