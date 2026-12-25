@@ -609,17 +609,18 @@ impl Drop for DnsOsGuard {
                 info!(domain = %self.magic_domain, "magicdns: the exit removes the OS split-DNS rule (#5223)");
                 return;
             };
-            let _ = std::process::Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-Command",
-                    &format!(
-                        "Get-DnsClientNrptRule | Where-Object {{ $_.Namespace -eq '{ns}' }} | \
-                         Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue"
-                    ),
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+            let _ = run_change(
+                std::process::Command::new("powershell")
+                    .args([
+                        "-NoProfile",
+                        "-Command",
+                        &format!(
+                            "Get-DnsClientNrptRule | Where-Object {{ $_.Namespace -eq '{ns}' }} | \
+                             Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue"
+                        ),
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW),
+            );
         }
         #[cfg(target_os = "linux")]
         {
@@ -646,6 +647,8 @@ impl Drop for DnsOsGuard {
 /// this process has.
 ///
 /// #5223 — on Windows none starts once the process ends ([`note_stopping`]).
+///
+/// #5236 — and one that runs then is on the next start's record ([`run_change`]).
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 async fn run_cmd(args: Vec<String>) -> bool {
     tokio::task::spawn_blocking(move || {
@@ -657,7 +660,7 @@ async fn run_cmd(args: Vec<String>) -> bool {
         if let Some(waited) = waited {
             info!(
                 waited_ms = waited.as_millis() as u64,
-                "dns: the exit-DNS purge has ended; this DNS change goes on (#3291)"
+                "dns: nothing holds this DNS change any more; it goes on (#3291)"
             );
         }
         let prog = args[0].clone();
@@ -669,7 +672,11 @@ async fn run_cmd(args: Vec<String>) -> bool {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        match cmd.output() {
+        #[cfg(target_os = "windows")]
+        let ran = run_change(&mut cmd);
+        #[cfg(not(target_os = "windows"))]
+        let ran = cmd.output();
+        match ran {
             Ok(o) if o.status.success() => true,
             Ok(o) => {
                 warn!(%prog, stderr = %String::from_utf8_lossy(&o.stderr).trim(),
@@ -684,6 +691,25 @@ async fn run_cmd(args: Vec<String>) -> bool {
     })
     .await
     .unwrap_or(false)
+}
+
+/// #5236 — [`Command::output`] for a change of Windows' DNS rules, with its
+/// program on the next start's record while it runs, as an exit's purge is: this
+/// process can end first, and a program that ended late would then delete the rule
+/// the next start sets. An entry whose program has ended says nothing, and goes
+/// with the next one written or at the next start.
+///
+/// [`Command::output`]: std::process::Command::output
+#[cfg(target_os = "windows")]
+fn run_change(cmd: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    handoff::record_change(&child);
+    child.wait_with_output()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1066,17 +1092,28 @@ pub fn purge_exit_dns_before_exit(wait: Duration, say_look: bool) -> bool {
 /// processes end, so every DNS change this start makes waits for them as it
 /// waits for its own. Returns their pids.
 ///
+/// #5236 — a DNS change that outlived its process counts as well, until
+/// [`handoff::CHANGE_WAIT`] after its program began. It may have added a rule after
+/// this start's own look at the store, one that nothing of this start knows of. So
+/// once it has ended, [`purge_exit_dns`] looks again. That is still in flight: every
+/// DNS change of this start comes after it, so it can only find what an earlier start
+/// left. A stop in between does not call it off for as long as this process lives:
+/// the exit's own look may have come too early as well, and a purge started here is
+/// on the next start's record too. Once the process has ended nobody waits and
+/// nobody looks, but the program stays on the record for the next start.
+///
 /// An entry whose process has ended, or whose pid now names a process created
 /// at another time, is dropped from the record. The live ones stay in it, so an
 /// exit of this process before they end hands them over again.
 pub fn adopt_handed_over_purges() -> Vec<u32> {
     #[cfg(target_os = "windows")]
     {
-        let live = handoff::live();
-        handoff::keep(&live.iter().map(|(e, _)| *e).collect::<Vec<_>>());
-        live.into_iter()
+        handoff::adopt()
+            .into_iter()
             .map(|(entry, process)| {
-                EXIT_DNS_PURGES.run_within(Duration::ZERO, move || process.wait());
+                EXIT_DNS_PURGES.run_within(Duration::ZERO, move || {
+                    handoff::see_out(entry, &process, purge_exit_dns);
+                });
                 entry.pid
             })
             .collect()
@@ -1085,7 +1122,8 @@ pub fn adopt_handed_over_purges() -> Vec<u32> {
     Vec::new()
 }
 
-/// #3440 — the purges an exit left running, for the next start to wait for.
+/// #3440 — the purges an exit left running, for the next start to wait for, and
+/// the DNS changes that still ran as their process ended (#5236).
 ///
 /// Each entry names a process by its pid and its creation time, which together
 /// tell it from a later process that reuses the pid. The record lives beside
@@ -1096,7 +1134,8 @@ pub fn adopt_handed_over_purges() -> Vec<u32> {
 #[cfg(target_os = "windows")]
 mod handoff {
     use std::os::windows::io::AsRawHandle;
-    use std::time::Duration;
+    use std::sync::{Mutex, MutexGuard};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -1112,12 +1151,62 @@ mod handoff {
     const VALUE: &str = "ExitDnsPurge";
     /// More purges left running at once than this is not one host's exits.
     const MAX_ENTRIES: usize = 16;
+    /// #5236 — how long after its program began a start's DNS changes still wait for
+    /// one of the start before. Unloaded it ends within 3 s. On a guest under full
+    /// load a purge took 45 s (#3440) and 158.68 s (#3291), and both ended with the
+    /// load, so neither is a ceiling. The bound is a choice, not a measured one: how
+    /// long the overlay may stay down for such a program. The bring-up waits for its
+    /// DNS change, so the whole overlay of every organisation waits, not the names
+    /// alone. Without a bound a program that never ends would keep it down for as
+    /// long as it is there, a restart of the daemon included.
+    pub(super) const CHANGE_WAIT: Duration = Duration::from_secs(120);
 
     #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) struct Entry {
         pub(super) pid: u32,
         /// In 100 ns units since 1601, as `GetProcessTimes` gives it.
         pub(super) created: u64,
+        /// #5236 — a DNS change's program. Left out for a purge's, whose entry stays
+        /// as it was; an earlier version reads past it and waits as for a purge.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub(super) change: bool,
+    }
+
+    impl Entry {
+        /// How long a start still waits for it, `now` as [`Self::created`]. A purge is
+        /// waited for to its end. A change's time counts from its program's birth, so
+        /// one that hangs costs [`CHANGE_WAIT`] once and not at every start. A clock set
+        /// forward since makes the wait shorter, and one set back never longer than that.
+        fn bound(&self, now: u64) -> Option<Duration> {
+            let age = Duration::from_nanos(now.saturating_sub(self.created).saturating_mul(100));
+            self.change.then(|| CHANGE_WAIT.saturating_sub(age))
+        }
+    }
+
+    /// The time of day in [`Entry::created`]'s units.
+    fn now() -> u64 {
+        const UNIX_EPOCH_HERE: u64 = 116_444_736_000_000_000;
+        let since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        UNIX_EPOCH_HERE + u64::try_from(since.as_nanos() / 100).unwrap_or_default()
+    }
+
+    /// Held from a read of the record to its write: two organisations' DNS changes
+    /// start at the same moment (#5236).
+    ///
+    /// ⚠️ No log line below it: a watchdog's exit takes it, and must not wait for
+    /// whatever reads stdout.
+    static RECORD: Mutex<()> = Mutex::new(());
+
+    fn record() -> MutexGuard<'static, ()> {
+        RECORD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `wait` for a call that takes milliseconds: one below INFINITE at most,
+    /// which would never return.
+    fn millis(wait: Duration) -> u32 {
+        u32::try_from(wait.as_millis()).map_or(INFINITE - 1, |ms| ms.min(INFINITE - 1))
     }
 
     /// A process handle opened here, closed when dropped.
@@ -1127,10 +1216,11 @@ mod handoff {
     unsafe impl Send for Process {}
 
     impl Process {
-        /// Until the process ends.
-        pub(super) fn wait(&self) {
+        /// Until the process ends, or for `bound` at most: false where that came
+        /// first.
+        fn wait(&self, bound: Option<Duration>) -> bool {
             // SAFETY: a live handle opened with SYNCHRONIZE.
-            unsafe { WaitForSingleObject(self.0, INFINITE) };
+            unsafe { WaitForSingleObject(self.0, bound.map_or(INFINITE, millis)) != WAIT_TIMEOUT }
         }
     }
 
@@ -1182,23 +1272,61 @@ mod handoff {
 
     /// Whether `child` ended within `wait`.
     pub(super) fn ended_within(child: &std::process::Child, wait: Duration) -> bool {
-        // One below INFINITE, which would never return.
-        let ms = u32::try_from(wait.as_millis()).unwrap_or(INFINITE - 1);
         // SAFETY: the child's own handle, live while `child` is.
-        unsafe { WaitForSingleObject(child.as_raw_handle() as HANDLE, ms) == WAIT_OBJECT_0 }
+        unsafe {
+            WaitForSingleObject(child.as_raw_handle() as HANDLE, millis(wait)) == WAIT_OBJECT_0
+        }
     }
 
-    /// Record `child` with the entries still running. Whether it was written.
+    /// Record `child`, a purge, with the entries still running. Whether it was
+    /// written.
     pub(super) fn hand_over(child: &std::process::Child) -> bool {
+        write_down(child, false)
+    }
+
+    /// #5236 — [`hand_over`] for a DNS change's program.
+    pub(super) fn record_change(child: &std::process::Child) -> bool {
+        write_down(child, true)
+    }
+
+    fn write_down(child: &std::process::Child, change: bool) -> bool {
         let Some(created) = created(child.as_raw_handle() as HANDLE) else {
             return false;
         };
-        let still = live().into_iter().map(|(e, _)| e).collect();
         let own = Entry {
             pid: child.id(),
             created,
+            change,
         };
+        let _record = record();
+        let still = live().into_iter().map(|(e, _)| e).collect();
         store_entries(&with(still, own))
+    }
+
+    /// The entries still running, each with a handle. They stay in the record, and
+    /// the others go.
+    pub(super) fn adopt() -> Vec<(Entry, Process)> {
+        let _record = record();
+        let live = live();
+        store_entries(&live.iter().map(|(e, _)| *e).collect::<Vec<_>>());
+        live
+    }
+
+    /// #5236 — wait for `entry`'s program, for as long as [`Entry::bound`] says and no
+    /// caller. `look` then sees to what it left, if it was a DNS change's.
+    ///
+    /// ⚠️ Not where the bound came first: this start's own DNS changes go on then, and
+    /// a purge beside them would take their rules out.
+    pub(super) fn see_out(entry: Entry, process: &Process, look: impl FnOnce()) {
+        if !process.wait(entry.bound(now())) {
+            tracing::warn!(
+                pid = entry.pid,
+                "dns: a DNS change of the start before has not ended; this start's go on \
+                 without it (#5236)"
+            );
+        } else if entry.change {
+            look();
+        }
     }
 
     /// The entries to record: those still running, then `own`, the newest
@@ -1218,11 +1346,7 @@ mod handoff {
     }
 
     /// Write `entries` as the record, or remove it when there are none.
-    pub(super) fn keep(entries: &[Entry]) {
-        store_entries(entries);
-    }
-
-    fn store_entries(entries: &[Entry]) -> bool {
+    pub(super) fn store_entries(entries: &[Entry]) -> bool {
         if entries.is_empty() {
             store::remove_value(VALUE);
             return true;
@@ -1258,6 +1382,7 @@ mod handoff {
             Entry {
                 pid: child.id(),
                 created: created(child.as_raw_handle() as HANDLE).expect("its creation time"),
+                change: false,
             }
         }
 
@@ -1267,8 +1392,13 @@ mod handoff {
                 Entry {
                     pid: 4242,
                     created: 133_000_000_000_000_000,
+                    change: false,
                 },
-                Entry { pid: 7, created: 1 },
+                Entry {
+                    pid: 7,
+                    created: 1,
+                    change: true,
+                },
             ];
             let body = serde_json::to_vec(&entries).unwrap();
             assert_eq!(parse(Some(&body)), entries);
@@ -1279,11 +1409,16 @@ mod handoff {
         #[test]
         fn a_record_keeps_the_newest_entries_and_its_own_last() {
             let old: Vec<Entry> = (10..10 + MAX_ENTRIES as u32)
-                .map(|pid| Entry { pid, created: 1 })
+                .map(|pid| Entry {
+                    pid,
+                    created: 1,
+                    change: true,
+                })
                 .collect();
             let own = Entry {
                 pid: 99,
                 created: 2,
+                change: false,
             };
             let kept = with(old.clone(), own);
             assert_eq!(kept.len(), MAX_ENTRIES);
@@ -1316,7 +1451,12 @@ mod handoff {
                 open_running(entry).is_none(),
                 "an ended purge is not running"
             );
-            assert!(open_running(Entry { pid: 4, created: 0 }).is_none());
+            let kernel = Entry {
+                pid: 4,
+                created: 0,
+                change: false,
+            };
+            assert!(open_running(kernel).is_none());
         }
 
         #[test]
@@ -1345,7 +1485,7 @@ mod handoff {
             let mut child = sleeper(2);
             let process = open_running(entry_of(&child)).expect("the live child");
             assert!(
-                !GATE.run_within(Duration::ZERO, move || process.wait()),
+                !GATE.run_within(Duration::ZERO, move || assert!(process.wait(None))),
                 "adopting it does not wait for it"
             );
             let waited = GATE.wait_idle().expect("the adopted purge is in flight");
@@ -1358,6 +1498,140 @@ mod handoff {
                 "it has ended"
             );
             assert_eq!(GATE.wait_idle(), None, "nothing is left in flight");
+        }
+
+        /// #5236 — an earlier version wrote no `change` and knows of none.
+        #[test]
+        fn an_earlier_version_reads_the_record_and_ours_reads_its() {
+            #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+            struct Earlier {
+                pid: u32,
+                created: u64,
+            }
+            let purge = Entry {
+                pid: 7,
+                created: 1,
+                change: false,
+            };
+            let change = Entry {
+                pid: 8,
+                created: 2,
+                change: true,
+            };
+            let body = serde_json::to_string(&[purge, change]).unwrap();
+            assert_eq!(
+                body,
+                r#"[{"pid":7,"created":1},{"pid":8,"created":2,"change":true}]"#
+            );
+            let theirs = [
+                Earlier { pid: 7, created: 1 },
+                Earlier { pid: 8, created: 2 },
+            ];
+            assert_eq!(serde_json::from_str::<Vec<Earlier>>(&body).unwrap(), theirs);
+            assert_eq!(
+                parse(Some(&serde_json::to_vec(&theirs[..1]).unwrap())),
+                [purge]
+            );
+        }
+
+        /// #5236 — what a DNS change of the start before left is looked for once it has
+        /// ended, and this start's changes wait for that as well. A purge leaves nothing.
+        #[test]
+        fn a_look_follows_a_change_that_has_ended_and_holds_the_gate() {
+            static GATES: [PurgeGate; 2] = [PurgeGate::new(), PurgeGate::new()];
+            for (gate, change) in GATES.iter().zip([true, false]) {
+                let mut child = sleeper(2);
+                let entry = Entry {
+                    change,
+                    ..entry_of(&child)
+                };
+                let process = open_running(entry).expect("the live child");
+                let (looked_tx, looked) = std::sync::mpsc::channel();
+                gate.run_within(Duration::ZERO, move || {
+                    see_out(entry, &process, || {
+                        let ended = open_running(entry).is_none();
+                        std::thread::sleep(Duration::from_millis(500));
+                        let _ = looked_tx.send(ended);
+                    });
+                });
+                gate.wait_idle().expect("in flight");
+                assert_eq!(looked.try_recv().ok(), change.then_some(true), "{change}");
+                let _ = child.wait();
+            }
+        }
+
+        /// #5236 — a purge is waited for to its end, a DNS change until its program is
+        /// 2 min old, whatever a start finds it at and whatever the clock says.
+        #[test]
+        fn a_change_is_waited_for_until_2_min_after_it_began() {
+            const SECOND: u64 = 10_000_000;
+            let born = 133_000_000_000_000_000;
+            let entry = |change| Entry {
+                pid: 7,
+                created: born,
+                change,
+            };
+            for (now, left) in [
+                (born, 120),
+                (born + 30 * SECOND, 90),
+                (born + 120 * SECOND, 0),
+                (born + 86_400 * SECOND, 0),
+                (born - 86_400 * SECOND, 120),
+                (0, 120),
+                (u64::MAX, 0),
+            ] {
+                let bound = Some(Duration::from_secs(left));
+                assert_eq!(entry(true).bound(now), bound, "{now}");
+                assert_eq!(entry(false).bound(now), None, "{now}");
+            }
+
+            // And the clock it is held against is the one of a program's birth.
+            let mut child = sleeper(5);
+            let left = Entry {
+                change: true,
+                ..entry_of(&child)
+            }
+            .bound(now())
+            .expect("a change has a bound");
+            let _ = child.kill();
+            let _ = child.wait();
+            assert!(
+                left > CHANGE_WAIT - Duration::from_secs(20) && left <= CHANGE_WAIT,
+                "{left:?}"
+            );
+        }
+
+        /// #5236 — a DNS change that never ends holds the next start's changes for its
+        /// bound and no longer, and no look follows it.
+        #[test]
+        fn a_change_that_does_not_end_holds_the_gate_for_its_bound_alone() {
+            static GATE: PurgeGate = PurgeGate::new();
+            let mut child = sleeper(30);
+            let change = Entry {
+                change: true,
+                ..entry_of(&child)
+            };
+            let process = open_running(change).expect("the live child");
+            // As one that is half a second short of its 2 min.
+            let old = Entry {
+                created: change.created - 1_195_000_000,
+                ..change
+            };
+            let (looked_tx, looked) = std::sync::mpsc::channel();
+            assert!(!GATE.run_within(Duration::ZERO, move || {
+                see_out(old, &process, || {
+                    let _ = looked_tx.send(());
+                });
+            }));
+            let waited = GATE.wait_idle().expect("in flight");
+            assert!(waited < Duration::from_secs(20), "{waited:?}");
+            assert!(looked.recv().is_err(), "this start's changes go on now");
+            assert!(
+                child.try_wait().expect("try_wait").is_none(),
+                "it still runs"
+            );
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -1439,7 +1713,10 @@ impl PurgeGate {
         }
         // Not under the lock: a line can wait for whatever reads stdout, and a
         // watchdog's exit takes the lock ([`Self::give_up`]).
-        info!("dns: an exit-DNS purge is still running; DNS changes wait for it (#3291)");
+        info!(
+            "dns: an exit-DNS purge, or a DNS change of the start before, is still running; DNS \
+             changes wait for it (#3291)"
+        );
         let from = std::time::Instant::now();
         let mut in_flight = self.lock();
         while *in_flight > 0 && !given_up() {

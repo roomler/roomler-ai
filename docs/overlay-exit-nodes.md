@@ -369,7 +369,7 @@ TUN, and the end of a generation that logs it tells the two cases apart:
 
 | Line | Logged by | Means |
 |---|---|---|
-| `overlay: boot reconcile — dropped stale routes left by a previous generation …` | a start (`agents/roomlerd/src/lib.rs:515`) | the process before it never purged them: it crashed, was killed or lost power, or its purge failed |
+| `overlay: boot reconcile — dropped stale routes left by a previous generation …` | a start (`agents/roomlerd/src/lib.rs:516`) | the process before it never purged them: it crashed, was killed or lost power, or its purge failed |
 | `overlay: exit purge — dropped the overlay's routes from its TUN …` | an exit (`agents/roomlerd/src/lib.rs:472`) | routine: an exit drops the routes it leaves, so none black-holes while no daemon runs |
 
 Older agents log the boot line at both ends, so on them an update's own exit
@@ -421,6 +421,8 @@ flowchart TD
 | Any doubt runs the `powershell`, as before | `ours::Left::Unsure` | A store or a rule that does not open, a comment that is not text, a list that ended early, a change of ours still on its way |
 | Once a stop has begun no DNS change starts, and a zone's end runs nothing | `dns::note_stopping`, called by `roomlerd::note_stopping` | The exit's one `powershell` removes the zones' rules with the catch-all, and it is the one the exit waits for or hands over |
 | A purge that is waited for to its end is on the next start's record too | `dns.rs` (`run_exit_dns_purge`) | The service host ends a worker 8 s after a stop, and the `powershell` lives on: late, it would delete the rule the next start sets |
+| So is the program of every other DNS change, for as long as it runs (#5236) | `dns.rs` (`run_change`) | A stop can come while it runs, and then it is the same late `powershell`. The next start itself does not wait. Its own DNS changes do, until that program has ended or is 2 min old (`CHANGE_WAIT`, `Entry::bound`), and with them the whole overlay of every organisation, not the names alone: the bring-up waits for its first DNS change. The 2 min are a choice, how long the overlay may stay down for such a program, and no measured ceiling: on a guest under full load a purge took 45 s ([#3440](#a-stall-exit-hands-a-slow-dns-purge-to-its-replacement-3440)) and 158.68 s ([#3291](#a-start-waits-for-the-dns-purge-10-s-at-most-3291)), and both ended with the load. They count from the program's own start, so one that never ends costs them once and not at every start |
+| Once such a program has ended, the start looks at the stored rules again, and purges what it finds, before its first DNS change (#5236) | `dns.rs` (`adopt_handed_over_purges`, `handoff::see_out`) | The program may have added a rule after the start's own look. Were it the exit node's catch-all, every name of this PC would go to the resolver that the start before had set, until a new steer or purge. A stop in between does not call it off while the process lives; once that has ended, the program is still on the record of the start after. Where the 2 min came first there is no second look: its purge would take out the rules this start has set |
 
 An exit ends with one line that names its slow steps: `exit: every step has ended, over
 1 s: the runtime 3.0 s, the DNS rules 2.0 s` with the whole time in `elapsed_ms`, or `none
@@ -485,13 +487,13 @@ sequenceDiagram
 
 | Rule | Where | Why |
 |---|---|---|
-| The start waits for the DNS purge for `START_DNS_PURGE_WAIT`, 10 s | `agents/roomlerd/src/lib.rs:482`, `:498`, called at `agents/roomlerd/src/app.rs:4541` | Unloaded, the purge ends in under 2 s. Only a host that cannot run the child reaches the bound |
-| Past the bound the purge still runs to its end | `crates/tunnel-core/src/overlay/dns.rs:986` (`purge_exit_dns_within`), `:1386` (`run_within`) | A stale `.`-root rule outlives a crash and a reboot, and it must still go |
-| Every DNS change waits while a purge is in flight | `crates/tunnel-core/src/overlay/dns.rs:652` (`run_cmd`), `:1428` (`wait_idle`) | A purge that ended after a steer would delete the steer. Only a stop ends the wait, on Windows (#5223): then no change starts any more. The wait has no bound on purpose: the steer needs the order, and the change it holds is itself a child the same load would hold |
-| A purge counts in before its thread starts, and out however it ends | `crates/tunnel-core/src/overlay/dns.rs:1367` (`PurgeGate`) | No DNS change slips in between, and a purge that panics holds nothing |
-| With no thread to run it on, the purge runs inline and unbounded, as before | `crates/tunnel-core/src/overlay/dns.rs:1410` | The purge is load-bearing and the bound is not |
-| The purge's child has null stdio | `crates/tunnel-core/src/overlay/dns.rs:875` | A child that outlives its waiter must not hold pipes to it |
-| The route purges stay synchronous | `agents/roomlerd/src/lib.rs:498` | They are typed IP Helper calls, with no child to wait for |
+| The start waits for the DNS purge for `START_DNS_PURGE_WAIT`, 10 s | `agents/roomlerd/src/lib.rs:483`, `:500`, called at `agents/roomlerd/src/app.rs:4622` | Unloaded, the purge ends in under 2 s. Only a host that cannot run the child reaches the bound |
+| Past the bound the purge still runs to its end | `crates/tunnel-core/src/overlay/dns.rs:1012` (`purge_exit_dns_within`), `:1667` (`run_within`) | A stale `.`-root rule outlives a crash and a reboot, and it must still go |
+| Every DNS change waits while a purge is in flight | `crates/tunnel-core/src/overlay/dns.rs:653` (`run_cmd`), `:1709` (`wait_idle`) | A purge that ended after a steer would delete the steer. Only a stop ends the wait, on Windows (#5223): then no change starts any more. The wait has no bound on purpose: the steer needs the order, and the change it holds is itself a child the same load would hold. Only the wait for a DNS change of the start before has one (#5236) |
+| A purge counts in before its thread starts, and out however it ends | `crates/tunnel-core/src/overlay/dns.rs:1648` (`PurgeGate`) | No DNS change slips in between, and a purge that panics holds nothing |
+| With no thread to run it on, the purge runs inline and unbounded, as before | `crates/tunnel-core/src/overlay/dns.rs:1691` | The purge is load-bearing and the bound is not |
+| The purge's child has null stdio | `crates/tunnel-core/src/overlay/dns.rs:972` | A child that outlives its waiter must not hold pipes to it |
+| The route purges stay synchronous | `agents/roomlerd/src/lib.rs:500` | They are typed IP Helper calls, with no child to wait for |
 
 What the bound leaves as it was:
 
@@ -553,16 +555,16 @@ sequenceDiagram
 
 | Rule | Where | Why |
 |---|---|---|
-| The two watchdog exits wait for the DNS purge for `EXIT_DNS_PURGE_WAIT`, 5 s | `agents/roomlerd/src/lib.rs:534`, `:569`, called at `agents/roomlerd/src/watchdog.rs:749`, `:842` | Unloaded, the purge ends in under 2 s, so an unloaded exit still finishes it |
-| So does a daemon that leaves for an update, a rollback or a requested restart (#5223) | `purge_exit_routes_after_daemon`, `agents/roomlerd/src/lib.rs:580`, by `runtime_exit::leaves` | The package waits for that worker to be gone, and the next one for the service host. A requested restart purged twice, and waited for each slow step twice |
+| The two watchdog exits wait for the DNS purge for `EXIT_DNS_PURGE_WAIT`, 5 s | `agents/roomlerd/src/lib.rs:536`, `:571`, called at `agents/roomlerd/src/watchdog.rs:749`, `:842` | Unloaded, the purge ends in under 2 s, so an unloaded exit still finishes it |
+| So does a daemon that leaves for an update, a rollback or a requested restart (#5223) | `purge_exit_routes_after_daemon`, `agents/roomlerd/src/lib.rs:588`, by `runtime_exit::leaves` | The package waits for that worker to be gone, and the next one for the service host. A requested restart purged twice, and waited for each slow step twice |
 | With the MagicDNS zones' rules alone to remove it does not wait (#5223) | `ours::Left::wait` | Only the overlay's names go to the resolver that is gone, and the next start sets those rules again, behind this purge |
-| A purge still running at the bound is recorded and left running, never killed | `crates/tunnel-core/src/overlay/dns.rs:1031` (`purge_exit_dns_before_exit`), `:1185` (`hand_over`) | If nothing comes back on the host, it still removes the rule |
-| If the record cannot be written, the exit waits with no bound, as before | `crates/tunnel-core/src/overlay/dns.rs:1031` | The bound is only safe with the handoff |
-| The record lives below `HKLM\SOFTWARE`, beside the host ledger, never in a file | `crates/tunnel-core/src/overlay/dns.rs:1105`, `crates/tunnel-core/src/overlay/host_ledger.rs:477` | Any account may create a file under `%ProgramData%`, and a planted record would hold the SYSTEM daemon's DNS changes for a process of the planter's |
-| A start counts every live entry in flight before its own purge | `crates/tunnel-core/src/overlay/dns.rs:1065` (`adopt_handed_over_purges`), called at `agents/roomlerd/src/lib.rs:501` | None of its DNS changes can come before the old purge ends, so the old purge cannot delete a steer the start makes |
-| An entry is live only if its pid runs and was created when the entry says | `crates/tunnel-core/src/overlay/dns.rs:1154` (`open_running`) | A pid is reused; an ended process stays openable while a handle to it is held |
-| The live entries stay in the record, the newest 16 | `crates/tunnel-core/src/overlay/dns.rs:1065`, `:1107` | A second stall before the first purge ends hands both over |
-| `ROOMLERD_EXIT_PURGE_WAIT_S=0` waits with no bound | `agents/roomlerd/src/lib.rs:539` | The kill switch |
+| A purge still running at the bound is recorded and left running, never killed | `crates/tunnel-core/src/overlay/dns.rs:1060` (`purge_exit_dns_before_exit`), `:1283` (`hand_over`) | If nothing comes back on the host, it still removes the rule |
+| If the record cannot be written, the exit waits with no bound, as before | `crates/tunnel-core/src/overlay/dns.rs:1060` | The bound is only safe with the handoff |
+| The record lives below `HKLM\SOFTWARE`, beside the host ledger, never in a file | `crates/tunnel-core/src/overlay/dns.rs:1151`, `crates/tunnel-core/src/overlay/host_ledger.rs:477` | Any account may create a file under `%ProgramData%`, and a planted record would hold the SYSTEM daemon's DNS changes for a process of the planter's |
+| A start counts every live entry in flight before its own purge | `crates/tunnel-core/src/overlay/dns.rs:1108` (`adopt_handed_over_purges`), called at `agents/roomlerd/src/lib.rs:503` | None of its DNS changes can come before the old purge ends, so the old purge cannot delete a steer the start makes |
+| An entry is live only if its pid runs and was created when the entry says | `crates/tunnel-core/src/overlay/dns.rs:1251` (`open_running`) | A pid is reused; an ended process stays openable while a handle to it is held |
+| The live entries stay in the record, the newest 16 | `crates/tunnel-core/src/overlay/dns.rs:1108`, `:1153` | A second stall before the first purge ends hands both over |
+| `ROOMLERD_EXIT_PURGE_WAIT_S=0` waits with no bound. A watchdog's exit then takes the purge without a bound too, and that one writes a log line | `agents/roomlerd/src/lib.rs:541` | The kill switch |
 
 What it leaves as it was:
 
@@ -687,9 +689,9 @@ An update cuts an exit's clients off no longer than before: the overlay itself e
 new version finds no router in the ledger, where its purge took 9 s before it went online.
 
 > ⚠️ A PowerShell of the stop's that outlives its daemon is not waited for by the next
-> start, as an exit-DNS purge is (#3440). It gives way instead: before each change, and
-> before it clears the record, it looks whose record stands. What is left is one step
-> that had already begun when the start's purge took the old record out.
+> start, as an exit-DNS purge is (#3440) and a DNS change (#5236). It gives way instead:
+> before each change, and before it clears the record, it looks whose record stands. What
+> is left is one step that had already begun when the start's purge took the old record out.
 
 Held by `router_stop_tests` (`agents/roomlerd/src/router_stop_tests.rs`), on
 GitHub's own Windows runner alone since it changes the host's network: a worker
