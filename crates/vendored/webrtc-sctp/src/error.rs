@@ -214,8 +214,6 @@ pub enum Error {
     ErrShortBuffer { size: usize },
     #[error("Io EOF")]
     ErrEof,
-    #[error("Invalid SystemTime")]
-    ErrInvalidSystemTime,
     #[error("Net Conn read error")]
     ErrNetConnReadError,
     #[error("Max Data Channel ID")]

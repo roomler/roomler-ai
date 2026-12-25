@@ -1134,25 +1134,36 @@ async fn test_gauges_a_reader_changes_nothing_the_association_sends() {
     assert!(agent.iter().any(|g| g.pending_bytes > 0));
 }
 
+/// roomler (#5211): stamps for chunks sent up to `oldest` ago. The clock, which
+/// the test has paused, is moved on by that much first, so none is counted back
+/// from now: a machine up for less than that has no such instant (#4640).
+async fn stamps(oldest: Duration) -> impl Fn(Duration) -> Instant {
+    let start = Instant::now();
+    tokio::time::advance(oldest).await;
+    move |ago| start + oldest.saturating_sub(ago)
+}
+
 /// An association with chunks in flight sent `ago` before now, the newest
-/// last, each `(tsn, sent how many times, how long ago)`.
-fn ack_delay_association(chunks: &[(u32, u32, Duration)]) -> AssociationInternal {
+/// last, each `(tsn, sent how many times, how long ago)`. The clock is paused.
+async fn ack_delay_association(chunks: &[(u32, u32, Duration)]) -> AssociationInternal {
     let mut a = delivery_association(chunks.last().map_or(10, |c| c.0 + 1));
     a.use_forward_tsn = false;
+    let stamp = stamps(chunks.iter().map(|c| c.2).max().unwrap_or_default()).await;
     for &(tsn, nsent, ago) in chunks {
         let mut c = sent(tsn, 100, false);
         c.nsent = nsent;
-        c.since = SystemTime::now() - ago;
+        c.since = stamp(ago);
         a.inflight_queue.push_no_check(c);
     }
     a
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_gauges_ack_delay_is_the_newest_chunk_sent_once() -> Result<()> {
     let ms = Duration::from_millis;
     // 12, the newest, was sent twice (Karn): 11 is the one that counts.
-    let mut a = ack_delay_association(&[(10, 1, ms(900)), (11, 1, ms(500)), (12, 2, ms(100))]);
+    let mut a =
+        ack_delay_association(&[(10, 1, ms(900)), (11, 1, ms(500)), (12, 2, ms(100))]).await;
     let gauges = a.gauge_reader();
     assert_eq!(gauges.take().ack_delay, None);
 
@@ -1169,7 +1180,8 @@ async fn test_gauges_ack_delay_is_the_newest_chunk_sent_once() -> Result<()> {
     assert_eq!(gauges.take().ack_delay, g.ack_delay, "the latest stays");
 
     // A gap block above the cumulative point holds the newest.
-    let mut a = ack_delay_association(&[(10, 1, ms(900)), (11, 1, ms(700)), (12, 1, ms(300))]);
+    let mut a =
+        ack_delay_association(&[(10, 1, ms(900)), (11, 1, ms(700)), (12, 1, ms(300))]).await;
     let gauges = a.gauge_reader();
     a.handle_sack(&sack(10, &[(2, 2)])).await?;
     let delay = gauges.take().ack_delay.expect("a delay");
@@ -1184,13 +1196,13 @@ async fn test_gauges_ack_delay_is_the_newest_chunk_sent_once() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_gauges_a_peek_leaves_the_least_delay_to_the_next_take() -> Result<()> {
     let ms = Duration::from_millis;
     // 10's SACK came 300 ms after its send, 11's 900 ms after (a delayed
     // acknowledgement): the least of the two is 10's.
     let chunks = [(10, 1, ms(300)), (11, 1, ms(900))];
-    let mut a = ack_delay_association(&chunks);
+    let mut a = ack_delay_association(&chunks).await;
     let gauges = a.gauge_reader();
     a.handle_sack(&sack(10, &[])).await?;
     let peeked = gauges.peek();
@@ -1209,7 +1221,7 @@ async fn test_gauges_a_peek_leaves_the_least_delay_to_the_next_take() -> Result<
     assert_eq!(gauges.peek().ack_delay_min, None, "the take reset it");
 
     // A take where the peek was leaves the next take the later SACK alone.
-    let mut a = ack_delay_association(&chunks);
+    let mut a = ack_delay_association(&chunks).await;
     let gauges = a.gauge_reader();
     a.handle_sack(&sack(10, &[])).await?;
     assert_eq!(gauges.take().ack_delay_min.map(|d| d < ms(900)), Some(true));
@@ -1220,21 +1232,20 @@ async fn test_gauges_a_peek_leaves_the_least_delay_to_the_next_take() -> Result<
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_gauges_a_clock_gone_backwards_stores_nothing() -> Result<()> {
     let ms = Duration::from_millis;
-    let mut a = ack_delay_association(&[(10, 1, ms(50))]);
+    let mut a = ack_delay_association(&[(10, 1, ms(50))]).await;
     let gauges = a.gauge_reader();
     a.handle_sack(&sack(10, &[])).await?;
     let before = gauges.take();
     assert!(before.ack_delay.is_some());
 
-    // 11 was sent "after" this SACK: the clock went back between the two. The
-    // association measured its round trip on 10, so the RTT path, which
-    // errors on such a chunk, does not read it; the gauge must not either.
+    // 11's stamp lies after this SACK. The association measured its round trip
+    // on 10 and does not read 11's; the gauge finds no delay in it.
     a.my_next_tsn = 12;
     let mut c = sent(11, 100, false);
-    c.since = SystemTime::now() + Duration::from_secs(3600);
+    c.since += Duration::from_secs(3600);
     a.inflight_queue.push_no_check(c);
     a.min_tsn2measure_rtt = 12;
     let cwnd = a.cwnd;
@@ -1255,21 +1266,22 @@ async fn test_gauges_a_clock_gone_backwards_stores_nothing() -> Result<()> {
 
 /// An association with chunks of 100 bytes in flight, the newest last, each
 /// `(tsn, sent how many times, how long ago, in flight ahead of it when it
-/// first left)`.
-fn ack_sample_association(chunks: &[(u32, u32, Duration, u64)]) -> AssociationInternal {
+/// first left)`. The clock is paused.
+async fn ack_sample_association(chunks: &[(u32, u32, Duration, u64)]) -> AssociationInternal {
     let mut a = delivery_association(chunks.last().map_or(10, |c| c.0 + 1));
     a.use_forward_tsn = false;
+    let stamp = stamps(chunks.iter().map(|c| c.2).max().unwrap_or_default()).await;
     for &(tsn, nsent, ago, ahead) in chunks {
         let mut c = sent(tsn, 100, false);
         c.nsent = nsent;
-        c.since = SystemTime::now() - ago;
+        c.since = stamp(ago);
         c.inflight_ahead = ahead;
         a.inflight_queue.push_no_check(c);
     }
     a
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_gauges_the_sample_is_one_chunk_s_delay_and_in_flight() -> Result<()> {
     let ms = Duration::from_millis;
     // 12, the newest, was sent twice (Karn): the sample is 11's, its delay
@@ -1278,7 +1290,8 @@ async fn test_gauges_the_sample_is_one_chunk_s_delay_and_in_flight() -> Result<(
         (10, 1, ms(900), 0),
         (11, 1, ms(500), 300),
         (12, 2, ms(100), 400),
-    ]);
+    ])
+    .await;
     let gauges = a.gauge_reader();
     assert_eq!(gauges.take().ack_sample_min, None);
     a.handle_sack(&sack(12, &[])).await?;
@@ -1294,7 +1307,7 @@ async fn test_gauges_the_sample_is_one_chunk_s_delay_and_in_flight() -> Result<(
     // acknowledgement), with 100. The least is 10's pair whole: neither 10's
     // delay with 11's in flight, nor the least of each.
     let chunks = [(10, 1, ms(300), 2_000), (11, 1, ms(900), 100)];
-    let mut a = ack_sample_association(&chunks);
+    let mut a = ack_sample_association(&chunks).await;
     let gauges = a.gauge_reader();
     a.handle_sack(&sack(10, &[])).await?;
     let peeked = gauges.peek().ack_sample_min.expect("10's sample");
@@ -1310,7 +1323,8 @@ async fn test_gauges_the_sample_is_one_chunk_s_delay_and_in_flight() -> Result<(
         (10, 1, ms(900), 0),
         (11, 1, ms(700), 100),
         (12, 1, ms(300), 200),
-    ]);
+    ])
+    .await;
     let gauges = a.gauge_reader();
     a.handle_sack(&sack(10, &[(2, 2)])).await?;
     let s = gauges.take().ack_sample_min.expect("12's sample");
@@ -1336,7 +1350,7 @@ async fn test_gauges_a_chunk_the_pacer_held_is_sampled_at_its_departure() -> Res
     tokio::time::pause();
     // 10 (100 bytes) in flight, sent 1,000 s ago; the pacer on, before its
     // first round trip: two messages leave as they would, unpaced.
-    let mut a = ack_delay_association(&[(10, 1, Duration::from_secs(1_000))]);
+    let mut a = ack_delay_association(&[(10, 1, Duration::from_secs(1_000))]).await;
     let switch = a.pace_switch();
     switch.set(true);
     (a.cwnd, a.ssthresh, a.rwnd) = (12_000, u32::MAX, 1 << 20);
@@ -1578,10 +1592,10 @@ async fn test_pacer_off_or_with_no_round_trip_holds_nothing() {
     assert_eq!(a.take_pace_wake(), None);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_pacer_takes_its_round_trip_from_a_sack_and_holds_new_data() -> Result<()> {
     // Chunk 10 in flight, sent 1,000 s ago, then twelve messages waiting.
-    let mut a = ack_delay_association(&[(10, 1, Duration::from_secs(1_000))]);
+    let mut a = ack_delay_association(&[(10, 1, Duration::from_secs(1_000))]).await;
     let switch = a.pace_switch();
     switch.set(true);
     a.handle_sack(&sack(10, &[])).await?;
@@ -1781,13 +1795,7 @@ async fn test_delivery_clock_counts_no_sack_it_drops_or_fails() -> Result<()> {
     a.handle_sack(&sack(9, &[])).await?;
     assert_eq!(clock.acks(), counted, "dropped as older than the ack point");
 
-    // One whose processing fails: 11 was sent "after" this SACK, the clock
-    // gone back, and its round trip is measured.
-    a.my_next_tsn = 12;
-    let mut c = sent(11, 100, false);
-    c.since = SystemTime::now() + Duration::from_secs(3600);
-    a.inflight_queue.push_no_check(c);
-    a.min_tsn2measure_rtt = 11;
+    // One whose processing fails: it acknowledges 11, which was never sent.
     assert!(a.handle_sack(&sack(11, &[])).await.is_err());
     assert_eq!(clock.acks(), counted, "its processing failed");
 
@@ -2022,4 +2030,77 @@ fn test_an_unset_size_keeps_upstreams_over_bundle() -> Result<()> {
     let packets = a.bundle_data_chunks_into_packets(vec![sent(1, 1150, false), sent(2, 50, false)]);
     assert_eq!(wire_sizes(&packets)?, vec![12 + 16 + 1152, 12 + 16 + 52]);
     Ok(())
+}
+
+// roomler (#5211): a chunk's stamp is on tokio's clock, which never goes back,
+// and no reader of it ends the association over one that lies after now.
+// Upstream stamped chunks with the wall clock, and the acknowledgement of a
+// chunk sent before that clock was set back closed the association, and every
+// stream with it.
+
+/// An association with 10 and 11 in flight, 100 bytes each and sent once,
+/// `later` of them stamped an hour after now. A round trip is measured once a
+/// round, from `min_tsn2measure_rtt` on: here from 10, so the SACK for either
+/// measures it, which `measured` holds.
+fn stamped_after_now(later: u32) -> AssociationInternal {
+    let mut a = delivery_association(12);
+    a.use_forward_tsn = false;
+    (a.source_port, a.destination_port) = (5000, 5000);
+    a.min_tsn2measure_rtt = 10;
+    for tsn in [10, 11] {
+        let mut c = sent(tsn, 100, false);
+        if tsn == later {
+            c.since += Duration::from_secs(3600);
+        }
+        a.inflight_queue.push_no_check(c);
+    }
+    a
+}
+
+/// `s` in a packet, taken as the read loop takes one: an error is what ends
+/// that loop, and with it the association.
+async fn take_sack(a: &mut AssociationInternal, s: ChunkSelectiveAck) -> Result<()> {
+    let raw = a.create_packet(vec![Box::new(s)]).marshal()?;
+    Ok(a.handle_inbound(&raw).await?)
+}
+
+/// The last SACK came to measure a round trip: the next is due at the next TSN
+/// to be sent, 12.
+fn measured(a: &AssociationInternal) -> bool {
+    a.min_tsn2measure_rtt == 12
+}
+
+/// The association goes on: a message written now leaves as 12 and is
+/// acknowledged, and its delay is the gauges' newest again.
+async fn assert_it_goes_on(a: &mut AssociationInternal) -> Result<()> {
+    let gauges = a.gauge_reader();
+    assert_eq!(gauges.take().ack_delay, None, "no delay from such a stamp");
+    assert!(a.pending_queue.push(message()).await);
+    assert_eq!(new_chunks_sent(a).await, 1);
+    take_sack(a, sack(12, &[])).await?;
+    assert_eq!(acked_bytes(a), 100 + 100 + 1_200);
+    assert!(a.inflight_queue.is_empty());
+    assert!(gauges.take().ack_delay.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_a_chunk_stamped_after_now_is_acknowledged_by_the_cumulative_tsn() -> Result<()> {
+    let mut a = stamped_after_now(10);
+    take_sack(&mut a, sack(10, &[])).await?;
+    assert_eq!(a.cumulative_tsn_ack_point, 10);
+    assert_eq!(acked_bytes(&a), 100, "10 is acknowledged");
+    assert!(measured(&a), "10's round trip was to be measured");
+    assert_it_goes_on(&mut a).await
+}
+
+#[tokio::test]
+async fn test_a_chunk_stamped_after_now_is_acknowledged_by_a_gap_block() -> Result<()> {
+    let mut a = stamped_after_now(11);
+    // 10 is missing, 11 arrived.
+    take_sack(&mut a, sack(9, &[(2, 2)])).await?;
+    assert_eq!(a.cumulative_tsn_ack_point, 9);
+    assert_eq!(acked_bytes(&a), 100, "11 is acknowledged");
+    assert!(measured(&a), "11's round trip was to be measured");
+    assert_it_goes_on(&mut a).await
 }

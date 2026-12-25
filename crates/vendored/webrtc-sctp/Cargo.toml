@@ -327,6 +327,26 @@
 #     unset is upstream's and keeps its over-bundle, a set size is whole
 #     words within bounds, a chunk that would pass the size starts the next
 #     packet, no bundle and no fast retransmission marshals past it.
+#   - src/chunk/chunk_payload_data.rs, src/association/association_internal.rs,
+#     src/association/mod.rs and src/error.rs (#5211): a chunk's stamp
+#     (`since`) is on tokio's clock, not the wall clock's. Upstream measured
+#     the round trip with `SystemTime` and made a negative one
+#     `ErrInvalidSystemTime` (gone), which `handle_inbound` returned and the
+#     read loop took as its end: a wall clock set back by more than the round
+#     trip in flight, between a chunk's send and the SACK that measured it,
+#     closed the association and every stream on it. The gauges'
+#     acknowledgement delay, the pacer's round trip and a stream's
+#     `maxPacketLifeTime` read the same stamp, and a step forward stood in
+#     each of them as time that had passed. tokio's `Instant`, not std's: the
+#     round trip sets the timeout of a tokio timer and the pacer's tokio
+#     deadline, and a test's paused clock moves all of them together. In a
+#     running program the two are one clock. A stamp that lies after now still
+#     gives no measurement (`ChunkPayloadData::age`), and its acknowledgement
+#     goes on. src/association/association_internal/association_internal_test.rs
+#     holds its tests (such a chunk acknowledged by the cumulative TSN and by a
+#     gap block, each where its round trip is measured, and a message sent
+#     after it); the ones above that state a chunk's age do so on a paused
+#     clock moved on, never by an instant before now (#4640).
 
 [package]
 edition = "2021"

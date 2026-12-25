@@ -1272,7 +1272,7 @@ impl AssociationInternal {
         // of those sent once (Karn), for the gauges' acknowledgement delay.
         // roomler (FR-148 P3-3, D95): with the bytes in flight once it had
         // left, its own among them: the same chunk's, so one sample.
-        let mut newest_sent_once: Option<(u32, SystemTime, u64)> = None;
+        let mut newest_sent_once: Option<(u32, Instant, u64)> = None;
 
         // New ack point, so pop all ACKed packets from inflight_queue
         // We add 1 because the "currentAckPoint" has already been popped from the inflight queue
@@ -1333,18 +1333,17 @@ impl AssociationInternal {
                     //        chunk or for a later instance)
                     if c.nsent == 1 && sna32gte(c.tsn, self.min_tsn2measure_rtt) {
                         self.min_tsn2measure_rtt = self.my_next_tsn;
-                        let rtt = match SystemTime::now().duration_since(c.since) {
-                            Ok(rtt) => rtt,
-                            Err(_) => return Err(Error::ErrInvalidSystemTime),
-                        };
-                        let srtt = self.rto_mgr.set_new_rtt(rtt.as_millis() as u64);
-                        log::trace!(
-                            "[{}] SACK: measured-rtt={} srtt={} new-rto={}",
-                            self.name,
-                            rtt.as_millis(),
-                            srtt,
-                            self.rto_mgr.get_rto()
-                        );
+                        // roomler (#5211): no measurement ends the association.
+                        if let Some(rtt) = c.age() {
+                            let srtt = self.rto_mgr.set_new_rtt(rtt.as_millis() as u64);
+                            log::trace!(
+                                "[{}] SACK: measured-rtt={} srtt={} new-rto={}",
+                                self.name,
+                                rtt.as_millis(),
+                                srtt,
+                                self.rto_mgr.get_rto()
+                            );
+                        }
                     }
                 }
 
@@ -1405,18 +1404,17 @@ impl AssociationInternal {
 
                         if c.nsent == 1 {
                             self.min_tsn2measure_rtt = self.my_next_tsn;
-                            let rtt = match SystemTime::now().duration_since(c.since) {
-                                Ok(rtt) => rtt,
-                                Err(_) => return Err(Error::ErrInvalidSystemTime),
-                            };
-                            let srtt = self.rto_mgr.set_new_rtt(rtt.as_millis() as u64);
-                            log::trace!(
-                                "[{}] SACK: measured-rtt={} srtt={} new-rto={}",
-                                self.name,
-                                rtt.as_millis(),
-                                srtt,
-                                self.rto_mgr.get_rto()
-                            );
+                            // roomler (#5211): no measurement ends the association.
+                            if let Some(rtt) = c.age() {
+                                let srtt = self.rto_mgr.set_new_rtt(rtt.as_millis() as u64);
+                                log::trace!(
+                                    "[{}] SACK: measured-rtt={} srtt={} new-rto={}",
+                                    self.name,
+                                    rtt.as_millis(),
+                                    srtt,
+                                    self.rto_mgr.get_rto()
+                                );
+                            }
                         }
 
                         if sna32lt(htna, tsn) {
@@ -1443,10 +1441,10 @@ impl AssociationInternal {
                 mark
             });
 
-        // roomler (FR-148 P0): the gauges' acknowledgement delay. A clock that
-        // went backwards stores nothing, and the SACK goes on as it would.
+        // roomler (FR-148 P0): the gauges' acknowledgement delay. A stamp that
+        // lies after now stores nothing, and the SACK goes on as it would.
         if let Some((_, since, left_with)) = newest_sent_once {
-            if let Ok(delay) = SystemTime::now().duration_since(since) {
+            if let Some(delay) = Instant::now().checked_duration_since(since) {
                 self.pending_queue.gauges().on_ack_delay(delay);
                 // roomler (FR-148 P3-3, D95): the delay and the in flight of
                 // one chunk, from one instant, as one pair.
@@ -2124,7 +2122,7 @@ impl AssociationInternal {
             // Assign TSN
             c.tsn = self.generate_next_tsn();
 
-            c.since = SystemTime::now(); // use to calculate RTT and also for maxPacketLifeTime
+            c.since = Instant::now(); // use to calculate RTT and also for maxPacketLifeTime
             c.nsent = 1; // being sent for the first time
 
             // roomler (FR-148 P3-3, D95): what was in flight ahead of it at
@@ -2337,7 +2335,7 @@ impl AssociationInternal {
                     );
                 }
             } else if reliability_type == ReliabilityType::Timed {
-                if let Ok(elapsed) = SystemTime::now().duration_since(c.since) {
+                if let Some(elapsed) = c.age() {
                     if elapsed.as_millis() as u32 >= reliability_value {
                         c.set_abandoned(true);
                         log::trace!(
