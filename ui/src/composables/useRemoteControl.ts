@@ -181,6 +181,7 @@ import {
   type RcMediaPlan,
 } from './mediaPlan'
 import {
+  createHiddenCursorReader,
   createRelAccumulator,
   relativeAutoSwitchedOff,
   relativeButtonMessage, shouldAutoEnterRelative,
@@ -7849,6 +7850,10 @@ export function useRemoteControl(
    *  what the keyboard holds on the host. */
   const keyboardPaused = ref(false)
   const hostCursorHidden = ref(false)
+  /** #5219 — whether that hide is an app's hold on the pointer. */
+  const hiddenCursor = createHiddenCursorReader()
+  /** What can make a desktop hide its cursor with no app holding it. */
+  const OWN_ACTS = new Set<unknown>(['mouse_move', 'mouse_rel', 'key', 'key_text'])
   /** This cursor channel has carried the host's pointer (`cursor:pos` or
    *  `cursor:shape`). A tracker that cannot see the pointer (Linux without DRM
    *  capture, macOS) sends one `cursor:hide` at the start and nothing more, so
@@ -7859,9 +7864,10 @@ export function useRemoteControl(
   let relativeAutoSuppressed = false
   /** `roomler-rc-relative-auto=off`, read when the input surface attaches. */
   let relativeAutoOff = false
-  /** The click that entered relative mode is the gesture, not input: its
-   *  button-up is swallowed too. */
-  let swallowedButton: string | null = null
+  /** #5219 — the button whose press entered relative mode. It went out as a
+   *  relative press before the browser gave the lock, so its release is one too,
+   *  whether the lock came, was refused or is over. */
+  let enteringButton: string | null = null
   const relAcc = createRelAccumulator()
   let relTimer: ReturnType<typeof setTimeout> | null = null
   let lastRelSentAt = 0
@@ -7953,6 +7959,7 @@ export function useRemoteControl(
   function onHostCursorShown() {
     if (!hostCursorHidden.value) return
     hostCursorHidden.value = false
+    hiddenCursor.shown()
     relativeAutoSuppressed = false
     if (relativeMouse.value && relativeMouseAuto.value) exitRelativeMouse()
   }
@@ -7988,6 +7995,7 @@ export function useRemoteControl(
     try {
       ch.send(JSON.stringify(frame))
       inputNumbers?.sent(frame)
+      if (OWN_ACTS.has(msg.t)) hiddenCursor.acted(performance.now())
     } catch {
       /* channel may have closed between the check and send — drop */
     }
@@ -11893,6 +11901,7 @@ export function useRemoteControl(
     // FR-109 P3 — a new cursor channel knows nothing yet about a hidden cursor,
     // nor whether this host's tracker sees a pointer at all.
     hostCursorHidden.value = false
+    hiddenCursor.shown()
     hostCursorTracked = false
     channels.cursor.onmessage = (ev) => {
       if (typeof ev.data !== 'string') return
@@ -11940,6 +11949,7 @@ export function useRemoteControl(
       } else if (msg.t === 'cursor:hide') {
         cursor.value = { ...cursor.value, pos: null }
         hostCursorHidden.value = true
+        hiddenCursor.hid(performance.now())
       }
     }
 
@@ -12929,7 +12939,7 @@ export function useRemoteControl(
       relativeAutoOff = false
     }
     relativeAutoSuppressed = false
-    swallowedButton = null
+    enteringButton = null
 
     /**
      * Returns [0,1]-normalised coordinates relative to the *visible video
@@ -13084,6 +13094,11 @@ export function useRemoteControl(
       }
       const { x, y, insideVideo } = normalisedXY(ev)
       if (!insideVideo) return
+      // #5219 — free motion is what brings back a cursor no app holds. The same
+      // place again (a move and its raw twin) is none.
+      if (ev.buttons === 0 && (x !== lastPointerNorm.x || y !== lastPointerNorm.y)) {
+        hiddenCursor.moved(performance.now())
+      }
       // FR-93 — every synthetic button-up reuses this (`releaseHeldInputs` on
       // blur or a hidden tab, and a drag that ends outside the picture), so it
       // must follow the POINTER. Updated on press and release only, it held
@@ -13137,21 +13152,26 @@ export function useRemoteControl(
       }
       const { x, y, insideVideo } = normalisedXY(ev)
       if (!insideVideo) return
-      // FR-109 P3 — the host hid its cursor (an app captured the pointer):
-      // this click enters relative mode. It is the gesture Pointer Lock needs,
-      // not input: forwarded, an absolute press would first jump the captured
-      // pointer to where the click happened.
+      // FR-109 P3 — an app on the host captured the pointer: this click enters
+      // relative mode. #5219 — and it reaches the host, as a press where the
+      // pointer is: an absolute one would first jump the captured pointer to
+      // where the click happened. A move still waiting goes ahead of it.
       if (shouldAutoEnterRelative({
         allowed: relativeMouseAllowed.value,
         autoOff: relativeAutoOff,
-        cursorHidden: hostCursorHidden.value,
+        pointerCaptured: hiddenCursor.captured(performance.now()),
         cursorTracked: hostCursorTracked,
         hostLocked: hostLocked.value,
         suppressed: relativeAutoSuppressed,
         relativeActive: relativeMouse.value,
         inputGranted: inputGranted.value,
       })) {
-        swallowedButton = browserButton(ev.button)
+        if (moveTimer !== null) clearTimeout(moveTimer)
+        flushPendingMove()
+        enteringButton = browserButton(ev.button)
+        sendInput(relativeButtonMessage(enteringButton, true))
+        heldInputs.button(enteringButton, true)
+        pointerPresses.press(ev.pointerId, enteringButton)
         relativeMouseAuto.value = true
         void enterRelativeMouse().then((ok) => {
           if (!ok) relativeMouseAuto.value = false
@@ -13173,14 +13193,10 @@ export function useRemoteControl(
         return
       }
       pointerPresses.end(ev.pointerId)
-      // FR-109 P3 — the button-up of the click that entered relative mode.
-      if (swallowedButton !== null && browserButton(ev.button) === swallowedButton) {
-        swallowedButton = null
-        return
-      }
-      if (relativeMouse.value) {
+      if (relativeMouse.value || browserButton(ev.button) === enteringButton) {
         flushRel()
         const btn = browserButton(ev.button)
+        if (btn === enteringButton) enteringButton = null
         sendInput(relativeButtonMessage(btn, false))
         heldInputs.button(btn, false)
         return
@@ -13214,13 +13230,15 @@ export function useRemoteControl(
       }
       const btn = pointerPresses.end(ev.pointerId)
       if (btn === undefined) return
-      if (relativeMouse.value) {
+      const relative = relativeMouse.value || btn === enteringButton
+      if (btn === enteringButton) enteringButton = null
+      if (relative) {
         flushRel()
       } else {
         try { surface.releasePointerCapture(ev.pointerId) } catch { /* noop */ }
         cancelPendingMove()
       }
-      sendInput(releaseForCancelledPointer(btn, relativeMouse.value, lastPointerNorm))
+      sendInput(releaseForCancelledPointer(btn, relative, lastPointerNorm))
       heldInputs.button(btn, false)
     }
 
@@ -13564,6 +13582,7 @@ export function useRemoteControl(
       if (pendingCtrlV?.timer) clearTimeout(pendingCtrlV.timer)
       pendingCtrlV = null
       const held = heldInputs.releaseAll()
+      enteringButton = null
       // FR-111 P3 — this lets go of the on-screen controls' presses too, so
       // the overlay's own release later is a duplicate and is dropped.
       controlKeys.clear()
@@ -13916,6 +13935,10 @@ export function useRemoteControl(
         }
       }
       relativeMouse.value = locked
+      // #5219 — the click that entered reached the host, and the app may have
+      // shown its cursor before the browser gave the lock: then there is no
+      // `cursor:pos` left to end it.
+      if (locked && relativeMouseAuto.value && !hostCursorHidden.value) exitRelativeMouse()
     }
 
     // Disable the OS-native context menu so right-click forwards cleanly.
@@ -14004,7 +14027,7 @@ export function useRemoteControl(
       relativeMouse.value = false
       relativeMouseAuto.value = false
       relativeAutoSuppressed = false
-      swallowedButton = null
+      enteringButton = null
       if (relativeSurface === surface) relativeSurface = null
       // Same `capture: true` as the add — required for matching.
       window.removeEventListener('keydown', onKeyDown, { capture: true })
