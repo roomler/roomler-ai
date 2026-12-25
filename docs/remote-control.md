@@ -8575,6 +8575,26 @@ So they were Data indications of 1,188 B packets. On the agent's own relay leg a
 
 The field reads that prove it are [FR-167](fr/FR-167-rc-media-pipeline-finished.md)'s §8 rows for #5043: the lab's A-M grid, a real Chrome on a 1,280 B relayed path, 0 of 5 painted before (15 attempts, each opening its channel and carrying 0 B) while the same path at 1,300 B painted 5 of 5; then the canary on the fix's own build, both arms.
 
+### 11.26 What the control channel is told at its opening waits for the opening (#5220)
+
+webrtc-rs hands a channel the viewer made to `on_data_channel`, and opens it once that callback has returned
+(`accept_data_channels`, `crates/vendored/webrtc/src/sctp_transport/mod.rs:249`). In between, every send on it is
+refused. So the `control` arm hangs what the channel is told once on the channel's own opening
+(`once_control_opens`, `agents/roomlerd/src/peer.rs`), and the session's stash, which every later message goes
+through, holds the channel from then on:
+
+| Told once, at the opening | A viewer without it |
+|---|---|
+| `rc:control.state` (the arbiter's, asked for by `control_ready`) | shows no viewers chip, the one place that changes the input mode, until the next change |
+| `rc:video-info`, for a follower of a shared pipeline | shows no `shared ×N` |
+| `rc:carrier` | waits for the record or for the next change |
+| `rc:keep-busy.state` and `rc:layout` | shows neither until the next change |
+
+⚠️ **Nothing may put a channel in a stash before it is open.** The keep-busy and layout emitters take a refused
+send for their channel's end and stop, so one change in between cost the session all the later ones. A
+`rc:control.state` that does not go out is named in the device's log, with the session:
+`rc:control.state did not go out`.
+
 ## 12. Performance targets & budget
 
 ### 12.0 Input to photon, measured (FR-98)

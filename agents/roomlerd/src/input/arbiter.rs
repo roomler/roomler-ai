@@ -2179,12 +2179,15 @@ fn broadcast_state(
         })),
     })
     .to_string();
-    for s in sinks.values() {
+    for (session, s) in sinks {
+        let session = *session;
         let stash = s.control.clone();
         let payload = payload.clone();
         handle.spawn(async move {
-            if let Some(dc) = stash.lock().await.clone() {
-                let _ = dc.send_text(payload).await;
+            if let Some(dc) = stash.lock().await.clone()
+                && let Err(error) = dc.send_text(payload).await
+            {
+                tracing::info!(%session, %error, "rc:control.state did not go out");
             }
         });
     }

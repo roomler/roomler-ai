@@ -1307,60 +1307,7 @@ impl AgentPeer {
                     }
                     "input" => attach_input_handler(dc, lock_state_rx_for_input, session_id),
                     "control" => {
-                        // Stash a clone for the lock-state emitter
-                        // BEFORE handing the DC to the inbound handler.
-                        // attach_control_handler consumes the Arc by
-                        // value to install on_message; without the
-                        // pre-clone-and-stash, the emitter task would
-                        // have no way to write outbound messages.
-                        *control_stash.lock().await = Some(dc.clone());
-                        // P6 field fix — the arbiter registration + the
-                        // shared-pipeline badge replay both happened at
-                        // `AgentPeer::new`, when this stash was still None,
-                        // so a FOLLOWER never received `rc:control.state`
-                        // (no participants rail; no Request-control button
-                        // in exclusive mode) nor `rc:video-info` (no
-                        // `shared ×N` badge). Deliver both now.
-                        crate::input::arbiter::global().control_ready(session_id);
-                        crate::media_share::replay_video_info(session_id);
-                        // FR-148 AC33 — the session's carrier, once, now that
-                        // there is a channel for it: `null` while the record
-                        // is pending. After the stash above, so a record that
-                        // found no channel is read here; the record and each
-                        // change send it again (`send_carrier`).
-                        {
-                            let dc_init = dc.clone();
-                            let carrier = carrier_for_dc.clone();
-                            tokio::spawn(async move {
-                                send_carrier(&carrier, &dc_init).await;
-                            });
-                        }
-                        // FR-92 — the current keep-busy state, once, now that
-                        // there is a channel for it; later changes ride the
-                        // session's emitter.
-                        if crate::keep_busy::subscribe().is_some() {
-                            let dc_init = dc.clone();
-                            tokio::spawn(async move {
-                                let _ = dc_init.send_text(crate::keep_busy::state_json(None)).await;
-                            });
-                        }
-                        // FR-97 P3e — the current keyboard layout, once, for the
-                        // same reason: the session's layout emitter starts before
-                        // this channel opens, so the snapshot it starts with finds
-                        // no channel, and goes out again only when the layout
-                        // changes.
-                        #[cfg(all(
-                            any(target_os = "windows", target_os = "linux", target_os = "macos"),
-                            feature = "enigo-input"
-                        ))]
-                        if crate::input::layout::offered()
-                            && let Some(snap) = crate::input::layout::current()
-                        {
-                            let dc_init = dc.clone();
-                            tokio::spawn(async move {
-                                let _ = dc_init.send_text(layout_json(&snap)).await;
-                            });
-                        }
+                        once_control_opens(&dc, session_id, control_stash, carrier_for_dc.clone());
                         attach_control_handler(
                             dc,
                             session_id,
@@ -5949,6 +5896,78 @@ async fn send_carrier(carrier: &crate::session_carrier::CarrierRecord, dc: &RTCD
             }
         })
         .await;
+}
+
+/// #5220 — what the session's `control` channel is told once, at its opening, and
+/// the `stash` every later message goes through, both once the channel is open.
+/// The channel is handed over before that, and refuses every message until then:
+/// one sent in between was lost, and a first `rc:control.state` lost that way left
+/// the viewer without its input mode until the next change. For an emitter that
+/// ends with its channel (keep busy, the layout) that refusal was its end. A weak
+/// handle: a channel that never opens must not be kept by its own handler.
+fn once_control_opens(
+    dc: &Arc<RTCDataChannel>,
+    session_id: bson::oid::ObjectId,
+    stash: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
+    carrier: Arc<crate::session_carrier::CarrierRecord>,
+) {
+    let opened = Arc::downgrade(dc);
+    dc.on_open(Box::new(move || {
+        Box::pin(async move {
+            let Some(dc) = opened.upgrade() else { return };
+            // Stash a clone for the lock-state emitter: without it
+            // the emitter task would have no way to write outbound
+            // messages.
+            *stash.lock().await = Some(dc.clone());
+            // P6 field fix — the arbiter registration + the
+            // shared-pipeline badge replay both happened at
+            // `AgentPeer::new`, when this stash was still None,
+            // so a FOLLOWER never received `rc:control.state`
+            // (no participants rail; no Request-control button
+            // in exclusive mode) nor `rc:video-info` (no
+            // `shared ×N` badge). Deliver both now.
+            crate::input::arbiter::global().control_ready(session_id);
+            crate::media_share::replay_video_info(session_id);
+            // FR-148 AC33 — the session's carrier, once, now that
+            // there is a channel for it: `null` while the record
+            // is pending. After the stash above, so a record that
+            // found no channel is read here; the record and each
+            // change send it again (`send_carrier`).
+            {
+                let dc_init = dc.clone();
+                let carrier = carrier.clone();
+                tokio::spawn(async move {
+                    send_carrier(&carrier, &dc_init).await;
+                });
+            }
+            // FR-92 — the current keep-busy state, once, now that
+            // there is a channel for it; later changes ride the
+            // session's emitter.
+            if crate::keep_busy::subscribe().is_some() {
+                let dc_init = dc.clone();
+                tokio::spawn(async move {
+                    let _ = dc_init.send_text(crate::keep_busy::state_json(None)).await;
+                });
+            }
+            // FR-97 P3e — the current keyboard layout, once, for the
+            // same reason: the session's layout emitter starts before
+            // this channel opens, so the snapshot it starts with finds
+            // no channel, and goes out again only when the layout
+            // changes.
+            #[cfg(all(
+                any(target_os = "windows", target_os = "linux", target_os = "macos"),
+                feature = "enigo-input"
+            ))]
+            if crate::input::layout::offered()
+                && let Some(snap) = crate::input::layout::current()
+            {
+                let dc_init = dc.clone();
+                tokio::spawn(async move {
+                    let _ = dc_init.send_text(layout_json(&snap)).await;
+                });
+            }
+        })
+    }));
 }
 
 /// FR-80 — `rc:media-unavailable`: this session will produce no pixels, and
@@ -16308,6 +16327,10 @@ mod encode_stage_ffmpeg;
 mod dc_on;
 // #2781 — a session no network path can carry ends by name.
 mod no_path;
+// #5220 — what the control channel is told once, with its opening held back.
+#[cfg(test)]
+mod control_open_tests;
+
 // #5099 — the pumps' two reads of the constrained flag, on a relay learnt as
 // peer-reflexive, through real peers.
 #[cfg(all(test, any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
