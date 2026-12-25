@@ -4825,6 +4825,90 @@ mod tests {
         assert_eq!(next_relay_request(&mut rx), Some(false), "no false report");
     }
 
+    /// #2819: the finding overrules a regrade that had just moved the pair to TURN, as
+    /// the server's pin does: the next one waits longer. One long ago held, and is not
+    /// this finding's to judge.
+    #[tokio::test]
+    async fn a_path_too_small_overrules_the_regrade_that_chose_it() {
+        let (tx, _rx) = mpsc::channel::<ClientMsg>(8);
+        let mut coord = RelayCoordinator::new(tx, [0u8; 32], true, vec![], None);
+        let now = Instant::now();
+        let long_ago = now + REGRADE_OVERRULE_WINDOW + Duration::from_secs(1);
+        for (at, strike) in [(now, Some(&1)), (long_ago, None)] {
+            let node = ObjectId::new();
+            coord.derp_regrade_last.insert(node, now);
+            assert!(coord.note_too_small(node, at));
+            assert_eq!(coord.derp_regrade_strikes.get(&node), strike);
+        }
+    }
+
+    /// #2819: the narrow way out is the node's, so each of its pairs on TURN finds the
+    /// same. A question over `/derp` that was lost there held up the `/derp` of all, so
+    /// the others do not ask one after the other: they wait those 10 minutes too, and
+    /// then ask together. Where one was answered the way takes long frames, and a peer
+    /// that does not answer holds nobody up.
+    #[tokio::test]
+    async fn the_pairs_of_a_node_do_not_ask_one_after_the_other() {
+        let (tx, _rx) = mpsc::channel::<ClientMsg>(8);
+        let (mux, mut out) = DerpMux::new([9u8; 32]);
+        let mut coord = RelayCoordinator::new(tx, [0u8; 32], true, vec![], Some(mux));
+        let now = Instant::now();
+        let peer = |i: u8| PeerConfig {
+            public_key: [0x10 + i; 32],
+            supports_derp: true,
+            ..base_peer()
+        };
+        let pairs: Vec<ObjectId> = (0..8).map(|_| ObjectId::new()).collect();
+        for pair in &pairs {
+            coord.note_too_small(*pair, now);
+        }
+        let mut asks = |coord: &mut RelayCoordinator, i: usize, at: Instant| {
+            let asked = coord.stamp_to_derp(pairs[i], peer(i as u8), at).is_some();
+            let mut long = 0;
+            while let Ok((_, frame)) = out.try_recv() {
+                long += usize::from(frame.len() > 1300);
+            }
+            assert_eq!(
+                long,
+                usize::from(asked),
+                "a full packet's bytes ahead of it"
+            );
+            asked
+        };
+        let sec = |s: u64| now + Duration::from_secs(s);
+        // One is answered: the way takes long frames, and the next one's silence is
+        // its peer's own.
+        assert!(asks(&mut coord, 0, now) && asks(&mut coord, 1, now));
+        coord.commit_stamp_derp(pairs[0]);
+        coord.note_stamp_probe_failed(pairs[1], sec(15));
+        assert!(asks(&mut coord, 2, sec(20)));
+
+        // Much later two ask before the first is given up, and then nobody does.
+        assert!(asks(&mut coord, 3, sec(700)) && asks(&mut coord, 4, sec(705)));
+        coord.note_stamp_probe_failed(pairs[3], sec(715));
+        coord.note_stamp_probe_failed(pairs[4], sec(720));
+        let asked = (5..8).filter(|i| asks(&mut coord, *i, sec(650 + 15 * *i as u64)));
+        assert_eq!(asked.count(), 0, "one after the other");
+        // The server's stamp asks with nothing long, so it waits for nobody.
+        let stamped = PeerConfig {
+            relay_strategy: Some(RelayStrategyWire::Derp),
+            ..peer(9)
+        };
+        coord.server_strategy = true;
+        let link = coord.stamp_to_derp(ObjectId::new(), stamped, sec(725));
+        assert!(link.is_some());
+        // Those 10 minutes are over for all of them at once.
+        let next = sec(720) + STAMP_PROBE_BACKOFF;
+        assert_eq!((3..8).filter(|i| asks(&mut coord, *i, next)).count(), 5);
+
+        coord.note_stamp_probe_failed(pairs[3], next + Duration::from_secs(15));
+        assert!(!asks(&mut coord, 5, next + Duration::from_secs(20)));
+        // Another network has another way out.
+        coord.forget_too_small();
+        coord.note_too_small(pairs[5], now);
+        assert!(asks(&mut coord, 5, next + Duration::from_secs(20)));
+    }
+
     /// #2992 — the agent's `/derp` factory, played by a test: it hands out
     /// `mux` and counts its calls (the coordinator may make one, ever).
     fn counting_opener(
