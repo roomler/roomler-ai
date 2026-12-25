@@ -2119,10 +2119,10 @@ flowchart TD
 - **From 0.4.260 on the app starts nothing for the service's state** (#5204). It asks the service manager
   itself, with the right to read the status alone, and closes both handles before it goes on. Where the
   service does not run it asks Task Scheduler for the per-user task, over the interface `schtasks` uses,
-  in its own process (`agents/roomler-desktop/src/service_state.rs`). It says so by an event with its pid
-  in its name, and for an app that has one the action watches no longer than for nobody: 3 s. The app that
-  runs during an update is the one of the release it updates from, so the update that brings 0.4.260 still
-  meets the older app, and the one after it is the first that gains.
+  in its own process (`agents/roomler-desktop/src/service_state.rs`). From its start on it says so
+  by an event with its pid in its name, and for an app that has one the action watches no longer than for
+  nobody: 3 s. The app that runs during an update is the one of the release it updates from, so the update
+  that brings 0.4.260 still meets the older app, and the one after it is the first that gains.
 - **While the service is away the older app runs `roomlerd` twice in each round**, 0.2 s in all, by the same
   clock. Where the stop took so
   long that a run is due within 2 s, the action waits for it to pass, 3 s at most. Behind a run it saw

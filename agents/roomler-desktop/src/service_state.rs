@@ -86,7 +86,7 @@ fn task(ask: &impl Ask) -> Result<bool, u32> {
 }
 
 #[cfg(windows)]
-pub use live::here;
+pub use live::{here, say_that_it_asks_itself};
 
 #[cfg(windows)]
 mod live {
@@ -118,16 +118,16 @@ mod live {
 
     /// This device's service, read only.
     pub fn here() -> (String, bool) {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(say_that_it_asks_itself);
         let (kind, runs) = state(&Windows);
         (kind.to_string(), runs)
     }
 
-    /// From its first question on, for as long as this process lives, an event with its
-    /// pid in its name: the installer waits for the runs of `roomlerd` of an app without one
-    /// (`asks_itself`, `agents/roomler-msi-ca/src/service.rs`).
-    fn say_that_it_asks_itself() {
+    /// From the app's start on, asked or not, for as long as this process lives, an event
+    /// with its pid in its name: the installer waits for the runs of `roomlerd` of an app
+    /// without one (`asks_itself`, `agents/roomler-msi-ca/src/service.rs`). Called once, where
+    /// Tauri sets the app up: a start that leaves again at once, or hands over to the app that
+    /// runs, has ended before.
+    pub fn say_that_it_asks_itself() {
         let name = wide(&format!(
             "Global\\RoomlerDesktopAsksItself-{}",
             std::process::id()
@@ -516,14 +516,29 @@ mod tests {
     /// The installer looks for this event (`asks_itself`, `roomler-msi-ca`).
     #[cfg(windows)]
     #[test]
-    fn from_the_first_question_on_the_app_says_that_it_asks_itself() {
+    fn the_app_says_that_it_asks_itself() {
         use windows_sys::Win32::System::Threading::{OpenEventW, SYNCHRONIZATION_SYNCHRONIZE};
-        live::here();
+        say_that_it_asks_itself();
         let name = format!("Global\\RoomlerDesktopAsksItself-{}\0", std::process::id());
         let name: Vec<u16> = name.encode_utf16().collect();
         // SAFETY: a null-terminated name that outlives the call.
         let event = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
         assert!(!event.is_null(), "it lives as long as the app");
+    }
+
+    /// It says so at its start, not at its first question: an app that never asks would
+    /// cost an update 22 s. The first thing in Tauri's setup, which only the process that
+    /// stays as the app comes to.
+    #[test]
+    fn the_app_says_so_at_its_start() {
+        let main = include_str!("main.rs");
+        let (_, setup) = main.split_once(".setup(move |app| {").unwrap();
+        let code = setup.lines().map(|line| line.split("//").next().unwrap());
+        let mut code = code.map(str::trim).filter(|line| !line.is_empty());
+        assert_eq!(code.next(), Some("#[cfg(windows)]"));
+        let says = "service_state::say_that_it_asks_itself();";
+        assert_eq!(code.next(), Some(says));
+        assert_eq!(main.matches(says).count(), 1);
     }
 
     /// The same for a service and tasks of this test's own, on a runner alone: a stopped

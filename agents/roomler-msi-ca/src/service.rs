@@ -368,7 +368,7 @@ fn is_app(process: &Process) -> bool {
 }
 
 /// Whether the desktop app `pid` asks for the service's state itself (#5204), so that no
-/// run of ours comes from it: it has an event of this name from its first question on
+/// run of ours comes from it: it has an event of this name from its start on
 /// (`say_that_it_asks_itself`, `agents/roomler-desktop/src/service_state.rs`). One that
 /// may not be opened is there too.
 fn asks_itself(pid: u32) -> bool {
