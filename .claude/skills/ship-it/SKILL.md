@@ -21,7 +21,7 @@ gh workflow run promote.yml -f tag=hosted-20260905-5ef0030   # empty tag = whate
 # then FIELD-VERIFY from the fleet — see §5
 ```
 
-- ⚠️ **The lane never writes `latest`**: that is the self-host `full` image (no `saas`), owned by `publish-selfhost-image.yml`.
+- ⚠️ **The lane never writes `latest`**: that is the self-host `full` image (no `saas`), owned by `publish-selfhost-image.yml`. The run of that workflow that completes a release (all five profiles) opens the PR that moves the compose file's tag; a person merges it (`docs/self-hosting.md`, "How the Roomler tag moves").
 - ⚠️ **`promote` runs in the `release` environment** and uses that environment's secret `DEPLOY_REPO_TOKEN` after proving write access with a dry-run push.
   - **An environment secret is invisible to a job that does not declare the environment.** The symptom is the job's "not set" branch, not an error.
   - Without it the job prints the exact manual bump.

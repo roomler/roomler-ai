@@ -811,6 +811,40 @@ image: mongo:7.0.46@sha256:…
 
 A local edit to that line will conflict on your next `git pull` if we moved it too.
 
+### How the Roomler tag moves
+
+This part is for whoever maintains the repository; a self-hoster only runs `git pull`.
+
+A release counts once the registry holds its image for **all five profiles**. The run of
+`publish-selfhost-image.yml` that completes one opens a pull request from the branch
+`ci/selfhost-image-bump`, or updates the open one. It changes two lines: the default in
+`docker-compose.selfhost.yml` and the `roomler` row of the table above.
+
+**What to do with the pull request.** Merge it when `Self-host pull` is green on its head, on
+amd64 and arm64. The flow starts that run itself, because a pull request a workflow opens
+starts no other workflow. The flow never merges. Close the pull request to skip a release:
+the flow opens no second one for the same tag.
+
+**No pull request?** If the publishing run warns that it was not opened, the repository does
+not let a workflow open one. The change is ready on the branch, and the warning links the page
+that opens it by hand. To have the next one opened for you, an administrator switches on
+**Settings → Actions → General → Workflow permissions → "Allow GitHub Actions to create and
+approve pull requests"**. If the checkbox is greyed out, the organisation's settings have to
+allow it first. The publication is good either way.
+
+**The check.** `Self-host pull` also compares the default with the registry every Monday, so a
+tag is reported at most a week after it passes the limit. Its job `The Roomler tag follows the
+releases` ends in one of three ways:
+
+| Result | What it means | What to do |
+|---|---|---|
+| green | no newer complete release, or none older than 14 days | nothing; the log names any tag it ignored because a profile is missing |
+| red, `The self-host tag is too old` | a newer complete release has been out for more than 14 days; the message names both tags and the age | merge the pull request above, or move the two lines by hand |
+| red, `NOT CHECKED` | the registry gave no usable answer after three tries, so nothing is known about the tag | run the workflow again; if it repeats, check that the package is still public |
+
+A tag that was skipped on purpose turns the check red too, until a newer one is merged. To ask
+by hand, without a login: `node scripts/selfhost-tag.cjs check`.
+
 ## Backups
 
 The state that matters lives in two volumes: `mongo_data` (everything except
