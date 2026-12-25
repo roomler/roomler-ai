@@ -4636,6 +4636,11 @@ reads the same field (`network_from`): it lists the root half's peers and says o
 the per-user half's own enrollment that this Mac's mesh comes from the system
 half, never to join it to one (#3762). Where the root half answers too late to be
 named, `peers` still leaves that advice out: a second daemon runs on this host.
+While the root half is stopped, or between two starts as an update restarts it,
+nothing answers for it and no peers are listed. Both commands then read its
+LaunchDaemon's file (`/Library/LaunchDaemons/com.roomler.daemon.plist`), which
+stays, and say that this Mac's mesh is the root half's and that it does not answer
+right now.
 
 ### Which account each step of the package's script writes as (#3702)
 
