@@ -349,6 +349,32 @@ async fn a_registered_connection_is_taken_by_its_devices_removal_on_another_pod(
     assert_ne!(present(&app1, aid).await, Some(true), "{case}: no presence");
 }
 
+/// #3471 — a hello that does not say its routes, because its computer had not
+/// answered yet, leaves the row's list; one that says there are none empties it.
+#[tokio::test]
+async fn a_hello_that_says_no_routes_leaves_the_rows_list() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("rghr").await;
+    let (agent_id, _) = enroll(&app, &seeded, "mach-rghr").await;
+    let aid = ObjectId::parse_str(&agent_id).unwrap();
+    let agents = &app.state.fleet().agents;
+    let lan = vec!["192.0.2.0/24".to_string()];
+    for (said, kept) in [
+        (Some(lan.clone()), lan.clone()),
+        (None, lan),
+        (Some(vec![]), vec![]),
+    ] {
+        let caps = AgentCaps::default();
+        let routes = said.as_deref();
+        let wrote = agents
+            .update_hello(aid, "9.9.9", &[], &caps, routes, "", "", "", false, "conn")
+            .await;
+        assert!(wrote.expect("the hello's write"));
+        let row = agents.base.find_by_id(aid).await.expect("the row");
+        assert_eq!(row.advertised_routes, kept, "after {said:?}");
+    }
+}
+
 /// The hello's write of the row matches only a row a registration admits. On
 /// a live row it writes `online`, the connection's id and what the device
 /// reports. On a quarantined row and on a removed one it writes nothing and
@@ -367,7 +393,7 @@ async fn a_hello_writes_only_on_a_row_a_registration_admits() {
                 "9.9.9",
                 &[],
                 &AgentCaps::default(),
-                &[],
+                Some(&[]),
                 "",
                 "",
                 "",

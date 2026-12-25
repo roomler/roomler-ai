@@ -689,7 +689,7 @@ impl AgentDao {
         agent_version: &str,
         displays: &[DisplayInfo],
         capabilities: &AgentCaps,
-        advertised_routes: &[String],
+        advertised_routes: Option<&[String]>,
         ssh_host_pubkey: &str,
         peer_auth_key: &str,
         arch: &str,
@@ -698,7 +698,6 @@ impl AgentDao {
     ) -> DaoResult<bool> {
         let displays_bson = bson::to_bson(displays).unwrap_or(bson::Bson::Array(vec![]));
         let caps_bson = bson::to_bson(capabilities).unwrap_or(bson::Bson::Null);
-        let advertised_bson = bson::to_bson(advertised_routes).unwrap_or(bson::Bson::Array(vec![]));
         // Written on EVERY hello, including when empty. A device that
         // switched SSH off, or downgraded to a build without it, must stop
         // advertising a key it no longer holds — leaving the old value would
@@ -707,7 +706,6 @@ impl AgentDao {
             "agent_version": agent_version,
             "displays": displays_bson,
             "capabilities": caps_bson,
-            "advertised_routes": advertised_bson,
             "ssh_host_pubkey": ssh_host_pubkey,
             // FR-100 P1a — on every hello, the empty string included, for
             // the host key's reason: a rollback to a build without a device
@@ -720,6 +718,11 @@ impl AgentDao {
             // ([`Self::mark_offline_if_conn`]).
             "conn_id": conn_id,
         };
+        // #3471 — a hello that does not say its routes had no answer from its
+        // computer yet: the last list stays.
+        if let Some(routes) = advertised_routes {
+            set.insert("advertised_routes", routes.to_vec());
+        }
         // FR-97 P0d — the hardware does not change, so only a hello that
         // reports it writes it: a rollback to an agent predating the field
         // keeps the last value instead of erasing it.
