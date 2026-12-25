@@ -176,18 +176,11 @@ try {
   # A device can have that. It passes only where our own action found nobody at our files,
   # so it was none of ours, with the new file in place, and with nothing more in the install
   # folder waiting for the boot than after an exit of 0, the delete of the held update's copy.
+  # The rule is the per-User job's too (chance-3010.ps1, #5216).
   if ($r.Started -and $r.Record.installer_exit_code -ne 0) {
-    $log = @(Get-Content -LiteralPath (Join-Path $logDir 'held-4-let-go.log') -ErrorAction SilentlyContinue)
-    $at = [array]::FindIndex([string[]]$log, [Predicate[string]]{ $args[0] -match 'Executing op: FileCopy\(SourceName=roomlerd\.exe,' })
-    $aside = $at -ge 0 -and @($log[$at..($log.Count - 1)] -match 'roomlerd\.exe is being held in use').Count -and @($log -match "Adding ReplacedInUseFiles property\. Its value is '1'").Count
-    $nobody = @($log -match 'roomler_msi_ca: stop: (the service is stopped.*nobody has a file of ours open|no file of ours is in use)').Count -eq 1
-    $waits = @(Get-Pending)
-    $copyAlone = $own.Count -eq 1 -and $waits.Count -eq 1 -and $waits[0] -like "*\$($own[0]) -> (delete)"
-    if ($r.Record.installer_exit_code -eq 3010 -and $aside -and $nobody -and $r.NewFile -and $copyAlone) {
-      Write-Host '::notice title=#5122, a held file::held-4-let-go: msiexec exited 3010 and not 0, because somebody had the old roomlerd.exe open as it was replaced. The new one is in place, and in the install folder only the delete of the copy waits for the boot, as after an exit of 0'
-      $log[$at..($log.Count - 1)] -match 'Executing op: FileCopy\(SourceName=roomlerd\.exe,|held in use' | ForEach-Object { Write-Host "held-4-let-go: $_" }
-      $log -match 'roomler_msi_ca: stop:' | ForEach-Object { Write-Host "held-4-let-go: who was at our files before: $_" }
-    } else { Add-Wrong "held-4-let-go: msiexec exited $($r.Record.installer_exit_code), want 0" }
+    $faults = @(Get-ChanceFaults -Label 'held-4-let-go' -Exit $r.Record.installer_exit_code -Log @(Get-Content -LiteralPath (Join-Path $logDir 'held-4-let-go.log') -ErrorAction SilentlyContinue) `
+        -While replaced -Pending @(Get-Pending) -Meant $own -Registered @(Get-Registered) -Version '0.4.9103' -NewFile $r.NewFile)
+    if ($faults) { Add-Wrong "held-4-let-go: msiexec exited $($r.Record.installer_exit_code), want 0: $($faults -join '; ')" }
   }
   Assert-Mode 'held-4-let-go' $false '0.4.9103'
   # #5133 - what the held update left for the boot has done its work: the file at the

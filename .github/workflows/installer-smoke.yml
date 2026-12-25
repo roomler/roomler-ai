@@ -247,8 +247,8 @@ jobs:
 
           # msiexec with the workflow's usual switches; /norestart is
           # REBOOT=ReallySuppress for /i and /x.
-          function Invoke-Msi([string]$verb, [string]$msi, [string]$log, [string]$props) {
-            Invoke-Installer -Label "msiexec $verb $(Split-Path $msi -Leaf) [$props]" -FilePath 'msiexec.exe' `
+          function Invoke-Msi([string]$verb, [string]$msi, [string]$log, [string]$props, [switch]$NoAnnotation) {
+            Invoke-Installer -Label "msiexec $verb $(Split-Path $msi -Leaf) [$props]" -FilePath 'msiexec.exe' -NoAnnotation:$NoAnnotation `
               -Arguments "$verb `"$msi`" /qn /norestart /l*v `"$log`" $props" -Log $log
           }
           '@ | Set-Content -LiteralPath $runner -Encoding utf8
@@ -316,6 +316,12 @@ jobs:
           $printed = @($failed.Exception.Data['RestartLines'])
           if ($printed.Count -ne 2) { throw "NEGATIVE CONTROL FAILED: the runner printed $($printed.Count) of the log's 2 restart lines" }
           Write-Host 'OK: an exit of 3010 failed, with the log''s RESTART MANAGER and held-in-use lines'
+
+      # #5216 — the one 3010 that the per-Machine upgrades below take, on two real
+      # runs' logs: red with any one of its conditions missing.
+      - name: "An upgrade that ended 3010 by chance passes on all of its conditions, and on nothing less (#5216, negative controls)"
+        shell: pwsh
+        run: ./scripts/installer-smoke/chance-3010-test.ps1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.95.0
@@ -1844,6 +1850,32 @@ jobs:
             }
           }
 
+          # #5216 — an upgrade by hand. Somebody of the runner's can have roomlerd.exe open
+          # for the moment in which the old product's removal deletes it, and msiexec then
+          # exits 3010 on a device that is in order. That one passes, with a notice; every
+          # other exit but 0 fails. All seven builds hold the same roomlerd.exe, so "the new
+          # file" is this build's own bytes, at the path the service's process runs from.
+          . ./scripts/installer-smoke/chance-3010.ps1
+          function Invoke-Upgrade([int]$n, [string]$props) {
+            $log = Join-Path $logDir "pm-$n.log"
+            try { Invoke-Msi '/i' (Join-Path $out "pm-$n.msi") $log $props -NoAnnotation }
+            catch {
+              $why = $_.Exception.Message
+              if ($why -like '*exited 3010*') {
+                $faults = @(try {
+                  (Get-Service Roomler).WaitForStatus('Running', [TimeSpan]::FromSeconds(60))
+                  $own = (Get-FileHash -LiteralPath "$env:ProgramFiles\Roomler\roomlerd.exe").Hash -eq (Get-FileHash -LiteralPath 'target\release\roomlerd.exe').Hash
+                  Get-ChanceFaults -Label "pm-$n" -Exit 3010 -Log @(Get-Content -LiteralPath $log) -While removed -Pending @(Get-Pending) `
+                    -Registered @(Get-Registered) -Version "0.0.$n.1" -NewFile ($own -and (Get-ServiceFile "pm-$n") -eq 'roomlerd.exe')
+                } catch { $_.Exception.Message })
+                if (-not $faults) { return }
+                $why += "; not by chance (#5216): $($faults -join '; ')"
+              }
+              Write-Host "::error title=installer run failed::$why"
+              throw $why
+            }
+          }
+
           Set-RestartManager $false
           try {
             foreach ($n in 1, 3, 4) { Set-OldStyle (Join-Path $out "pm-$n.msi") }
@@ -1875,7 +1907,7 @@ jobs:
             # THE regression cell: a person upgrading by hand, no property. #3375:
             # the old product's removal deletes the service, as every release before
             # #5110 does; the entries come across.
-            Invoke-Msi '/i' (Join-Path $out 'pm-2.msi') (Join-Path $logDir 'pm-2.log') ''
+            Invoke-Upgrade 2 ''
             Assert-Mode 'v2, hand-run upgrade with no property' $true '0.0.2.1'
             Assert-Carried 'v2, hand-run upgrade' $true
             Assert-Logged 'pm-2.log' 'capture: carrying 3 entries'
@@ -1894,7 +1926,7 @@ jobs:
             $since = [DateTime]::UtcNow
             [HeldService]::Hold('Roomler')
             try {
-              Invoke-Msi '/i' (Join-Path $out 'pm-3.msi') (Join-Path $logDir 'pm-3.log') 'ENABLE_SYSTEM_CONTEXT=0'
+              Invoke-Upgrade 3 'ENABLE_SYSTEM_CONTEXT=0'
             } finally {
               if (-not [HeldService]::LetGo()) { throw 'the service was not held, so this cell proves nothing' }
               Get-InstallerLog $since ': roomlerd service ' | ForEach-Object { Write-Host "v3: $_" }
@@ -1905,12 +1937,12 @@ jobs:
             # #3375 — a failing action never fails the upgrade: only the entries
             # are lost, where the old product's removal deletes the service. The
             # restore first, then the capture.
-            Invoke-Msi '/i' (Join-Path $out 'pm-4.msi') (Join-Path $logDir 'pm-4.log') 'ROOMLER_TEST_CA_FAIL=restore'
+            Invoke-Upgrade 4 'ROOMLER_TEST_CA_FAIL=restore'
             Assert-Mode 'v4, the restore failing on purpose' $false '0.0.4.1'
             Assert-Carried 'v4, the restore failing on purpose' $false
             Assert-Logged 'pm-4.log' 'restore: failing on purpose'
             Set-Entries
-            Invoke-Msi '/i' (Join-Path $out 'pm-5.msi') (Join-Path $logDir 'pm-5.log') 'ROOMLER_TEST_CA_FAIL=capture'
+            Invoke-Upgrade 5 'ROOMLER_TEST_CA_FAIL=capture'
             Assert-Mode 'v5, the capture failing on purpose' $false '0.0.5.1'
             Assert-Carried 'v5, the capture failing on purpose' $false
             Assert-Logged 'pm-5.log' 'capture: failing on purpose'
@@ -1924,7 +1956,7 @@ jobs:
             & sc.exe config Roomler start= disabled | Out-Host
             if ($LASTEXITCODE -ne 0) { throw "sc config exited $LASTEXITCODE" }
             $since = [DateTime]::UtcNow
-            Invoke-Msi '/i' (Join-Path $out 'pm-6.msi') (Join-Path $logDir 'pm-6.log') ''
+            Invoke-Upgrade 6 ''
             Assert-NoRestartManager 'v6' (Join-Path $logDir 'pm-6.log')
             $stops = @(Get-InstallerLog $since 'stopped for the upgrade service=')
             $stops | ForEach-Object { Write-Host "v6: $_" }
