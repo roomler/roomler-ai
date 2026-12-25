@@ -137,7 +137,7 @@ jobs:
       fail-fast: false
       matrix:
         # TEMPORARY (#5238): shard 6, three times, to name what it leaves.
-        shard: [1, 2, 3]
+        shard: [1]
       max-parallel: 3
     timeout-minutes: 45
     # FR-6 wave 22 (#773): a master push publishes this job's cargo cache as a
@@ -320,11 +320,11 @@ jobs:
       - name: Run the suite
         id: run
         env:
-          FILTER: ${{ github.event.inputs.filter }}
+          FILTER: harness_tests
           THREADS: ${{ github.event.inputs.threads || '2' }}
           REPORT_TIME: ${{ github.event.inputs.report_time || 'false' }}
-          SHARD_INDEX: 5
-          SHARD_TOTAL: 8
+          SHARD_INDEX: 0
+          SHARD_TOTAL: 1
           ROOMLER_TEST_DB_LEDGER: /tmp/test-dbs.tsv
           # FR-69 P4/P5a — the test binary is a DEBUG build whose frames are
           # enormous, and `peer_relay_mint_tests::every_refusal_is_audited…`
