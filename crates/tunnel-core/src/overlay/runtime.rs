@@ -389,6 +389,10 @@ struct Installed {
     /// FR-139 — when a follow last read `stay` on THIS carrier
     /// (`follow::FOLLOW_STAY_MEMORY`).
     follow_stayed: Option<Instant>,
+    /// #3618 — when a `/derp` frame of the peer's last put a question to THIS carrier
+    /// whose answer is believed, and the packets it had brought by then
+    /// (`follow::stay_was_wrong`).
+    follow_asked: Option<(Instant, u64)>,
     /// FR-139 — a `/derp` frame of the peer's came while a direct probe had the
     /// slot a follow needs (`start_owed_follows`).
     follow_owed: bool,
@@ -497,6 +501,7 @@ impl Installed {
             reinit_recent: 0,
             reinit_window_from: now,
             follow_stayed: None,
+            follow_asked: None,
             follow_owed: false,
             tier,
         }

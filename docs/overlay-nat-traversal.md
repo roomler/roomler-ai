@@ -620,7 +620,7 @@ slot. The first verdict that holds wins (`follow_tick`):
 
 | Verdict | When | Then |
 |---|---|---|
-| **stay** | the rekey is answered, or the peer's own initiation came in on the carrier since the frame and was answered; and that is believed (below) | drop the probe, book nothing |
+| **stay** | the rekey is answered, or the peer's own initiation came in on the carrier since the frame and was answered; and that is believed (below) | drop the probe, book nothing. A give-up that proves it wrong books it after all ([below](#what-a-follow-books)) |
 | **moved** | an IP packet decrypts on the `/derp` probe | promote the probe and book the strike, with the holdoff or with the carrier's own 60 s ([below](#what-a-follow-books)) |
 | **moved** | 2 s passed since the first question (`MAJOR_POKE_DEADLINE`) without an answer, and the probe latched | the same |
 | **gone** | 15 s passed (`STAMP_PROBE_DEADLINE`) and nothing above held, or 4 s when the carrier answered and is not believed | drop the probe, book nothing; the carrier's own death path decides |
@@ -740,6 +740,21 @@ packets are lost:
 | only the peer's packets, and this end only answers | nothing: it is as silent as on a dead path, and this end cannot tell the two apart | 60 s |
 | both ways | nothing, for about 10 s or more: the peer gives up after three silent sweeps | 60 s |
 
+- ⚠️ **A `stay` that this end's own sweep proves wrong is booked after all**
+  (`stay_was_wrong`). Take a path that passes handshakes and loses data both ways. The end
+  that dials promotes it on the handshake. The peer stays on `/derp`, and its frame reads as
+  a *stay*, because the path answers the question. A few seconds later the third one-way
+  sweep gives the path up. As a plain give-up that is 60 s, and no more the next time,
+  because each latch clears the strikes: about 20 s dark in every 80. So it books what a
+  follow books, when the frame asked about this very carrier in the last 60 s, the carrier
+  answered, and it brought no packet since. A carrier that never brought one gets the
+  holdoff. One that had brought some before the question counts as silent: 60 s once, then
+  the holdoff.
+- **What still costs a plain 60 s**, as before FR-139: a round without a frame after the 15 s
+  promote grace. The give-up comes at 18 to 23 s, so a peer that sends only its 15 s ping
+  gives a frame in that window in roughly one round of three, and the wait climbs only in
+  those. A path that loses only what the peer sends gives none: the peer hears this end
+  there, comes onto the path too, and sends no data over `/derp`.
 - ⚠️ **Silence is cheap once, not each time.** Take a pair in which only the end that
   follows can dial, and that end only answers, as in a download. If its path loses the
   peer's packets for 25 s in every 150 s, 60 s each time would change the pair's carrier
@@ -763,7 +778,7 @@ packets are lost:
   After a loss of only this end's packets that delay can pass the 7 s. Then this end takes
   the carrier for a silent one, once.
 - **Which one it was:** `booked="own-penalty"` or `booked="holdoff"` on the line of the
-  follow. In `roomler why` the holdoff reads `HELD DOWN`, and the 60 s is the tier's own
+  follow, or of the give-up (`direct carrier didn't establish`). In `roomler why` the holdoff reads `HELD DOWN`, and the 60 s is the tier's own
   `penalty`.
 
 **Old meets new.** A roll is a mixed fleet, and the end that restarts is the end

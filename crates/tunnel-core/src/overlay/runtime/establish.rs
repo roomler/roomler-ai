@@ -666,8 +666,19 @@ impl OverlayRuntime {
             // surface half of the shadow comparison (a full decide() compare
             // happens at the next install_peers walk, which is where legacy
             // itself re-selects).
+            // #3618 — but a one-way direct carrier whose `stay` this proves wrong
+            // books what the follow would have, or no try at it costs more than
+            // the one before.
+            let booked = if tier.is_direct()
+                && reason == DeathReason::OneWay
+                && let Some(used) = super::follow::stay_was_wrong(wg, &e, now)
+            {
+                self.book_follow(&nid, tier, used)
+            } else {
+                self.shadow(|s| s.mon.on_death(&nid, tier, reason, mbb, now));
+                "own-penalty"
+            };
             self.shadow(|s| {
-                s.mon.on_death(&nid, tier, reason, mbb, now);
                 // Stage 2 — a RekeyUnanswered death deliberately books NO
                 // penalty (see `PathMonitor::on_death`), so the tier is
                 // legitimately still eligible and the tripwire would
@@ -762,7 +773,7 @@ impl OverlayRuntime {
                     );
                 } else {
                     warn!(
-                        peer = %nid, tier = tier_name,
+                        peer = %nid, tier = tier_name, booked,
                         "overlay: direct carrier didn't establish (firewall / VPN / AP-isolation / unpunchable NAT?) — falling back to relay"
                     );
                 }

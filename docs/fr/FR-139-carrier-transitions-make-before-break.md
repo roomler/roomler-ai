@@ -297,7 +297,7 @@ peer are spaced by `DERP_FOLLOW_COOLDOWN`.
 
 | Verdict | When | Then |
 |---|---|---|
-| **stay** | the poke is answered | drop the probe (`drop_direct_probe`), book nothing, log one INFO line |
+| **stay** | the poke is answered | drop the probe (`drop_direct_probe`), book nothing, log one INFO line. A give-up that proves it wrong books the strike (§3.12) |
 | **moved** | a data packet with a payload decrypts on the follow-probe | promote the probe at once, book the strike |
 | **moved** | the poke deadline passed unanswered, and the probe latched | promote the probe, book the strike |
 | **gone** | the probe deadline passed with neither answered | drop the probe, book nothing, and leave the incumbent to its own death path (the handshake deadline, the relay fallback, the DERP floor) |
@@ -496,7 +496,7 @@ shows that per-carrier make-before-break is not enough (D2 = C records that foll
 
 The verify is `crates/tunnel-core/src/overlay/runtime/follow.rs`: `follow_tick` is §3.3's table as a pure
 function, `begin_follow` asks, and `drive_follows` acts on the verdict, every 100 ms while a follow is in
-flight and at a probe's latch. Eleven points differ from §3.3 and §3.4, or are settled only here:
+flight and at a probe's latch. Twelve points differ from §3.3 and §3.4, or are settled only here:
 
 - **The `/derp` probe is built late, not only quiet.** §3.3 builds it at once and holds its first
   initiation for 500 ms. A registered probe session also *answers*, so it would have replied over `/derp` to
@@ -537,6 +537,17 @@ flight and at a probe's latch. Eleven points differ from §3.3 and §3.4, or are
   LAN that really dies inside the 60 s is left after 3 s even by a peer with nothing to send. The cost on a
   path that passes handshakes and drops data is one dark cycle, 5 s when the peer stayed on `/derp`, before
   the pair settles on the relay.
+- **A `stay` that this end's own give-up proves wrong books the strike after all** (`stay_was_wrong`). The point
+  above settles the end that is followed. The end that dials the same path again never got to a second follow: its
+  third one-way sweep comes 18 to 23 s after the promotion, and the first frame it may act on after 15 s. So it
+  gave the path up behind a *stay*, as an ordinary death: 60 s, with no growth, because each latch clears the
+  strikes. In the lab the pair was dark for about 20 s in every 80, where the follow of before this FR held direct
+  off for 3 minutes and doubled that. Now that give-up books what the follow would have, if the frame asked about
+  this carrier in the last 60 s, the carrier answered, and it brought no packet since. It never books more than the
+  follow of before this FR, which moved on that very frame. A restart is not touched: the peer's packets come again,
+  and nothing gives the carrier up. Left as it was before this FR: a round without a frame after the grace costs a
+  plain 60 s. A peer that sends only its 15 s ping gives one in roughly one round of three. Where only the
+  peer's data is lost there is none, because the peer comes onto the path and sends no data over `/derp`.
 - **An older peer that restarts twice within 60 s** gets one initiation over `/derp` from that second follow,
   at once, so inside its promote grace of 15 s, where it ignores it. The follow ends 4 s after the frame when
   the carrier answers (`FOLLOW_PACKETS_WITHIN`), before boringtun repeats the initiation at 5 s. Without that
