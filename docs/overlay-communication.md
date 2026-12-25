@@ -1862,7 +1862,7 @@ on the Mac got no answer, and neither did the Mac's own lookups of overlay
 names: MagicDNS listens on `<self>:53`
 (`crates/tunnel-core/src/overlay/runtime.rs:2532`), and macOS sends the overlay
 zone there (`runtime.rs:2572`, then
-`crates/tunnel-core/src/overlay/dns.rs:566`). Linux and Windows deliver such a
+`crates/tunnel-core/src/overlay/dns.rs:576`). Linux and Windows deliver such a
 packet through their kernel's local route for the address, and the daemon
 never sees it.
 

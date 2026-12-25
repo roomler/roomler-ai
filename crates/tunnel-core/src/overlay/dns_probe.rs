@@ -445,24 +445,29 @@ pub fn reason_from_stores(
 /// The NRPT stores, read from the registry: no PowerShell, so a host where
 /// the probe keeps failing does not start a process a minute.
 #[cfg(windows)]
-mod nrpt {
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+pub(super) mod nrpt {
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
+    };
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_MULTI_SZ, RegCloseKey, RegEnumKeyExW,
-        RegGetValueW, RegOpenKeyExW,
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_ROUTINE_FLAGS, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ,
+        RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
     };
 
     use crate::localapi::DnsUnreachedReason;
+    use crate::overlay::dns::ours::{Comment, Store};
 
     /// The Group Policy store. Its existence alone makes Windows ignore the
     /// local store.
     const POLICY: &str = r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig";
     /// The local store, where `Add-DnsClientNrptRule` writes.
     const LOCAL: &str = r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig";
+    /// The local store's parent, there on every Windows with a DNS client.
+    const LOCAL_PARENT: &str = r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters";
     /// A store holds a handful of rules; this many is not one worth reading.
     const MAX_RULES: u32 = 4096;
-    /// A rule's `Name` is a few namespaces.
-    const MAX_NAME_BYTES: u32 = 64 * 1024;
+    /// A rule's `Name` is a few namespaces, and its `Comment` a line.
+    const MAX_VALUE_BYTES: u32 = 64 * 1024;
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -481,33 +486,78 @@ mod nrpt {
     /// `None` when even the local store cannot be read: no words are
     /// better than wrong ones.
     pub(super) fn reason(ns: &str) -> Option<DnsUnreachedReason> {
-        let policy = match read_store(POLICY) {
-            Ok(rules) => Some(rules),
+        let policy = match read_store(POLICY, rule_names) {
+            Ok((rules, _)) => Some(rules),
             Err(rc) if rc == ERROR_FILE_NOT_FOUND => None,
             Err(_) => return None,
         };
-        let local = match read_store(LOCAL) {
-            Ok(rules) => rules,
+        let local = match read_store(LOCAL, rule_names) {
+            Ok((rules, _)) => rules,
             Err(rc) if rc == ERROR_FILE_NOT_FOUND => Vec::new(),
             Err(_) => return None,
         };
         Some(super::reason_from_stores(policy.as_deref(), &local, ns))
     }
 
-    /// Every rule's namespaces in the store at `path`, or the error that
-    /// opening it returned.
-    fn read_store(path: &str) -> Result<Vec<Vec<String>>, u32> {
-        let wpath = wide(path);
+    /// #5223 — both stores as a purge has to see them: a store of which
+    /// anything could not be read is an error, where [`reason`] makes do.
+    /// `Add-DnsClientNrptRule` writes the local one, and Microsoft names both
+    /// ([MS-GPNRPT]). No store is no rule.
+    pub(in crate::overlay) fn whole_stores() -> Vec<Store> {
+        // A local store that is not there is believed where its parent is.
+        let parent = open(HKEY_LOCAL_MACHINE, &wide(LOCAL_PARENT))
+            .map(drop)
+            .map_err(|rc| format!("{LOCAL_PARENT} does not open (error {rc})"));
+        let local = parent.and_then(|()| whole_store(LOCAL));
+        vec![local, whole_store(POLICY)]
+    }
+
+    fn whole_store(path: &str) -> Store {
+        match read_store(path, rule_comment) {
+            Ok((rules, ERROR_NO_MORE_ITEMS)) => Ok(rules),
+            Err(ERROR_FILE_NOT_FOUND) => Ok(Vec::new()),
+            Ok((_, rc)) | Err(rc) => Err(format!("{path} was not read whole (error {rc})")),
+        }
+    }
+
+    /// The comment of one rule. The rule is opened first: one that does not open
+    /// reads as one with no comment.
+    fn rule_comment(key: &OpenKey, subkey: &[u16]) -> Comment {
+        let text = open(key.0, subkey)
+            .and_then(|rule| read_value(&rule, &[0], "Comment", RRF_RT_REG_SZ))
+            .map_err(|rc| {
+                let id = String::from_utf16_lossy(&subkey[..subkey.len() - 1]);
+                format!("the comment of the rule {id} does not read (error {rc})")
+            })?;
+        Ok(text.map(|text| {
+            let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+            String::from_utf16_lossy(&text[..end])
+        }))
+    }
+
+    /// The key at `path` under `parent`, or the error that opening it returned.
+    /// `path` ends with a NUL.
+    fn open(parent: HKEY, path: &[u16]) -> Result<OpenKey, u32> {
         let mut raw: HKEY = std::ptr::null_mut();
-        // SAFETY: `wpath` is NUL-terminated and outlives the call; `raw` is a
+        // SAFETY: `path` is NUL-terminated and outlives the call; `raw` is a
         // valid out-pointer.
-        let rc =
-            unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wpath.as_ptr(), 0, KEY_READ, &mut raw) };
+        let rc = unsafe { RegOpenKeyExW(parent, path.as_ptr(), 0, KEY_READ, &mut raw) };
         if rc != ERROR_SUCCESS || raw.is_null() {
             return Err(rc);
         }
-        let key = OpenKey(raw);
+        Ok(OpenKey(raw))
+    }
+
+    /// What `rule` says of every rule in the store at `path`, and the error that
+    /// ended the list: `ERROR_NO_MORE_ITEMS` at its end, 0 past [`MAX_RULES`].
+    /// Or the error that opening the store returned.
+    fn read_store<T>(
+        path: &str,
+        rule: impl Fn(&OpenKey, &[u16]) -> T,
+    ) -> Result<(Vec<T>, u32), u32> {
+        let key = open(HKEY_LOCAL_MACHINE, &wide(path))?;
         let mut rules = Vec::new();
+        let mut ended = ERROR_SUCCESS;
         // A key name is at most 255 characters.
         let mut name = [0u16; 256];
         for index in 0..MAX_RULES {
@@ -527,20 +577,39 @@ mod nrpt {
                 )
             };
             if rc != ERROR_SUCCESS {
-                // ERROR_NO_MORE_ITEMS, or a key that changed under us: what
-                // was read is what there is.
+                // ERROR_NO_MORE_ITEMS, or a key that changed under us: for a
+                // reason's words what was read is what there is.
+                ended = rc;
                 break;
             }
             let mut subkey: Vec<u16> = name[..(len as usize).min(name.len())].to_vec();
             subkey.push(0);
-            rules.push(rule_names(&key, &subkey));
+            rules.push(rule(&key, &subkey));
         }
-        Ok(rules)
+        Ok((rules, ended))
     }
 
     /// The `Name` value (REG_MULTI_SZ) of one rule: its namespaces.
     fn rule_names(key: &OpenKey, subkey: &[u16]) -> Vec<String> {
-        let value = wide("Name");
+        let Ok(Some(chars)) = read_value(key, subkey, "Name", RRF_RT_REG_MULTI_SZ) else {
+            return Vec::new();
+        };
+        chars
+            .split(|&c| c == 0)
+            .filter(|s| !s.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect()
+    }
+
+    /// One value of `subkey`, which ends with a NUL. `None` where there is no
+    /// such value, an error where it is not of the `form` asked for.
+    fn read_value(
+        key: &OpenKey,
+        subkey: &[u16],
+        value: &str,
+        form: REG_ROUTINE_FLAGS,
+    ) -> Result<Option<Vec<u16>>, u32> {
+        let value = wide(value);
         let mut len: u32 = 0;
         // SAFETY: NUL-terminated names that outlive the call; a null buffer
         // asks only for the size, in bytes.
@@ -549,14 +618,18 @@ mod nrpt {
                 key.0,
                 subkey.as_ptr(),
                 value.as_ptr(),
-                RRF_RT_REG_MULTI_SZ,
+                form,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 &mut len,
             )
         };
-        if rc != ERROR_SUCCESS || len == 0 || len > MAX_NAME_BYTES {
-            return Vec::new();
+        match rc {
+            ERROR_SUCCESS if len > MAX_VALUE_BYTES => return Err(ERROR_MORE_DATA),
+            ERROR_SUCCESS if len == 0 => return Ok(Some(Vec::new())),
+            ERROR_SUCCESS => {}
+            ERROR_FILE_NOT_FOUND => return Ok(None),
+            _ => return Err(rc),
         }
         let mut buf = vec![0u16; (len as usize).div_ceil(2)];
         let mut len = (buf.len() * 2) as u32;
@@ -567,21 +640,17 @@ mod nrpt {
                 key.0,
                 subkey.as_ptr(),
                 value.as_ptr(),
-                RRF_RT_REG_MULTI_SZ,
+                form,
                 std::ptr::null_mut(),
                 buf.as_mut_ptr().cast(),
                 &mut len,
             )
         };
         if rc != ERROR_SUCCESS {
-            return Vec::new();
+            return Err(rc);
         }
-        let chars = (len as usize / 2).min(buf.len());
-        buf[..chars]
-            .split(|&c| c == 0)
-            .filter(|s| !s.is_empty())
-            .map(String::from_utf16_lossy)
-            .collect()
+        buf.truncate(len as usize / 2);
+        Ok(Some(buf))
     }
 
     #[cfg(test)]

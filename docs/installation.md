@@ -1453,7 +1453,7 @@ flowchart TD
   an install (its mutex, `Global\_MSIExecute`) leaves with 75 before it takes the instance
   lock, so it holds no file the install replaces. The person's log says why: `an install of
   Roomler is running …` (`leave_if_an_install_runs`,
-  `agents/roomlerd/src/daemon_error.rs:362-377`). Either sign alone starts the daemon as
+  `agents/roomlerd/src/daemon_error.rs:367-382`). Either sign alone starts the daemon as
   before. The new task's one-shots start it after the install, and the last, ten minutes
   after the registration, finds the marker stale whatever install still runs: the per-user
   MSI touches the marker in `StopOldDaemon`, before `RegisterAutostart` writes the task.
@@ -1737,7 +1737,7 @@ apart (`lifecycle.rs:85`, pinned by the test
 
 | Bound | Value | What it covers |
 |---|---|---|
-| `HOST_STOP_BOUND` | 17.5 s | the supervisor's whole shutdown (`agents/roomlerd/src/win_service/supervisor.rs:693`: a 0.5 s poll tick, the 3 s crash sweep a start waits for (#3799), the worker's 8 s graceful budget at `:681`, the terminate and netd's reap at 1.5 s each), then the 3 s the host process gives its runtime after it reports STOPPED (`agents/roomlerd/src/runtime_exit.rs:30`) |
+| `HOST_STOP_BOUND` | 17.5 s | the supervisor's whole shutdown (`agents/roomlerd/src/win_service/supervisor.rs:693`: a 0.5 s poll tick, the 3 s crash sweep a start waits for (#3799), the worker's 8 s graceful budget at `:681`, the terminate and netd's reap at 1.5 s each), then the 3 s the host process gives its runtime after it reports STOPPED (`agents/roomlerd/src/runtime_exit.rs:35`) |
 | `STOP_WAIT_BOUND` | 35 s | twice that, for a loaded box. A retire waits this long for STOPPED **and** for the host process to exit (`lifecycle.rs:281`), and only then deletes |
 | `GONE_WAIT_BOUND` | 10 s | after the delete, for the SCM to answer 1060. A handle held elsewhere (services.msc on the service's properties) outlasts it, and the retire says so |
 | `MARKED_WAIT_BOUND` | 45 s | how long an install waits for an entry that an earlier delete marked (1072) before it creates the service |

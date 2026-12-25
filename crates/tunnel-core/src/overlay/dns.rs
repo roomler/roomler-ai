@@ -382,6 +382,14 @@ async fn forward_upstream(query: &[u8], upstream: SocketAddr) -> Option<Vec<u8>>
 // Per-OS split-DNS config
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[cfg(all(test, target_os = "windows"))]
+mod hosted_rules;
+
+/// #5223 — our rules in Windows' store, read before a purge.
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) mod ours;
+
 /// The DEFAULT overlay NIC name (matches `tun.rs`) — the Linux fallback when
 /// the caller can't name its link. W2: multi-org hosts run one resolver PER
 /// ORG on that org's own TUN link (`roomler0`, `roomler0-<hex>`, …), and
@@ -531,7 +539,9 @@ async fn setup_os(resolver_ip: Ipv4Addr, magic_domain: &str, _link: &str) -> boo
         "powershell".into(),
         "-NoProfile".into(),
         "-Command".into(),
-        format!("Add-DnsClientNrptRule -Namespace '{ns}' -NameServers '{resolver_ip}'"),
+        format!(
+            "Add-DnsClientNrptRule -Namespace '{ns}' -NameServers '{resolver_ip}' -Comment '{ZONE_NRPT_TAG}'"
+        ),
     ])
     .await
 }
@@ -592,6 +602,13 @@ impl Drop for DnsOsGuard {
             // this process has.
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let ns = format!(".{}", self.magic_domain);
+            // #5223 — as the daemon stops, this ran inside the runtime's budget
+            // and past it: a `powershell` a zone, 3.7 to 4.7 s on two PCs. The
+            // exit's own purge removes the rule.
+            let Some(_running) = ours::CHANGES.begin() else {
+                info!(domain = %self.magic_domain, "magicdns: the exit removes the OS split-DNS rule (#5223)");
+                return;
+            };
             let _ = std::process::Command::new("powershell")
                 .args([
                     "-NoProfile",
@@ -627,10 +644,17 @@ impl Drop for DnsOsGuard {
 ///
 /// #5098 — on Windows in a console of its own with no window, whatever console
 /// this process has.
+///
+/// #5223 — on Windows none starts once the process ends ([`note_stopping`]).
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 async fn run_cmd(args: Vec<String>) -> bool {
     tokio::task::spawn_blocking(move || {
-        if let Some(waited) = EXIT_DNS_PURGES.wait_idle() {
+        let waited = EXIT_DNS_PURGES.wait_idle();
+        #[cfg(target_os = "windows")]
+        let Some(_running) = ours::CHANGES.begin() else {
+            return false;
+        };
+        if let Some(waited) = waited {
             info!(
                 waited_ms = waited.as_millis() as u64,
                 "dns: the exit-DNS purge has ended; this DNS change goes on (#3291)"
@@ -682,11 +706,8 @@ async fn run_cmd(args: Vec<String>) -> bool {
 // physical link's `DefaultRoute=yes` (which is only the no-match fallback) — no
 // physical-link demotion needed.
 
-/// Windows NRPT rule comment tag marking OUR catch-all rule, so the crash/boot
-/// purge removes exactly it (never a foreign `.`-namespace rule, e.g. a corp
-/// VPN's). Also the idempotent-clear selector on (re)steer.
 #[cfg(target_os = "windows")]
-const EXIT_DNS_NRPT_TAG: &str = "roomler-exit-dns";
+use ours::{EXIT_DNS_NRPT_TAG, ZONE_NRPT_TAG};
 
 /// Steer the default ("." catch-all) namespace at `target`. `magic_domain`:
 /// `Some` = MagicDNS on (keep the P2 suffix split, just add `~.`); `None` =
@@ -848,16 +869,75 @@ pub async fn unsteer_default_dns(_magic_domain: Option<&str>) -> bool {
 /// #3291 — the child's stdio is null: nothing reads its output, and a child left
 /// running past [`purge_exit_dns_within`]'s bound must not depend on pipes to a
 /// process that may have gone.
+///
+/// #5223 — on Windows it removes the MagicDNS zones' rules too, and nothing is
+/// started where Windows' own store shows no rule of ours.
 pub fn purge_exit_dns() {
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
-    {
-        if let Some(mut child) = spawn_exit_dns_purge() {
-            let _ = child.wait();
-        }
+    #[cfg(target_os = "windows")]
+    if say_left(exit_dns_left()) == ours::Left::Nothing {
+        return;
     }
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    run_exit_dns_purge();
     // macOS (FR-97 P1c): nothing to purge. Every key is a TEMPORARY value of
     // this process's session, so configd removes it when the process ends,
     // whatever the exit — and a new process starts with none of ours.
+}
+
+/// #5223 — the process ends: no DNS change of ours starts from here on, one that
+/// waits for a purge gives up, and a MagicDNS zone's rule is left to the purge
+/// every exit runs. The first thing a stop does (`roomlerd::note_stopping`), and
+/// an exit that skips the run loop's stop (`roomlerd::purge_exit_routes`).
+///
+/// Windows only: elsewhere a change is quick, and its link ends with the process.
+///
+/// ⚠️ Never undone, as `netstate::note_stopping`: every caller ends the process,
+/// and runs [`purge_exit_dns`] or [`purge_exit_dns_before_exit`] first.
+pub fn note_stopping() {
+    #[cfg(target_os = "windows")]
+    {
+        ours::CHANGES.stop();
+        EXIT_DNS_PURGES.give_up();
+    }
+}
+
+/// [`purge_exit_dns`]'s child, from its start to its end.
+///
+/// #5223 — on Windows in the next start's record while it runs, as one handed
+/// over: this process can end first (a stop's host ends it after 8 s, a crash),
+/// and a late purge would then delete the rule that start sets.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn run_exit_dns_purge() {
+    if let Some(mut child) = spawn_exit_dns_purge() {
+        #[cfg(target_os = "windows")]
+        handoff::hand_over(&child);
+        let _ = child.wait();
+    }
+}
+
+/// #5223 — what is there of ours, by Windows' own store.
+#[cfg(target_os = "windows")]
+fn exit_dns_left() -> ours::Left {
+    ours::CHANGES.left(super::dns_probe::nrpt::whole_stores)
+}
+
+/// #5223 — say what the look found. Never on a watchdog's way out
+/// ([`purge_exit_dns_before_exit`]): a line can wait for whatever reads stdout,
+/// which may be what stalled the process.
+#[cfg(target_os = "windows")]
+fn say_left(left: ours::Left) -> ours::Left {
+    match &left {
+        ours::Left::Unsure(why) => {
+            info!(
+                "dns: whether a rule of ours is stored is not sure ({why}); the purge runs (#5223)"
+            )
+        }
+        left => info!(
+            ?left,
+            "dns: Windows' stored rules looked at for ours (#5223)"
+        ),
+    }
+    left
 }
 
 /// #3440 — the purge's child, with null stdio (#3291). `None` when it cannot
@@ -871,14 +951,7 @@ fn spawn_exit_dns_purge() -> Option<std::process::Child> {
         // process has.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut cmd = std::process::Command::new("powershell");
-        cmd.args([
-            "-NoProfile",
-            "-Command",
-            &format!(
-                "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{EXIT_DNS_NRPT_TAG}' }} | \
-                 Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue"
-            ),
-        ]);
+        cmd.args(["-NoProfile", "-Command", &ours::purge_script()]);
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd
     };
@@ -907,10 +980,21 @@ fn spawn_exit_dns_purge() -> Option<std::process::Child> {
 /// its own until it ends, however long that takes: a stale `.`-root rule still
 /// goes. Until then every DNS change made through [`run_cmd`] waits for it, so a
 /// late purge can never delete a steer made after it began.
+///
+/// #5223 — on Windows a start with no rule of ours there starts nothing, and one
+/// with the MagicDNS zones' rules alone does not wait for their purge: `true`.
 pub fn purge_exit_dns_within(wait: Duration) -> bool {
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     {
-        EXIT_DNS_PURGES.run_within(wait, purge_exit_dns)
+        let left = say_left(exit_dns_left());
+        let Some(wait) = left.wait(wait) else {
+            return true;
+        };
+        EXIT_DNS_PURGES.run_within(wait, run_exit_dns_purge) || left == ours::Left::Zones
+    }
+    #[cfg(target_os = "linux")]
+    {
+        EXIT_DNS_PURGES.run_within(wait, run_exit_dns_purge)
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
@@ -920,10 +1004,13 @@ pub fn purge_exit_dns_within(wait: Duration) -> bool {
     }
 }
 
-/// #3440 — [`purge_exit_dns`] for an exit a replacement follows (a watchdog's),
-/// which waits for it for at most `wait`. Returns
-/// `false` when it handed a purge that is still running to the next start,
-/// and `true` once the purge has ended.
+/// #3440 — [`purge_exit_dns`] for an exit a replacement follows (a watchdog's,
+/// an update's, a requested restart's), which waits for it for at most `wait`.
+/// Returns `false` when it handed a purge that is still running to the next
+/// start, and `true` once the purge has ended.
+///
+/// #5223 — with the MagicDNS zones' rules alone to remove it does not wait at
+/// all: the next start sets those again, after this purge has ended.
 ///
 /// A stalled worker exits so that a healthy one replaces it. While that exit
 /// waited for a starved purge with no bound, the supervisor could not start
@@ -944,6 +1031,9 @@ pub fn purge_exit_dns_within(wait: Duration) -> bool {
 pub fn purge_exit_dns_before_exit(wait: Duration) -> bool {
     #[cfg(target_os = "windows")]
     {
+        let Some(wait) = exit_dns_left().wait(wait) else {
+            return true;
+        };
         let Some(mut child) = spawn_exit_dns_purge() else {
             return true;
         };
@@ -1277,6 +1367,8 @@ static EXIT_DNS_PURGES: PurgeGate = PurgeGate::new();
 struct PurgeGate {
     in_flight: std::sync::Mutex<u32>,
     ended: std::sync::Condvar,
+    /// #5223 — nobody waits any more: the process ends.
+    given_up: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
@@ -1285,6 +1377,7 @@ impl PurgeGate {
         Self {
             in_flight: std::sync::Mutex::new(0),
             ended: std::sync::Condvar::new(),
+            given_up: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1331,21 +1424,34 @@ impl PurgeGate {
     }
 
     /// Wait until no purge is in flight. Returns how long that took, or
-    /// `None` when none was.
+    /// `None` when none was. Not once the process ends ([`Self::give_up`]).
     fn wait_idle(&self) -> Option<Duration> {
-        let mut in_flight = self.lock();
-        if *in_flight == 0 {
+        let given_up = || self.given_up.load(std::sync::atomic::Ordering::SeqCst);
+        if *self.lock() == 0 || given_up() {
             return None;
         }
+        // Not under the lock: a line can wait for whatever reads stdout, and a
+        // watchdog's exit takes the lock ([`Self::give_up`]).
         info!("dns: an exit-DNS purge is still running; DNS changes wait for it (#3291)");
         let from = std::time::Instant::now();
-        while *in_flight > 0 {
+        let mut in_flight = self.lock();
+        while *in_flight > 0 && !given_up() {
             in_flight = self
                 .ended
                 .wait(in_flight)
                 .unwrap_or_else(|e| e.into_inner());
         }
         Some(from.elapsed())
+    }
+
+    /// #5223 — the process ends, and the caller lets no change start any more:
+    /// one that waits here held the runtime for its whole budget.
+    #[cfg(any(target_os = "windows", test))]
+    fn give_up(&self) {
+        let _in_flight = self.lock();
+        self.given_up
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.ended.notify_all();
     }
 
     fn end(&self) {
@@ -1891,6 +1997,32 @@ mod tests {
         }));
         assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(GATE.wait_idle(), None);
+    }
+
+    /// #5223 — a stop while a DNS change waits for a slow purge: the change no
+    /// longer waits, and neither does a later one. The purge goes on.
+    #[test]
+    fn a_stop_holds_no_dns_change_behind_a_slow_purge() {
+        static GATE: PurgeGate = PurgeGate::new();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        assert!(!GATE.run_within(Duration::ZERO, move || {
+            let _ = held.recv();
+        }));
+        let (went_on, goes_on) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let _ = went_on.send(GATE.wait_idle().is_some());
+            }
+        });
+        let went = goes_on.recv_timeout(Duration::from_millis(300));
+        assert!(went.is_err(), "the control: it waits for the purge");
+        GATE.give_up();
+        let went = goes_on.recv_timeout(Duration::from_secs(10));
+        assert_eq!(went, Ok(true), "the one that waited goes on");
+        let went = goes_on.recv_timeout(Duration::from_secs(10));
+        assert_eq!(went, Ok(false), "a later one does not wait");
+        assert_eq!(*GATE.lock(), 1, "the purge still runs");
+        release.send(()).unwrap();
     }
 
     /// #3291 — a purge that panics still counts out, so no DNS change waits on

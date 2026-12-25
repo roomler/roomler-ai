@@ -278,11 +278,16 @@ pub fn exit_code(error: &anyhow::Error) -> Option<i32> {
 /// writes an error as `Error: {e:?}` on stderr and exits 1, unless the error has a
 /// code of its own ([`exit_code`]). Then this writes the same line, then every log
 /// line still queued (an `exit` drops nothing), and exits with that code.
+///
+/// #5223 — the queued lines are written on every other way out too: std ends the
+/// process behind `main`, and an exit's last line says where its time went.
 pub fn leave(res: anyhow::Result<()>) -> anyhow::Result<()> {
-    leave_through(res, std::io::stderr(), |code| {
+    let res = leave_through(res, std::io::stderr(), |code| {
         crate::logging::finish();
         std::process::exit(code)
-    })
+    });
+    crate::logging::finish();
+    res
 }
 
 /// [`leave`], with where the line goes and what ends the process given, so a

@@ -12,7 +12,7 @@ de-duplication) is [`device-naming.md`](device-naming.md).
 | Half | What it is | Where |
 |---|---|---|
 | **The resolver** | a UDP server the daemon binds on `<self overlay ip>:53`, answering from a name map synced off the netmap | `crates/tunnel-core/src/overlay/dns.rs:95` (`run`) |
-| **The OS steer** | a host rule sending *only* `<magic domain>` at that resolver | `dns.rs:431` (`configure_os`) |
+| **The OS steer** | a host rule sending *only* `<magic domain>` at that resolver | `dns.rs:439` (`configure_os`) |
 
 🔑 **Either alone is useless, and the failure modes differ.** A resolver nobody
 is steered at answers nothing anybody asks. A steer pointing at a resolver that
@@ -32,7 +32,7 @@ says `active` only on that answer
 The org's MagicDNS domain and its upstream resolvers are the org's settings
 (`…/magic-dns`, the web app's **Network → MagicDNS** page), and every overlay node of
 the org applies them: its resolver answers for the domain and forwards every other
-name upstream, and under an exit node the host's whole DNS goes there (`dns.rs:666`).
+name upstream, and under an exit node the host's whole DNS goes there (`dns.rs:690`).
 
 | Route | Who | Why |
 |---|---|---|
@@ -124,13 +124,16 @@ to A-only without a rebuild.
 
 | Platform | Mechanism | Notes |
 |---|---|---|
-| **Windows** | `Add-DnsClientNrptRule -Namespace '.<domain>' -NameServers '<ip>'` (`dns.rs:534`) | ⚠️ The NRPT is **registry-global**, not per-interface — which is why a steer at a dead resolver breaks the domain for the whole host. ⚠️ NRPT nameservers carry **no port**: `-NameServers 'ip:port'` silently stores an *empty* list, so "just use another port" is not available here. ⚠️⚠️ **On a GPO-managed host a locally-written rule may not take effect until a policy refresh** — see below. |
-| **Linux** | `resolvectl dns/domain <link>` (`dns.rs:547`) | ⚠️ `resolvectl` **replaces** a link's settings, so multi-org hosts must write all orgs' entries together rather than one at a time. ⚠️ The steer lives in systemd-resolved, so it reaches only lookups that ask resolved. When nsswitch has no `resolve` and `/etc/resolv.conf` does not name resolved's stub (`127.0.0.53`), nothing asks it. WSL is that case: its generated `resolv.conf` names the Windows host's DNS proxy. `roomler status` then says `the OS does not reach the resolver`, or `names resolve through another resolver` when another node answers for this host (WSL whose Windows host runs roomlerd in the same org), each with where lookups go instead (FR-97 P3h, `dns.rs:468`, `resolver_bypass`; measured since #1363). |
+| **Windows** | `Add-DnsClientNrptRule -Namespace '.<domain>' -NameServers '<ip>' -Comment 'roomler-magic-dns'` (`dns.rs:543`; the comment since #5223) | ⚠️ The NRPT is **registry-global**, not per-interface — which is why a steer at a dead resolver breaks the domain for the whole host. ⚠️ NRPT nameservers carry **no port**: `-NameServers 'ip:port'` silently stores an *empty* list, so "just use another port" is not available here. ⚠️⚠️ **On a GPO-managed host a locally-written rule may not take effect until a policy refresh** — see below. |
+| **Linux** | `resolvectl dns/domain <link>` (`dns.rs:557`) | ⚠️ `resolvectl` **replaces** a link's settings, so multi-org hosts must write all orgs' entries together rather than one at a time. ⚠️ The steer lives in systemd-resolved, so it reaches only lookups that ask resolved. When nsswitch has no `resolve` and `/etc/resolv.conf` does not name resolved's stub (`127.0.0.53`), nothing asks it. WSL is that case: its generated `resolv.conf` names the Windows host's DNS proxy. `roomler status` then says `the OS does not reach the resolver`, or `names resolve through another resolver` when another node answers for this host (WSL whose Windows host runs roomlerd in the same org), each with where lookups go instead (FR-97 P3h, `dns.rs:476`, `resolver_bypass`; measured since #1363). |
 | **macOS** (FR-97 P1c) | a supplemental resolver in the SCDynamicStore: `State:/Network/Service/roomler-dns-<utun>/DNS` = `ServerAddresses [<ip>]`, `SupplementalMatchDomains [<domain>]`, `SupplementalMatchDomainsNoSearch 1` (`dns.rs`, `mod scdns`) | Per utun, so sibling orgs' zones coexist. Added as a **temporary** value of the daemon's one store session, so configd removes it when the daemon ends, crash included (measured: gone within 1–4 s of a SIGKILL). Honoured by the system resolver, not by `dig` (which reads `/etc/resolv.conf`); check with `scutil --dns`. `ROOMLERD_MACOS_DNS_STEER=0` turns it off. |
 | **everything else** | none — `setup_os` returns `false` | Names still resolve through the SOCKS path (which does its own DOMAIN resolution); the OS itself is simply not steered, and `roomler status` says `resolver up, OS steer FAILED`. |
 
-The rule is owned by a `DnsOsGuard` (`dns.rs:400`) that reverts it on `Drop`, so
-a teardown leaves no stale steer behind.
+The rule is owned by a `DnsOsGuard` (`dns.rs:408`) that reverts it on `Drop`, so
+a teardown leaves no stale steer behind. On Windows the daemon's own end is the
+exception since #5223: the guard then runs nothing, and the exit's one purge removes
+every zone's rule by its comment
+([why](overlay-exit-nodes.md#the-dns-purge-looks-before-it-starts-a-powershell-5223)).
 
 ### ⚠️ Windows: on a GPO-managed host a local rule waits for a policy refresh
 
