@@ -741,6 +741,15 @@ pub fn follow_mbb_enabled() -> bool {
     on_unless_switched_off("OVERLAY_FOLLOW_MBB")
 }
 
+/// #3618 — a direct path that passes handshakes and loses data is dialled less and less
+/// also where the peer sent no `/derp` frame (`ROOMLERD_OVERLAY_DATA_PROOF`, default ON;
+/// `follow::only_handshakes_pass`), and a Major net change voids what was asked before it.
+/// `=0` ⇒ 60 s each time, as before. With `ROOMLERD_OVERLAY_FOLLOW_MBB=0` this end asks
+/// nothing either. It acts on this node only.
+pub fn data_proof_enabled() -> bool {
+    on_unless_switched_off("OVERLAY_DATA_PROOF")
+}
+
 /// FR-139 P2 — a restarted node sends no stray `/derp` frame
 /// (`ROOMLERD_OVERLAY_DERP_QUIET`, default ON): the `/derp` writer drops a
 /// carrier frame that was queued before its socket registered, for a carrier a

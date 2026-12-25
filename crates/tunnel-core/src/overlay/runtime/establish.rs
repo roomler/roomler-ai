@@ -373,6 +373,12 @@ impl OverlayRuntime {
             };
             let (last_tx, last_rx) = e.last_traffic;
             e.last_traffic = (tx, rx);
+            if self.data_proof && force_poke == ForcedPoke::Major {
+                // #3618 — the network changed. An answer from before it says nothing
+                // of the path that is there now.
+                e.follow_asked = None;
+                e.data_asked = None;
+            }
             // P3b-3 / rc.206 — "last heard from this peer" advances on ANY
             // authenticated inbound packet, INCLUDING content-free WG keepalives.
             // The IP-data `rx` counter alone froze on a mostly-idle-but-alive
@@ -594,6 +600,25 @@ impl OverlayRuntime {
                         "overlay: net-change — revalidating direct carrier now (forced rekey poke)"
                     );
                 }
+            } else if self.data_proof
+                && self.follow_mbb
+                && e.is_direct
+                && e.poke.is_none()
+                && v.bad_sweeps + 1 == crate::overlay::lifecycle::BAD_SWEEPS_TO_FALLBACK
+                && !wg.peer_brought_data(&e.pubkey)
+                && wg.poke_handshake(&e.pubkey)
+            {
+                // #3618 — the next sweep may give this carrier up, and it never brought
+                // a data packet: ask now whether it passes handshakes
+                // (`follow::only_handshakes_pass`). It is not a poke, and no answer
+                // convicts nothing. Nor is it asked a sweep earlier: the answer is a
+                // packet of the peer's, and puts off by 10 s the empty one that would
+                // show the path to be good.
+                e.data_asked = Some(now);
+                debug!(
+                    peer = %nid, tier = ?e.tier,
+                    "overlay: this direct carrier never brought a data packet — asking whether it passes handshakes (#3618)"
+                );
             } else if e.poke.is_none() {
                 // Stage 2 — arm an active revalidation for a SURVIVOR when the
                 // passive signals can't prove it either way: silent past
@@ -668,12 +693,12 @@ impl OverlayRuntime {
             // itself re-selects).
             // #3618 — but a one-way direct carrier whose `stay` this proves wrong
             // books what the follow would have, or no try at it costs more than
-            // the one before.
-            let booked = if tier.is_direct()
-                && reason == DeathReason::OneWay
-                && let Some(used) = super::follow::stay_was_wrong(wg, &e, now)
-            {
+            // the one before. Without a frame, this end's own question says the same.
+            let one_way = tier.is_direct() && reason == DeathReason::OneWay;
+            let booked = if one_way && let Some(used) = super::follow::stay_was_wrong(wg, &e, now) {
                 self.book_follow(&nid, tier, used)
+            } else if one_way && super::follow::only_handshakes_pass(wg, &e) {
+                self.book_follow(&nid, tier, true)
             } else {
                 self.shadow(|s| s.mon.on_death(&nid, tier, reason, mbb, now));
                 "own-penalty"

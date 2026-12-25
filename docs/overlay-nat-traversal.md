@@ -750,11 +750,9 @@ packets are lost:
   answered, and it brought no packet since. A carrier that never brought one gets the
   holdoff. One that had brought some before the question counts as silent: 60 s once, then
   the holdoff.
-- **What still costs a plain 60 s**, as before FR-139: a round without a frame after the 15 s
-  promote grace. The give-up comes at 18 to 23 s, so a peer that sends only its 15 s ping
-  gives a frame in that window in roughly one round of three, and the wait climbs only in
-  those. A path that loses only what the peer sends gives none: the peer hears this end
-  there, comes onto the path too, and sends no data over `/derp`.
+- **And a give-up without a frame is booked too**, because this end asks by itself
+  ([below](#a-path-that-passes-handshakes-and-loses-data)): 60 s once in 30 minutes, then
+  the holdoff.
 - ⚠️ **Silence is cheap once, not each time.** Take a pair in which only the end that
   follows can dial, and that end only answers, as in a download. If its path loses the
   peer's packets for 25 s in every 150 s, 60 s each time would change the pair's carrier
@@ -780,6 +778,63 @@ packets are lost:
 - **Which one it was:** `booked="own-penalty"` or `booked="holdoff"` on the line of the
   follow, or of the give-up (`direct carrier didn't establish`). In `roomler why` the holdoff reads `HELD DOWN`, and the 60 s is the tier's own
   `penalty`.
+
+#### A path that passes handshakes and loses data
+
+Each handshake on such a path succeeds, so the pair goes direct, goes dark, gives the path
+up and dials it again. A frame of the peer's says so only when it comes after the 15 s
+promote grace and before the give-up at 18 to 23 s. A peer that sends nothing but its 15 s
+ping manages that in roughly one round of three. A peer that hears this end comes onto the
+path too and sends none, and one that left `/derp` for TURN sends none either. Such rounds
+cost a plain 60 s each, about 20 s dark in every 80, for as long as the path stayed so.
+
+So this end asks by itself (`only_handshakes_pass`, #3618). A direct carrier that never
+brought a data packet gets a forced rekey at its second one-way sweep. If the third gives it
+up and the question was answered, the give-up books what the follow off a silent carrier
+does: 60 s, then 3, 6, 12 and 15 minutes when it comes again within 30 minutes. A question
+that nothing answered books nothing more: 60 s, as ever.
+
+"Data packet" takes in the empty ones, because WireGuard answers by itself, below the peer's
+firewall, its ACL and its OS, and in every release:
+
+| WireGuard sends | When | It says |
+|---|---|---|
+| an empty packet | every 25 s, whatever else is sent. Not while a handshake of its own waits for the answer | the peer's data arrives here |
+| an empty packet | about 10 s after the peer sent last, if data of ours came in after that | data arrives both ways |
+| what it sends, on the old session | until a data packet of ours arrives on the session that we asked for | ours does not arrive there yet |
+
+Each has an exception. A packet that comes in the 250 ms timer tick of the peer's last own one
+is never answered, if none follows it: on a LAN the first one after a handshake is such a packet.
+And after eight questions in a row that no data confirmed, the peer changes over without
+proof, so the last row proves nothing after a run of questions.
+
+A peer that is on a path that works has therefore sent one before the second sweep, 13 s
+after the dial at the earliest. A peer that comes late costs what it cost before.
+
+| What a direct path loses | What happens | What it costs |
+|---|---|---|
+| the data of both ends, or of the end that dials | this end gives it up 18 to 23 s after the dial | a frame past the grace: the holdoff at once. None: 60 s, then the holdoff |
+| the data of the end that does not dial | the same, and there never is a frame | 60 s, then the holdoff |
+| the data of one end, on a pair that was direct already | ⚠️ nobody gives it up. The peer's own ping arrives every 15 s and starts the count again, and the peer sends too little to count | nothing, and both ends are dark for as long as it lasts: 180 of 180 s in the lab |
+| only long packets | ⚠️ small ones pass and a transfer hangs. Only QUIC-over-TURN notices (#2819) | nothing |
+| nothing. Only this end has something to say, and the peer's firewall drops the answer to its ping | given up after three sweeps, on a path that works | 60 s each time, never the holdoff |
+
+- ⚠️ **An empty packet does not end the one-way count**, though that would save the pair of
+  the last row. A pair that loses long packets, with the same firewall, looks the same from
+  here: the empty packet answers this end's own ping, which is short. In a model of the
+  timers the count frees that pair within 15 s in 400 of 400 runs. If an empty packet
+  counted as an answer it would in 27 of 400, and the rest stay as they are for as long as
+  the path does.
+- **The daemon's ping and WireGuard have the same 15 s.** WireGuard asks for a handshake when
+  it sent data and heard nothing for 15 s, so on a quiet pair now and then a ping sets one
+  off, with a WARN and no harm. A ping every 13 s would end that, and would also take away
+  most of the chance in which the third row ends by itself: 30 of 400 runs in 15 minutes,
+  where 15 s gives 111.
+- **A Major net change voids the question**, this end's own and the one a frame asked. An
+  answer from before it says nothing of the path that is there now.
+- `ROOMLERD_OVERLAY_DATA_PROOF=0` turns this section off on its own node: 60 s each time, and
+  a question that outlives a Major change. With `ROOMLERD_OVERLAY_FOLLOW_MBB=0` this end asks
+  nothing either.
 
 **Old meets new.** A roll is a mixed fleet, and the end that restarts is the end
 that just updated. The switch, `ROOMLERD_OVERLAY_FOLLOW_MBB=0`, brings the follow without

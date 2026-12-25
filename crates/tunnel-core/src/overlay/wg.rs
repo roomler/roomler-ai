@@ -567,6 +567,12 @@ impl Carrier {
 pub struct PeerStats {
     tx: AtomicU64,
     rx: AtomicU64,
+    /// #3618 — latched by the first WireGuard data packet (type 4) of the peer's on this
+    /// session, an empty one included. boringtun sends an empty one within about 10 s
+    /// of data that nothing went back for, and one every 25 s in any case, below the
+    /// peer's firewall, its ACL and its OS. So a carrier in use that never brought one
+    /// loses data one way or the other.
+    brought_data: AtomicBool,
     /// rc.206 — count of authenticated inbound packets from this peer since the
     /// health sweep last drained it (`peer_take_rx_any`): data, a handshake step,
     /// OR a content-free persistent-keepalive. A keepalive decapsulates to
@@ -2547,6 +2553,14 @@ impl WgDevice {
         ))
     }
 
+    /// #3618 — did `peer_public`'s session ever bring a data packet, an empty one
+    /// included ([`PeerStats::brought_data`])? `false` for an unknown peer.
+    pub fn peer_brought_data(&self, peer_public: &[u8; 32]) -> bool {
+        self.peers
+            .get(peer_public)
+            .is_some_and(|p| p.stats.brought_data.load(Ordering::Relaxed))
+    }
+
     /// rc.206 — consume and return how many authenticated inbound packets we've
     /// heard from this peer since the last call (see `PeerStats::rx_any`),
     /// resetting the counter to 0. The health sweep calls this once per peer per
@@ -2994,6 +3008,9 @@ pub(crate) async fn process_inbound(
         // cannot bump this.
         if n >= 4 && buf[0] == 1 && buf[1..4] == [0, 0, 0] {
             stats.reinit_seen.fetch_add(1, Ordering::Relaxed);
+        }
+        if n >= 4 && buf[0] == 4 && buf[1..4] == [0, 0, 0] {
+            stats.brought_data.store(true, Ordering::Relaxed);
         }
         // Stage 2 — a HANDSHAKE RESPONSE (type 2) that decapsulated without
         // error means a handshake WE initiated just completed: boringtun only
@@ -6047,6 +6064,11 @@ mod tests {
     // Nothing here is ours: two plain `Tunn`s, ticked as the daemon ticks its
     // own, on the real clock, because boringtun reads no other. The sweep's
     // judgement of a direct carrier rests on these, and every release sends them.
+    //
+    // Two things they do not say. A packet of ours that comes in the timer tick of the
+    // peer's last own one is never answered, if nothing follows it: on a LAN that is
+    // the first one after a handshake. And after eight handshakes of ours in a row that
+    // no data confirmed, the peer changes over to our session without proof.
 
     const A: usize = 0;
     const B: usize = 1;
@@ -6153,13 +6175,12 @@ mod tests {
             }
         }
 
-        /// When `end` sent an empty packet, in seconds from `from_s` on.
-        fn empties(&self, end: usize, from_s: f64) -> Vec<f64> {
+        /// When `end` sent an empty packet, in seconds.
+        fn empties(&self, end: usize) -> Vec<f64> {
             self.sent
                 .iter()
                 .filter(|(_, by, d)| *by == end && d[0] == 4 && d.len() == 32)
                 .map(|(at, ..)| at.as_secs_f64())
-                .filter(|at| *at >= from_s)
                 .collect()
         }
 
@@ -6188,17 +6209,26 @@ mod tests {
     /// K1: an empty packet each 25 s, however much the end sends besides.
     #[test]
     fn an_end_sends_an_empty_packet_every_25_s_whatever_else_it_sends() {
+        // As the daemon builds its own, and one with a shorter period to see it repeat.
         let mut p = Plain::new([None, Some(KEEPALIVE_SECS)]);
+        let mut short = Plain::new([None, Some(6)]);
         p.ask(A);
-        for _ in 0..53 {
+        short.ask(A);
+        for _ in 0..27 {
             p.say(B);
-            p.pass(1.0);
+            short.say(B);
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_millis(TIMER_TICK_MS));
+                p.tick();
+                short.tick();
+            }
         }
-        let got = p.empties(B, 0.0);
-        eprintln!("K1: B sent {} packets, empty ones at {got:.2?}", p.got[A]);
-        assert!(p.got[A] >= 50, "B's own packets arrived all along");
-        assert_eq!(got.len(), 2, "{got:?}");
-        assert!(about(got[0], 0.0, 25.0) && about(got[1], got[0], 25.0));
+        assert_eq!(p.got[A], 27, "B's own packets arrived all along");
+        let got = p.empties(B);
+        assert!(got.len() == 1 && about(got[0], 0.0, 25.0), "{got:?}");
+        let got = short.empties(B);
+        assert!(got.len() == 4 && about(got[0], 0.0, 6.0), "{got:?}");
+        assert!(got.windows(2).all(|w| about(w[1], w[0], 6.0)), "{got:?}");
     }
 
     /// K1's exception: an end that waits for the answer to a handshake of its own
@@ -6208,99 +6238,61 @@ mod tests {
         let mut p = Plain::new([None, Some(2)]);
         p.ask(A);
         p.pass(3.0);
-        assert_eq!(p.empties(B, 0.0).len(), 1, "{:?}", p.empties(B, 0.0));
+        assert_eq!(p.empties(B).len(), 1);
         p.lost[A] = Lost::All;
         p.ask(B);
-        let asked = p.since.elapsed().as_secs_f64();
         p.pass(7.0);
-        eprintln!("K1x: while it waits {:.2?}", p.empties(B, asked));
-        assert_eq!(p.empties(B, asked), Vec::<f64>::new(), "it waits");
+        assert_eq!(p.empties(B).len(), 1, "it waits");
         p.lost[A] = Lost::Nothing;
         p.ask(A);
-        let answered = p.since.elapsed().as_secs_f64();
-        p.pass(3.0);
-        eprintln!(
-            "K1x: asked at {answered:.2}, then {:.2?}",
-            p.empties(B, answered)
-        );
-        assert!(!p.empties(B, answered).is_empty(), "A's question ends that");
+        p.pass(1.0);
+        assert_eq!(p.empties(B).len(), 2, "A's question ends that");
     }
 
-    /// K2: an end that has nothing to say answers our data within about 10 s of
-    /// what it sent last, with an empty packet. Data only: an empty packet of
-    /// ours, a lost one, or none is not answered.
+    /// K2: an end that has nothing to say answers our data with an empty packet, about
+    /// 10 s after what it sent last. Data only: an empty packet of ours or a lost one
+    /// gets no answer. Nor does one that comes in the tick in which the end sent last, if
+    /// nothing follows it. A question starts the 10 s anew, if it is asked before they
+    /// are over: all pairs share one clock here, because the first version made them
+    /// ready one after the other, asked at 12 s, and was red with the answer of 10 s.
     #[test]
     fn data_that_arrives_is_answered_within_about_10_s() {
-        let mut steady = Plain::new([None; 2]);
-        let mut asked = Plain::new([None; 2]);
-        let mut lost = Plain::new([None; 2]);
-        let mut empty = Plain::new([Some(1), None]);
-        let mut once = Plain::new([None; 2]);
-        let mut same_tick = Plain::new([None; 2]);
-        for p in [&mut steady, &mut asked, &mut lost, &mut empty, &mut once] {
-            p.ask(A);
-            p.pass(0.6);
-        }
-        lost.lost[A] = Lost::Data;
-        once.say(A);
-        same_tick.tick();
-        same_tick.ask(A);
-        same_tick.say(A);
-        let mut asked_at = 0.0;
-        for i in 0..88 {
-            // 22 s, a tick each
+        const STEADY: usize = 0;
+        const ASKED: usize = 1;
+        const LOST: usize = 2;
+        const EMPTY: usize = 3;
+        const ONCE: usize = 4;
+        const SAME_TICK: usize = 5;
+        let mut p: Vec<Plain> = (0..6)
+            .map(|n| Plain::new([(n == EMPTY).then_some(1), None]))
+            .collect();
+        p.iter_mut().for_each(|p| p.ask(A));
+        p[SAME_TICK].say(A);
+        p[LOST].lost[A] = Lost::Data;
+        for tick in 1..=88 {
+            // 22 s
             std::thread::sleep(Duration::from_millis(TIMER_TICK_MS));
-            let all = [
-                &mut steady,
-                &mut asked,
-                &mut lost,
-                &mut empty,
-                &mut once,
-                &mut same_tick,
-            ];
-            for p in all {
-                p.tick();
+            p.iter_mut().for_each(Plain::tick);
+            if tick % 4 == 0 {
+                [STEADY, ASKED, LOST].iter().for_each(|n| p[*n].say(A));
             }
-            if i % 4 == 0 {
-                steady.say(A);
-                asked.say(A);
-                lost.say(A);
+            if tick == 4 {
+                p[ONCE].say(A);
             }
-            if i == 32 {
-                asked.ask(A);
-                asked_at = asked.since.elapsed().as_secs_f64();
+            if tick == 32 {
+                p[ASKED].ask(A);
             }
         }
-        let b = |p: &Plain| p.empties(B, 0.0);
-        eprintln!("K2: steady {:.2?}", b(&steady));
-        eprintln!("K2: asked at {asked_at:.2}: {:.2?}", b(&asked));
-        eprintln!(
-            "K2: lost {:.2?}, handshakes of B's own: {}",
-            b(&lost),
-            lost.sent
-                .iter()
-                .filter(|(_, by, d)| *by == B && d[0] == 1)
-                .count()
-        );
-        eprintln!(
-            "K2: empty {:.2?} (A sent {})",
-            b(&empty),
-            empty.empties(A, 0.0).len()
-        );
-        eprintln!("K2: one packet {:.2?}", b(&once));
-        eprintln!(
-            "K2: one packet in the tick of the handshake {:.2?}, arrived {}",
-            b(&same_tick),
-            same_tick.got[B]
-        );
-        let s = b(&steady);
-        assert_eq!(s.len(), 2, "{s:?}");
-        assert!(about(s[0], 0.0, 10.0) && about(s[1], s[0], 10.0), "{s:?}");
-        let q = b(&asked);
-        assert_eq!(q.len(), 1, "a question starts the 10 s anew: {q:?}");
-        assert!(about(q[0], asked_at, 10.0), "{asked_at}: {q:?}");
-        assert!(b(&lost).is_empty() && b(&empty).is_empty());
-        assert_eq!(b(&once).len(), 1, "{:?}", b(&once));
+        let got: Vec<_> = p.iter().map(|p| p.empties(B)).collect();
+        assert_eq!(got[STEADY].len(), 2, "{got:?}");
+        assert!(about(got[STEADY][0], 0.0, 10.0), "{got:?}");
+        assert!(about(got[STEADY][1], got[STEADY][0], 10.0), "{got:?}");
+        assert_eq!(got[ASKED].len(), 1, "{got:?}");
+        assert!(about(got[ASKED][0], 8.0, 10.0), "the 10 s anew: {got:?}");
+        assert!(got[LOST].is_empty() && got[EMPTY].is_empty(), "{got:?}");
+        assert!(p[EMPTY].empties(A).len() > 15, "A's own did go out");
+        assert!(got[ONCE].len() == 1 && about(got[ONCE][0], 0.0, 10.0));
+        assert_eq!((got[SAME_TICK].len(), p[SAME_TICK].got[B]), (0, 1));
     }
 
     /// K3: the end that answered a handshake goes on with its OLD session until
@@ -6352,10 +6344,6 @@ mod tests {
         p.carry(B, of_b);
         p.say(A);
         p.say(B);
-        eprintln!(
-            "K3x: crossed: A's question had {asked:?}, B sends on {:?}",
-            p.last_sent_on(B)
-        );
         assert_eq!(p.got, [1, 1], "nothing is lost");
         assert_ne!(p.last_sent_on(B), asked, "and yet B is not on A's session");
 
@@ -6372,11 +6360,6 @@ mod tests {
             p.say(B);
             if p.last_sent_on(B) != old && moved.is_none() {
                 moved = Some(n);
-                eprintln!(
-                    "K3x: after {n} questions B sends on {:?}, A's last is {:?}",
-                    p.last_sent_on(B),
-                    p.last_number(A)
-                );
             }
         }
         assert_eq!(moved, Some(8), "unproven, B moves on with the eighth");
