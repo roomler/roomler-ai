@@ -1279,6 +1279,45 @@ bound — and must be reported as `pc_failed` no earlier than 20 s in),
 `the_reclaim_drops_a_parked_quic_peer_whose_connection_ended`
 (`agents/roomlerd/src/signaling.rs`).
 
+### ⚠️ The client hears its data channels end, and dials again (#5211)
+
+The exit's reap covers a client that is gone. The reverse was open: on `webrtc-dc-v1` the
+**client** listened to its control channel alone. An SCTP association can end at one end while
+ICE and DTLS stay up, and it says nothing to the other end when it does (no ABORT, no
+SHUTDOWN). The exit then sees a live client and goes on accepting each forward request over the
+control plane, so no request times out and the P7 backstop never trips. The forward hung for
+good: new connections were accepted, `roomler flows` showed the flow up, and no log line said
+otherwise.
+
+Now the client's peer watches itself (`TunnelPeer::watch_end`,
+`crates/tunnel-core/src/transport/webrtc_dc.rs`), with the exit's two signals under the exit's
+names, and `Carrier::dead` (`crates/tunnel-core/src/driver.rs`) resolves on the first one.
+
+| What ends | The client hears | The exit hears |
+|---|---|---|
+| the client's association alone | `dc_closed`, in milliseconds | nothing; the client's terminate tells it |
+| the exit's association alone | the terminate that follows the exit's reap | `dc_closed`, in milliseconds |
+| ICE or DTLS fails | `pc_failed` (ICE: after ~30 s of silence) | `pc_failed` |
+| the client ends the session itself (`roomler kill`, a drained carrier) | nobody listens any more: the carrier is gone | `dc_closed`, or the terminate first |
+
+From there it is the path of every other lost carrier. The client logs `data channels ended` with
+the session and the signal, and sends `rc:tunnel.terminate { io_error }`. The listener holds new
+connections, and dropping the carrier ends its live flows (#2129) and closes the peer. The
+flow's one supervisor opens the next session after its usual backoff (1 s, doubling to 30 s, back
+to 1 s after a session that ran 30 s). When both ends notice, the carrier is dead once, so there
+is one new session. A killed flow has no supervisor, so it opens none.
+
+⚠️ `Disconnected` is not a signal here either: ICE recovers from it by itself.
+
+Connections that were live are cut, and the app connects again to the same port: a TCP stream
+cannot move to a new session. A remote-desktop session shares the SCTP crate and not this path.
+
+Locked by `driver::tests::a_dc_carrier_is_dead_when_its_association_ends` (only the client's
+association ends; both ends' ICE and DTLS stay connected),
+`driver::tests::dropping_a_dc_carrier_ends_its_udp_association`, and
+`tunnel::client_mgr::tests::a_forward_whose_data_path_ended_dials_again_once_and_a_killed_one_never`
+(the daemon's flow against an echoing exit).
+
 ### A new open ends the session it replaces, as a close does (#4649)
 
 A tunnel client's socket holds one session at a time: `roomler` opens one on each
@@ -1473,7 +1512,7 @@ Where it fires:
 | End | Trigger | Where |
 |---|---|---|
 | exit | `AgentTunnelPeer::close` — the one method every real teardown reaches: the `rc:tunnel.terminate` arm, the #1754 reap, and the WS-disconnect sweep (`close_all_tunnel_peers`) | [`peer.rs:354`](../agents/roomlerd/src/tunnel/peer.rs), the handle passed to the flow at [`acceptor.rs:259`](../agents/roomlerd/src/tunnel/acceptor.rs) |
-| client | the DC carrier being dropped (`kill_flow`, the session dying, a re-upgrade drain reaching zero, the standalone CLI's session end) — a `CancelOnDrop` in `Plane::Dc` fires it from `Drop` | [`driver.rs:494`](../crates/tunnel-core/src/driver.rs) · installed at `driver.rs:1288` |
+| client | the DC carrier being dropped (`kill_flow`, the session dying, a re-upgrade drain reaching zero, the standalone CLI's session end) — a `CancelOnDrop` in `Plane::Dc` fires it from `Drop`; a SOCKS5 UDP association ends on it too (#5211) | [`driver.rs:494`](../crates/tunnel-core/src/driver.rs) · installed at `driver.rs:1288` |
 
 ⚠️ **The exclusion is `close`, not the loop exit.** The cancel is tied to
 `AgentTunnelPeer::close`, so a peer that is **kept** — never closed, e.g. one
@@ -2274,7 +2313,7 @@ established beside the first, promoted, the first drained.
 | Piece | What it is | Where |
 |---|---|---|
 | `establish_tunnel_session` | everything a session did up to (not including) its bind — hello/open, the transport handshake, the DC pool open or the QUIC connection authenticated, the dispatcher task, the keepalive, the #1754 terminate guard — returning `Establishment::Established(carrier)`, or the same `QuicSetupFailed` soft-fall the ladder always keyed on | [`driver.rs:963`](../crates/tunnel-core/src/driver.rs) |
-| `Carrier` | **one type for both transports** — they differ only in the plane they pump on, everything else (sink, session id, target, reply registry, the P7 backstop, the dispatcher, the guard) is the same object. `carry(tcp, peer_addr)` spawns exactly the per-connection task the accept loop used to; `active()` counts connections in flight; `dead()` is the accept loop's old exit arms (the dispatcher exited · the P7 backstop tripped · QUIC `conn.closed()`), sending the same `io_error` terminate the loops sent; **dropping it is the old end of the session function** — dispatcher aborted, peer closed, terminate sent | [`driver.rs:453`](../crates/tunnel-core/src/driver.rs) · `carry` `:614` · `dead` `:778` |
+| `Carrier` | **one type for both transports** — they differ only in the plane they pump on, everything else (sink, session id, target, reply registry, the P7 backstop, the dispatcher, the guard) is the same object. `carry(tcp, peer_addr)` spawns exactly the per-connection task the accept loop used to; `active()` counts connections in flight; `dead()` is the accept loop's old exit arms (the dispatcher exited · the P7 backstop tripped · QUIC `conn.closed()`) and, since #5211, the end of the data channels, sending the same `io_error` terminate the loops sent; **dropping it is the old end of the session function** — dispatcher aborted, peer closed, terminate sent | [`driver.rs:453`](../crates/tunnel-core/src/driver.rs) · `carry` `:614` · `dead` `:778` |
 | `FlowListener` | the flow's port: bound **once**, an accept task hands each connection to the current carrier — or **holds** it while there is none — under one lock, so "no carrier ⇒ hold" and "install ⇒ drain the hold" cannot interleave to strand one, and (#1816) the hand-off itself — `carry`, which counts the connection — runs under that lock too, so it cannot interleave with a promotion's swap | [`flow_listener.rs:90`](../crates/tunnel-core/src/flow_listener.rs) · `install` `:150` · `offer` `:197` |
 | `HoldPolicy` | the hold's bounds: at most **64** connections, each for at most **30 s**; past either bound the connection is **closed** (the client sees EOF), never refused | [`flow_listener.rs:67`](../crates/tunnel-core/src/flow_listener.rs) |
 | the daemon's flow | binds once when its supervisor starts (a failed bind retries on the same ladder a failed session did), runs the transport ladder to a carrier, installs it, waits for `dead()`, clears, backs off — the port bound throughout | [`client_mgr.rs:1986`](../agents/roomlerd/src/tunnel/client_mgr.rs) `run_flow_supervisor` · `:2179` `run_flow_cycle` |

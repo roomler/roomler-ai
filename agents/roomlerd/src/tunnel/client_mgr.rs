@@ -4430,6 +4430,18 @@ mod tests {
         }
     }
 
+    /// A connection to a flow's `port`, which its supervisor binds a moment
+    /// after `create_forward` has returned.
+    async fn an_app(port: &str) -> tokio::net::TcpStream {
+        for _ in 0..500 {
+            if let Ok(app) = tokio::net::TcpStream::connect(port).await {
+                return app;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("nothing listens on {port}");
+    }
+
     /// One echo over `app`, or why there was none within `wait`.
     async fn echoed(app: &mut tokio::net::TcpStream, wait: Duration) -> Result<(), String> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4458,7 +4470,7 @@ mod tests {
         let exit = EchoExit::serve(&hub, a_socket(&hub));
         let id = a_forward(&hub).await;
         let port = hub.flows_snapshot()[0].local_addr.clone();
-        let mut app = tokio::net::TcpStream::connect(&port).await.unwrap();
+        let mut app = an_app(&port).await;
         echoed(&mut app, Duration::from_secs(40))
             .await
             .expect("the first session echoes");

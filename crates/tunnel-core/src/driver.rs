@@ -51,7 +51,7 @@ use crate::forward::{
 use crate::signaling_link::{TunnelSignalingSink, TunnelSignalingSource};
 use crate::transport::quic::{self, QuicConnection, QuicPeer};
 use crate::transport::relay;
-use crate::transport::webrtc_dc::{Gather, TunnelPeer};
+use crate::transport::webrtc_dc::{Gather, PeerEnd, TunnelPeer};
 use crate::transport::{TRANSPORT_QUIC_DERP_V1, TRANSPORT_QUIC_V1, TRANSPORT_WEBRTC_DC_V1};
 
 /// A `JoinHandle` that aborts its task when dropped.
@@ -517,6 +517,8 @@ enum Plane {
     Dc {
         /// Kept so the peer lives exactly as long as the carrier.
         _peer: Arc<TunnelPeer>,
+        /// #5211 — the end of the peer's data path, for [`Carrier::dead`].
+        ended: watch::Receiver<Option<PeerEnd>>,
         demuxes: Arc<Vec<FlowDemux>>,
         rr_counter: Arc<AtomicUsize>,
         /// #2129 — cancels this carrier's live DC flows when the carrier is
@@ -651,7 +653,7 @@ impl Carrier {
                                 (host, port, true)
                             }
                             Ok(crate::socks5::Socks5Request::UdpAssociate) => {
-                                if let Err(e) = crate::udp::handle_associate(
+                                let associate = crate::udp::handle_associate(
                                     tcp,
                                     session_id,
                                     crate::udp::AssocCarrier::Dc { demuxes },
@@ -659,10 +661,19 @@ impl Carrier {
                                     sink,
                                     flow_counter_for_udp,
                                     session,
-                                )
-                                .await
-                                {
-                                    warn!(%peer_addr, %e, "socks5 UDP associate ended with error");
+                                );
+                                // #5211 — it ends with the carrier, as a TCP
+                                // connection does: dropped, it closes the
+                                // app's control connection and its flows.
+                                tokio::select! {
+                                    ended = associate => {
+                                        if let Err(e) = ended {
+                                            warn!(%peer_addr, %e, "socks5 UDP associate ended with error");
+                                        }
+                                    }
+                                    () = cancel.cancelled() => {
+                                        debug!(%peer_addr, "socks5 UDP associate ended with its session");
+                                    }
                                 }
                                 return;
                             }
@@ -770,11 +781,13 @@ impl Carrier {
     /// — the far side went silent; the stale-permit re-check is kept); or the
     /// QUIC connection itself died (quinn's keepalive/idle-timeout noticed the
     /// peer is gone while the WS control plane outlived it — without this the
-    /// session would keep taking connections whose flows can never open). The
-    /// latter two send the `rc:tunnel.terminate { io_error }` the loops sent,
-    /// a best-effort server-side reap so an old server doesn't carry a zombie
-    /// entry until the WS drops. Cancel-safe: nothing is consumed before it
-    /// resolves, so a `select!` may drop and re-create it freely.
+    /// session would keep taking connections whose flows can never open); or
+    /// the data channels ended (#5211), which an exit that still answers on
+    /// the control plane otherwise hides for good. All but the first send the
+    /// `rc:tunnel.terminate { io_error }` the loops sent, a best-effort
+    /// server-side reap so an old server doesn't carry a zombie entry until the
+    /// WS drops. Cancel-safe: nothing is consumed before it resolves, so a
+    /// `select!` may drop and re-create it freely.
     pub async fn dead(&self) {
         let mut dispatcher_done = self.dispatcher_done.clone();
         tokio::select! {
@@ -804,6 +817,20 @@ impl Carrier {
                     })
                     .await;
             }
+            end = self.channels_ended() => {
+                warn!(
+                    session_id = %self.session_id,
+                    signal = end.as_str(),
+                    "data channels ended; ending webrtc-dc session to reconnect (#5211)"
+                );
+                let _ = self
+                    .sink
+                    .send(ClientMsg::TunnelTerminate {
+                        session_id: self.session_id,
+                        reason: CloseReason::IoError,
+                    })
+                    .await;
+            }
         }
     }
 
@@ -820,14 +847,28 @@ impl Carrier {
         }
     }
 
-    /// The plane's own death signal: QUIC has one (`conn.closed()`); the DC
-    /// pool has none (its death surfaces through the dispatcher — the exit's
-    /// #1754 reap terminates the session — or the P7 backstop).
+    /// QUIC's own death signal, `conn.closed()`. The DC pool's is
+    /// [`Self::channels_ended`].
     async fn plane_lost(&self) -> quinn::ConnectionError {
         match &self.plane {
             Plane::Quic { conn, .. } => conn.closed().await,
             Plane::Dc { .. } => std::future::pending().await,
         }
+    }
+
+    /// #5211 — the DC pool's own death signal ([`TunnelPeer::watch_end`]). The
+    /// exit hears nothing when the association ends at this end alone, and goes
+    /// on answering forward requests, so neither the dispatcher nor the P7
+    /// backstop would ever end the session.
+    async fn channels_ended(&self) -> PeerEnd {
+        if let Plane::Dc { ended, .. } = &self.plane {
+            let mut ended = ended.clone();
+            let heard = ended.wait_for(Option::is_some).await.ok().and_then(|e| *e);
+            if let Some(end) = heard {
+                return end;
+            }
+        }
+        std::future::pending().await
     }
 }
 
@@ -1150,6 +1191,7 @@ async fn establish_webrtc(
     let peer = TunnelPeer::new_with(rtc_ice_servers, gather)
         .await
         .context("constructing TunnelPeer")?;
+    let ended = peer.watch_end();
 
     // Trickle ICE upstream.
     {
@@ -1287,6 +1329,7 @@ async fn establish_webrtc(
         _dispatcher: dispatcher_task,
         plane: Plane::Dc {
             _peer: peer_for_dispatch,
+            ended,
             demuxes,
             rr_counter: Arc::new(AtomicUsize::new(0)),
             // #2129 — dropping this carrier ends its live DC flows.
@@ -3651,6 +3694,7 @@ mod tests {
         session_id: ObjectId,
     ) -> (Carrier, TestControl, Arc<TunnelPeer>, TunnelPeer) {
         let offerer = TunnelPeer::new(vec![]).await.unwrap();
+        let ended = offerer.watch_end();
         let answerer = TunnelPeer::new(vec![]).await.unwrap();
         let answerer_pc = answerer.peer_connection();
         offerer.on_local_ice_candidate(move |c| {
@@ -3742,6 +3786,7 @@ mod tests {
             _dispatcher: dispatcher,
             plane: Plane::Dc {
                 _peer: Arc::clone(&peer),
+                ended,
                 demuxes,
                 rr_counter: Arc::new(AtomicUsize::new(0)),
                 cancel: CancelOnDrop::new(),
