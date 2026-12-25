@@ -379,7 +379,8 @@ struct PeerPath {
     /// relays anyway) would otherwise retry at exactly the fixed holdoff
     /// forever; these escalate the window instead. Reset by
     /// [`RELAYED_INSTEAD_MEMORY`] of quiet, so a one-off transition never
-    /// leaves a peer on a long window.
+    /// leaves a peer on a long window. A first follow off a silent carrier
+    /// leaves its time and no strike ([`PathMonitor::on_silent_follow`]).
     relayed_instead_strikes: u32,
     relayed_instead_at: Option<Instant>,
     /// Voluntary-switch hysteresis bookkeeping (disabled-at-flip machinery).
@@ -654,6 +655,35 @@ impl PathMonitor {
             .max(RELAYED_INSTEAD_HOLDOFF);
         p.relayed_instead_until = Some(now + holdoff);
         p.hysteresis.record_switch(now);
+    }
+
+    /// #5213 — this end follows the peer off a carrier that was silent by itself.
+    /// The first time that is this end's own finding, and books
+    /// [`on_death`](Self::on_death). It leaves its time, with no strike, because the
+    /// next follow within [`RELAYED_INSTEAD_MEMORY`], silent or not, is the pair that
+    /// #30 and #31 brake, and books
+    /// [`on_peer_relayed_instead`](Self::on_peer_relayed_instead). Silence is no proof
+    /// of a blip: a path that loses the peer's packets again and again is as silent
+    /// here as a dead one. Returns whether it was the first.
+    pub(crate) fn on_silent_follow(
+        &mut self,
+        peer: &ObjectId,
+        tier: DirectTier,
+        mbb: bool,
+        now: Instant,
+    ) -> bool {
+        let p = self.peers.entry(*peer).or_default();
+        let again = p
+            .relayed_instead_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) <= RELAYED_INSTEAD_MEMORY);
+        if again {
+            self.on_peer_relayed_instead(peer, tier, mbb, now);
+        } else {
+            p.relayed_instead_at = Some(now);
+            p.relayed_instead_strikes = 0;
+            self.on_death(peer, tier, DeathReason::OneWay, mbb, now);
+        }
+        !again
     }
 
     /// The sweep advanced the peer's keepalive-inclusive last-heard marker.
@@ -3022,6 +3052,52 @@ mod tests {
             PathAction::Keep,
             "the surviving probe still serializes"
         );
+    }
+
+    /// #5213 — the mark that the first silent follow leaves is what the second one
+    /// reads, whatever this end booked and however its dials went in between.
+    #[test]
+    fn a_second_silent_follow_holds_off_whatever_lies_between() {
+        let (p, t0) = (ObjectId::new(), Instant::now());
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let memory = RELAYED_INSTEAD_MEMORY.as_secs();
+        for tier in [DirectTier::Lan, DirectTier::Public, DirectTier::Srflx] {
+            let mut m = PathMonitor::new(true);
+            let held = |m: &PathMonitor| {
+                let x = &m.peers[&p];
+                (x.relayed_instead_until, x.relayed_instead_strikes)
+            };
+            assert!(m.on_silent_follow(&p, tier, true, t0));
+            assert_eq!(held(&m), (None, 0), "{tier:?}: no holdoff, no strike");
+            assert!(!m.eligible(&p, tier, at(59)) && m.eligible(&p, tier, at(61)));
+            // Its own give-up, a dial that fails and one that latches.
+            m.on_death(&p, tier, DeathReason::OneWay, true, at(100));
+            m.on_probe_started(&p, tier, at(170));
+            m.on_probe_result(&p, tier, ProbeOutcome::Expired, true, at(182));
+            m.on_probe_started(&p, tier, at(1100));
+            let latched = ProbeOutcome::Latched { latency_ms: None };
+            m.on_probe_result(&p, tier, latched, true, at(1101));
+            m.on_installed(&p, tier, at(1101));
+            m.on_healthy_rx(&p, tier);
+            assert!(!m.on_silent_follow(&p, tier, true, at(memory)));
+            assert_eq!(held(&m), (Some(at(memory + 180)), 1), "{tier:?}");
+            assert!(!m.on_silent_follow(&p, tier, true, at(memory + 200)));
+            assert_eq!(held(&m), (Some(at(memory + 560)), 2), "{tier:?}");
+            // A quiet half hour, and it is a first one again.
+            let quiet = 2 * memory + 201;
+            assert!(m.on_silent_follow(&p, tier, true, at(quiet)));
+            assert_eq!(held(&m).1, 0, "{tier:?}: the ladder starts anew");
+            assert!(!m.on_silent_follow(&p, tier, true, at(quiet + 1)));
+            assert_eq!(held(&m), (Some(at(quiet + 181)), 1), "{tier:?}");
+            // Nor does the world before a resume count.
+            m.on_resume();
+            assert!(m.on_silent_follow(&p, tier, true, at(quiet + 2)));
+            // A follow on the peer's word counts like a silent one, before and after.
+            m.on_peer_relayed_instead(&p, tier, true, at(quiet + 3));
+            assert_eq!(held(&m), (Some(at(quiet + 183)), 1), "{tier:?}");
+            assert!(!m.on_silent_follow(&p, tier, true, at(quiet + 200)));
+            assert_eq!(held(&m), (Some(at(quiet + 560)), 2), "{tier:?}");
+        }
     }
 
     /// FR-139 D5 — a resume (and so a Major net change) clears the relayed-

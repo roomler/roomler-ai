@@ -1295,11 +1295,15 @@ match this node`), and an org-relay grant that needs them is refused.
   the server nor the peer. A single-relay dialer has to wait for its anchor's
   address, and it had no carrier until the next walk, up to 30 s. The other end
   loses nothing by following: this end's session on the dead path went with the
-  carrier. If that path works after all, its handshake is answered on a probe beside
-  the floor. With `/derp` down, or for a peer without a floor, only the request
-  goes out. The walk that then installs a carrier logs `a walk ended this peer's
-  time without a carrier`, with what started it (`trigger`) and how long that was
-  (`bare_ms`).
+  carrier. Where its own carrier was silent too, the first follow in 30 minutes also
+  costs it no more than its own give-up would have: 60 s without that tier, not the 3
+  minutes without any direct tier of the relayed-instead holdoff
+  ([what a follow books](overlay-nat-traversal.md#what-a-follow-books)). So where only one
+  end can dial, a single blip costs the same whichever end gave up first. If that path
+  works after all, its handshake is answered on a probe beside the floor. With `/derp`
+  down, or for a peer without a floor, only the request goes out. The walk that then
+  installs a carrier logs `a walk ended this peer's time without a carrier`, with what
+  started it (`trigger`) and how long that was (`bare_ms`).
 * **Strategy recompute** — a peer's `srflx_endpoints` arrive on a *later* trickle
   than its join, so during that window a UDP-capable peer briefly looks
   UDP-blocked. The relay coordinator therefore stores the strategy each link was

@@ -423,6 +423,9 @@ so it gives an old peer nothing to follow by mistake.
 
 - **The strike** (`on_peer_relayed_instead`, `path.rs:609`) moves from "a follow from a direct carrier" to
   "a *moved* verdict" (§3.3). Its escalation stays as it is (§2.3).
+- **One silent follow is spared the holdoff (#5213).** The first follow in 30 minutes off a carrier that was
+  silent by itself books this end's own 60 s, and any further one the holdoff
+  ([what a follow books](../overlay-nat-traversal.md#what-a-follow-books)).
 - **The seam with [FR-140](FR-140-one-pause-signal.md)** (#3619, from #3539). FR-140 owns *when*
   `PathMonitor::on_resume` runs (`path.rs:794-802`), and so when `on_network_changed` runs
   (`path.rs:810-812`). It calls `on_resume` from a new trigger, a host's sleep, and changes neither
