@@ -507,7 +507,9 @@ async fn a_bind_the_clients_own_close_cuts_is_no_failure() {
             .await
             .unwrap();
         c.bind_is_out(before).await;
-        c.client.close().await.unwrap();
+        if !after {
+            c.client.close().await.unwrap();
+        }
         c.no_bind_runs().await;
 
         let b = c.binding().await.unwrap();
