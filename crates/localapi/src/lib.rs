@@ -502,6 +502,16 @@ pub struct NodeStatus {
     /// Collapsing any two of them recreates that bug one layer up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_install: Option<LastInstallStatus>,
+    /// #3373 — what needs a person's attention, as THIS daemon holds it: the
+    /// companion of a machine-wide install cannot rely on the daemon's file.
+    /// Read from disk on every answer.
+    ///
+    /// ⚠️ Three states stay apart: `None` is a daemon that cannot say (it
+    /// predates the field, or did not trust its own file), and its companion
+    /// reads files as before; `Some` with nothing `held` is a daemon that needs
+    /// nobody; `Some` with a note is one that does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<AttentionReport>,
     /// FR-43 P3c — the GUI worker a Mac's root daemon supervises, as the
     /// delegation channel sees it. What `roomlerd one-row` verifies after its
     /// restart. `None` off macOS, from the worker itself, and from an older
@@ -547,6 +557,30 @@ pub struct NodeStatus {
     /// than the field: the half then reads its own alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ice_host_ipv6: Option<bool>,
+}
+
+/// #3373 — what [`NodeStatus::attention`] reports.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttentionReport {
+    /// `None`: nothing needs attention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<AttentionNote>,
+}
+
+/// One needs-attention notice, as the daemon's `needs-attention.txt` holds it.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttentionNote {
+    /// The text a person reads.
+    pub message: String,
+    /// Its code (`auth_rejected`, `server_goodbye`, …). `None`: written before
+    /// the codes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// For `rollback_failed`, the version that crashed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_version: Option<String>,
+    /// The daemon's file.
+    pub path: String,
 }
 
 /// #3781 — what [`NodeStatus::companion_too_old`] reports.
@@ -7662,6 +7696,7 @@ mod tests {
                 retired_env_present: Some(Vec::new()),
                 files_dir: None,
                 last_install: None,
+                attention: None,
                 derp_inbound_drops: None,
                 follow_verdicts: None,
                 netcheck: None,
@@ -8844,6 +8879,34 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&frozen).unwrap()).unwrap();
         assert_eq!(back, frozen);
         assert_ne!(back.status, absent.status, "the two words never collapse");
+    }
+
+    /// #3373 — `NodeStatus.attention` is additive, and its three states survive
+    /// the wire: no key (a daemon that cannot say), nothing held, and a note.
+    #[test]
+    fn node_status_attention_keeps_cannot_say_nothing_and_a_note_apart() {
+        let mut st = Mock.status();
+        let without = serde_json::to_string(&st).unwrap();
+        assert!(!without.contains("attention"), "{without}");
+        let back: NodeStatus = serde_json::from_str(&without).unwrap();
+        assert_eq!(back.attention, None, "no key = a daemon that cannot say");
+
+        let note = AttentionNote {
+            message: "roomlerd: re-enrollment required.".into(),
+            reason: Some("auth_rejected".into()),
+            failed_version: None,
+            path: "/root/needs-attention.txt".into(),
+        };
+        for held in [None, Some(note)] {
+            st.attention = Some(AttentionReport { held });
+            let with = serde_json::to_string(&st).unwrap();
+            let back: NodeStatus = serde_json::from_str(&with).unwrap();
+            assert_eq!(back.attention, st.attention, "{with}");
+            // The person at a system install is who it is for.
+            let seen = person_view(Response::Status(Box::new(st.clone())));
+            assert_eq!(seen, Response::Status(Box::new(st.clone())));
+        }
+        assert!(person_may(&Request::Status));
     }
 
     /// FR-150 P1b — `daemon` is additive: a record without it parses and

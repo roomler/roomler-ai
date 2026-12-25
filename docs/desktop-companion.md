@@ -338,6 +338,42 @@ refreshes the enrollment the config in use holds (`re_enroll_base`, `:860`).
   elevated: the status and every page read as before, and the companion's log holds no
   `machine config:` line.
 
+### 3.4 What needs attention, as the daemon tells it (#3373)
+
+The Overview's **Attention required** banner says why the device service needs a person: the
+server removed the device or refuses its token, a second device uses its identity, a release
+crashes and could not be rolled back, an update failed. The daemon writes that into its
+`needs-attention.txt`. On a machine-wide install that is not the person's file. A Linux root
+daemon's is in root's folder, and a file the person does have can be an older install's.
+
+So the daemon tells it: `NodeStatus.attention`, read from its own file on every status answer
+(`notify::attention_to_tell`, `agents/roomlerd/src/notify.rs`), over the endpoint the companion
+already uses. That endpoint is kept only when the system or the person's own account serves it.
+
+| The daemon's answer | The banner shows |
+|---|---|
+| a notice | that notice |
+| nothing needs attention | nothing, whatever a file of the person's says |
+| it cannot say: a daemon older than the field, or one that does not trust its file | the files the person can read, as before |
+| no answer, and it told a notice earlier | that notice, until a daemon answers again. Its file is read again where the person may, so a later reason shows |
+| no answer, and none told | the files the person can read, as before |
+
+- **What SYSTEM reads aloud is the machine's own.** Its file is told only when it and its
+  folder belong to SYSTEM or Administrators and no other account may change them, read by
+  handle and never through a link (`notify::read_machine_attention`). Who may read or write the
+  file did not change.
+- **A refused token is written where the other reasons are.** A SystemContext worker wrote
+  that one into SYSTEM's own profile, where nobody looks.
+- ⚠️ A removed device on a Linux system install: the daemon writes the notice and stops, and
+  systemd leaves it stopped, so no daemon tells it. The companion then says that the service
+  is not running, without the reason. On Windows the person may read the machine's file by its
+  name, and the service starts its worker again.
+- **Tested** by `the_banner_shows_the_daemons_attention_before_a_file_of_this_persons` and
+  `what_the_daemon_told_stays_while_it_does_not_answer` (the companion),
+  `node_status_attention_keeps_cannot_say_nothing_and_a_note_apart` (the wire),
+  `a_refused_token_is_written_where_the_other_reasons_are` (the daemon) and, elevated,
+  `the_machine_attention_file_is_told_only_when_it_is_the_machines`.
+
 ## 4. Polling rules every page follows
 
 - **Poll only while visible.** A page's own timer runs only while its view is the current
