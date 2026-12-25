@@ -4,6 +4,7 @@
 # main Windows job, by artifact (INSTALLER_RUN, PM_CELLS).
 . $env:INSTALLER_RUN
 . $env:PM_CELLS
+. "$PSScriptRoot\chance-3010.ps1"
 $ErrorActionPreference = 'Stop'
 $folder = "$env:ProgramFiles\Roomler"
 $exe = Join-Path $folder 'roomlerd.exe'
@@ -116,17 +117,7 @@ function Get-Onto {
     for ($i = 0; $i -lt $ops.Count; $i += 2) { if ($ops[$i + 1] -like "*$exe") { "$($ops[$i]) -> $($ops[$i + 1])" } }
   }
 }
-# Every pending operation that names roomlerd.exe or is one of Windows Installer's
-# copies beside it, and the deletes of roomlerd.exe among them.
-function Get-Pending {
-  $sm = Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
-  foreach ($name in 'PendingFileRenameOperations', 'PendingFileRenameOperations2') {
-    $ops = [string[]]@($sm.GetValue($name) | Where-Object { $null -ne $_ })
-    for ($i = 0; $i -lt $ops.Count; $i += 2) {
-      if ("$($ops[$i])|$($ops[$i + 1])" -like "*$folder\*") { "$($ops[$i]) -> $(if ($ops[$i + 1]) { $ops[$i + 1] } else { '(delete)' })" }
-    }
-  }
-}
+# The deletes of roomlerd.exe among the pending operations (Get-Pending, chance-3010.ps1).
 function Get-Deletes { Get-Pending | Where-Object { $_ -like "*$exe -> (delete)" } }
 # What the boot would leave if somebody had removed these copies by then, as a
 # cleanup tool does with a file named *.tmp. They are put back afterwards.
