@@ -860,14 +860,12 @@ pub enum OverlayEvent {
     /// FR-19 P4b — the server tore a session down (`rc:overlay.relay_revoke`:
     /// org mode off, an ACL edit, the relay's approval cleared, a party gone).
     OrgRelayRevoke { vni: u32 },
-    /// R3/R4 — the embedder observed a LAN-address-set change on a
-    /// control-WS reconnect (the `RuntimeFingerprint` lan_ips mismatch that
-    /// used to spawn a WHOLE NEW runtime beside this one — which was never
-    /// told, so both held direct sockets and the new one walked the
-    /// stable-port band). The runtime now rebuilds its direct plane in
-    /// place instead. Also useful for tests and future embedder triggers.
-    ///
-    /// #3471 — `lan_ips` is the set it found.
+    /// #3471 — the LAN addresses the embedder's look found: one for each
+    /// control-WS connect whose look answers, whenever it does. Direct sockets
+    /// that are bound to another set are bound anew in place (R3/R4; the
+    /// embedder used to spawn a WHOLE NEW runtime beside this one, which was
+    /// never told, so both held direct sockets and the new one walked the
+    /// stable-port band). The same set changes nothing.
     LanFound { lan_ips: Vec<Ipv4Addr> },
 }
 
@@ -1195,7 +1193,7 @@ fn spawn_plane_srflx_forwarder(
 }
 
 /// R3 — minimum spacing between direct-plane rebuilds (the net-change
-/// trigger respects it; resume and the embedder's fingerprint push bypass
+/// trigger respects it; resume and the embedder's look at the LAN bypass
 /// it — those are authoritative). A rebuild is cheap but not free (~900 ms
 /// worst-case port re-bind + a full re-establish wave), and interface
 /// events arrive in storms.
@@ -1686,6 +1684,18 @@ impl OverlayRuntime {
     ) -> Self {
         self.carrier_plane = plane;
         self
+    }
+
+    /// #3471 — an embedder's look found `lan_ips`. `true`: this runtime's own
+    /// sockets are bound to another set, and it has to bind them anew. The
+    /// shared plane compares and rebuilds by itself.
+    fn lan_found(&self, own: &Option<DirectCtx>, lan_ips: &[Ipv4Addr]) -> bool {
+        if let Some(plane) = &self.carrier_plane {
+            plane.follow_lan(lan_ips);
+            return false;
+        }
+        let bound_to = own.as_ref().map_or(&[][..], |c| &c.my_ips);
+        direct::direct_enabled() && !direct::same_lan(bound_to, lan_ips)
     }
 
     /// P5 exit-node CLIENT opt-in — route this node's default internet egress
@@ -2188,6 +2198,9 @@ impl OverlayRuntime {
             info!("overlay: rc:overlay.join sent");
         }
 
+        // #3471 — what a look at the LAN found before the loop can bind anew.
+        let mut found_lan: Option<Vec<Ipv4Addr>> = None;
+
         // Phase 1 — wait for the first full netmap (it carries self_ip).
         let (self_ip, network, first_peers) = loop {
             match events.recv().await {
@@ -2219,7 +2232,7 @@ impl OverlayRuntime {
                 Some(OverlayEvent::RttSample { .. }) => continue,   // pre-netmap; ignore
                 Some(OverlayEvent::OrgRelaySession { .. }) => continue, // pre-netmap; ignore
                 Some(OverlayEvent::OrgRelayRevoke { .. }) => continue, // pre-netmap; ignore
-                Some(OverlayEvent::LanFound { .. }) => continue,    // pre-netmap; no plane yet
+                Some(OverlayEvent::LanFound { lan_ips }) => found_lan = Some(lan_ips),
                 None => return,
             }
         };
@@ -2244,6 +2257,13 @@ impl OverlayRuntime {
         let mut plane_events = self.carrier_plane.as_ref().map(|plane| {
             wg.set_plane(plane.attach(wg.plane_hooks()));
             plane.subscribe_events()
+        });
+        // #3471 — the plane may have been bound anew for another org since
+        // `setup_direct`, on a busy computer minutes ago: this runtime then holds
+        // sockets that nobody reads, and nobody was there to be told.
+        let left_behind = self.carrier_plane.as_ref().is_some_and(|plane| {
+            let mine = direct_ctx.as_ref().map_or(&[][..], |c| &c.socks);
+            !plane.holds(mine)
         });
         let tun: Arc<dyn TunIo> = match (self.tun_factory)(self_v4, netmask, self.mtu) {
             Ok(t) => t,
@@ -2464,12 +2484,12 @@ impl OverlayRuntime {
         }
         // R3 — direct-plane rebuild scheduling: triggers (an addr/iface
         // event whose LAN-IP set actually changed, a resume-from-suspend, or
-        // the embedder's fingerprint push) set the flag; ONE executor at the
+        // the embedder's look at the LAN) set the flag; ONE executor at the
         // top of the fallback tick runs the ordered sequence. `last_rebuild`
         // paces the net-change trigger; resume + embedder pushes clear it
         // (authoritative). `last_netcheck` debounces the gather behind
         // interface-event storms.
-        let mut pending_rebuild: Option<&'static str> = None;
+        let mut pending_rebuild: Option<&'static str> = left_behind.then_some("plane-rebind");
         let mut last_rebuild: Option<Instant> = None;
         let mut last_netcheck: Option<Instant> = None;
 
@@ -2997,6 +3017,15 @@ impl OverlayRuntime {
         // FR-139 — the clock the follows in flight are judged on.
         let mut follow_look = tokio::time::interval(follow::FOLLOW_LOOK_EVERY);
         follow_look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        // #3471 — the last thing before the loop: the shared plane binds 3 s
+        // after it asked for the old sockets, whether or not this runtime has
+        // let them go, and what stands above can take minutes on a busy PC.
+        if let Some(lan_ips) = found_lan
+            && self.lan_found(&direct_ctx, &lan_ips)
+        {
+            pending_rebuild = Some("lan-look");
+        }
 
         // Phase 2 — steady state. Control plane ONLY (P1): the data plane
         // runs reader → pump → carriers / demux → inbound writer, entirely
@@ -4647,15 +4676,11 @@ impl OverlayRuntime {
                             });
                         }
                     }
-                    Some(OverlayEvent::LanFound { .. }) => {
-                        // R4 — the embedder saw the LAN-IP fingerprint change
-                        // on a WS reconnect. Authoritative: bypass the
-                        // cooldown; the tick executor runs the sequence.
-                        info!("overlay: embedder requested a direct-plane rebuild (fingerprint change)");
-                        if let Some(plane) = &self.carrier_plane {
-                            plane.request_rebuild("ws-fingerprint", true);
-                        } else {
-                            pending_rebuild = Some("ws-fingerprint");
+                    Some(OverlayEvent::LanFound { lan_ips }) => {
+                        // R4 — authoritative: bypass the cooldown; the tick
+                        // executor runs the sequence.
+                        if self.lan_found(&direct_ctx, &lan_ips) {
+                            pending_rebuild = Some("lan-look");
                             last_rebuild = None;
                         }
                     }
@@ -9491,19 +9516,15 @@ mod tests {
         rebuilt.task.abort();
     }
 
-    /// An adapter on a busy computer: a route takes 5 s.
-    struct SlowTun;
+    /// An adapter that never has a packet.
+    struct IdleTun;
 
     #[async_trait]
-    impl TunIo for SlowTun {
+    impl TunIo for IdleTun {
         async fn read_packet(&self) -> io::Result<Vec<u8>> {
             std::future::pending().await
         }
         async fn write_packet(&self, _: &[u8]) -> io::Result<()> {
-            Ok(())
-        }
-        async fn add_peer_route(&self, _: Ipv4Addr) -> io::Result<()> {
-            tokio::time::sleep(Duration::from_secs(5)).await;
             Ok(())
         }
     }
@@ -9519,7 +9540,7 @@ mod tests {
     impl Joined {
         async fn start(plane: Option<Arc<super::super::carrier_plane::CarrierPlane>>) -> Self {
             let (out, said) = mpsc::channel(1024);
-            let tun: TunFactory = Box::new(|_, _, _| Ok(Arc::new(SlowTun) as Arc<dyn TunIo>));
+            let tun: TunFactory = Box::new(|_, _, _| Ok(Arc::new(IdleTun) as Arc<dyn TunIo>));
             let runtime = OverlayRuntime::new_relay(WgKeypair::generate(), out, tun, 1280)
                 .with_carrier_plane(plane);
             let (events, for_it) = mpsc::channel(16);
@@ -9533,11 +9554,13 @@ mod tests {
             joined
         }
 
-        async fn gets_its_netmap(&self, peers: Vec<NetmapPeer>) {
+        async fn gets_its_netmap(&self, stun_urls: Vec<String>) {
+            let mut network = net();
+            network.stun_urls = stun_urls;
             let netmap = OverlayEvent::Netmap {
                 self_ip: "100.64.0.1".into(),
-                network: net(),
-                peers,
+                network,
+                peers: vec![],
             };
             self.events.send(netmap).await.unwrap();
         }
@@ -9619,6 +9642,36 @@ mod tests {
         let anew = anew.expect("the old ports are held, so the new ones are others");
         runtime.gets_its_netmap(vec![]).await;
         assert_eq!(runtime.joins().await, [anew], "what it says it listens on");
+    }
+
+    /// A LAN that was found before the first netmap is acted on once the loop
+    /// runs, not while the runtime sets up. The plane gives it 3 s to let the
+    /// old sockets go, and then binds the next ports, which a company's
+    /// firewall does not know. Here STUN servers that do not answer hold the
+    /// setup for longer: 2 s each, at least.
+    #[test]
+    fn the_plane_waits_for_no_runtime_that_sets_up() {
+        if direct::gather_lan_ips().is_empty() {
+            eprintln!("no LAN address here: nothing to bind");
+            return;
+        }
+        // Documentation addresses: the query goes out, and nobody is there.
+        let silent = ["192.0.2.1", "198.51.100.1", "203.0.113.1"];
+        let stun = silent.map(|ip| format!("stun:{ip}:3478")).to_vec();
+        let cell = async {
+            let plane = super::super::carrier_plane::CarrierPlane::new();
+            let mut runtime = Joined::start(Some(plane)).await;
+            runtime.hears_of(&[Ipv4Addr::new(198, 51, 100, 7)]).await;
+            runtime.gets_its_netmap(stun).await;
+            runtime.joins().await;
+        };
+        let log = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(log.clone()).finish();
+        let mut paused = tokio::runtime::Builder::new_current_thread();
+        let paused = paused.enable_all().start_paused(true).build().unwrap();
+        roomler_log_capture::with_default(subscriber, || paused.block_on(cell));
+        let text = log.saw("carrier plane: rebuilding the shared socket set");
+        assert!(!text.contains("teardown ack timeout"), "{text}");
     }
 
     /// rc.307 (B) — the reattach flow end to end: a runtime whose control-WS

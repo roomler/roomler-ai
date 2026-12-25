@@ -9,7 +9,9 @@
 //! hello with it, for up to 73 s.
 //!
 //! So each look runs on a thread of its own, and a hello takes what is there
-//! after [`HELLO_WAITS`]: this look's answer, or the last one, or none.
+//! after [`HELLO_WAITS`]: this look's answer, or the last one, or none. The
+//! overlay's look at the LAN addresses (`overlay::LAN`) is one too, and
+//! nothing waits for that one.
 //!
 //! - ⚠️ A thread, not `spawn_blocking`: a runtime's shutdown waits for those,
 //!   and a look can hang for good.
@@ -36,6 +38,11 @@ const HELLO_WAITS: Duration = Duration::from_secs(2);
 /// A look, or a step on the way to the hello, that took longer than this is a
 /// line in the log.
 const SLOW: Duration = Duration::from_secs(1);
+
+/// A look that no connect waits for is a line in the log once it is out this
+/// long: a hung one never ends, and [`SLOW`]'s line comes at the end.
+#[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+const OUT_LONG: Duration = Duration::from_secs(10);
 
 /// The two looks a hello needs: the attached displays, and the local subnets
 /// it suggests as routes.
@@ -97,7 +104,7 @@ impl HostLooks {
 /// One question to the operating system.
 pub(crate) struct Look<T: 'static> {
     what: &'static str,
-    pub(crate) ask: fn() -> Option<T>,
+    ask: fn() -> Option<T>,
     state: Mutex<State<T>>,
     /// Rung as a look ends.
     ended: Notify,
@@ -109,6 +116,8 @@ struct State<T> {
     ended: u64,
     /// The last answer there was: a failed look keeps it.
     last: Option<T>,
+    /// The look that ended last had an answer.
+    answered: bool,
     /// The running look was said to be late.
     said_late: bool,
 }
@@ -122,6 +131,7 @@ impl<T: Clone + Send + 'static> Look<T> {
                 running: false,
                 ended: 0,
                 last: None,
+                answered: false,
                 said_late: false,
             }),
             ended: Notify::const_new(),
@@ -146,6 +156,15 @@ impl<T: Clone + Send + 'static> Look<T> {
         state.ended
     }
 
+    /// [`Self::begin`] for an answer that is read from now on: a look that runs
+    /// already may have read before what the caller asks about, so it does not
+    /// count.
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    pub(crate) fn begin_anew(&'static self) -> u64 {
+        let ran = u64::from(self.state().running);
+        self.begin() + ran
+    }
+
     fn run(&self) {
         let began = Instant::now();
         let answer = std::panic::catch_unwind(self.ask).ok().flatten();
@@ -161,6 +180,7 @@ impl<T: Clone + Send + 'static> Look<T> {
         let mut state = self.state();
         state.running = false;
         state.ended += 1;
+        state.answered = answer.is_some();
         if answer.is_some() {
             state.last = answer;
         }
@@ -168,21 +188,49 @@ impl<T: Clone + Send + 'static> Look<T> {
         self.ended.notify_waiters();
     }
 
+    /// The answer once more looks have ended than `before`, what [`Self::begin`]
+    /// or [`Self::begin_anew`] returned: however long that takes. `None` where
+    /// the look failed: an older answer says nothing about now.
+    async fn after(&'static self, before: u64) -> Option<T> {
+        loop {
+            // Made before the read: a look that ends in between rings it.
+            let ended = self.ended.notified();
+            {
+                let state = self.state();
+                if state.ended > before {
+                    return state.last.clone().filter(|_| state.answered);
+                }
+            }
+            // The look that did not count is over: the one that does.
+            self.begin();
+            ended.await;
+        }
+    }
+
+    /// [`Self::after`] for a task that no connect waits for. A look that hangs
+    /// is one line in the log, however many connects find it.
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    pub(crate) async fn after_or_say(&'static self, before: u64) -> Option<T> {
+        let mut answer = std::pin::pin!(self.after(before));
+        if let Ok(answer) = tokio::time::timeout(OUT_LONG, &mut answer).await {
+            return answer;
+        }
+        if !std::mem::replace(&mut self.state().said_late, true) {
+            warn!(
+                look = self.what,
+                waited_ms = OUT_LONG.as_millis() as u64,
+                "a look at this computer has not answered; nothing waits for it, and what it \
+                 would show is not seen until it does (#3471)"
+            );
+        }
+        answer.await
+    }
+
     /// The answer of a look that ends from now on, or after [`HELLO_WAITS`] the
     /// last one there was.
     async fn answer(&'static self) -> Option<T> {
         let asked = Instant::now();
-        let before = self.begin();
-        let ends = async {
-            loop {
-                // Made before the read: a look that ends in between rings it.
-                let ended = self.ended.notified();
-                if self.state().ended > before {
-                    return;
-                }
-                ended.await;
-            }
-        };
+        let ends = self.after(self.begin());
         let in_time = tokio::time::timeout(HELLO_WAITS, ends).await.is_ok();
         let (last, say) = {
             let mut state = self.state();
@@ -207,6 +255,9 @@ impl<T: Clone + Send + 'static> Look<T> {
 /// one for a look, so [`Way`] has none for it.
 pub(crate) const LOOKS: &str = "setup.looks";
 
+/// The step from the connect's start to the upgraded socket.
+pub(crate) const DIAL: &str = "dial";
+
 /// #3471 — one connection's way to its hello, step by step. A step that took
 /// over a second is a line with its name. One that never ends is named by the
 /// watchdog, because each step after the first is the stage of the loop's pump.
@@ -228,7 +279,13 @@ impl Way {
     /// The step before has ended, and `step` begins.
     pub(crate) fn next(&mut self, step: &'static str) {
         let took = self.began.elapsed();
-        if took > SLOW && self.step != LOOKS {
+        let bound = match self.step {
+            LOOKS => Duration::MAX,
+            // Behind a proxy that inspects TLS a slow dial is the normal case.
+            DIAL => Duration::from_secs(10),
+            _ => SLOW,
+        };
+        if took > bound {
             warn!(
                 step = self.step,
                 took_ms = took.as_millis() as u64,
@@ -455,7 +512,7 @@ mod tests {
     }
 
     /// A step, or a look, of over a second is one line with its name; a quick
-    /// step, and the wait for the looks, are none.
+    /// step, a dial of a second, and the wait for the looks, are none.
     #[test]
     fn what_takes_over_a_second_is_named() {
         static LOOK: Look<()> = Look::new("a-look", || {
@@ -464,7 +521,8 @@ mod tests {
         });
         let slow = Duration::from_millis(1_050);
         let ((), said) = lines_with("took over 1 s", || {
-            let mut way = Way::begin("a-pump", "dial");
+            let mut way = Way::begin("a-pump", DIAL);
+            std::thread::sleep(slow);
             way.next("setup.keys");
             std::thread::sleep(slow);
             way.next(LOOKS);

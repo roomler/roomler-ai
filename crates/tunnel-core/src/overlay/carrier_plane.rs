@@ -172,6 +172,9 @@ struct PlaneState {
     /// decap error — the dual-org direct lockout ran silent for weeks.
     last_foreign_init_log: Option<Instant>,
     binds: Option<PlaneBinds>,
+    /// #3471 — the LAN addresses the last bind read, `None` before the first.
+    /// Kept beside `binds`, which a computer without a LAN address has not.
+    bound_to: Option<Vec<Ipv4Addr>>,
     next_engine_id: u64,
     /// Demux-routed STUN Binding responses (the plane twin of the device's
     /// channel — the srflx keepalive's query rides plane sockets whose
@@ -247,6 +250,7 @@ impl CarrierPlane {
                 last_unknown_idx_log: None,
                 last_foreign_init_log: None,
                 binds: None,
+                bound_to: None,
                 next_engine_id: 1,
                 stun_tx,
                 stun_rx: Some(stun_rx),
@@ -327,6 +331,7 @@ impl CarrierPlane {
         }
         let ifaces = direct::gather_lan_interfaces();
         let my_ips: Vec<Ipv4Addr> = ifaces.iter().map(|(ip, _)| *ip).collect();
+        self.lock().bound_to = Some(my_ips.clone());
         if my_ips.is_empty() {
             info!("carrier plane: no usable LAN interface; direct path off (relay only)");
             return None;
@@ -1703,10 +1708,41 @@ impl CarrierPlane {
         rx
     }
 
+    /// #3471 — an embedder's look at the LAN found `lan_ips`: where the last
+    /// bind read another set, the sockets are bound anew, authoritatively.
+    /// Before the first bind there is nothing to compare; that one reads the
+    /// list itself.
+    ///
+    /// ⚠️ A rebuild cuts every organisation's direct carriers, so the same set
+    /// has to be none. The look may be a minute old, and the net-change arm may
+    /// have followed the move meanwhile.
+    pub fn follow_lan(self: &Arc<Self>, lan_ips: &[Ipv4Addr]) {
+        let bound_to = self.lock().bound_to.clone();
+        if let Some(bound_to) = bound_to
+            && !direct::same_lan(&bound_to, lan_ips)
+        {
+            info!(?bound_to, now = ?lan_ips, "carrier plane: the LAN addresses changed");
+            self.request_rebuild("lan-look", true);
+        }
+    }
+
+    /// #3471 — are these the LAN sockets the plane has now? A rebuild from
+    /// before the caller subscribed was not told to it, and nobody reads the
+    /// old sockets any more. One that still runs ends with a
+    /// [`PlaneEvent::Ready`] for it.
+    pub(crate) fn holds(&self, socks: &[(Ipv4Addr, Arc<UdpSocket>)]) -> bool {
+        let st = self.lock();
+        let now = st.binds.as_ref().map_or(&[][..], |b| &b.socks);
+        let ids = |socks: &[(Ipv4Addr, Arc<UdpSocket>)]| -> Vec<_> {
+            socks.iter().map(|(_, s)| Arc::as_ptr(s)).collect()
+        };
+        st.rebuilding || ids(now) == ids(socks)
+    }
+
     /// P1-d — request a plane-wide rebuild. Debounced: an in-flight rebuild
     /// swallows the request, and a non-authoritative one (net-change storms)
     /// also respects [`REBUILD_COOLDOWN`](super::runtime::REBUILD_COOLDOWN);
-    /// authoritative triggers (resume, the embedder's fingerprint push)
+    /// authoritative triggers (resume, the embedder's look at the LAN)
     /// bypass the cooldown, matching the per-runtime R3 semantics. Sync —
     /// the executor runs on its own task, so any select arm can call this.
     pub fn request_rebuild(self: &Arc<Self>, reason: &'static str, authoritative: bool) {
@@ -2576,6 +2612,31 @@ mod tests {
         assert!(matches!(r2.recv().await, Some(PlaneEvent::Teardown { .. })));
         assert!(matches!(r1.recv().await, Some(PlaneEvent::Ready)));
         assert!(matches!(r2.recv().await, Some(PlaneEvent::Ready)));
+    }
+
+    /// #3471 — what an embedder's look found moves the plane only off other
+    /// addresses than those its last bind read, in whatever order they come.
+    /// That bind may have found none; one still to come reads the list itself.
+    #[tokio::test]
+    async fn the_plane_follows_the_lan_and_stays_where_it_is_there_already() {
+        let home = Ipv4Addr::new(192, 0, 2, 5);
+        let away = Ipv4Addr::new(198, 51, 100, 7);
+        for (bound_to, found, rebuilds) in [
+            (Some(vec![home]), vec![away], true),
+            (Some(vec![away]), vec![away], false),
+            (Some(vec![home, away]), vec![away, home], false),
+            (Some(vec![home, away]), vec![away], true),
+            (Some(vec![home]), vec![], true),
+            (Some(vec![]), vec![home], true),
+            (Some(vec![]), vec![], false),
+            (None, vec![home], false),
+        ] {
+            let plane = CarrierPlane::new();
+            plane.lock().bound_to = bound_to.clone();
+            plane.follow_lan(&found);
+            let at = format!("{bound_to:?}, now {found:?}");
+            assert_eq!(plane.lock().rebuilding, rebuilds, "{at}");
+        }
     }
 
     /// PR-B1 — the ensure_bound race lock: two orgs attaching concurrently

@@ -258,6 +258,28 @@ lists is pruned (`crates/tunnel-core/src/overlay/runtime.rs:4223`). What the
 device's own peer list says in between is in
 [§8](#the-peer-list-while-the-control-socket-is-down-4367).
 
+**Each connect also looks whether the LAN is still the one the direct sockets
+are bound to, and nothing waits for that look** (#3471, `tell_lan` in the same
+file). On a busy Windows computer listing the interfaces took over a minute, and
+it stood on the signalling loop, right behind the hello. Now it runs on a thread
+of its own, and its answer goes to the runtime as `OverlayEvent::LanFound`,
+behind the re-attach and whenever it comes. It is compared with the set the last
+bind read (`CarrierPlane::follow_lan`), never with the last connect's: the LAN
+can move between the bind and the first answer, and the network monitor moves
+the sockets as well.
+
+| The look found | What happens |
+|---|---|
+| the set the last bind read | nothing |
+| another one, also where that bind found no LAN address | the direct sockets are bound anew: once, for all organisations together |
+| either, before the runtime has its first netmap | it is kept, and compared as the runtime's loop starts |
+| nothing, it failed | nothing: "not known" is never read as "no addresses" |
+| no answer | nothing yet, and one line in the log after 10 s. The next connect waits for the look that runs and then for one more, so there is one thread, and one task for each organisation |
+
+A bind for one organisation is told to every runtime that has its netmap. One
+that is still waiting for it compares its sockets with the plane's when it gets
+there (`CarrierPlane::holds`), and moves to the new ones.
+
 ---
 
 ## 2. What a "carrier" is

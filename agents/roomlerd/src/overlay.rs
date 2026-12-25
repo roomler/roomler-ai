@@ -60,46 +60,49 @@ struct RuntimeFingerprint {
     exit_node: Option<String>,
     tenant_id: String,
     server_url: String,
-    /// The local LAN interface IP set (sorted). The config-derived fields
-    /// above are process-immutable (config changes restart the daemon), so
-    /// this is the ONE input that actually changes at runtime: after a
-    /// network move the persistent runtime's per-interface sockets are bound
-    /// to dead addresses and its punch socket STUNs from a corpse — a
-    /// changed set forces the full rebuild a move needs. IP set only (not
-    /// ifindexes): Windows renumbers ifindexes on adapter events without the
-    /// addresses changing, and the sockets are bound to addresses.
-    lan_ips: Vec<String>,
 }
 
-impl RuntimeFingerprint {
-    /// R4 — do the fields that REQUIRE a runtime respawn all match?
-    /// `lan_ips` is deliberately excluded: it is the one runtime-variable
-    /// input, and a changed set is handled by an IN-PLACE direct-plane
-    /// rebuild (`OverlayEvent::LanFound`) instead of the old
-    /// spawn-a-second-runtime path — which never told the first runtime,
-    /// left both holding direct sockets, and made the new one walk the
-    /// stable-port band, forfeiting the very 5-tuple stability rc.307/308
-    /// exist to provide.
-    fn same_shape(&self, other: &Self) -> bool {
-        self.wg_public_key == other.wg_public_key
-            && self.netstack_port == other.netstack_port
-            && self.advertised_routes == other.advertised_routes
-            && self.exit_node == other.exit_node
-            && self.tenant_id == other.tenant_id
-            && self.server_url == other.server_url
-    }
-}
-
-/// This computer's LAN addresses, sorted.
+/// This computer's LAN addresses. The IPs only, not the ifindexes: Windows
+/// renumbers those on adapter events without the addresses changing, and the
+/// direct sockets are bound to addresses.
 pub(crate) static LAN: Look<Vec<Ipv4Addr>> = Look::new("the LAN addresses", || {
-    let mut ips = tunnel_core::overlay::direct::gather_lan_ips();
-    ips.sort_unstable();
-    Some(ips)
+    let found = tunnel_core::overlay::direct::read_lan_interfaces()?;
+    Some(found.into_iter().map(|(ip, _)| ip).collect())
 });
 
 struct RuntimeSlot {
     fingerprint: RuntimeFingerprint,
+    /// [`tell_lan`] of the newest connect, which ends the one before it.
+    lan_look: Option<crate::signaling::AbortOnDrop>,
     evt_tx: mpsc::Sender<OverlayEvent>,
+}
+
+/// #3471 — tells a runtime what the look at the LAN addresses found, once more
+/// looks have ended than `before`. The LAN is the ONE input that changes while
+/// a runtime lives (the fingerprint is process-immutable: config changes restart
+/// the daemon). After a network move its direct sockets are bound to dead
+/// addresses, and it binds them anew in place (`OverlayEvent::LanFound`).
+///
+/// - In a task of its own: on a busy computer a look can take over a minute,
+///   and one can hang for good. It holds neither the connect, nor the runtime
+///   of a tenant that is switched off.
+/// - The runtime compares, not this: only the sockets' owner knows what they
+///   are bound to by now. The set of the last connect does not say it: a move
+///   can come between the bind and the first answer, and the network monitor
+///   moves the sockets too.
+fn tell_lan(
+    lan: &'static Look<Vec<Ipv4Addr>>,
+    before: u64,
+    evt_tx: &mpsc::Sender<OverlayEvent>,
+) -> Option<crate::signaling::AbortOnDrop> {
+    let evt_tx = evt_tx.downgrade();
+    let tell = async move {
+        let found = lan.after_or_say(before).await;
+        if let (Some(lan_ips), Some(evt_tx)) = (found, evt_tx.upgrade()) {
+            let _ = evt_tx.send(OverlayEvent::LanFound { lan_ips }).await;
+        }
+    };
+    Some(crate::signaling::AbortOnDrop(tokio::spawn(tell)))
 }
 
 /// rc.307 (B) — the process-lifetime runtime slots. The overlay runtime used
@@ -212,11 +215,7 @@ fn shared_carrier_plane()
     )
 }
 
-fn fingerprint_of(
-    cfg: &AgentConfig,
-    keypair: &WgKeypair,
-    lan_ips: Vec<String>,
-) -> RuntimeFingerprint {
+fn fingerprint_of(cfg: &AgentConfig, keypair: &WgKeypair) -> RuntimeFingerprint {
     RuntimeFingerprint {
         wg_public_key: keypair.public_base64(),
         netstack_port: netstack_socks_port(cfg),
@@ -224,7 +223,6 @@ fn fingerprint_of(
         exit_node: cfg.overlay_exit_node.clone(),
         tenant_id: cfg.tenant_id.clone(),
         server_url: cfg.server_url.clone(),
-        lan_ips,
     }
 }
 
@@ -270,22 +268,17 @@ pub(crate) async fn maybe_start(
 
     // rc.307 (B) — re-attach the persistent runtime when nothing that shaped
     // it changed. Take the sender clone OUTSIDE the lock before awaiting.
-    let found = (lan.ask)().unwrap_or_default();
-    let lan_ips = found.iter().map(|ip| ip.to_string()).collect();
-    let fingerprint = fingerprint_of(cfg, &keypair, lan_ips);
+    let fingerprint = fingerprint_of(cfg, &keypair);
+    // #3471 — asked for here and never waited for: [`tell_lan`].
+    let looks = lan.begin_anew();
     let existing = {
         let slots = RUNTIME_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
         slots
             .get(&cfg.tenant_id)
-            .filter(|s| s.fingerprint.same_shape(&fingerprint))
-            .map(|s| {
-                (
-                    s.evt_tx.clone(),
-                    s.fingerprint.lan_ips == fingerprint.lan_ips,
-                )
-            })
+            .filter(|s| s.fingerprint == fingerprint)
+            .map(|s| s.evt_tx.clone())
     };
-    if let Some((evt_tx, lan_ips_same)) = existing {
+    if let Some(evt_tx) = existing {
         match evt_tx
             .send(OverlayEvent::Reattach {
                 outbound: outbound.clone(),
@@ -293,26 +286,16 @@ pub(crate) async fn maybe_start(
             .await
         {
             Ok(()) => {
-                if lan_ips_same {
-                    info!("overlay: re-attached the persistent node runtime (carriers intact)");
-                } else {
-                    // R4 — the LAN IP set moved while the runtime persisted:
-                    // reattach (control plane) + rebuild the direct plane in
-                    // place (data plane). Replaces the old fresh-spawn path,
-                    // which raced the surviving runtime for the stable ports.
-                    info!(
-                        "overlay: re-attached the persistent runtime; LAN addresses changed — requesting a direct-plane rebuild"
-                    );
-                    let _ = evt_tx.send(OverlayEvent::LanFound { lan_ips: found }).await;
-                    // Store the NEW set so the next reconnect compares
-                    // against what the rebuild actually bound.
-                    if let Some(s) = RUNTIME_SLOTS
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get_mut(&cfg.tenant_id)
-                    {
-                        s.fingerprint = fingerprint.clone();
-                    }
+                info!("overlay: re-attached the persistent node runtime (carriers intact)");
+                // R4 — the LAN IP set may have moved while the runtime
+                // persisted: behind the reattach (control plane), what the look
+                // finds (data plane).
+                if let Some(s) = RUNTIME_SLOTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&cfg.tenant_id)
+                {
+                    s.lan_look = tell_lan(lan, looks, &evt_tx);
                 }
                 return Some(evt_tx);
             }
@@ -478,6 +461,7 @@ pub(crate) async fn maybe_start(
             cfg.tenant_id.clone(),
             RuntimeSlot {
                 fingerprint,
+                lan_look: tell_lan(lan, looks, &evt_tx),
                 evt_tx: evt_tx.clone(),
             },
         );
@@ -1223,22 +1207,15 @@ mod fingerprint_tests {
             exit_node: None,
             tenant_id: "t1".into(),
             server_url: "https://roomler.ai".into(),
-            lan_ips: vec!["192.168.68.5".into()],
         }
     }
 
-    /// R4 — the respawn/rebuild split: a lan_ips-only difference is
-    /// same-shape (⇒ reattach + in-place plane rebuild, never a second
-    /// runtime), while any process-immutable field difference is not
-    /// (⇒ the old fresh-spawn path).
+    /// R4 — a difference in any process-immutable field is a fresh runtime.
+    /// The LAN addresses are none of them (#3471): a roam re-attaches, and the
+    /// runtime binds its sockets anew in place.
     #[test]
-    fn lan_ips_change_is_same_shape_immutable_fields_are_not() {
+    fn a_changed_immutable_field_is_another_fingerprint() {
         let a = base();
-        let mut roamed = base();
-        roamed.lan_ips = vec!["10.20.30.40".into()];
-        assert!(a.same_shape(&roamed), "a roam must not respawn the runtime");
-        assert!(a != roamed, "but it is still a fingerprint difference");
-
         for mutate in [
             |f: &mut RuntimeFingerprint| f.wg_public_key = "other".into(),
             |f: &mut RuntimeFingerprint| f.netstack_port = Some(1080),
@@ -1249,10 +1226,7 @@ mod fingerprint_tests {
         ] {
             let mut m = base();
             mutate(&mut m);
-            assert!(
-                !a.same_shape(&m),
-                "an immutable-field change must force a respawn"
-            );
+            assert!(a != m, "an immutable-field change must force a respawn");
         }
     }
 }
@@ -1674,8 +1648,8 @@ mod runtime_alive_tests {
                         exit_node: None,
                         tenant_id: tenant.into(),
                         server_url: "https://example.invalid".into(),
-                        lan_ips: Vec::new(),
                     },
+                    lan_look: None,
                     evt_tx,
                 },
             );
@@ -1728,14 +1702,19 @@ mod lan_look_tests {
     impl Node {
         /// The slots are process-global: each cell has a `tenant` of its own.
         fn new(tenant: &str) -> Self {
+            Self::with_room(tenant, 8)
+        }
+
+        fn with_room(tenant: &str, room: usize) -> Self {
             let mut cfg = crate::config::test_fixture();
             let keypair = WgKeypair::generate();
             cfg.tenant_id = tenant.into();
             cfg.overlay_enabled = true;
             cfg.overlay_wg_secret_key = Some(keypair.secret_base64());
-            let (evt_tx, events) = mpsc::channel(8);
+            let (evt_tx, events) = mpsc::channel(room);
             let slot = RuntimeSlot {
-                fingerprint: fingerprint_of(&cfg, &keypair, Vec::new()),
+                fingerprint: fingerprint_of(&cfg, &keypair),
+                lan_look: None,
                 evt_tx,
             };
             RUNTIME_SLOTS.lock().unwrap().insert(tenant.into(), slot);
@@ -1807,6 +1786,81 @@ mod lan_look_tests {
         node.cfg.overlay_enabled = false;
         assert!(!node.connects(&NEVER).await);
         assert_eq!(node.told().await, "no sender is left");
+    }
+
+    /// A look that hangs is one line in the log, however many connects find it.
+    #[test]
+    fn a_hung_look_at_the_lan_is_one_line() {
+        static NEVER: Look<Vec<Ipv4Addr>> = Look::new("the LAN addresses", || {
+            std::thread::sleep(Duration::from_secs(30));
+            None
+        });
+        let connects = async {
+            let node = Node::new("t-3471-line");
+            for _ in 0..3 {
+                assert!(node.connects(&NEVER).await);
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            RUNTIME_SLOTS.lock().unwrap().remove("t-3471-line");
+        };
+        let log = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(log.clone()).finish();
+        // Tokio's time is paused, so the minutes take none.
+        let mut paused = tokio::runtime::Builder::new_current_thread();
+        let paused = paused.enable_all().start_paused(true).build().unwrap();
+        roomler_log_capture::with_default(subscriber, || paused.block_on(connects));
+        let text = log.saw("a look at this computer has not answered");
+        let lines = text.lines().filter(|l| l.contains("has not answered"));
+        assert_eq!(lines.count(), 1, "{text}");
+    }
+
+    /// The runtime's channel is full as the look answers, so the task waits in
+    /// its send, with a sender of the runtime in hand. The runtime ends all the
+    /// same when its organisation is switched off, and when a new one takes its
+    /// place, which is not told by the old one's look.
+    #[tokio::test]
+    async fn a_task_that_waits_for_room_keeps_no_runtime() {
+        static LAN: Look<Vec<Ipv4Addr>> = Look::new("the LAN addresses", || {
+            Some(vec![Ipv4Addr::new(198, 51, 100, 7)])
+        });
+        for replaced in [false, true] {
+            let mut node = Node::with_room("t-3471-room", 1);
+            assert!(node.connects(&LAN).await);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut new = replaced.then(|| Node::new("t-3471-room"));
+            if !replaced {
+                node.cfg.overlay_enabled = false;
+                assert!(!node.connects(&LAN).await);
+            }
+            assert_eq!(node.told().await, "re-attach");
+            assert_eq!(node.told().await, "no sender is left", "{replaced}");
+            if let Some(new) = &mut new {
+                assert_eq!(new.told_more().await, "nothing");
+            }
+        }
+        RUNTIME_SLOTS.lock().unwrap().remove("t-3471-room");
+    }
+
+    /// A connect that finds a look running does not take its answer, which may
+    /// be from before the change: it looks once more.
+    #[tokio::test]
+    async fn a_connect_does_not_take_an_answer_from_before_it() {
+        static SAYS: Mutex<Ipv4Addr> = Mutex::new(Ipv4Addr::new(192, 0, 2, 5));
+        static LAN: Look<Vec<Ipv4Addr>> = Look::new("the LAN addresses", || {
+            let read = *SAYS.lock().unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            Some(vec![read])
+        });
+        let mut node = Node::new("t-3471-joined");
+        assert!(node.connects(&LAN).await);
+        assert_eq!(node.told().await, "re-attach");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        *SAYS.lock().unwrap() = Ipv4Addr::new(198, 51, 100, 7);
+        assert!(node.connects(&LAN).await);
+        assert_eq!(node.told().await, "re-attach");
+        assert_eq!(node.told().await, "on [198.51.100.7]");
+        assert_eq!(node.told_more().await, "nothing");
+        RUNTIME_SLOTS.lock().unwrap().remove("t-3471-joined");
     }
 
     /// Each connect tells the runtime what its look found, once, behind the

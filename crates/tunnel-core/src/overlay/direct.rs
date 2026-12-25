@@ -197,6 +197,12 @@ pub fn gather_lan_ips() -> Vec<Ipv4Addr> {
 /// `if-addrs` can't supply one (then egress can't be pinned — the socket falls
 /// back to rc.143 source-IP binding only). Deduped by IP.
 pub fn gather_lan_interfaces() -> Vec<(Ipv4Addr, Option<u32>)> {
+    read_lan_interfaces().unwrap_or_default()
+}
+
+/// [`gather_lan_interfaces`], but `None` where the interfaces could not be
+/// listed: not known, which is not "none" (#3471).
+pub fn read_lan_interfaces() -> Option<Vec<(Ipv4Addr, Option<u32>)>> {
     let mut out: Vec<(Ipv4Addr, Option<u32>)> = Vec::new();
     let filter = lan_iface_filter_enabled();
     // A WSL2 guest under MIRRORED networking has NO LAN identity of its own:
@@ -214,7 +220,7 @@ pub fn gather_lan_interfaces() -> Vec<(Ipv4Addr, Option<u32>)> {
     // The guest keeps srflx + relay, which is the honest reachability of a
     // machine with no independent network presence.
     if wsl_mirrored_guard_enabled() && wsl2_mirrored_networking() {
-        return out;
+        return Some(out);
     }
     if let Ok(addrs) = if_addrs::get_if_addrs() {
         for a in addrs {
@@ -253,8 +259,20 @@ pub fn gather_lan_interfaces() -> Vec<(Ipv4Addr, Option<u32>)> {
                 out.push((ip, a.index));
             }
         }
+        Some(out)
+    } else {
+        None
     }
-    out
+}
+
+/// #3471 — are these the same LAN addresses, in whatever order?
+pub(crate) fn same_lan(a: &[Ipv4Addr], b: &[Ipv4Addr]) -> bool {
+    let sorted = |ips: &[Ipv4Addr]| {
+        let mut ips = ips.to_vec();
+        ips.sort_unstable();
+        ips
+    };
+    sorted(a) == sorted(b)
 }
 
 /// First `(ip, ifindex)` from the deny-listed LAN gather — the physical-uplink
