@@ -3,9 +3,10 @@
 **Issue:** [#4494](https://github.com/gjovanov/roomler-ai/issues/4494) · **Status:** claimed 2026-11-27, from
 [#3882](https://github.com/gjovanov/roomler-ai/issues/3882). P0, the lab's RED read, is done. P2, the server read, is
 in production behind its switch, which is off. P1, the agent's word, is merged
-([#4552](https://github.com/gjovanov/roomler-ai/pull/4552), 2026-11-28) and reaches the field with the next agent
-release. AC1 to AC4 and AC6 are met; nothing else is. D1–D5 were ruled on #4494 on 2026-11-27, as recommended; D6 is
-open, and is P3's.
+([#4552](https://github.com/gjovanov/roomler-ai/pull/4552), 2026-11-28) and ships since agent 0.4.240. P3, the
+devices list's chip, is built ([#5222](https://github.com/roomler/roomler-ai/pull/5222)) and shows once that switch is
+on. AC1 to AC4, AC6 and AC7 are met; nothing else is. D1–D5 were ruled on #4494 on 2026-11-27, as recommended; D6 is
+P3's, built as recommended.
 **Builds on:** [FR-43](FR-43-macos-single-enrollment.md) (the one-row Mac: the supervisor, the delegation channel,
 `Status.gui_worker`), [FR-93](FR-93-wayland-out-of-the-box.md) P2b (the `desktop` brief: a claim on the row that the
 server counts)
@@ -286,12 +287,32 @@ root daemon with `macos_one_row` on and the supervisor off, whose word is `super
 
 ### The devices list (P3)
 
-A chip from the word, beside the permission warnings in `AgentsSection`'s table and cards
-([`AgentsSection.vue:448-450`](../../ui/src/components/admin/AgentsSection.vue#L448-L450),
-[`:738-739`](../../ui/src/components/admin/AgentsSection.vue#L738-L739)), made by a function next to
-`permissionWarnings` ([`agentCodecChips.ts:92-115`](../../ui/src/components/admin/agentCodecChips.ts#L92-L115)). It
-follows the list's rule for "needs a person" chips (`docs/ui.md`, the devices list's chips): it appears only when the
-word is there, and stays silent when it is not. Which reasons warn and which only inform is D6.
+A chip from the word, beside the permission warnings in `AgentsSection`'s table and cards, made by `screenWorkerChip`
+next to `permissionWarnings` (`ui/src/components/admin/agentCodecChips.ts`). It follows the list's rule for "needs a
+person" chips (`docs/ui.md`, the devices list's chips): it appears only when the word is there, and stays silent when it
+is not. Its texts are `devices.screenWorker` in the UI's one language file, `ui/src/locales/en.json`. A device has no
+page of its own beyond the list, and what a controller sees inside a session is out of scope, so the table and the cards
+are the two places. The page offers no `?gui_worker=` filter: that is the API's.
+
+| the word, on a connected Mac | the chip | colour (D6) | what its tooltip adds |
+|---|---|---|---|
+| `no-console-user` | `screen worker not attached: nobody signed in` | neutral | the worker starts by itself when somebody signs in at the Mac |
+| `starting` | `screen worker not attached: starting` | neutral | it takes a few seconds; if it lasts, the device's log |
+| `gave-up` | `screen worker not attached: gave up` | warning | the log line to look for and where, then a restart of the Mac |
+| `supervisor-off` | `screen worker not attached: switched off` | warning | the key to set in root's config, then a restart of the Mac |
+| `launchd-owns`, one row | `screen worker not attached: left to macOS` | warning | the LaunchAgent is in the way; the installer, run again, removes it |
+| `launchd-owns`, two rows | `screen worker not attached: left to macOS` | neutral | the person's half has the screen and is a device of its own; nothing to fix |
+| `not-attached`, with another reason or none | `screen worker not attached` | neutral | the reason's word as it came, when there is one |
+| `unsupervised`, `attached`, another state, no word | none | | |
+
+Each tooltip starts with what the state means: a session to this device shows no picture until the worker attaches. What
+the remedies rest on: the supervisor tries again after the console session ends (`Action::NoGuiSession` clears the fast
+exits) and after the daemon starts; the switches are read once, at that start; and the package's guard removes the
+LaunchAgent on a supervised Mac (`daemon_supervises_gui_worker`, `agents/roomlerd/packaging/macos/postinstall`).
+
+A device that is not online shows no chip, because its row keeps the last word it announced. The page patches presence
+live and the caps only when it reads the list, so a device that comes back online drops the word the page still held
+from before (`applyPresence`, `ui/src/stores/agents.ts`), and says nothing until the next read of the list.
 
 ### Kill switches
 
@@ -324,7 +345,7 @@ commit message says why.
 | P2, built (the type is P2's) | caps without the word serialise without the key and parse to `None`; a word with an unknown key inside it parses; an older reader parses caps that carry it; the spellings are locked (`gui_worker_wire_shape_is_locked_and_additive`, `an_older_reader_parses_caps_that_carry_the_gui_worker_word`, `gui_worker_spellings_are_locked`, in `crates/remote_control/src/models.rs`) | no field: the stub without its serde attributes put `"gui_worker": null` on every hello |
 | P2, built | a device response leaves the word out while the switch is off, and keeps the rest of its caps (`gui_worker_read_tests`, `crates/modules/fleet/src/agent.rs`) | the stub served the stored caps as they are |
 | P2, built | the integration test, `crates/tests/src/gui_worker_tests.rs` (AC6): with the switch on, each state and an absent word counted in both overviews, online and in total, and the filter's rows; with it off, no `gui_workers`, no word in a row and the filter refused | no read |
-| P3 | Vitest beside `permissionWarnings`' tests ([`agentCodecChips.spec.ts:109`](../../ui/src/__tests__/components/agentCodecChips.spec.ts#L109)): no chip for no word, `unsupervised` or `attached`, and D6's chip for each reason | no chip |
+| P3, built | Vitest, `ui/src/__tests__/components/screenWorkerChip.spec.ts`: D6's chip for each reason, with its text in every language file; the state alone for a reason the page does not know; no chip for no word, `unsupervised`, `attached`, another state, a device that is not online or another OS; a word from before a reconnect is dropped; the chip in the table and on the card | no chip |
 
 ### Lab cells
 
@@ -350,7 +371,7 @@ docs; P5 checks that they are whole.
 | P0 | the RED read of C1–C4 and the lag's split (C5), on the current release and the current server; no code | none: it reads and changes nothing | done: C1–C4 read RED (AC1) and C5's split (AC2) on 2026-11-27 (the field log); no layer comes near one beat, so P1 goes ahead (D2) |
 | P1 | the agent: `AgentCaps.gui_worker` in `crates/remote_control`, filled by a Mac's daemon, in the hello and at once on each attach, detach and change of the supervisor's state; `Status.gui_worker` takes the same `state` and `reason` (D5) | inert while `ROOMLER__RC__GUI_WORKER_READ` is off, and dropped by an older server | merged 2026-11-28, [#4552](https://github.com/gjovanov/roomler-ai/pull/4552): its tests read RED on a stub, then GREEN, in CI (AC3, AC4); it reaches the field with the next agent release, and P4 reads it there |
 | P2 | the server: the counts in both overviews, the device list's filter, and the word left out of every device response while the switch is off | `ROOMLER__RC__GUI_WORKER_READ`, default off | built, [#4516](https://github.com/gjovanov/roomler-ai/pull/4516): its integration test read RED, then GREEN, in CI (AC6); in production since 2026-11-27 with its switch off (the field log) |
-| P3 | the devices list: the chip, in the table and the cards (D6) | the same switch: off, the rows carry no word, so there is no chip | not started |
+| P3 | the devices list: the chip, in the table and the cards (D6) | the same switch: off, the rows carry no word, so there is no chip | built, [#5222](https://github.com/roomler/roomler-ai/pull/5222): its tests read RED with each part taken out, then GREEN (AC7); nothing shows in production while the switch is off |
 | P4 | the field read of C1–C5 on the release with P1 and the server with P2 and P3, with the switch turned on in production (the operator's step); a wrong reading turns it off again, and the default turns on once every cell reads green | the switch | not started |
 | P5 | the docs: the field and its wire name, the chip and its page, the macOS row table, the server read, and the `docs/README.md` rows | none: docs | not started |
 
@@ -373,7 +394,7 @@ docs; P5 checks that they are whole.
   `one_row`, online and in total, with the rows that sent no word as `unknown`, and the device list's filter returns
   exactly the org's online rows in the state asked for. With the switch off, the overviews carry no `gui_workers`, the
   list's rows carry no word, and the filter is refused.
-- [ ] **AC7** (P3): Vitest: no chip for no word, `unsupervised` or `attached`; for `not-attached`, the chip D6 rules,
+- [x] **AC7** (P3): Vitest: no chip for no word, `unsupervised` or `attached`; for `not-attached`, the chip D6 rules,
   with its reason in words.
 - [ ] **AC8** (P4, field, read RED first): C1, a one-row Mac with a person signed in and the worker unable to start,
   reads `not-attached` with `gave-up` on the server's device list and in the org overview's counts.
@@ -391,8 +412,8 @@ docs; P5 checks that they are whole.
 ## Open decisions
 
 The operator ruled D1 to D5 on #4494 on 2026-11-27
-([comment](https://github.com/gjovanov/roomler-ai/issues/4494#issuecomment-7216994923)), each as recommended. D6 stays
-open.
+([comment](https://github.com/gjovanov/roomler-ai/issues/4494#issuecomment-7216994923)), each as recommended. D6 was
+left to P3.
 
 | decision | ruling (2026-11-27) |
 |---|---|
@@ -401,7 +422,7 @@ open.
 | D3 | as recommended: out of this FR |
 | D4 | as recommended: `gui_worker` on the wire, "screen worker" on screen, the three states and five reasons above. P2 adds the type the server stores, so the spellings are fixed when P2 merges, and after that they are only ever added to |
 | D5 | as recommended; it is P1's |
-| D6 | **open**: P3 rules it with P0's reads in hand |
+| D6 | built as recommended, by P3 ([#5222](https://github.com/roomler/roomler-ai/pull/5222)), with P0's reads in hand: C1's give-up warns and C4's login window informs. The recommendation gives `launchd-owns` on a two-row row no colour; AC7 asks for a chip on every `not-attached` word, so it is neutral and says that nothing needs fixing |
 
 - **D1, one field for all platforms, or macOS only?** Recommended: one field whose name says no OS, produced only by a
   Mac's daemon in this FR. Only macOS has a supervised worker
