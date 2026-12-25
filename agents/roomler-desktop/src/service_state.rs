@@ -54,6 +54,16 @@ fn state(ask: &impl Ask) -> (&'static str, bool) {
     }
 }
 
+/// #5214 — the kind for a command that writes the config: whose that is depends on the
+/// service alone. So where there is none, it is `"none"` too where only Task Scheduler did
+/// not answer: with that one off for good, nobody could enroll in the app otherwise.
+fn to_write(ask: &impl Ask) -> &'static str {
+    match state(ask).0 {
+        "unknown" if service(ask) == Ok(None) => "none",
+        kind => kind,
+    }
+}
+
 fn service(ask: &impl Ask) -> Result<Option<bool>, u32> {
     let [name, retired] = SERVICES;
     match ask.service(name) {
@@ -86,7 +96,7 @@ fn task(ask: &impl Ask) -> Result<bool, u32> {
 }
 
 #[cfg(windows)]
-pub use live::{here, say_that_it_asks_itself};
+pub use live::{here, here_to_write, say_that_it_asks_itself};
 
 #[cfg(windows)]
 mod live {
@@ -120,6 +130,11 @@ mod live {
     pub fn here() -> (String, bool) {
         let (kind, runs) = state(&Windows);
         (kind.to_string(), runs)
+    }
+
+    /// The kind of this device's service for a command that writes the config ([`to_write`]).
+    pub fn here_to_write() -> String {
+        to_write(&Windows).to_string()
     }
 
     /// From the app's start on, asked or not, for as long as this process lives, an event
@@ -410,6 +425,40 @@ mod tests {
                 ..device(service, there)
             };
             assert_eq!(state(&d), (task_fails, runs), "{service:?}, no account");
+        }
+    }
+
+    /// #5214 — the config of a command that writes: where there is no service it is the
+    /// person's, whatever Task Scheduler says. Refused only where the service manager gave
+    /// no answer and no task told whose device it is.
+    #[test]
+    fn a_writer_is_refused_only_where_the_service_itself_is_not_known() {
+        let (there, denied, lost) = (Some(Ok(Some(ME))), Err(ACCESS_DENIED), Err(RPC_FAILED));
+        let (services, persons) = (Ok(true), Ok(false));
+        let refused = crate::commands::is_the_services(None, true);
+        assert!(refused.is_err());
+        for (service, with_task, without, task_fails) in [
+            (Some(Ok(true)), &services, &services, &services),
+            (Some(Ok(false)), &persons, &services, &services),
+            (None, &persons, &persons, &persons),
+            (Some(denied), &persons, &refused, &refused),
+            (Some(lost), &persons, &refused, &refused),
+        ] {
+            let got = |d: &Played| crate::commands::is_the_services(Some(to_write(d)), true);
+            for (task, want) in [
+                (there, with_task),
+                (None, without),
+                (Some(Err(RPC_FAILED)), task_fails),
+                (Some(Err(ACCESS_DENIED)), task_fails),
+            ] {
+                let d = device(service, task);
+                assert_eq!(&got(&d), want, "{service:?}, {task:?}");
+            }
+            let d = Played {
+                no_account: true,
+                ..device(service, there)
+            };
+            assert_eq!(&got(&d), task_fails, "{service:?}, no account");
         }
     }
 
