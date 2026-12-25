@@ -1118,6 +1118,9 @@ mod tests {
     /// capture's injector drops it while nobody's session is on screen.
     #[test]
     fn the_automatic_injector_drops_relative_motion_off_screen() {
+        // This thread's own seat: another test's capture may be viewing meanwhile.
+        let seat = crate::capture::seat_guard::Seat::unlocked("off-screen");
+        seat.shows(None);
         let (tablet, rel) = written_rel(vec![InputMsg::MouseRel { dx: 100, dy: 0 }], true);
         assert_eq!(tablet, []);
         assert_eq!(rel, []);
