@@ -237,6 +237,28 @@ impl Bound {
         timeout(WAIT, ended).await.expect("the bind ends");
     }
 
+    /// The client has sent a ChannelBind since it had sent `before` of them.
+    async fn bind_is_out(&self, before: usize) {
+        let out = async {
+            while self.path.binds() == before {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(WAIT, out).await.expect("the bind is sent");
+    }
+
+    /// No bind of a closed client still runs: the bindings are held by the
+    /// client, its relay and this cell alone. Its read loop held them too, and
+    /// so does each bind until it has said how it ended.
+    async fn no_bind_runs(&self) {
+        let ended = async {
+            while Arc::strong_count(&self.bindings) > 3 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(WAIT, ended).await.expect("the bind ends");
+    }
+
     /// The client's datagram reaches the peer through the relay.
     async fn says(&self, what: &[u8]) -> std::result::Result<(), String> {
         self.relay
@@ -454,6 +476,75 @@ async fn sends_go_on_while_a_bind_waits_for_its_answer() {
         .await
         .expect("a close waits for the bind's answer")
         .unwrap();
+}
+
+/// A bind the client's own close cuts short is no failure: the channel goes
+/// with the client, and no data of its peer is left to go another way. The
+/// overlay's relay-band probe closes its allocation so, about 20 minutes
+/// apart, and each of its binds was logged as a channel that stays without
+/// one. A bind that starts as the client closes is no failure either, and it
+/// ends another way: its request goes out and no one reads the answer.
+#[tokio::test]
+async fn a_bind_the_clients_own_close_cuts_is_no_failure() {
+    let mut failed = vec![];
+    for bind in ["first", "refresh", "after the close"] {
+        // The last bind has to run out of tries. The others must not.
+        let after = bind == "after the close";
+        let mut c = Bound::new(if after { 10 } else { 0 }).await;
+        if bind == "refresh" {
+            c.refresh_is_due().await;
+        } else {
+            // Another peer at the same address, so its permission stands.
+            c.peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        }
+        c.path.set(BINDS_LOST);
+        let before = c.path.binds();
+        if after {
+            c.client.close().await.unwrap();
+        }
+        c.relay
+            .send_to(b"starts the bind", c.peer_addr())
+            .await
+            .unwrap();
+        c.bind_is_out(before).await;
+        if !after {
+            c.client.close().await.unwrap();
+        }
+        c.no_bind_runs().await;
+
+        let b = c.binding().await.unwrap();
+        if b.failures > 0 || b.state() == BindingState::Failed {
+            failed.push(bind);
+        }
+    }
+    // The first failure in a row is the one that is logged.
+    assert!(failed.is_empty(), "counted, so logged: {failed:?}");
+}
+
+/// A bind cut in the same way on a client that lives on is a failure like any
+/// other: it is counted, so logged, and the channel is bound again.
+#[tokio::test]
+async fn a_bind_cut_on_a_client_that_lives_is_a_failure() {
+    let c = Bound::new(0).await;
+    c.refresh_is_due().await;
+    c.path.set(BINDS_LOST);
+    let before = c.path.binds();
+    c.says(b"starts the refresh")
+        .await
+        .expect("the relay sends");
+    c.bind_is_out(before).await;
+    {
+        let client = c.client.client_internal.lock().await;
+        client.tr_map.lock().await.close_and_delete_all();
+    }
+    c.refresh_ended().await;
+    let b = c.binding().await.unwrap();
+    assert_eq!((b.state(), b.failures), (BindingState::Failed, 1));
+    c.path.set(UP);
+
+    c.is_bound_again().await;
+    assert_eq!(c.binding().await.unwrap().failures, 0);
+    c.client.close().await.unwrap();
 }
 
 /// A request that cannot be sent leaves no transaction behind, so a bind

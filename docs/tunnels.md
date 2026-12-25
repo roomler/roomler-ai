@@ -586,8 +586,8 @@ Now a failed bind of any kind keeps the channel under its number (`Binding::bind
 `crates/vendored/turn/src/client/binding.rs:53`). What the peer sends on it still arrives, data
 for the peer goes in Send indications meanwhile, and a send binds the same number again: 2 s
 after the failure, then after twice as long each time, up to 60 s. A 438 is no failure: the bind
-asks again at once with the nonce it brings (`RelayConnInternal::bind`, `relay_conn.rs:552`). And
-a bind waits for its answer with no lock held (`relay_conn.rs:601-612`): upstream's held the
+asks again at once with the nonce it brings (`RelayConnInternal::bind`, `relay_conn.rs:548`). And
+a bind waits for its answer with no lock held (`relay_conn.rs:597-608`): upstream's held the
 client's, so no datagram to any peer of that relay left for up to 7.8 s. The cells are
 `crates/vendored/turn/src/client/relay_conn/rebind_test.rs`: this crate's own server on loopback,
 and a client whose way to it is cut.
@@ -595,9 +595,18 @@ and a client whose way to it is cut.
 In the agent's log a streak of failures is two lines at WARN, from `turn::client::binding`:
 `channel 0x4000 to <peer>: the bind failed (<why>); its data goes in Send indications until one
 succeeds`, and `…: bound again after <n> failed binds`. The first alone is a peer still on Send
-indications, or a relay that went away. `bind() for refresh failed`, upstream's line, never
-reaches that log: the agent keeps `turn::client::relay_conn` at ERROR
+indications, or a relay that was closed before a bind succeeded. `bind() for refresh failed`,
+upstream's line, never reaches that log: the agent keeps `turn::client::relay_conn` at ERROR
 (`crates/agent-core/src/logging.rs:510`), whatever `RUST_LOG` says.
+
+A bind still in flight when the daemon closes the relay itself is no failure, and writes neither
+line at WARN (`BindingManager::bind_failed`, `binding.rs:143`; one line at DEBUG says so). Up to
+0.4.259 it wrote the first, with `(transaction closed)` as its reason and nothing after it. The
+netcheck's relay-band probe made most of them: every 20 minutes it sends a datagram to each of the
+host's own public addresses, port 9, from an allocation it closes as soon as it has its answer
+(`probe_relay_band`, `crates/tunnel-core/src/overlay/netcheck.rs:146`). So in a log of 0.4.259 a
+line that names port 9 and `(transaction closed)` is no fault. What decides is that the client was
+closed, not the reason: a bind that starts beside the close ends as one no one answered.
 
 ### ⚠️ The same trap, a third time: a closed ICE agent kept by its mDNS resolution (#1740)
 

@@ -116,6 +116,8 @@ pub(crate) struct BindingManager {
     chan_map: HashMap<u16, String>,
     addr_map: HashMap<String, Binding>,
     next: u16,
+    /// Roomler patch (#4971): the client was closed.
+    closed: bool,
 }
 
 impl BindingManager {
@@ -124,7 +126,29 @@ impl BindingManager {
             chan_map: HashMap::new(),
             addr_map: HashMap::new(),
             next: MIN_CHANNEL_NUMBER,
+            closed: false,
         }
+    }
+
+    /// Roomler patch (#4971): the client closes, and its channels go with it.
+    pub(crate) fn close(&mut self) {
+        self.closed = true;
+    }
+
+    /// Roomler patch (#4971): a bind for `addr`'s channel ended with `err`.
+    /// Whether that is a failure: it is none once the client was closed,
+    /// whatever the error, for no data is left to go another way. A bind the
+    /// close cut ends as a closed transaction, and one that started beside
+    /// the close as a request no one answered.
+    pub(crate) fn bind_failed(&mut self, addr: &SocketAddr, now: Instant, err: &Error) -> bool {
+        if self.closed {
+            log::debug!("the client closed before the bind for {addr} was answered ({err})");
+            return false;
+        }
+        if let Some(b) = self.get_by_addr(addr) {
+            b.bind_failed(now, err);
+        }
+        true
     }
 
     pub(crate) fn assign_channel_number(&mut self) -> u16 {

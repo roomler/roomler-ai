@@ -485,6 +485,9 @@ impl ClientInternal {
     /// Closes this client.
     async fn close(&mut self) {
         self.close_notify.cancel();
+        // Roomler patch (#4971): before the transactions are cut below, so
+        // that a bind among them ends knowing why.
+        self.binding_mgr.lock().await.close();
         {
             let mut read_ch_tx = self.read_ch_tx.lock().await;
             read_ch_tx.take();

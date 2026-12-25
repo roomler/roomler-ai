@@ -33,7 +33,8 @@
 #     the transaction of a request that could not be sent. A 438 answer's new
 #     nonce is used at once, where upstream's bind threw it away. The first
 #     failure in a row and the bind that ends them are logged from
-#     src/client/binding.rs.
+#     src/client/binding.rs. A bind the client's own close ends is none:
+#     `close` (src/client/mod.rs) tells the bindings first.
 #   - src/client/relay_conn/rebind_test.rs, declared in
 #     src/client/relay_conn.rs: the cells of those (#4971).
 
