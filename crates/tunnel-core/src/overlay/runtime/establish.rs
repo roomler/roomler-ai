@@ -876,6 +876,12 @@ impl OverlayRuntime {
                 // and that one is asking already.
                 if !wg.has_relay_probe(&cfg.public_key) {
                     self.install_floor(wg, by_node, tun, coord, nid, &cfg).await;
+                    // On a relay the end with the smaller key asks. When that is
+                    // the other one and it gave up first, its question came here
+                    // before the floor, and it asks again only after 5 s.
+                    if self.keypair.public.to_bytes() > cfg.public_key {
+                        wg.poke_handshake(&cfg.public_key);
+                    }
                 }
             }
             if !by_node.contains_key(&nid) {

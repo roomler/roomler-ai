@@ -6243,6 +6243,28 @@ mod tests {
         }
     }
 
+    /// #5213 — on a relay the end with the smaller key asks. When the other end
+    /// gave up first, its question came before our floor, and it repeats it only
+    /// after 5 s. So this end asks once on its own floor, whichever key it has.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_floor_of_a_give_up_asks_once_from_either_end() {
+        for smaller in [true, false] {
+            let mut g = loop {
+                let g = GiveUp::new().await;
+                if (g.ours.public.to_bytes() < g.theirs.public.to_bytes()) == smaller {
+                    break g;
+                }
+            };
+            g.on_a_dead(DirectTier::Lan, None).await;
+            g.sweep().await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let asked = std::iter::from_fn(|| g.on_derp.try_recv().ok())
+                .filter(|(_, frame)| frame[32] == 1)
+                .count();
+            assert_eq!(asked, 1, "our key is the smaller one: {smaller}");
+        }
+    }
+
     /// #5213 — the floor takes nothing from the way back. The peer may still
     /// hold the direct path and ask over it. A node with no carrier at all drops
     /// that on a tier it has just struck; on the floor it answers beside it.
