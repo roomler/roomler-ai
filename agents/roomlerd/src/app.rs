@@ -5685,6 +5685,15 @@ async fn run_cmd(
         // #2987 — a worker whose daemon is gone stops through this door.
         shutdown_tx.clone(),
     ));
+    // #3750 — and one whose login session ends leaves with a code of its own,
+    // so the daemon starts the next login's worker at once.
+    #[cfg(target_os = "macos")]
+    if supervised {
+        let restart = restart.clone();
+        roomlerd::macos_supervisor::login::leave_with_the_session(move || {
+            restart.leave_with(roomlerd::watchdog::SESSION_ENDED_EXIT_CODE)
+        });
+    }
     #[cfg(not(unix))]
     let _ = supervised;
 

@@ -4153,6 +4153,27 @@ flowchart TB
 | The GUI half killed | launchd restarts it | the supervisor respawns it within about 6 s; the control WS stays up |
 | Nobody logged in | `<name>` offline, `<name>-daemon` online on the mesh | the same |
 
+**One worker a login (#3750).** The supervisor reads the console every 5 s, and a
+worker serves one login of one person, not the person. Two logins of one person share
+a uid, so a log-out and a login between two reads show only in the console login's
+audit session. The daemon reads that number from `IOConsoleUsers` in the I/O registry
+([`login.rs:122`](../agents/roomlerd/src/macos_supervisor/login.rs#L122)), because the
+window server does not answer a root process outside every login session.
+
+| What happens at the screen | What the supervisor does |
+|---|---|
+| A log-out, seen at a read | stops the worker: `no-console-user` |
+| The same person signs out and in between two reads | replaces the worker in that same read ([`macos_supervisor.rs:147`](../agents/roomlerd/src/macos_supervisor.rs#L147)) |
+| Another person signs in, or is switched to | the same |
+| The screen locks and unlocks | nothing: it is the same login |
+| The login's number cannot be read | compares the person alone, as before |
+
+The worker looks as well: every 2 s it asks whether it is still in a login session, and
+two misses in a row end it with exit code 33, `SESSION_ENDED_EXIT_CODE`
+([`login.rs:103`](../agents/roomlerd/src/macos_supervisor/login.rs#L103)). That end is
+no fault, so it has no backoff, no fast exit counted and no crash recorded
+([`macos_supervisor.rs:306`](../agents/roomlerd/src/macos_supervisor.rs#L306)).
+
 ⚠️ **On a supervised Mac, don't delete the `<name>` row as a duplicate.** The worker
 runs on that enrollment, so it is what the daemon's row streams through until P3.
 Measured on 0.4.191: with `<name>` deleted, the worker exits 7 at every spawn, the

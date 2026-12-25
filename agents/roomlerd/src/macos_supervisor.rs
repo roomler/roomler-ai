@@ -54,6 +54,9 @@
 use roomler_ai_remote_control::models::GuiWorkerBrief;
 use std::time::Duration;
 
+/// #3750 — which login a worker serves, as distinct from whose.
+pub mod login;
+
 /// How often the supervisor re-reads the world (console user, worker health).
 /// launchd exposes no session-change callback we can subscribe to cheaply, so
 /// this is a poll; 5 s is far below any human-noticeable login latency and
@@ -104,6 +107,11 @@ pub struct Inputs {
     pub consecutive_fast_exits: u32,
     /// The uid our own live worker was spawned for, if we have one.
     pub worker_uid: Option<u32>,
+    /// #3750 — which of that person's logins is at the console
+    /// ([`login::console_login`]); `None` when it could not be read.
+    pub console_login: Option<u32>,
+    /// #3750 — the console login read before our own live worker was spawned.
+    pub worker_login: Option<u32>,
 }
 
 /// The supervisor's next move.
@@ -124,7 +132,8 @@ pub enum Action {
     HandBack(u32),
     /// Spawn a worker for this uid.
     Spawn(u32),
-    /// The console user changed under a worker we own: replace it.
+    /// The console user changed under a worker we own, or signed out and in
+    /// again (#3750): replace it.
     Replace(u32),
     /// Too many workers died on arrival — stop spawning and say why. Cleared
     /// by anything that changes the situation: a session change, the
@@ -153,7 +162,11 @@ pub fn decide(i: Inputs) -> Action {
         };
     }
     match i.worker_uid {
-        Some(w) if w == uid => Action::Healthy,
+        // #3750 — the same person is not enough: a log-out and a login between
+        // two polls leave the worker behind in the login that ended.
+        Some(w) if w == uid && login::same_login(i.worker_login, i.console_login) => {
+            Action::Healthy
+        }
         Some(_) => Action::Replace(uid),
         None if i.consecutive_fast_exits >= MAX_FAST_EXITS => Action::GaveUp,
         None => Action::Spawn(uid),
@@ -273,6 +286,48 @@ pub fn next_backoff(current: Duration, ran: Duration) -> Duration {
     }
 }
 
+/// What a worker's end does to the next start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Respawn {
+    /// The backoff ladder's step from here on.
+    pub backoff: Duration,
+    /// The fast exits in a row, this one counted.
+    pub fast_exits: u32,
+    /// How long the next start waits.
+    pub wait: Duration,
+}
+
+/// The next start after a worker that ran for `ran` and ended with `end`.
+///
+/// #3750 — a worker whose login session ended did its work to the end: the next
+/// login's worker starts at once, on a ladder and a count that begin anew. No
+/// spin follows: such a worker was in a session first, and a start happens on a
+/// tick.
+pub fn respawn_after(
+    end: Option<WorkerEnd>,
+    ran: Duration,
+    backoff: Duration,
+    fast_exits: u32,
+) -> Respawn {
+    if end == Some(WorkerEnd::Code(crate::watchdog::SESSION_ENDED_EXIT_CODE)) {
+        return Respawn {
+            backoff: BACKOFF_MIN,
+            fast_exits: 0,
+            wait: Duration::ZERO,
+        };
+    }
+    let backoff = next_backoff(backoff, ran);
+    Respawn {
+        backoff,
+        fast_exits: if ran >= HEALTHY_RUN {
+            0
+        } else {
+            fast_exits + 1
+        },
+        wait: backoff,
+    }
+}
+
 /// How long to sleep before the next tick: [`POLL`], or what is left of a
 /// respawn's backoff when that ends sooner. `retry_in` is `None` with no respawn
 /// pending and zero once its backoff is over.
@@ -358,7 +413,8 @@ const SIGNAL_NAMES: &[(i32, &str)] = &[
 /// the agent did not choose. Not a crash:
 /// - exit code 0;
 /// - the codes the agent exits with on purpose (`ALREADY_RUNNING`,
-///   `AGENT_DELETED`, `RESTART_REQUESTED`), and `STALL`, which the watchdog
+///   `AGENT_DELETED`, `RESTART_REQUESTED`, and `SESSION_ENDED`: the login the
+///   worker served is over, #3750), and `STALL`, which the watchdog
 ///   recorded itself before it forced the exit;
 /// - `NO_ENROLLMENT` (78, #4071): `run` found no config (`daemon_error::NoConfig`),
 ///   or (#4379) one that does not load, which it does not restore. That is the
@@ -376,7 +432,7 @@ pub fn crash_summary(end: WorkerEnd, uid: u32, ran: Duration) -> Option<String> 
     use crate::daemon_error::NO_ENROLLMENT_EXIT_CODE;
     use crate::watchdog::{
         AGENT_DELETED_EXIT_CODE, ALREADY_RUNNING_EXIT_CODE, RESTART_REQUESTED_EXIT_CODE,
-        STALL_EXIT_CODE,
+        SESSION_ENDED_EXIT_CODE, STALL_EXIT_CODE,
     };
     let how = match end {
         WorkerEnd::Code(
@@ -385,6 +441,7 @@ pub fn crash_summary(end: WorkerEnd, uid: u32, ran: Duration) -> Option<String> 
             | AGENT_DELETED_EXIT_CODE
             | ALREADY_RUNNING_EXIT_CODE
             | RESTART_REQUESTED_EXIT_CODE
+            | SESSION_ENDED_EXIT_CODE
             | NO_ENROLLMENT_EXIT_CODE,
         ) => return None,
         WorkerEnd::Code(code) => format!("exited with code {code}"),
@@ -1869,7 +1926,9 @@ mod imp {
             one_row,
             "macOS GUI-worker supervisor ON (FR-43 P1) — stands down whenever the LaunchAgent is loaded"
         );
-        let mut worker: Option<(u32, Child, Instant)> = None;
+        // Whose it is, the console login read before it was spawned (#3750: a
+        // worker with another login than the console's is replaced), and since when.
+        let mut worker: Option<(u32, Option<u32>, Child, Instant)> = None;
         let mut backoff = BACKOFF_MIN;
         let mut fast_exits: u32 = 0;
         // How the last worker ended. The give-up's diagnosis reads it (#2987).
@@ -1896,21 +1955,19 @@ mod imp {
             // this module, so only the macOS lane would have caught it.)
             let exited = worker
                 .as_mut()
-                .and_then(|(uid, child, started)| match child.try_wait() {
-                    Ok(Some(status)) => Some((*uid, started.elapsed(), status)),
+                .and_then(|(uid, _, child, at)| match child.try_wait() {
+                    Ok(Some(status)) => Some((*uid, at.elapsed(), status)),
                     _ => None,
                 });
             if let Some((uid, ran, status)) = exited {
-                backoff = next_backoff(backoff, ran);
-                fast_exits = if ran >= HEALTHY_RUN {
-                    0
-                } else {
-                    fast_exits + 1
-                };
+                let end = worker_end(status);
+                let next = respawn_after(end, ran, backoff, fast_exits);
+                backoff = next.backoff;
+                fast_exits = next.fast_exits;
                 tracing::warn!(
                     uid,
                     ran_secs = ran.as_secs(),
-                    retry_in_secs = backoff.as_secs(),
+                    retry_in_secs = next.wait.as_secs(),
                     %status,
                     "macOS supervisor: GUI worker exited"
                 );
@@ -1920,7 +1977,6 @@ mod imp {
                 // drains (`WriterContext::Supervisor`), so it reaches the
                 // server on the daemon's enrollment. Ends this supervisor
                 // causes never get here: `stop_worker` reaps its own child.
-                let end = worker_end(status);
                 if let Some(summary) = end.and_then(|e| crash_summary(e, uid, ran)) {
                     crate::crash_recorder::record(
                         crate::crash_recorder::Reason::SupervisorDetected,
@@ -1941,18 +1997,21 @@ mod imp {
                     reap_and_owe(&exe, &mut kickstart_debt).await;
                 }
                 last_end = end;
-                wait_until = Some(Instant::now() + backoff);
+                wait_until = Some(Instant::now() + next.wait);
             }
 
             let uid_now = console_uid();
+            let login_now = uid_now.and_then(login::console_login);
             let action = decide(Inputs {
                 enabled: true,
                 is_root: true,
                 console_uid: uid_now,
                 // Only ask launchd when there is a session to ask about.
                 launch_agent_loaded: uid_now.is_some_and(launch_agent_loaded),
-                worker_uid: worker.as_ref().map(|(u, _, _)| *u),
+                worker_uid: worker.as_ref().map(|(u, ..)| *u),
                 consecutive_fast_exits: fast_exits,
+                console_login: login_now,
+                worker_login: worker.as_ref().and_then(|(_, login, ..)| *login),
             });
 
             // Log transitions, not every tick: this loop runs every 5 s for
@@ -2003,7 +2062,7 @@ mod imp {
                     // Nobody is logged in, so there is no LaunchAgent to owe a
                     // kickstart to; forget any debt from the last session.
                     kickstart_debt = 0;
-                    if let Some((uid, child, _)) = worker.take() {
+                    if let Some((uid, _, child, _)) = worker.take() {
                         stop_worker(uid, child, "GUI session ended", &delegate);
                     }
                 }
@@ -2039,7 +2098,7 @@ mod imp {
                 }
                 Action::HandBack(uid) => {
                     fast_exits = 0;
-                    if let Some((held, child, _)) = worker.take() {
+                    if let Some((held, _, child, _)) = worker.take() {
                         stop_worker(held, child, "launchd took ownership", &delegate);
                     }
                     kickstart_debt = if kickstart_launch_agent(uid) {
@@ -2050,15 +2109,24 @@ mod imp {
                 }
                 Action::Replace(uid) => {
                     fast_exits = 0;
-                    if let Some((old, child, _)) = worker.take() {
+                    if let Some((old, old_login, child, _)) = worker.take() {
+                        let why = if old == uid {
+                            "the same person signed in again (#3750)"
+                        } else {
+                            "console user changed"
+                        };
                         tracing::info!(
                             old_uid = old,
                             new_uid = uid,
-                            "macOS supervisor: console user changed"
+                            ?old_login,
+                            new_login = ?login_now,
+                            "macOS supervisor: {why}"
                         );
-                        stop_worker(old, child, "console user changed", &delegate);
+                        stop_worker(old, child, why, &delegate);
                     }
-                    // Spawn on the next tick, through the normal Spawn arm.
+                    // Spawn now, through the normal Spawn arm: we hold no
+                    // worker any more, so this arm cannot come twice in a row.
+                    continue;
                 }
                 Action::Spawn(uid) => {
                     if wait_until.is_none_or(|t| Instant::now() >= t) {
@@ -2070,7 +2138,8 @@ mod imp {
                         match spawn_worker(uid, &exe, &secret, one_row) {
                             Ok(child) => {
                                 tracing::info!(uid, "macOS supervisor: spawned GUI worker");
-                                worker = Some((uid, child, Instant::now()));
+                                // The login read above, before the worker could join one.
+                                worker = Some((uid, login_now, child, Instant::now()));
                                 wait_until = None;
                             }
                             Err(e) => {
@@ -2094,7 +2163,7 @@ mod imp {
                 _ = tokio::time::sleep(tick) => {}
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
-                        if let Some((uid, child, _)) = worker.take() {
+                        if let Some((uid, _, child, _)) = worker.take() {
                             stop_worker(uid, child, "daemon shutting down", &delegate);
                         }
                         return;
@@ -2773,6 +2842,8 @@ mod tests {
             launch_agent_loaded: false,
             worker_uid: None,
             consecutive_fast_exits: 0,
+            console_login: Some(100_010),
+            worker_login: Some(100_010),
         }
     }
 
@@ -2917,6 +2988,85 @@ mod tests {
             }),
             Action::Replace(502)
         );
+    }
+
+    /// #3750 — a log-out and a login of one person between two polls: the uid
+    /// is the same, the login is not, and the worker of the old one is
+    /// replaced. The same login is healthy, and so is one that cannot be read.
+    #[test]
+    fn a_new_login_of_the_same_person_replaces_the_worker() {
+        let with = |worker_login, console_login| {
+            decide(Inputs {
+                worker_uid: Some(501),
+                worker_login,
+                console_login,
+                ..base()
+            })
+        };
+        let (old, new) = (Some(100_010), Some(100_020));
+        assert_eq!(with(old, new), Action::Replace(501));
+        assert_eq!(with(new, new), Action::Healthy);
+        assert_eq!(with(old, None), Action::Healthy, "not read: no reason");
+        // Started while no login could be read, perhaps into the one that was
+        // ending: the first one read is another one.
+        assert_eq!(with(None, new), Action::Replace(501));
+        assert_eq!(with(None, None), Action::Healthy);
+        // The LaunchAgent still wins, and no session still drops the worker.
+        assert_eq!(
+            decide(Inputs {
+                worker_uid: Some(501),
+                launch_agent_loaded: true,
+                console_login: new,
+                ..base()
+            }),
+            Action::HandBack(501)
+        );
+        assert_eq!(
+            decide(Inputs {
+                console_uid: None,
+                console_login: None,
+                worker_uid: Some(501),
+                ..base()
+            }),
+            Action::NoGuiSession
+        );
+    }
+
+    /// #3750 — a worker that left because its login ended is followed at once,
+    /// on a fresh count, with no crash recorded. Every other end keeps the
+    /// ladder it had.
+    #[test]
+    fn an_ended_session_respawns_with_no_backoff_and_no_crash() {
+        use crate::watchdog::{RESTART_REQUESTED_EXIT_CODE, SESSION_ENDED_EXIT_CODE};
+        let ended = WorkerEnd::Code(SESSION_ENDED_EXIT_CODE);
+        let (short, long) = (Duration::from_secs(4), HEALTHY_RUN);
+        for ran in [short, long] {
+            let next = respawn_after(Some(ended), ran, BACKOFF_MAX, MAX_FAST_EXITS - 1);
+            assert_eq!(
+                next,
+                Respawn {
+                    backoff: BACKOFF_MIN,
+                    fast_exits: 0,
+                    wait: Duration::ZERO
+                }
+            );
+            assert_eq!(crash_summary(ended, 501, ran), None);
+        }
+        for end in [
+            Some(WorkerEnd::Code(0)),
+            Some(WorkerEnd::Code(RESTART_REQUESTED_EXIT_CODE)),
+            Some(WorkerEnd::Signal(SIGKILL)),
+            None,
+        ] {
+            let next = respawn_after(end, short, BACKOFF_MIN, 1);
+            assert_eq!(
+                (next.fast_exits, next.wait),
+                (2, BACKOFF_MIN * 2),
+                "{end:?}"
+            );
+            let next = respawn_after(end, long, BACKOFF_MAX, 4);
+            assert_eq!((next.fast_exits, next.wait), (0, BACKOFF_MIN), "{end:?}");
+        }
     }
 
     #[test]

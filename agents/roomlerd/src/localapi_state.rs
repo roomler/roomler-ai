@@ -353,6 +353,14 @@ impl RestartHandle {
         let _ = self.inner.shutdown.send(true);
     }
 
+    /// #3750 — leave now, through the same graceful door, with `code`: an end
+    /// this process decided itself, with nothing to refuse and nothing to
+    /// record. A restart already accepted keeps its own code.
+    pub fn leave_with(&self, code: i32) {
+        let _ = self.inner.accepted.set(code);
+        self.commit();
+    }
+
     /// The daemon's shutdown signal, for work that must end with the daemon.
     pub fn shutdown_rx(&self) -> watch::Receiver<bool> {
         self.inner.shutdown.subscribe()
