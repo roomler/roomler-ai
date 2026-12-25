@@ -134,11 +134,15 @@ struct Met {
     on_record: usize,
     /// Those its DNS changes wait for.
     waits_for: usize,
+    /// Those a stop within that wait hands to the start after it.
+    still_on_record: usize,
     /// The rules stored as its first DNS change begins.
     first_change_finds: String,
     /// The rules stored once every program of the start before has ended.
     stored: String,
     on_record_at_the_end: usize,
+    /// The program that a zone's end runs, while it runs.
+    zones_end_on_record: usize,
 }
 
 /// #5236 — a worker is killed while two of its DNS changes run. The next start
@@ -174,6 +178,7 @@ async fn the_start_after() -> Met {
     // As a start does: the record first, then its own look and purge.
     let from = Instant::now();
     let waits_for = super::adopt_handed_over_purges().len();
+    let still_on_record = super::handoff::live().len();
     assert_eq!(super::exit_dns_left(), Left::Nothing, "it looks too early");
     assert!(super::purge_exit_dns_within(Duration::ZERO));
     let went_on = from.elapsed();
@@ -200,17 +205,36 @@ async fn the_start_after() -> Met {
     within_60s("the slow programs end", || both("ended")).await;
     // Their last line is the mark, and then they end.
     tokio::time::sleep(Duration::from_secs(1)).await;
+    let (stored, on_record_at_the_end) = (stored(), super::handoff::live().len());
     let met = Met {
         on_record,
         waits_for,
+        still_on_record,
         first_change_finds: first_change_finds.trim().to_string(),
-        stored: stored(),
-        on_record_at_the_end: super::handoff::live().len(),
+        stored,
+        on_record_at_the_end,
+        zones_end_on_record: on_record_during(|| drop(guard)),
     };
     say(&format!("the start after a killed one: {met:?}"));
     let _ = std::fs::remove_dir_all(&marks);
-    drop(guard);
     met
+}
+
+/// How many programs are on the next start's record while `change` runs. None may
+/// be there before it.
+fn on_record_during(change: impl FnOnce() + Send) -> usize {
+    let recorded = || super::handoff::live().len();
+    assert_eq!(recorded(), 0, "every program before this one has ended");
+    let mut seen = 0;
+    std::thread::scope(|s| {
+        let change = s.spawn(change);
+        while seen == 0 && !change.is_finished() {
+            seen = recorded();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    assert_eq!(recorded(), 0, "it has ended");
+    seen
 }
 
 /// #5236 — two organisations change their zones at the same moment: neither
@@ -326,9 +350,11 @@ async fn a_rule_of_ours_is_known_and_another_programs_stays() {
         Met {
             on_record: 2,
             waits_for: 2,
+            still_on_record: 2,
             first_change_finds: with_zone.clone(),
             stored: format!(".{NEXT} {with_zone}"),
             on_record_at_the_end: 0,
+            zones_end_on_record: 1,
         }
     );
     assert_eq!(on_record_after_eight_at_the_same_moment(), 8);
@@ -359,18 +385,9 @@ async fn a_rule_of_ours_is_known_and_another_programs_stays() {
     // The exit's purge is on the next start's record for as long as it runs.
     // The record is below HKLM\SOFTWARE, which a runner's administrator, the one
     // who may add a rule at all, can write.
-    let recorded = || super::handoff::live().len();
-    assert_eq!(recorded(), 0, "every purge before this one has ended");
-    let purge = std::thread::spawn(super::purge_exit_dns);
-    let mut seen = 0;
-    while seen == 0 && !purge.is_finished() {
-        seen = recorded();
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    purge.join().expect("the purge ends");
+    let seen = on_record_during(super::purge_exit_dns);
     say(&format!("purges on record while one ran: {seen}"));
     assert_eq!(seen, 1, "the running purge is on record");
-    assert_eq!(recorded(), 0, "it has ended");
     assert_eq!(super::exit_dns_left(), Left::Nothing);
     assert_eq!(stored(), theirs, "the zone's rule went, the others stay");
 }
