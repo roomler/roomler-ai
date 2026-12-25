@@ -203,7 +203,7 @@ function prBody(from, to) {
 gh workflow run ${PULL_CHECK} --ref ${BRANCH}
 \`\`\`
 
-A person merges this, never the flow. When a newer release is published for all five profiles, the flow rewrites this branch for it. If you close this without merging, the flow opens no other pull request for \`${to}\`.
+A person merges this, never the flow. When a newer release is published for all five profiles, the flow adds a commit here that moves the tag on to it. If you close this without merging, the flow opens no other pull request for \`${to}\`.
 
 Refs #3401
 `;
@@ -213,9 +213,9 @@ async function bump(io, dryRun) {
   const gh = github(io);
   const base = (await gh.must('GET', '')).default_branch;
   const head = (await gh.must('GET', `/git/ref/heads/${base}`)).object.sha;
-  const file = async (name) =>
-    Buffer.from((await gh.must('GET', `/contents/${name}?ref=${head}`)).content, 'base64').toString('utf8');
-  const compose = await file(COMPOSE);
+  const file = async (name, ref) =>
+    Buffer.from((await gh.must('GET', `/contents/${name}?ref=${ref}`)).content, 'base64').toString('utf8');
+  const compose = await file(COMPOSE, head);
   const { image, tag: pinned } = readPin(compose, COMPOSE_LINE, COMPOSE);
 
   // Right after a push the list can lack the new tag, so it is asked for by name.
@@ -237,57 +237,66 @@ async function bump(io, dryRun) {
 
   const owner = gh.repo.split('/')[0];
   const pulls = await gh.must('GET', `/pulls?state=all&base=${base}&head=${owner}:${BRANCH}&per_page=100`);
-  const names = (pr) => pr.title.split(/\s+/).filter((w) => RELEASE.test(w));
   const open = pulls.find((pr) => pr.state === 'open');
-  const past = pulls.find((pr) => pr.state !== 'open' && names(pr).includes(target));
+  const past = pulls.find((pr) => pr.state !== 'open' && pr.title.split(/\s+/).includes(target));
   if (past) {
     io.log(`::notice title=No bump pull request::${target} already had one, and it is closed: ${past.html_url}`);
     return 0;
   }
-  if (open && names(open).some((t) => compareTags(t, target) > 0)) {
-    io.log(`nothing to move: ${open.html_url} already names a newer release than ${target}`);
+  const found = await gh.call('GET', `/git/ref/heads/${BRANCH}`);
+  if (!found.ok && found.status !== 404) throw new Error(`GitHub answered ${found.status} when asked for the branch ${BRANCH}`);
+  const branch = found.ok ? found.body.object.sha : null;
+  const onBranch = branch && readPin(await file(COMPOSE, branch), COMPOSE_LINE, `${COMPOSE} on ${BRANCH}`).tag;
+  if (open && compareTags(onBranch, target) > 0) {
+    io.log(`nothing to move: ${open.html_url} already names ${onBranch}, newer than ${target}`);
     return 0;
   }
-  const current = open && names(open).includes(target);
   if (dryRun) {
-    io.log(`dry run: ${current ? `${open.html_url} already moves` : open ? `would update ${open.html_url} to move` : 'would open a pull request that moves'} ${pinned} to ${target}`);
+    const would = !open ? 'would open a pull request that moves' : onBranch === target ? `${open.html_url} already moves` : `would update ${open.html_url} to move`;
+    io.log(`dry run: ${would} ${pinned} to ${target}`);
     return 0;
   }
 
-  let at;
-  if (current) {
-    io.log(`${open.html_url} already moves ${pinned} to ${target}`);
-    at = (await gh.must('GET', `/git/ref/heads/${BRANCH}`)).object.sha;
-  } else {
-    const guide = await file(GUIDE);
-    const text = { title: prTitle(target), body: prBody(pinned, target) };
+  const text = { title: prTitle(target), body: prBody(pinned, target) };
+  let at = branch;
+  if (onBranch !== target) {
+    // An open pull request gets a commit on top of its own branch, made from that branch's
+    // files, so a person's commits there stay. Moving the branch to the default branch's head
+    // could also carry changes to workflow files, which a workflow's token may not write.
+    const from = open ? branch : head;
     const tree = await gh.must('POST', '/git/trees', {
-      base_tree: (await gh.must('GET', `/git/commits/${head}`)).tree.sha,
+      base_tree: (await gh.must('GET', `/git/commits/${from}`)).tree.sha,
       tree: [
-        { path: COMPOSE, mode: '100644', type: 'blob', content: movePin(compose, COMPOSE_LINE, COMPOSE, target) },
-        { path: GUIDE, mode: '100644', type: 'blob', content: movePin(guide, GUIDE_LINE, GUIDE, target) },
+        { path: COMPOSE, mode: '100644', type: 'blob', content: movePin(await file(COMPOSE, from), COMPOSE_LINE, COMPOSE, target) },
+        { path: GUIDE, mode: '100644', type: 'blob', content: movePin(await file(GUIDE, from), GUIDE_LINE, GUIDE, target) },
       ],
     });
-    const commit = await gh.must('POST', '/git/commits', { message: `${text.title}\n\nRefs #3401`, tree: tree.sha, parents: [head] });
-    at = commit.sha;
-    const branch = await gh.call('GET', `/git/ref/heads/${BRANCH}`);
-    if (branch.status === 404) await gh.must('POST', '/git/refs', { ref: `refs/heads/${BRANCH}`, sha: commit.sha });
-    else await gh.must('PATCH', `/git/refs/heads/${BRANCH}`, { sha: commit.sha, force: true });
-
-    if (open) {
-      await gh.must('PATCH', `/pulls/${open.number}`, text);
-      io.log(`updated ${open.html_url}: it now moves ${pinned} to ${target}`);
+    at = (await gh.must('POST', '/git/commits', { message: `${text.title}\n\nRefs #3401`, tree: tree.sha, parents: [from] })).sha;
+    if (open) await gh.must('PATCH', `/git/refs/heads/${BRANCH}`, { sha: at });
+    else if (branch) {
+      // Left over from an earlier release, with no pull request on it.
+      const moved = await gh.call('PATCH', `/git/refs/heads/${BRANCH}`, { sha: at, force: true });
+      if (!moved.ok) throw new Error(`GitHub refused to move the old branch ${BRANCH} (${moved.status}: ${moved.body?.message}). Delete that branch and run this job again`);
     } else {
-      const made = await gh.call('POST', '/pulls', { ...text, head: BRANCH, base });
-      const why = JSON.stringify(made.body);
-      if (made.ok) io.log(`opened ${made.body.html_url}: it moves ${pinned} to ${target}`);
-      else if (made.status === 403 && /not permitted to create/i.test(why))
-        io.log(`::warning title=The bump pull request was not opened::This repository does not let a workflow open a pull request. The change to ${target} is ready on the branch ${BRANCH}: open it at https://github.com/${gh.repo}/compare/${base}...${BRANCH}?expand=1, and to have the next one opened for you switch on ${SETTING}.`);
-      // The five profiles publish side by side, so another run can have opened it first.
-      else if (made.status === 422 && /already exists/i.test(why)) io.log('another run has just opened the pull request');
-      else throw new Error(`GitHub answered ${made.status} when asked to open the pull request: ${made.body?.message}`);
+      const made = await gh.call('POST', '/git/refs', { ref: `refs/heads/${BRANCH}`, sha: at });
+      // The five profiles publish side by side, so another run can have made it first.
+      if (made.status === 422 && /already exists/i.test(JSON.stringify(made.body))) at = (await gh.must('GET', `/git/ref/heads/${BRANCH}`)).object.sha;
+      else if (!made.ok) throw new Error(`GitHub answered ${made.status} when asked to make the branch ${BRANCH}: ${made.body?.message}`);
     }
   }
+
+  if (!open) {
+    const made = await gh.call('POST', '/pulls', { ...text, head: BRANCH, base });
+    const why = JSON.stringify(made.body);
+    if (made.ok) io.log(`opened ${made.body.html_url}: it moves ${pinned} to ${target}`);
+    else if (made.status === 403 && /not permitted to create/i.test(why))
+      io.log(`::warning title=The bump pull request was not opened::This repository does not let a workflow open a pull request. The change to ${target} is ready on the branch ${BRANCH}: open it at https://github.com/${gh.repo}/compare/${base}...${BRANCH}?expand=1, and to have the next one opened for you switch on ${SETTING}.`);
+    else if (made.status === 422 && /already exists/i.test(why)) io.log('another run has just opened the pull request');
+    else throw new Error(`GitHub answered ${made.status} when asked to open the pull request: ${made.body?.message}`);
+  } else if (onBranch !== target || !open.title.includes(target)) {
+    await gh.must('PATCH', `/pulls/${open.number}`, text);
+    io.log(`updated ${open.html_url}: it now moves ${pinned} to ${target}`);
+  } else io.log(`${open.html_url} already moves ${pinned} to ${target}`);
 
   // A pull request opened with the workflow's own token starts no other workflow.
   const runs = await gh.must('GET', `/actions/workflows/${PULL_CHECK}/runs?head_sha=${at}&per_page=1`);

@@ -13,6 +13,7 @@ const { main, COMPOSE, GUIDE, BRANCH, PROFILES } = require('./selfhost-tag.cjs')
 
 const ROOT = path.join(__dirname, '..');
 const OLD = 'v0.4.300';
+const BY_HAND = '# a line a person added on the branch\n';
 const NOW = Date.parse('2027-03-01T12:00:00Z');
 const IMAGE = 'roomler/roomler-ai';
 const real = { [COMPOSE]: fs.readFileSync(path.join(ROOT, COMPOSE), 'utf8'), [GUIDE]: fs.readFileSync(path.join(ROOT, GUIDE), 'utf8') };
@@ -21,9 +22,15 @@ const at = (text, tag) => text.replaceAll(`${IMAGE}:${pinOf(real[COMPOSE])}`, `$
 const answer = (status, body, link) => new Response(JSON.stringify(body), { status, headers: link ? { link } : {} });
 
 // releases: { tag: age in days, or { age, without: [profiles] , late: {profile: age} } }
-function world({ pinned = OLD, releases, registry, pageOf = 1000, allowed = true, pulls = [], hidden = 0, fail } = {}) {
+function world({ pinned = OLD, releases, registry, pageOf = 1000, allowed = true, pulls = [], branchAt, hidden = 0, fail } = {}) {
   const w = { log: [], slept: 0, writes: [], dispatched: [], pulls, branch: null, commits: {}, runs: {} };
   const files = { [COMPOSE]: at(real[COMPOSE], pinned), [GUIDE]: at(real[GUIDE], pinned) };
+  // The branch as an earlier run left it, with a person's line added to both files since.
+  const trees = { base: files };
+  if (branchAt) {
+    w.branch = 'before';
+    trees.before = Object.fromEntries([COMPOSE, GUIDE].map((f) => [f, `${BY_HAND}${at(real[f], branchAt)}`]));
+  }
   const built = {};
   for (const [tag, spec] of Object.entries(releases ?? { [pinned]: 60 })) {
     const { age = spec, without = [], late = {} } = typeof spec === 'object' ? spec : {};
@@ -58,16 +65,32 @@ function world({ pinned = OLD, releases, registry, pageOf = 1000, allowed = true
     let m;
     if (route === 'GET ') return answer(200, { default_branch: 'master' });
     if (route === 'GET /git/ref/heads/master') return answer(200, { object: { sha: 'base' } });
-    if ((m = /^GET \/contents\/(.+)$/.exec(route))) return answer(200, { content: Buffer.from(files[m[1]]).toString('base64') });
-    if (route === 'GET /git/commits/base') return answer(200, { tree: { sha: 'base-tree' } });
+    if ((m = /^GET \/contents\/(.+)$/.exec(route))) return answer(200, { content: Buffer.from(trees[url.searchParams.get('ref')][m[1]]).toString('base64') });
+    if ((m = /^GET \/git\/commits\/(\w+)$/.exec(route))) return answer(200, { tree: { sha: `tree of ${m[1]}` } });
     if (route === 'POST /git/trees') return (w.tree = sent), answer(201, { sha: 'tree' });
     if (route === 'POST /git/commits') {
       const sha = `commit${Object.keys(w.commits).length + 1}`;
       w.commits[sha] = sent;
+      trees[sha] = Object.fromEntries(w.tree.tree.map((f) => [f.path, f.content]));
       return answer(201, { sha });
     }
     if (route === `GET /git/ref/heads/${BRANCH}`) return w.branch ? answer(200, { object: { sha: w.branch } }) : answer(404, {});
-    if (route === 'POST /git/refs' || route === `PATCH /git/refs/heads/${BRANCH}`) return (w.branch = sent.sha), answer(200, {});
+    if (route === 'POST /git/refs') {
+      if (w.raced) {
+        // The other run was a moment faster, with the same change.
+        trees.other = trees[sent.sha];
+        w.branch = 'other';
+        return answer(422, { message: 'Reference already exists' });
+      }
+      w.branch = sent.sha;
+      return answer(201, {});
+    }
+    if (route === `PATCH /git/refs/heads/${BRANCH}`) {
+      if (sent.force && w.refuseForce) return answer(403, { message: 'made-up refusal' });
+      if (!sent.force) assert.deepEqual(w.commits[sent.sha].parents, [w.branch], 'a move that is no fast-forward');
+      w.branch = sent.sha;
+      return answer(200, {});
+    }
     if (route === 'GET /pulls') return answer(200, w.pulls);
     if (route === 'POST /pulls') {
       if (!allowed) return answer(403, { message: 'GitHub Actions is not permitted to create or approve pull requests.' });
@@ -195,13 +218,18 @@ test('bump: a second run for the same tag changes nothing', async () => {
   assert.equal(await w.run('bump', 'v0.4.310'), 0);
   assert.deepEqual(w.writes, []);
 });
-test('bump: a newer release updates the open pull request', async () => {
-  const w = world({ releases: { ...newer, 'v0.4.311': 0 }, pulls: [{ number: 1, state: 'open', title: 'moves to v0.4.310', html_url: 'pull/1' }] });
-  w.branch = 'before';
+test('bump: a newer release updates the open pull request, on top of its own branch', async () => {
+  const w = world({ releases: { ...newer, 'v0.4.311': 0 }, branchAt: 'v0.4.310', pulls: [{ number: 1, state: 'open', title: 'moves to v0.4.310', html_url: 'pull/1' }] });
   assert.equal(await w.run('bump', 'v0.4.311'), 0);
   assert.equal(w.pulls.length, 1);
   assert.match(w.pulls[0].title, /v0\.4\.311$/);
   assert.deepEqual(w.dispatched, [[BRANCH, 'commit1']]);
+});
+test('bump: that update keeps what a person changed on the branch', async () => {
+  const w = world({ releases: { ...newer, 'v0.4.311': 0 }, branchAt: 'v0.4.310', pulls: [{ number: 1, state: 'open', title: 'moves to v0.4.310', html_url: 'pull/1' }] });
+  assert.equal(await w.run('bump', 'v0.4.311'), 0);
+  assert.equal(w.tree.base_tree, 'tree of before'); // every other file of the branch
+  for (const f of w.tree.tree) assert.equal(f.content, BY_HAND + at(real[f.path], 'v0.4.311'));
 });
 test('bump: a tag whose pull request was closed gets no second one', async () => {
   const w = world({ releases: newer, pulls: [{ number: 1, state: 'closed', title: 'moves to v0.4.310', html_url: 'pull/1' }] });
@@ -220,7 +248,7 @@ test('bump: an older release published again moves nothing back', async () => {
   assert.deepEqual(w.writes, []);
 });
 test('bump: an open pull request for a newer release is not moved back', async () => {
-  const w = world({ releases: newer, pulls: [{ number: 1, state: 'open', title: 'moves to v0.4.311', html_url: 'pull/1' }] });
+  const w = world({ releases: newer, branchAt: 'v0.4.311', pulls: [{ number: 1, state: 'open', title: 'moves to v0.4.311', html_url: 'pull/1' }] });
   assert.equal(await w.run('bump', 'v0.4.310'), 0);
   assert.deepEqual(w.writes, []);
 });
@@ -231,11 +259,30 @@ test('bump: the setting is off: one line with the click path, green, and the bra
   says(w, '::warning', 'Settings > Actions > General > Workflow permissions', `compare/master...${BRANCH}`);
   assert.deepEqual(w.dispatched, [[BRANCH, 'commit1']]);
 });
-test('bump: two runs at once leave one pull request', async () => {
+test('bump: two runs at once leave one branch and one pull request', async () => {
   const w = world({ releases: newer });
   w.raced = true;
   assert.equal(await w.run('bump', 'v0.4.310'), 0);
   says(w, 'another run has just opened');
+  assert.deepEqual(w.dispatched, [[BRANCH, 'other']]);
+});
+test('bump: a branch left over from an earlier release starts again from master', async () => {
+  const w = world({ releases: newer, branchAt: 'v0.4.299' });
+  assert.equal(await w.run('bump', 'v0.4.310'), 0);
+  assert.deepEqual(w.commits.commit1.parents, ['base']);
+  assert.equal(w.pulls.length, 1);
+});
+test('bump: a refusal to move such a branch says what a person does', async () => {
+  const w = world({ releases: newer, branchAt: 'v0.4.299' });
+  w.refuseForce = true;
+  assert.equal(await w.run('bump', 'v0.4.310'), 1);
+  says(w, 'Delete that branch and run this job again');
+});
+test('bump: with the setting still off, the prepared branch is kept', async () => {
+  const w = world({ releases: newer, branchAt: 'v0.4.310', allowed: false });
+  assert.equal(await w.run('bump', 'v0.4.310'), 0);
+  assert.equal(w.branch, 'before');
+  says(w, '::warning');
 });
 test('bump: the list lags behind the push, so it is read again', async () => {
   const w = world({ releases: newer, hidden: 2 });
@@ -247,8 +294,7 @@ test('bump: a pull check that did not start is started by the next run', async (
   const w = world({ releases: newer, fail: 'POST /actions/workflows/selfhost-pull.yml/dispatches' });
   assert.equal(await w.run('bump', 'v0.4.310'), 1);
   says(w, 'The bump pull request failed');
-  const again = world({ releases: newer, pulls: w.pulls });
-  again.branch = w.branch;
+  const again = world({ releases: newer, pulls: w.pulls, branchAt: 'v0.4.310' });
   assert.equal(await again.run('bump', 'v0.4.310'), 0);
   assert.equal(again.dispatched.length, 1);
   assert.equal(again.pulls.length, 1);

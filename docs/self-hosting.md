@@ -817,7 +817,7 @@ This part is for whoever maintains the repository; a self-hoster only runs `git 
 
 A release counts once the registry holds its image for **all five profiles**. The run of
 `publish-selfhost-image.yml` that completes one opens a pull request from the branch
-`ci/selfhost-image-bump`, or updates the open one. It changes two lines: the default in
+`ci/selfhost-image-bump`, or adds a commit to the open one. It changes two lines: the default in
 `docker-compose.selfhost.yml` and the `roomler` row of the table above.
 
 **What to do with the pull request.** Merge it when `Self-host pull` is green on its head, on
@@ -830,7 +830,9 @@ not let a workflow open one. The change is ready on the branch, and the warning 
 that opens it by hand. To have the next one opened for you, an administrator switches on
 **Settings → Actions → General → Workflow permissions → "Allow GitHub Actions to create and
 approve pull requests"**. If the checkbox is greyed out, the organisation's settings have to
-allow it first. The publication is good either way.
+allow it first. An administrator also adds the bot's no-reply address to
+`.githooks/allowed-identities.txt`, or the commit-identity check on `master` is expected to go
+red after the merge. The publication is good either way.
 
 **The check.** `Self-host pull` also compares the default with the registry every Monday, so a
 tag is reported at most a week after it passes the limit. Its job `The Roomler tag follows the
