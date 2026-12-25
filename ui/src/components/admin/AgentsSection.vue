@@ -546,6 +546,18 @@
                   {{ w.label }}
                 </FactChip>
               </div>
+              <!-- FR-157 P3 — a connected Mac with no screen worker, and why. -->
+              <FactChip
+                v-if="screenWorkerChipFor(agentFor(item)!)"
+                size="x-small"
+                variant="tonal"
+                class="mt-1"
+                :color="screenWorkerChipFor(agentFor(item)!)!.color"
+                :explain="screenWorkerChipFor(agentFor(item)!)!.tooltip"
+                data-testid="agent-screen-worker-chip"
+              >
+                {{ screenWorkerChipFor(agentFor(item)!)!.label }}
+              </FactChip>
             </template>
             <span v-else class="text-caption text-medium-emphasis">—</span>
           </template>
@@ -893,6 +905,17 @@
                     :explain="w.tooltip"
                   >
                     {{ w.label }}
+                  </FactChip>
+                  <!-- FR-157 P3 — a connected Mac with no screen worker, and why. -->
+                  <FactChip
+                    v-if="screenWorkerChipFor(agentFor(item)!)"
+                    size="x-small"
+                    variant="tonal"
+                    :color="screenWorkerChipFor(agentFor(item)!)!.color"
+                    :explain="screenWorkerChipFor(agentFor(item)!)!.tooltip"
+                    data-testid="agent-screen-worker-chip"
+                  >
+                    {{ screenWorkerChipFor(agentFor(item)!)!.label }}
                   </FactChip>
                 </template>
                 <v-chip
@@ -1709,6 +1732,7 @@
 
 <script setup lang="ts">
 import { ref, computed, onBeforeUnmount, onMounted, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { useDisplay } from 'vuetify'
 import {
@@ -1719,7 +1743,7 @@ import {
   type LockOnEnd,
   type RcOverlayMode,
 } from '@/stores/agents'
-import { codecChips, permissionWarnings } from './agentCodecChips'
+import { codecChips, permissionWarnings, screenWorkerChip } from './agentCodecChips'
 import { keepBusyBriefTitle } from '@/composables/keepBusy'
 import { credentialChip } from '@/utils/credentialExpiry'
 import { updateStallChip } from '@/utils/updateStall'
@@ -1798,6 +1822,7 @@ const mayReadDiagnostics = computed(() =>
 // route.query.
 const route = useRoute()
 const router = useRouter()
+const { t } = useI18n()
 
 // ── Unified server-driven grid state ─────────────────────────────
 const gridSearch = ref('')
@@ -1943,6 +1968,12 @@ function crashChipFor(a: Agent) {
   return crashChip(a.capabilities?.crash_health)
 }
 
+/** FR-157 P3 — the marker of a connected Mac whose screen worker is not
+ *  attached, or `null`: the Mac's own word (`capabilities.gui_worker`). */
+function screenWorkerChipFor(a: Agent) {
+  return screenWorkerChip(a, t)
+}
+
 /** FR-156 P2a — the row's marker for an update push, or `null`: the push this
  *  page sent the device (`sentPushes`) and the device's own word for it
  *  (`capabilities.update_wait`), shown beside presence and never instead of
@@ -2045,7 +2076,8 @@ function cardHasChips(row: DeviceRow): boolean {
     keyRotationChip(a) ||
     companionSkew(row) ||
     a.keep_busy?.on ||
-    permissionWarnings(a).length > 0
+    permissionWarnings(a).length > 0 ||
+    screenWorkerChipFor(a)
   )
 }
 

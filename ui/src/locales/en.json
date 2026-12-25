@@ -294,6 +294,29 @@
     "columns": "Columns",
     "reset": "Reset"
   },
+  "devices": {
+    "screenWorker": {
+      "notAttached": "screen worker not attached",
+      "notAttachedWhy": "screen worker not attached: {why}",
+      "meaning": "This Mac is connected, but its screen worker, the part of Roomler that shows its screen, is not attached. Until it is, a remote desktop session to this device shows no picture.",
+      "unknownReason": "The device's reason is one this page does not know: {reason}.",
+      "why": {
+        "no-console-user": "nobody signed in",
+        "launchd-owns": "left to macOS",
+        "starting": "starting",
+        "gave-up": "gave up",
+        "supervisor-off": "switched off"
+      },
+      "explain": {
+        "no-console-user": "Nobody is signed in at the Mac. The worker starts by itself when somebody signs in there.",
+        "launchd-owns": "macOS runs Roomler for the person signed in there, and that has the screen. It is a device of its own once it is enrolled: connect to that one. Nothing needs fixing here.",
+        "launchd-owns-one-row": "macOS also starts Roomler by itself for the person signed in there (the LaunchAgent com.roomler.agent). That one does not serve this device, and the worker is not started beside it. Run the Roomler installer on the Mac again while that person is signed in: it removes the LaunchAgent, and the worker starts by itself.",
+        "starting": "It is being started, which normally takes a few seconds. If this is still here when you reload the page after some minutes, the device's log is the place to look: Daemon logs in its menu, for people who may manage devices.",
+        "gave-up": "The Mac has stopped trying to start it, in most cases because it ended right after its start several times in a row. The device's log says why, where it says “macOS supervisor”: Daemon logs in its menu, for people who may manage devices, or on the Mac, as an administrator, the folder /var/root/Library/Application Support/live.roomler.roomler/logs. Once that is put right, restart the Mac. Signing out there and in again is enough in most cases.",
+        "supervisor-off": "This Mac runs as one device, but the setting that starts its screen worker is off. An administrator of the Mac sets macos_supervise_gui_worker = true in /etc/roomler/config.toml and restarts the Mac."
+      }
+    }
+  },
   "keepBusy": {
     "defaultPattern": {
       "label": "Default pattern",
