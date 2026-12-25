@@ -457,3 +457,36 @@ jobs:
             echo
             echo "Digest: \`${{ steps.manifest.outputs.digest }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # ── move the compose file's tag ─────────────────────────────────────────────
+  # #3401: the run that completes a release (all five profiles) opens the pull
+  # request that moves docker-compose.selfhost.yml to it, or updates the open one.
+  # A person merges it. scripts/selfhost-tag.cjs has the rules, and
+  # docs/self-hosting.md, "How the Roomler tag moves", what a person does.
+  bump:
+    name: The compose file's tag
+    needs: merge
+    # Not `success()`: that is false when the arm64 build failed, which the
+    # manifest above tolerates.
+    if: ${{ !cancelled() && needs.merge.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The image is published by now: a fault here shows on this job and leaves
+    # the run green.
+    continue-on-error: true
+    permissions:
+      contents: write # the branch
+      pull-requests: write # the pull request
+      actions: write # start selfhost-pull.yml on it
+    steps:
+      # The rules of the default branch, whatever ref was published from.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Open or update the pull request that moves it
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PUBLISHED_TAG: ${{ inputs.tag }}
+          PUBLISHED_PROFILE: ${{ inputs.profile }}
+        run: node scripts/selfhost-tag.cjs bump
