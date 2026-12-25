@@ -5725,6 +5725,87 @@ mod tests {
             assert_eq!(opened[0].events(), vec![key(0x04, true), key(0x04, false)]);
         }
 
+        /// #3696 — a dark display that an automatic capture waits for is woken by
+        /// a session that may input now, and by no other: not by one the device
+        /// never opened (its consent refused, or still asked for: it has no
+        /// peer), not by a view-only one, not by one without the floor in
+        /// exclusive mode, and not by one that ended. The injector is the
+        /// automatic uinput itself, over a plain file. Before the fix it wrote
+        /// nothing for the controller either.
+        #[test]
+        fn only_a_session_that_may_input_now_wakes_a_dark_display() {
+            use crate::capture::seat_guard::{Seat, WakingMark};
+            use crate::input::uinput_backend::on_paper;
+            on_a_seat(true);
+            capture_goes_live();
+            let paper = Arc::new(Mutex::new(None));
+            let opened = paper.clone();
+            STAND_IN_OPEN.with(|o| {
+                *o.borrow_mut() = Some(Box::new(move || {
+                    let (inj, paper) = on_paper::automatic();
+                    *opened.lock().unwrap() = Some(paper);
+                    Box::new(inj)
+                }))
+            });
+            let _seat = Seat::unlocked("3696-who");
+            let mark = WakingMark::new("3696-who", Default::default());
+            let mut w = Worker::default();
+            let mut x = 0.0;
+            // One move and one key of `session`: whether they woke the display,
+            // which is all they may do. A session that ended or lost control
+            // has its keys let go first, which presses nothing.
+            let mut wakes = |w: &mut Worker, session: ObjectId| {
+                let before = paper.lock().unwrap().as_mut().map(|p| p.new_events());
+                let let_go = before.unwrap_or_default();
+                assert!(!on_paper::presses_or_scrolls(&let_go), "{let_go:?}");
+                assert!(!on_paper::wakes(&let_go), "{let_go:?}");
+                x += 0.01;
+                for msg in [InputMsg::MouseMove { x, y: 0.5, mon: 0 }, key(0x28, true)] {
+                    w.run(Cmd::Event { session, msg });
+                }
+                let mut paper = paper.lock().unwrap();
+                let written = paper.as_mut().map(|p| p.new_events()).unwrap_or_default();
+                assert!(!on_paper::presses_or_scrolls(&written), "{written:?}");
+                let woke = on_paper::wakes(&written);
+                assert_eq!(woke, !written.is_empty(), "{written:?}");
+                woke
+            };
+            let (asked, watcher, a, b) = (sid(), sid(), sid(), sid());
+            w.open(watcher, false);
+            w.open(a, true);
+            w.open(b, true);
+            let mut seen = vec![
+                ("never opened", wakes(&mut w, asked)),
+                ("view only", wakes(&mut w, watcher)),
+                ("a controller", wakes(&mut w, a)),
+            ];
+            w.run(Cmd::SetMode {
+                session: b,
+                mode: Mode::Exclusive,
+            });
+            seen.push(("lost control", wakes(&mut w, a)));
+            seen.push(("has control", wakes(&mut w, b)));
+            w.run(Cmd::Close { session: b });
+            seen.push(("ended", wakes(&mut w, b)));
+            seen.push(("the floor came back", wakes(&mut w, a)));
+            drop(mark);
+            seen.push(("nothing waits", wakes(&mut w, a)));
+            no_stand_ins();
+            assert_eq!(
+                seen,
+                [
+                    ("never opened", false),
+                    ("view only", false),
+                    ("a controller", true),
+                    ("lost control", false),
+                    ("has control", true),
+                    ("ended", false),
+                    ("the floor came back", true),
+                    ("nothing waits", false),
+                ]
+            );
+        }
+
         /// The edge's signal as the arbiter sets it ([`live_edge`]), on a
         /// thread with no tokio runtime, as a capture's may be: one
         /// `CaptureLive`, then, on a full queue, nothing, at once. It holds

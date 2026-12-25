@@ -6126,6 +6126,8 @@ fn media_waiting_payload(wait: crate::capture::OpenWait) -> String {
         // does; a system install's own sentence.
         WaitFor::GuardLocked => ("screen_unlock", MEDIA_WAITING_HINT_UNLOCK_SYSTEM),
         WaitFor::GuardAway => ("session_away", MEDIA_WAITING_HINT_AWAY_SYSTEM),
+        // #3696 — its open waits for a display that is off.
+        WaitFor::GuardDark => ("display_wake", MEDIA_WAITING_HINT_WAKE_SYSTEM),
     };
     format!(
         r#"{{"t":"rc:media-waiting","for":"{for_}","waits_ms":{},"hint":"{hint}"}}"#,
@@ -6175,6 +6177,18 @@ const MEDIA_WAITING_HINT_UNLOCK: &str = "This computer's screen is locked. GNOME
 const MEDIA_WAITING_HINT_WAKE: &str = "This computer's display is off: it went to sleep. Moving the \
      mouse or pressing a key wakes it, from this viewer when it controls the computer, or at the \
      computer itself; the picture comes back by itself.";
+
+/// #3696 — the hint while a system install's automatic capture waits, at its
+/// open, for a display that is off. Its input only wakes the display there
+/// (`uinput_backend`), so the sentence says what becomes of a click or a key.
+#[cfg_attr(
+    not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
+    allow(dead_code)
+)]
+const MEDIA_WAITING_HINT_WAKE_SYSTEM: &str = "This computer's display is off: it went to sleep. \
+     Moving the mouse or pressing a key wakes it, from this viewer when it controls the computer, \
+     or at the computer itself. Until the picture is back, a click or a key from this viewer does \
+     nothing but wake the display. The picture comes back by itself.";
 
 /// FR-93 P5f — the hint while this user's session is in the background. A
 /// per-user install shares only its own user's session, and it is switched
@@ -15953,6 +15967,14 @@ mod codec_cap_tests {
         assert_eq!(f, "display_wake");
         assert!(hint.contains("display is off"), "{hint}");
         assert!(hint.contains("wakes it"), "{hint}");
+        assert!(!hint.contains("nothing but"), "{hint}");
+        // #3696 — a system install's automatic capture, before its first
+        // picture: the same `for`, and what becomes of a click or a key.
+        let (f, hint, _) = read(WaitFor::GuardDark);
+        assert_eq!(f, "display_wake");
+        assert!(hint.contains("display is off"), "{hint}");
+        assert!(hint.contains("wakes it"), "{hint}");
+        assert!(hint.contains("does nothing but wake"), "{hint}");
         // FR-93 P5f — this user's session in the background.
         let (f, hint, _) = read(WaitFor::SessionAway);
         assert_eq!(f, "session_away");

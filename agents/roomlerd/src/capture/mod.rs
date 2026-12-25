@@ -2184,6 +2184,273 @@ fn open_through_wait<T>(
     }
 }
 
+/// FR-93 P3e — a DRM open that finds the display off waits for it to wake
+/// ([`open_through_wait`] with [`DISPLAY_OFF`]), the controller told why.
+///
+/// #3696 — `bound` is the person's Wayland session a system install's
+/// automatic capture is bound to. For the length of the wait that capture has a
+/// [`seat_guard::WakingMark`]: a controller's input may then wake the display
+/// while that session is on screen, unlocked. Without the mark that input was
+/// dropped, because the capture is counted as viewing only once it is open, and
+/// the wait for the display then waited for someone at the computer. What the
+/// controller is told follows the same guard at every look: that its input
+/// wakes the display, or that the screen is locked or away, where it does not.
+/// With `None` (a DRM capture switched on by hand, an X11 seat) there is no
+/// mark, and one sentence, as before.
+#[cfg(all(target_os = "linux", feature = "drm-capture"))]
+pub(crate) fn open_through_dark<T>(
+    bound: Option<&str>,
+    open: impl FnMut() -> Result<T, String>,
+    display_is_off: impl Fn() -> Option<bool>,
+    abandoned: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tell: impl Fn(OpenWait),
+    sleep: impl FnMut(std::time::Duration),
+    now: impl Fn() -> std::time::Instant,
+) -> Result<T, String> {
+    let gives_up_at = now() + HOST_WAIT_MAX;
+    let told = std::cell::Cell::new(None);
+    let say = |gives_up_in: std::time::Duration| {
+        let why = bound.map_or(WaitFor::DisplayWake, |session| {
+            seat_guard::now(session)
+                .wait()
+                .unwrap_or(WaitFor::GuardDark)
+        });
+        if told.replace(Some(why)) != Some(why) {
+            tracing::info!(
+                waits_s = gives_up_in.as_secs(),
+                ?why,
+                "capture: the display is off, so DRM has no scanout to read; waiting for it to \
+                 wake, the controller told why (FR-93 P3e)"
+            );
+            tell(OpenWait { gives_up_in, why });
+        }
+    };
+    // Held until the open is over: a capture that opened has its own mark by
+    // then (`DrmCapture::guarded`), so the input never sees a gap.
+    let mut _mark = None;
+    open_through_wait(
+        DISPLAY_OFF,
+        open,
+        || {
+            let off = display_is_off();
+            if off == Some(true) && told.get().is_some() {
+                say(gives_up_at.saturating_duration_since(now()));
+            }
+            off
+        },
+        || abandoned.load(std::sync::atomic::Ordering::Relaxed),
+        |gives_up_in| {
+            _mark = bound.map(|s| seat_guard::WakingMark::new(s, abandoned.clone()));
+            say(gives_up_in);
+        },
+        sleep,
+        &now,
+    )
+}
+
+/// #3696 — the open that waits for a dark display, with the automatic uinput
+/// over a plain file: what reaches the kernel at each look of the wait.
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "drm-capture",
+    feature = "uinput-input"
+))]
+mod dark_open_tests {
+    use super::seat_guard::{OnScreen, Seat};
+    use super::{WaitFor, open_through_dark};
+    use crate::input::uinput_backend::on_paper::{self, Written};
+    use crate::input::{Button, InputInjector, InputMsg};
+    use std::cell::{Cell, RefCell};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    const PERSON: &str = "3696-open";
+
+    /// The wait of a capture bound to `bound`, on a display that wakes at its
+    /// `lit_at`-th look, `each` run as it sleeps before each look (from 1):
+    /// what the open came to, and what the controller was told, in order.
+    fn waits(
+        bound: Option<&str>,
+        gone: &Arc<AtomicBool>,
+        lit_at: usize,
+        mut each: impl FnMut(usize),
+    ) -> (Result<&'static str, String>, Vec<WaitFor>) {
+        let look = Cell::new(0);
+        let start = Instant::now();
+        let told = RefCell::new(Vec::new());
+        let opened = open_through_dark(
+            bound,
+            || {
+                if look.get() < lit_at {
+                    Err("no plane is bound to a CRTC with a live framebuffer".into())
+                } else {
+                    Ok("the picture")
+                }
+            },
+            || Some(look.get() < lit_at),
+            gone.clone(),
+            |wait| told.borrow_mut().push(wait.why),
+            |_| {
+                look.set(look.get() + 1);
+                each(look.get());
+            },
+            || start + Duration::from_secs(look.get() as u64),
+        );
+        (opened, told.into_inner())
+    }
+
+    /// One of everything a controller sends, each to a place of its own.
+    fn everything(n: usize) -> Vec<InputMsg> {
+        let x = n as f32 / 100.0;
+        vec![
+            InputMsg::MouseMove { x, y: 0.5, mon: 0 },
+            InputMsg::MouseButton {
+                btn: Button::Left,
+                down: true,
+                x,
+                y: 0.6,
+                mon: 0,
+            },
+            InputMsg::Key {
+                code: 0x28,
+                down: true,
+                mods: 0,
+            },
+            InputMsg::KeyText { text: "a".into() },
+        ]
+    }
+
+    /// #3696 — the gate reads the seat at each input, not when the wait began.
+    /// The person's own unlocked session is dark: a controller's input wakes
+    /// it. From the moment that session locks, and for the login screen,
+    /// another person's session, a logout and a seat nobody vouches for,
+    /// nothing at all reaches the kernel, in the same wait; and unlocked again,
+    /// it wakes again. Before the fix nothing did in any of them, and the
+    /// display stayed off for as long as nobody touched the computer.
+    #[test]
+    fn a_dark_display_is_woken_while_its_person_is_on_screen_unlocked_and_never_otherwise() {
+        let seat = Seat::unlocked(PERSON);
+        let (mut inj, mut paper) = on_paper::automatic();
+        let mut sends = |n: usize| -> Written {
+            for msg in everything(n) {
+                inj.inject(msg).expect("inject");
+            }
+            paper.new_events()
+        };
+        assert_eq!(sends(99), [], "nothing waits yet");
+        let on = |id: &str, class: &str, closing: bool| {
+            Some(OnScreen {
+                id: id.into(),
+                class: class.into(),
+                locked: false,
+                closing,
+            })
+        };
+        let mut seen = Vec::new();
+        let (opened, _) = waits(Some(PERSON), &Arc::default(), 8, |look| {
+            match look {
+                2 => seat.locks(true),
+                3 => seat.shows(on("c1", "greeter", false)),
+                4 => seat.shows(on("7", "user", false)),
+                5 => seat.shows(on(PERSON, "user", true)),
+                6 => seat.shows(None),
+                _ => seat.shows(on(PERSON, "user", false)),
+            }
+            let written = sends(look);
+            assert!(!on_paper::presses_or_scrolls(&written), "{written:?}");
+            seen.push((look, on_paper::wakes(&written), written.is_empty()));
+        });
+        assert_eq!(opened, Ok("the picture"));
+        let (woke, nothing) = (true, true);
+        assert_eq!(
+            seen,
+            [
+                (1, woke, !nothing),
+                (2, !woke, nothing),
+                (3, !woke, nothing),
+                (4, !woke, nothing),
+                (5, !woke, nothing),
+                (6, !woke, nothing),
+                (7, woke, !nothing),
+                (8, woke, !nothing),
+            ]
+        );
+        assert_eq!(sends(98), [], "the wait is over, and its mark with it");
+    }
+
+    /// #3696 — a wait whose session has ended wakes nothing from that moment
+    /// on, a second before the wait itself notices.
+    #[test]
+    fn a_wait_whose_session_has_ended_wakes_nothing() {
+        let _seat = Seat::unlocked(PERSON);
+        let (mut inj, mut paper) = on_paper::automatic();
+        let gone = Arc::new(AtomicBool::new(false));
+        let mut woke = Vec::new();
+        let (opened, _) = waits(Some(PERSON), &gone, 100, |look| {
+            if look == 2 {
+                gone.store(true, Ordering::Relaxed);
+            }
+            for msg in everything(look) {
+                inj.inject(msg).expect("inject");
+            }
+            woke.push(on_paper::wakes(&paper.new_events()));
+        });
+        assert_eq!(woke, [true, false]);
+        assert!(
+            opened.expect_err("nobody waits").contains("has ended"),
+            "the wait ends with its session"
+        );
+    }
+
+    /// #3696 — the controller reads what its input does at that moment: that it
+    /// wakes the display, or that the screen is locked or away, where it does
+    /// nothing. Told once for each, as a running capture's waits are.
+    #[test]
+    fn what_the_controller_is_told_follows_the_seat() {
+        let seat = Seat::unlocked(PERSON);
+        let (_, told) = waits(Some(PERSON), &Arc::default(), 8, |look| match look {
+            2 => seat.locks(true),
+            4 => seat.shows(None),
+            6 => seat.shows(Some(OnScreen {
+                id: PERSON.into(),
+                class: "user".into(),
+                locked: false,
+                closing: false,
+            })),
+            _ => {}
+        });
+        assert_eq!(
+            told,
+            [
+                WaitFor::GuardDark,
+                WaitFor::GuardLocked,
+                WaitFor::GuardAway,
+                WaitFor::GuardDark,
+            ]
+        );
+    }
+
+    /// #3696 — a DRM capture an operator switched on is bound to nobody: it
+    /// waits as before, with its one sentence, and opens no way in for the
+    /// automatic input. (The input an operator switched on asks no seat.)
+    #[test]
+    fn a_capture_switched_on_by_hand_waits_as_before() {
+        let seat = Seat::unlocked(PERSON);
+        let (mut inj, mut paper) = on_paper::automatic();
+        let (opened, told) = waits(None, &Arc::default(), 4, |look| {
+            seat.locks(look == 2);
+            for msg in everything(look) {
+                inj.inject(msg).expect("inject");
+            }
+        });
+        assert_eq!(opened, Ok("the picture"));
+        assert_eq!(told, [WaitFor::DisplayWake]);
+        assert_eq!(paper.new_events(), []);
+    }
+}
+
 /// FR-93 P5g — an open that finds this user's Wayland session in the
 /// background waits for it to be on screen again, the controller told why,
 /// before either automatic arm is tried. The arms come after it, so a session
@@ -3303,6 +3570,12 @@ pub enum WaitFor {
     /// screen, another person's session). `session_away` on the wire, with
     /// the system install's words.
     GuardAway,
+    /// #3696 — the open of a system install's automatic capture waits for a
+    /// display that is off, and the person it is bound to is on screen,
+    /// unlocked. The viewer's input wakes the display and does nothing else
+    /// until there is a picture. `display_wake` on the wire, with words that
+    /// say so.
+    GuardDark,
 }
 
 /// FR-93 P6c — a capture error that means the person at the screen stopped
@@ -3397,6 +3670,13 @@ pub(crate) fn open_abandoned() -> bool {
             .as_ref()
             .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
     })
+}
+
+/// #3696 — [`open_abandoned`]'s flag itself, for a reader on another thread.
+/// With no open behind this thread it is one that nobody sets.
+#[cfg(all(target_os = "linux", feature = "drm-capture"))]
+fn open_abandoned_flag() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    PARK_ABANDONED.with(|a| a.borrow().clone().unwrap_or_default())
 }
 
 /// Sets the flag when dropped: the pump's open future going away, mid-wait or
@@ -3730,22 +4010,16 @@ fn open_with(
             // rather than falling through to arms that cannot serve this host
             // either. The recorder and capture-smoke fail at once, as before.
             let opened = if drm_backend::wake_wait_enabled() && open_has_session() {
-                open_through_wait(
-                    DISPLAY_OFF,
+                open_through_dark(
+                    // #3696 — measured on Wayland alone: an X11 seat's wait
+                    // stays as it was.
+                    auto_system
+                        .as_deref()
+                        .filter(|_| automatic_seat_kind() == Some(SeatKind::Wayland)),
                     open,
                     drm_backend::display_is_off,
-                    open_abandoned,
-                    |gives_up_in| {
-                        tracing::info!(
-                            waits_s = gives_up_in.as_secs(),
-                            "capture: the display is off, so DRM has no scanout to read; waiting \
-                             for it to wake, the controller told why (FR-93 P3e)"
-                        );
-                        tell_open_waiting(OpenWait {
-                            gives_up_in,
-                            why: WaitFor::DisplayWake,
-                        });
-                    },
+                    open_abandoned_flag(),
+                    tell_open_waiting,
                     std::thread::sleep,
                     std::time::Instant::now,
                 )
