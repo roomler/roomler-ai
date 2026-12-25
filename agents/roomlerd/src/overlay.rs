@@ -555,13 +555,25 @@ fn netstack_socks_port(cfg: &AgentConfig) -> Option<u16> {
 /// clean process exit leaves the adapter installed — the next process opens
 /// it by name or re-forms the same identity via the rc.279 stable GUID.
 #[cfg(feature = "overlay-l3")]
-#[allow(clippy::type_complexity)]
-static SYSTUN_CACHE: std::sync::Mutex<
-    Option<(
-        (std::net::Ipv4Addr, std::net::Ipv4Addr, u16),
-        Arc<SystemTun>,
-    )>,
-> = std::sync::Mutex::new(None);
+static SYSTUN_CACHE: std::sync::Mutex<Option<CachedTun>> = std::sync::Mutex::new(None);
+
+/// What a TUN was brought up for: its address, netmask and MTU.
+#[cfg(feature = "overlay-l3")]
+type TunParams = (std::net::Ipv4Addr, std::net::Ipv4Addr, u16);
+
+/// A TUN kept for the life of the process, with what it was brought up for.
+#[cfg(feature = "overlay-l3")]
+type CachedTun = (TunParams, Arc<SystemTun>);
+
+/// The cached device, where it was brought up for `params` and the OS still
+/// has its interface (#5253): a runtime built on a deleted one ends at its
+/// first read, and so does the next.
+#[cfg(feature = "overlay-l3")]
+fn reusable(cached: Option<&CachedTun>, params: TunParams) -> Option<Arc<SystemTun>> {
+    cached
+        .filter(|(built_for, dev)| *built_for == params && dev.is_alive())
+        .map(|(_, dev)| dev.clone())
+}
 
 /// OS-TUN factory (`overlay-l3`). The agent is privileged, so the device +
 /// routes come up directly in `SystemTun::up`. Kill-switch for the cache:
@@ -574,12 +586,9 @@ fn systun_tun_factory() -> Option<TunFactory> {
             return SystemTun::up(ip, nm, mtu).map(|t| Arc::new(t) as Arc<dyn TunIo>);
         }
         let mut cache = SYSTUN_CACHE.lock().unwrap();
-        if let Some((params, dev)) = cache.as_ref()
-            && *params == (ip, nm, mtu)
-            && dev.is_alive()
-        {
+        if let Some(dev) = reusable(cache.as_ref(), (ip, nm, mtu)) {
             info!("overlay: reusing the process-lifetime TUN device (reconnect)");
-            return Ok(dev.clone() as Arc<dyn TunIo>);
+            return Ok(dev as Arc<dyn TunIo>);
         }
         // Param change (re-IP) or dead device: release the old one BEFORE the
         // new create so the adapter's device-install lock frees up (the
@@ -643,18 +652,8 @@ fn release_netstack(_org_key: &str) {}
 /// explicit org removal owns real deletion, never a loop end, so an ESET-y
 /// host never sees device churn on reconnects).
 #[cfg(feature = "overlay-l3")]
-#[allow(clippy::type_complexity)]
-static ORG_TUN_CACHE: std::sync::Mutex<
-    Option<
-        std::collections::BTreeMap<
-            String,
-            (
-                (std::net::Ipv4Addr, std::net::Ipv4Addr, u16),
-                Arc<SystemTun>,
-            ),
-        >,
-    >,
-> = std::sync::Mutex::new(None);
+static ORG_TUN_CACHE: std::sync::Mutex<Option<std::collections::BTreeMap<String, CachedTun>>> =
+    std::sync::Mutex::new(None);
 
 /// Multi-org v2 — a per-org adapter name that FITS the OS limit. Linux caps
 /// interface names at `IFNAMSIZ-1` = 15 usable chars, and the base `IF_NAME`
@@ -699,12 +698,9 @@ fn per_org_systun_factory(org_key: String, is_primary: bool) -> Option<TunFactor
         }
         let mut cache = ORG_TUN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let map = cache.get_or_insert_with(Default::default);
-        if let Some((params, dev)) = map.get(&org_key)
-            && *params == (ip, nm, mtu)
-            && dev.is_alive()
-        {
+        if let Some(dev) = reusable(map.get(&org_key), (ip, nm, mtu)) {
             info!(org = %org_key, "overlay: reusing this org's process-lifetime TUN device (reconnect)");
-            return Ok(dev.clone() as Arc<dyn TunIo>);
+            return Ok(dev as Arc<dyn TunIo>);
         }
         // Param change (re-IP) or dead device: release the old handle BEFORE
         // the new create (frees the adapter's device-install lock; the
@@ -1413,9 +1409,11 @@ mod socket_inherit_tests {
 /// networking" step). Anywhere else the test says by name that it skipped.
 #[cfg(all(test, target_os = "linux", feature = "overlay-l3"))]
 mod tun_kernel_tests {
+    use super::reusable;
     use std::net::Ipv4Addr;
     use std::os::fd::RawFd;
-    use tunnel_core::overlay::tun::{SystemTun, TunOptions};
+    use std::sync::Arc;
+    use tunnel_core::overlay::tun::{SystemTun, TunIo, TunOptions};
 
     const NAME: &str = "tun_kernel_tests::the_overlay_tun_reaches_no_child";
 
@@ -1502,6 +1500,94 @@ mod tun_kernel_tests {
             out.stdout
         );
         drop(tun);
+    }
+
+    fn ip(args: &[&str]) {
+        let done = std::process::Command::new("ip")
+            .args(args)
+            .status()
+            .expect("ip runs");
+        assert!(done.success(), "ip {args:?}: {done}");
+    }
+
+    /// Reads as the overlay runtime does, until the device ends.
+    fn read_to_its_end(tun: Arc<SystemTun>) -> tokio::task::JoinHandle<std::io::Error> {
+        tokio::spawn(async move {
+            loop {
+                if let Err(e) = tun.read_packet().await {
+                    return e;
+                }
+            }
+        })
+    }
+
+    /// #5253 — an interface deleted under the daemon (`ip link del`) ends the
+    /// read that waits on it, and its device is not handed to the runtime that
+    /// follows. The other org's device, and one whose link is only down, are
+    /// left alone.
+    #[tokio::test]
+    async fn a_deleted_tun_ends_its_read_and_is_not_used_again() {
+        const NAME: &str = "tun_kernel_tests::a_deleted_tun_ends_its_read_and_is_not_used_again";
+        if std::env::var("ROOMLER_TUN_KERNEL_TEST").as_deref() != Ok("1") {
+            eprintln!("SKIPPED {NAME}: set ROOMLER_TUN_KERNEL_TEST=1 and run as root");
+            return;
+        }
+        let mask = Ipv4Addr::new(255, 255, 255, 0);
+        let up = |name: &str, addr: Ipv4Addr| {
+            let mut opts = TunOptions::legacy(addr, mask, 1280);
+            opts.name = name.into();
+            SystemTun::up_with(opts).map(Arc::new)
+        };
+        let (gone_ip, kept_ip) = (
+            Ipv4Addr::new(100, 127, 251, 1),
+            Ipv4Addr::new(100, 127, 252, 1),
+        );
+        let gone = match up("rltest-gone", gone_ip) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("SKIPPED {NAME}: no TUN can be created here ({e})");
+                return;
+            }
+        };
+        let kept = up("rltest-kept", kept_ip).expect("the second org's TUN");
+        let gone_read = read_to_its_end(gone.clone());
+        let kept_read = read_to_its_end(kept.clone());
+        let cached = ((gone_ip, mask, 1280), gone.clone());
+        let same = |dev: Option<Arc<SystemTun>>| dev.is_some_and(|d| Arc::ptr_eq(&d, &gone));
+
+        // Down and up again: the same device, still read.
+        ip(&["link", "set", "rltest-gone", "down"]);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!gone_read.is_finished(), "a link that is down is not gone");
+        assert!(same(reusable(Some(&cached), cached.0)));
+        ip(&["link", "set", "rltest-gone", "up"]);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!gone_read.is_finished());
+
+        ip(&["link", "del", "rltest-gone"]);
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), gone_read)
+            .await
+            .expect("the interface is deleted and the read waits on")
+            .expect("the reader");
+        eprintln!("{NAME}: the read ended with: {end}");
+        assert!(
+            reusable(Some(&cached), cached.0).is_none(),
+            "the deleted device would be used again"
+        );
+
+        // The next runtime's device takes the name, though the old one is
+        // still held.
+        let next = up("rltest-gone", gone_ip).expect("the name is free again");
+        let cached = ((gone_ip, mask, 1280), next.clone());
+        assert!(reusable(Some(&cached), cached.0).is_some());
+        assert!(
+            reusable(Some(&cached), (kept_ip, mask, 1280)).is_none(),
+            "another address needs another device"
+        );
+
+        assert!(!kept_read.is_finished(), "the other org's read goes on");
+        assert!(kept.is_alive());
+        kept_read.abort();
     }
 }
 

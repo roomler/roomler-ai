@@ -100,8 +100,8 @@ pub struct SplitTun {
     /// handful at most (FR-105: roomler SSH's 2222 and the Windows SYSTEM
     /// service's 2223), so a scan beats a set.
     ports: Vec<u16>,
-    /// Merged outbound queue fed by both pumps.
-    out_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+    /// Merged outbound queue fed by both pumps, and the OS device's end.
+    out_rx: Mutex<mpsc::Receiver<std::io::Result<Vec<u8>>>>,
     /// Pump join handles, aborted on drop.
     pumps: [JoinHandle<()>; 2],
     /// Packets diverted into the netstack.
@@ -145,21 +145,18 @@ impl SplitTun {
         let ns = Arc::new(Netstack::start(self_ip, prefix, mtu));
         let (out_tx, out_rx) = mpsc::channel(OUTBOUND_QUEUE);
 
-        // Pump A — the real device's egress. This is the bulk path.
+        // Pump A — the real device's egress. This is the bulk path. The end of
+        // its read goes the same way as its packets (#5253): the runtime above
+        // ends on it and is built again on a new device, and pump B alone
+        // would keep the queue open on a device that is gone.
         let a_dev = inner.clone();
         let a_tx = out_tx.clone();
         let pump_a = tokio::spawn(async move {
             loop {
-                match a_dev.read_packet().await {
-                    Ok(pkt) => {
-                        if a_tx.send(pkt).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        debug!(%e, "split-tun: inner device read ended; egress pump exiting");
-                        break;
-                    }
+                let read = a_dev.read_packet().await;
+                let ended = read.is_err();
+                if a_tx.send(read).await.is_err() || ended {
+                    break;
                 }
             }
         });
@@ -171,7 +168,7 @@ impl SplitTun {
             loop {
                 match b_ns.tun.read_packet().await {
                     Ok(pkt) => {
-                        if out_tx.send(pkt).await.is_err() {
+                        if out_tx.send(Ok(pkt)).await.is_err() {
                             break;
                         }
                     }
@@ -297,7 +294,7 @@ impl TunIo for SplitTun {
             .await
             .recv()
             .await
-            .ok_or_else(|| std::io::Error::other("split-tun: both egress pumps ended"))
+            .unwrap_or_else(|| Err(std::io::Error::other("split-tun: both egress pumps ended")))
     }
 
     async fn write_packet(&self, packet: &[u8]) -> std::io::Result<()> {
@@ -468,6 +465,8 @@ mod tests {
         /// a real idle device behaves (an immediate `Err` would let the egress
         /// pump exit and mask a bug).
         idle: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+        /// The other half of `idle`: dropped, the device is gone.
+        there: std::sync::Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
     }
 
     #[async_trait]
@@ -528,14 +527,39 @@ mod tests {
 
     fn mock_os_tun() -> (Arc<MockOsTun>, mpsc::UnboundedReceiver<Vec<u8>>) {
         let (seen, seen_rx) = mpsc::unbounded_channel();
-        let (_idle_tx, idle_rx) = mpsc::unbounded_channel();
+        let (idle_tx, idle_rx) = mpsc::unbounded_channel();
         (
             Arc::new(MockOsTun {
                 seen,
                 idle: Mutex::new(idle_rx),
+                there: std::sync::Mutex::new(Some(idle_tx)),
             }),
             seen_rx,
         )
+    }
+
+    /// #5253 — the OS device's end is the shim's end, with the device's own
+    /// words. The runtime above ends on a failed read and is built again on a
+    /// new device; a shim that waited on for its in-process stack kept every
+    /// host that serves SSH on a device that was gone.
+    #[tokio::test]
+    async fn the_os_devices_end_reaches_the_reader() {
+        let (mock, _seen) = mock_os_tun();
+        let split = SplitTun::wrap(mock.clone(), SELF_IP, 10, 1280, PORT);
+        let wait = std::time::Duration::from_millis(300);
+        assert!(
+            tokio::time::timeout(wait, split.read_packet())
+                .await
+                .is_err(),
+            "an idle device is not a gone one"
+        );
+
+        mock.there.lock().unwrap().take();
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), split.read_packet())
+            .await
+            .expect("the device is gone and the read waits on")
+            .expect_err("a gone device has no packet");
+        assert_eq!(end.to_string(), "mock closed");
     }
 
     /// The load-bearing property: the service port is peeled off, and

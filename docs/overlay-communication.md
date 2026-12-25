@@ -1688,8 +1688,40 @@ an installer the old daemon started is still running.
 | macOS | a utun is a socket, and macOS takes no close-on-exec flag at `socket()`, so the descriptor is marked on the line after the create | create → mark. The long-lived children and every child that runs a caller's code sweep everything above stderr ([`roomler-ssh.md`](roomler-ssh.md#interactive-sessions-p4a-unix-p4b-windows)) |
 | Windows | Wintun has no descriptor to inherit | — |
 
-`tun_kernel_tests` (`agents/roomlerd/src/overlay.rs:1411`) checks it against a
-real kernel in CI, as root.
+`tun_kernel_tests` (`agents/roomlerd/src/overlay.rs`) checks it against a real
+kernel in CI, as root, and the next section too.
+
+### A TUN that is taken away while the daemon runs (#5253)
+
+On Linux another program with the right to do so can delete the overlay's
+interface: `ip link del`, a network manager, a script that removes what it does
+not know. The mesh then comes back by itself. The runtime's read of the device
+ends, the runtime ends with it, and the control connection's keepalive (every
+25 s) starts a new one, which makes a new device. Through 0.4.260 the mesh stayed
+down until the daemon was restarted, while `roomler peers` went on listing every
+peer. Three things have to hold, and each was missing:
+
+| What | Where | Without it |
+|---|---|---|
+| The read ends when the interface is gone | `LinuxTun::recv` (`crates/tunnel-core/src/overlay/tun.rs`) waits for `READABLE` or `ERROR`. The kernel reports EPOLLERR on the descriptor and nothing else, and the `tun` crate's own read waits for `READABLE` alone | the read waits for good, and nothing else tells the runtime |
+| The end comes through every device in between | `SplitTun` (`split_tun.rs`) hands the OS device's error on in the queue its packets go through | on a host that serves roomler SSH the in-process stack keeps the queue open, and the read waits for good |
+| The dead device is not used again | `SystemTun::is_alive` asks the descriptor the same question, once. The daemon keeps its devices for the life of the process and reuses one only while that says yes (`reusable`, `agents/roomlerd/src/overlay.rs`) | the next runtime gets the same dead device and ends at its first read, every 25 s |
+
+One WARN says it, `overlay: the TUN's read failed`, and the keepalive's
+`overlay runtime exited mid-session` follows. With several organizations each has
+its own device, so only the one whose device went away starts again. The node
+joins with the key it has and keeps its overlay address.
+
+| What happened to the interface | The read | The mesh |
+|---|---|---|
+| deleted | ends at once | back on a new device after the next keepalive |
+| its link is down (`ip link set … down`) | waits on | carries nothing, and goes on when the link is up again: the kernel puts the block's route back, the route guard the peers'. Packets that come in meanwhile are refused by the kernel (EIO) and lost; through 0.4.260 the first one ended the inbound path until a restart. The kernel drops the overlay's IPv6 address on the way down, and only the next bring-up puts it back |
+| its address was removed | waits on | stays without it until the next bring-up. Nothing watches the address |
+
+A macOS utun lives as long as the descriptor the daemon holds. On Windows a read
+of a Wintun adapter that is being removed answers with an error (`wintun.h`,
+`ERROR_HANDLE_EOF`), and `is_alive` has asked for the adapter since rc.280. Neither
+was tried for #5253.
 
 ### A Mac's utun: its own address as peer, and the block routed on it (#4117)
 
