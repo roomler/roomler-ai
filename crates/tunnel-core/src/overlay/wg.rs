@@ -6041,4 +6041,344 @@ mod tests {
             .expect("sink open");
         assert_eq!(got.packet, ping.to_vec());
     }
+
+    // ---- #3618: what WireGuard itself says about a path -------------------
+    //
+    // Nothing here is ours: two plain `Tunn`s, ticked as the daemon ticks its
+    // own, on the real clock, because boringtun reads no other. The sweep's
+    // judgement of a direct carrier rests on these, and every release sends them.
+
+    const A: usize = 0;
+    const B: usize = 1;
+
+    /// What the wire loses of one end's packets.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Lost {
+        Nothing,
+        /// Type 4, the empty ones included. Handshakes pass.
+        Data,
+        All,
+    }
+
+    /// Two plain ends and the wire between them.
+    struct Plain {
+        ends: [Tunn; 2],
+        lost: [Lost; 2],
+        since: Instant,
+        /// Each datagram either end sent, lost ones included: when, by whom.
+        sent: Vec<(Duration, usize, Vec<u8>)>,
+        /// IP packets each end received.
+        got: [usize; 2],
+    }
+
+    impl Plain {
+        /// `keepalive` is each end's persistent keepalive, in seconds.
+        fn new(keepalive: [Option<u16>; 2]) -> Self {
+            let (a, b) = (WgKeypair::generate(), WgKeypair::generate());
+            Self {
+                ends: [
+                    Tunn::new(a.secret.clone(), b.public, None, keepalive[A], 0xA, None),
+                    Tunn::new(b.secret.clone(), a.public, None, keepalive[B], 0xB, None),
+                ],
+                lost: [Lost::Nothing; 2],
+                since: Instant::now(),
+                sent: Vec::new(),
+                got: [0; 2],
+            }
+        }
+
+        /// Put `datagram` on the wire, and all that it sets off.
+        fn carry(&mut self, from: usize, datagram: Vec<u8>) {
+            let mut wire = std::collections::VecDeque::from([(from, datagram)]);
+            while let Some((from, datagram)) = wire.pop_front() {
+                let lost = match self.lost[from] {
+                    Lost::Nothing => false,
+                    Lost::Data => datagram[0] == 4,
+                    Lost::All => true,
+                };
+                self.sent
+                    .push((self.since.elapsed(), from, datagram.clone()));
+                if lost {
+                    continue;
+                }
+                let to = 1 - from;
+                let mut buf = vec![0u8; WG_BUF];
+                let mut next = &datagram[..];
+                loop {
+                    match self.ends[to].decapsulate(None, next, &mut buf) {
+                        TunnResult::WriteToNetwork(b) => wire.push_back((to, b.to_vec())),
+                        TunnResult::WriteToTunnelV4(..) => {
+                            self.got[to] += 1;
+                            break;
+                        }
+                        _ => break,
+                    }
+                    next = &[]; // boringtun: call again until there is no more
+                }
+            }
+        }
+
+        /// One round of both ends' timers.
+        fn tick(&mut self) {
+            for end in [A, B] {
+                let mut buf = vec![0u8; WG_BUF];
+                if let Some(b) = sent_back(self.ends[end].update_timers(&mut buf)) {
+                    self.carry(end, b);
+                }
+            }
+        }
+
+        /// Let `secs` pass, a tick each [`TIMER_TICK_MS`].
+        fn pass(&mut self, secs: f64) {
+            let until = Instant::now() + Duration::from_secs_f64(secs);
+            while Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(TIMER_TICK_MS));
+                self.tick();
+            }
+        }
+
+        /// `end` asks: a handshake of its own, as a forced rekey sends it.
+        fn ask(&mut self, end: usize) {
+            let mut buf = vec![0u8; WG_BUF];
+            let init = sent_back(self.ends[end].format_handshake_initiation(&mut buf, true));
+            self.carry(end, init.expect("an initiation"));
+        }
+
+        /// `end` sends one IP packet.
+        fn say(&mut self, end: usize) {
+            let ip = synthetic_ipv4(IP_A, IP_B, b"something to say");
+            let mut buf = vec![0u8; WG_BUF];
+            if let Some(b) = sent_back(self.ends[end].encapsulate(&ip, &mut buf)) {
+                self.carry(end, b);
+            }
+        }
+
+        /// When `end` sent an empty packet, in seconds from `from_s` on.
+        fn empties(&self, end: usize, from_s: f64) -> Vec<f64> {
+            self.sent
+                .iter()
+                .filter(|(_, by, d)| *by == end && d[0] == 4 && d.len() == 32)
+                .map(|(at, ..)| at.as_secs_f64())
+                .filter(|at| *at >= from_s)
+                .collect()
+        }
+
+        /// The session number `end` gave itself in its last handshake packet.
+        fn last_number(&self, end: usize) -> [u8; 4] {
+            let own = |(_, by, d): &&(Duration, usize, Vec<u8>)| *by == end && d[0] < 3;
+            let (.., d) = self.sent.iter().rev().find(own).expect("a handshake");
+            d[4..8].try_into().unwrap()
+        }
+
+        /// The number in the clear on `end`'s last data packet: the far end's
+        /// number for the session it was sent on.
+        fn last_sent_on(&self, end: usize) -> [u8; 4] {
+            let data = |(_, by, d): &&(Duration, usize, Vec<u8>)| *by == end && d[0] == 4;
+            let (.., d) = self.sent.iter().rev().find(data).expect("a data packet");
+            d[4..8].try_into().unwrap()
+        }
+    }
+
+    /// `at` lies `after` seconds past `from`, give or take what two ticks and a
+    /// busy machine make of it.
+    fn about(at: f64, from: f64, after: f64) -> bool {
+        (after - 0.3..after + 1.2).contains(&(at - from))
+    }
+
+    /// K1: an empty packet each 25 s, however much the end sends besides.
+    #[test]
+    fn an_end_sends_an_empty_packet_every_25_s_whatever_else_it_sends() {
+        let mut p = Plain::new([None, Some(KEEPALIVE_SECS)]);
+        p.ask(A);
+        for _ in 0..53 {
+            p.say(B);
+            p.pass(1.0);
+        }
+        let got = p.empties(B, 0.0);
+        eprintln!("K1: B sent {} packets, empty ones at {got:.2?}", p.got[A]);
+        assert!(p.got[A] >= 50, "B's own packets arrived all along");
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(about(got[0], 0.0, 25.0) && about(got[1], got[0], 25.0));
+    }
+
+    /// K1's exception: an end that waits for the answer to a handshake of its own
+    /// sends none, until the far end asks.
+    #[test]
+    fn an_end_that_waits_for_an_answer_sends_no_empty_packet() {
+        let mut p = Plain::new([None, Some(2)]);
+        p.ask(A);
+        p.pass(3.0);
+        assert_eq!(p.empties(B, 0.0).len(), 1, "{:?}", p.empties(B, 0.0));
+        p.lost[A] = Lost::All;
+        p.ask(B);
+        let asked = p.since.elapsed().as_secs_f64();
+        p.pass(7.0);
+        eprintln!("K1x: while it waits {:.2?}", p.empties(B, asked));
+        assert_eq!(p.empties(B, asked), Vec::<f64>::new(), "it waits");
+        p.lost[A] = Lost::Nothing;
+        p.ask(A);
+        let answered = p.since.elapsed().as_secs_f64();
+        p.pass(3.0);
+        eprintln!(
+            "K1x: asked at {answered:.2}, then {:.2?}",
+            p.empties(B, answered)
+        );
+        assert!(!p.empties(B, answered).is_empty(), "A's question ends that");
+    }
+
+    /// K2: an end that has nothing to say answers our data within about 10 s of
+    /// what it sent last, with an empty packet. Data only: an empty packet of
+    /// ours, a lost one, or none is not answered.
+    #[test]
+    fn data_that_arrives_is_answered_within_about_10_s() {
+        let mut steady = Plain::new([None; 2]);
+        let mut asked = Plain::new([None; 2]);
+        let mut lost = Plain::new([None; 2]);
+        let mut empty = Plain::new([Some(1), None]);
+        let mut once = Plain::new([None; 2]);
+        let mut same_tick = Plain::new([None; 2]);
+        for p in [&mut steady, &mut asked, &mut lost, &mut empty, &mut once] {
+            p.ask(A);
+            p.pass(0.6);
+        }
+        lost.lost[A] = Lost::Data;
+        once.say(A);
+        same_tick.tick();
+        same_tick.ask(A);
+        same_tick.say(A);
+        let mut asked_at = 0.0;
+        for i in 0..88 {
+            // 22 s, a tick each
+            std::thread::sleep(Duration::from_millis(TIMER_TICK_MS));
+            let all = [
+                &mut steady,
+                &mut asked,
+                &mut lost,
+                &mut empty,
+                &mut once,
+                &mut same_tick,
+            ];
+            for p in all {
+                p.tick();
+            }
+            if i % 4 == 0 {
+                steady.say(A);
+                asked.say(A);
+                lost.say(A);
+            }
+            if i == 32 {
+                asked.ask(A);
+                asked_at = asked.since.elapsed().as_secs_f64();
+            }
+        }
+        let b = |p: &Plain| p.empties(B, 0.0);
+        eprintln!("K2: steady {:.2?}", b(&steady));
+        eprintln!("K2: asked at {asked_at:.2}: {:.2?}", b(&asked));
+        eprintln!(
+            "K2: lost {:.2?}, handshakes of B's own: {}",
+            b(&lost),
+            lost.sent
+                .iter()
+                .filter(|(_, by, d)| *by == B && d[0] == 1)
+                .count()
+        );
+        eprintln!(
+            "K2: empty {:.2?} (A sent {})",
+            b(&empty),
+            empty.empties(A, 0.0).len()
+        );
+        eprintln!("K2: one packet {:.2?}", b(&once));
+        eprintln!(
+            "K2: one packet in the tick of the handshake {:.2?}, arrived {}",
+            b(&same_tick),
+            same_tick.got[B]
+        );
+        let s = b(&steady);
+        assert_eq!(s.len(), 2, "{s:?}");
+        assert!(about(s[0], 0.0, 10.0) && about(s[1], s[0], 10.0), "{s:?}");
+        let q = b(&asked);
+        assert_eq!(q.len(), 1, "a question starts the 10 s anew: {q:?}");
+        assert!(about(q[0], asked_at, 10.0), "{asked_at}: {q:?}");
+        assert!(b(&lost).is_empty() && b(&empty).is_empty());
+        assert_eq!(b(&once).len(), 1, "{:?}", b(&once));
+    }
+
+    /// K3: the end that answered a handshake goes on with its OLD session until
+    /// a data packet of ours arrives on the new one.
+    #[test]
+    fn an_end_keeps_its_old_session_until_our_data_arrives_on_the_new_one() {
+        let mut p = Plain::new([None; 2]);
+        p.ask(A);
+        p.pass(0.6);
+        let old = p.last_number(A);
+        p.say(B);
+        assert_eq!(
+            p.last_sent_on(B),
+            old,
+            "the empty packet that ends a handshake counts"
+        );
+
+        p.lost[A] = Lost::Data;
+        p.ask(A);
+        let new = p.last_number(A);
+        assert_ne!(old, new);
+        for _ in 0..4 {
+            p.pass(0.6);
+            p.say(A);
+            p.say(B);
+            assert_eq!(p.last_sent_on(B), old, "A's data is lost, and B says so");
+        }
+        assert_eq!(p.got[A], 5, "B's own packets arrived on it all the same");
+
+        p.lost[A] = Lost::Nothing;
+        p.say(A);
+        p.say(B);
+        assert_eq!(p.last_sent_on(B), new, "one packet of A's is enough");
+    }
+
+    /// K3's two exceptions: a handshake of B's own that crosses ours, and eight
+    /// of ours unconfirmed in a row, after which B's ring of sessions is round.
+    #[test]
+    fn what_an_ends_session_does_not_prove() {
+        // Both ask at once: B's packets come on the session B asked for.
+        let mut p = Plain::new([None; 2]);
+        p.ask(A);
+        p.pass(0.6);
+        let mut buf = vec![0u8; WG_BUF];
+        let of_a = sent_back(p.ends[A].format_handshake_initiation(&mut buf, true)).unwrap();
+        let of_b = sent_back(p.ends[B].format_handshake_initiation(&mut buf, true)).unwrap();
+        let asked: [u8; 4] = of_a[4..8].try_into().unwrap();
+        p.carry(A, of_a);
+        p.carry(B, of_b);
+        p.say(A);
+        p.say(B);
+        eprintln!(
+            "K3x: crossed: A's question had {asked:?}, B sends on {:?}",
+            p.last_sent_on(B)
+        );
+        assert_eq!(p.got, [1, 1], "nothing is lost");
+        assert_ne!(p.last_sent_on(B), asked, "and yet B is not on A's session");
+
+        // A's data is lost, and A asks again and again.
+        let mut p = Plain::new([None; 2]);
+        p.ask(A);
+        p.pass(0.6);
+        let old = p.last_number(A);
+        p.lost[A] = Lost::Data;
+        let mut moved = None;
+        for n in 1..=9 {
+            p.ask(A);
+            p.pass(0.3);
+            p.say(B);
+            if p.last_sent_on(B) != old && moved.is_none() {
+                moved = Some(n);
+                eprintln!(
+                    "K3x: after {n} questions B sends on {:?}, A's last is {:?}",
+                    p.last_sent_on(B),
+                    p.last_number(A)
+                );
+            }
+        }
+        assert_eq!(moved, Some(8), "unproven, B moves on with the eighth");
+    }
 }
