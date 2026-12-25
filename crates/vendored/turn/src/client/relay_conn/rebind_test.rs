@@ -486,6 +486,7 @@ async fn sends_go_on_while_a_bind_waits_for_its_answer() {
 /// ends another way: its request goes out and no one reads the answer.
 #[tokio::test]
 async fn a_bind_the_clients_own_close_cuts_is_no_failure() {
+    let mut failed = vec![];
     for bind in ["first", "refresh", "after the close"] {
         // The last bind has to run out of tries. The others must not.
         let after = bind == "after the close";
@@ -509,11 +510,13 @@ async fn a_bind_the_clients_own_close_cuts_is_no_failure() {
         c.client.close().await.unwrap();
         c.no_bind_runs().await;
 
-        // The first failure in a row is the one that is logged.
         let b = c.binding().await.unwrap();
-        assert_eq!(b.failures, 0, "{bind}: a failure is counted and logged");
-        assert_ne!(b.state(), BindingState::Failed, "{bind}");
+        if b.failures > 0 || b.state() == BindingState::Failed {
+            failed.push(bind);
+        }
     }
+    // The first failure in a row is the one that is logged.
+    assert!(failed.is_empty(), "counted, so logged: {failed:?}");
 }
 
 /// A bind cut in the same way on a client that lives on is a failure like any

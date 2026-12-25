@@ -292,12 +292,10 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
                             if let Err(err) = result {
                                 // Roomler patch (#4971): upstream forgot the
                                 // channel here on most errors.
-                                if let Some(b) = bm.get_by_addr(&bind_addr) {
-                                    b.bind_failed(Instant::now(), &err);
+                                if bm.bind_failed(&bind_addr, Instant::now(), &err) {
+                                    // keep going...
+                                    log::warn!("bind() failed: {}", err);
                                 }
-
-                                // keep going...
-                                log::warn!("bind() failed: {}", err);
                             } else if let Some(b) = bm.get_by_addr(&bind_addr) {
                                 b.bound(Instant::now());
                             }
@@ -350,12 +348,10 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
                         let mut bm = binding_mgr.lock().await;
                         if let Err(err) = result {
                             // Roomler patch (#4971): and here.
-                            if let Some(b) = bm.get_by_addr(&bind_addr) {
-                                b.bind_failed(Instant::now(), &err);
+                            if bm.bind_failed(&bind_addr, Instant::now(), &err) {
+                                // keep going...
+                                log::warn!("bind() for refresh failed: {}", err);
                             }
-
-                            // keep going...
-                            log::warn!("bind() for refresh failed: {}", err);
                         } else if let Some(b) = bm.get_by_addr(&bind_addr) {
                             b.bound(Instant::now());
                         }
