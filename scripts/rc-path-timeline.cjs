@@ -40,8 +40,9 @@
 //   |            | unrouted)` (FR-148 D52, derp.rs `DropLine`), and the line it replaced,   |
 //   |            | `overlay derp: shed stale carrier frames (queue age bound)`, which an    |
 //   |            | agent before D52 writes; the /derp WS owner's lifecycle lines (derp.rs   |
-//   |            | `run`): connected, closed and why, a connect that failed or timed out    |
-//   |            | (DERP_STATES), as `drops`, `shed` and `derp` events; the relay they      |
+//   |            | `run`): connected, closed and why, a connect that failed or timed out,   |
+//   |            | a dropped stray (FR-139; no loss, no count moves) (DERP_STATES), as      |
+//   |            | `drops`, `shed` and `derp` events; the relay they                        |
 //   |            | name stays in the database. With --viewer-agent, the same lines of the   |
 //   |            | viewer's node (THE MESH RELAY'S T3)                                      |
 //   | open       | `path open (FR-148 P0, O10)` (media_delivery.rs): once a pump, at its    |
@@ -215,11 +216,12 @@
 //     (`fieldsOf`): the projection picks them by the line's message, as the
 //     fold does, so a field named for one kind never leaves from another's
 //     line. The ICE line's `relay` is a yes or no, while the /derp lines'
-//     `relay` names the relay node, a host, and a failed connect's `e` is an
-//     error text that can name its address: both stay in the database
-//     (KEPT). The read is not built if either is named (`projectionOf`), the
+//     `relay` names the relay node, a host, a failed connect's `e` is an
+//     error text that can name its address, and a dropped stray's `peer` is
+//     the start of a node's key: all three stay in the database
+//     (KEPT). The read is not built if one is named (`projectionOf`), the
 //     /derp lines' counts leave as numbers only (NUMBER_KINDS), and the
-//     self-test fails on either, or on a /derp line the agent writes with a
+//     self-test fails on each, or on a /derp line the agent writes with a
 //     field the reader neither names nor keeps. `viewers` leaves only as a
 //     number: the rank line's count (the overlay line names no `viewers`, and
 //     its auto line's list of viewer addresses stays). The two path-memory
@@ -252,7 +254,8 @@
 //   about 200 bytes, about 50,000 rows in all, under DEFAULT_LIMIT.
 //   The /derp lines add a drop line at most every 25 s per relay node while it
 //   drops (1,440 in the ten hours if it never stops) and a few lifecycle lines
-//   a reconnect, about 150 bytes each (a D52 drop line about 300): about
+//   a reconnect, the dropped strays' at most one a peer with it, about 150
+//   bytes each (a D52 drop line about 300): about
 //   51,500 rows with one relay node, still under DEFAULT_LIMIT. Choosing a
 //   line's fields by its kind runs on the rows read, never on the documents
 //   examined, which do not change.
@@ -363,6 +366,9 @@ const DERP_STATES = [
   ['connect-failed', 'overlay derp: /derp connect failed'],
   ['lb-no-pod', 'overlay derp: the load balancer has no pod for this org yet; redialling flat (FR-28)'],
   ['connect-timed-out', 'overlay derp: /derp connect timed out'],
+  // FR-139 P2: once a peer and socket, as the queue drains after `connected`.
+  // The frame's carrier was gone, so it is no loss, and no DROP_CAUSES count moves.
+  ['stray-dropped', 'overlay derp: dropped what was queued before /derp registered'],
 ];
 
 /** FR-148 D52: the /derp drop line (derp.rs `DropLine::log`), and FR-18's
@@ -412,7 +418,7 @@ const KINDS = [
   { k: 'drops', re: /^overlay derp: carrier frames dropped/, src: ['derp.rs', DROP_LINE] },
   {
     k: 'derp',
-    re: /^overlay derp: (registration send failed|\/derp WS (connected|closed)|suspend\/resume detected|no inbound frames within the RX deadline|keepalive ping failed|\/derp connect (failed|timed out)|the load balancer has no pod for this org)/,
+    re: /^overlay derp: (registration send failed|\/derp WS (connected|closed)|suspend\/resume detected|no inbound frames within the RX deadline|keepalive ping failed|\/derp connect (failed|timed out)|the load balancer has no pod for this org|dropped what was queued before \/derp registered)/,
     src: ['derp.rs'].concat(DERP_STATES.map((x) => x[1])),
   },
   { k: 'memOpen', re: /^FR-148 P1 path memory: the pair's entry at the open/, src: ['media_pair_memory.rs', "FR-148 P1 path memory: the pair's entry at the open"] },
@@ -446,12 +452,13 @@ const IDS = ['session_id', 'session'];
  * FR-148 AC4: what the /derp lines write and the read leaves in the database.
  * `relay` names the relay node: `central`, or a regional relay's host
  * (derp.rs `spawn_regional`); a failed connect's `e` is an error text, which
- * can name the relay's address. `projectionOf` refuses to build a read that
- * would project either, and the self-test fails on it, and on a /derp line
+ * can name the relay's address; a dropped stray's `peer` is the start of a
+ * node's key (FR-139). `projectionOf` refuses to build a read that
+ * would project one, and the self-test fails on it, and on a /derp line
  * that writes a field neither FIELDS nor this names. FR-148 D52's drop line
  * names its relay as the shed line did.
  */
-const KEPT = { shed: ['relay'], drops: ['relay'], derp: ['relay', 'e'] };
+const KEPT = { shed: ['relay'], drops: ['relay'], derp: ['relay', 'e', 'peer'] };
 
 /** True when a field leaves only as a number: NUMBER_ONLY, or a field of a NUMBER_KINDS line. */
 function numberOnly(kind, k) {
@@ -2300,7 +2307,7 @@ function selfTest() {
     }
     check('source: derp.rs writes the drop line once, no shed line, and each lifecycle word once', seen.drops === 1 && !seen.shed && DERP_STATES.every((x) => seen[x[0]] === 1), JSON.stringify(seen));
     const writes = Object.keys(KEPT).filter((kind) => !KINDS.find((d) => d.k === kind).was);
-    check('source: what KEPT names, the /derp lines write (relay on all, e on the failed connect)', writes.every((kind) => KEPT[kind].every((k) => seen[`${kind}.${k}`] >= 1)) && seen['derp.relay'] === DERP_STATES.length && seen['drops.relay'] === 1, JSON.stringify(seen));
+    check('source: what KEPT names, the /derp lines write (relay on all, e on the failed connect, peer on the dropped stray)', writes.every((kind) => KEPT[kind].every((k) => seen[`${kind}.${k}`] >= 1)) && seen['derp.relay'] === DERP_STATES.length && seen['drops.relay'] === 1, JSON.stringify(seen));
     check(
       'source: the drop line writes relay, then each cause\'s count and move in DROP_CAUSES order, and nothing else',
       calls.filter((x) => x.msg === DROP_LINE).map((x) => x.fields.join(',')).join(' | ') === ['relay'].concat(FIELDS.drops).join(',') &&
@@ -2810,6 +2817,7 @@ function selfTest() {
     raw(150, `${said('frozen')}29 s of it (frozen or suspended): the silence is its own, not the relay's; reconnecting`, { relay: 'central', silent_s: 31, paused_s: 29 }),
     raw(150, said('closed'), { relay: 'central' }),
     raw(151, said('connected'), { relay: 'central' }),
+    raw(151.02, `${said('stray-dropped')}, for a carrier a direct one has replaced (FR-139)`, { relay: 'central', peer: 'c0ffee42' }),
     dq(172, sm, {}),
     raw(176, SHED, { relay: 'central', dropped_stale: 58, since_last: 3 }),
     raw(188, SHED, { relay: REGIONAL, dropped_stale: 2, since_last: 2 }),
@@ -2877,6 +2885,7 @@ function selfTest() {
     `${at3(150, 'derp')}frozen silent_s=31 paused_s=29`,
     `${at3(150, 'derp')}closed`,
     `${at3(151, 'derp')}connected`,
+    `${at3(151.02, 'derp')}stray-dropped`,
   ];
   check('AC4: each shed line a row, its time, dropped_stale and since_last', acl.filter((l) => / {2}shed {5}/.test(l)).join('\n') === wantShed.join('\n'), acl.filter((l) => / {2}shed {5}/.test(l)).join(' | '));
   check('AC4: each lifecycle line a row, its word and its counts', acl.filter((l) => / {2}derp {5}/.test(l)).join('\n') === wantDerp.join('\n'), acl.filter((l) => / {2}derp {5}/.test(l)).join(' | '));
@@ -2908,7 +2917,7 @@ function selfTest() {
       '| mesh relay: stalled delivery lines with a T3 / with no T3 but a one-packet window / with neither / carrying neither loss nor cwnd; heartbeat windows transit-stalled | 4 / 0 / 1 / 1; 0 of 0 (-) |',
       "| mesh relay: T3 lines by each node's nearest drop line with a count moved: within 25 s after / only before, inside the line's span / none moved (of each, with a /derp lifecycle line between) | agent 2 (1) / 1 (0) / 3 (1) |",
       '| mesh relay: the causes that moved in that drop line, by node (T3 lines) | agent stale 3 |',
-      "| /derp lines, the agent's, every relay node: drop lines (moves summed by cause) / lifecycle lines by state | 6 (stale 60) / connected 3, closed 2, connect-failed 1, lb-no-pod 1, frozen 1 |",
+      "| /derp lines, the agent's, every relay node: drop lines (moves summed by cause) / lifecycle lines by state | 6 (stale 60) / connected 3, closed 2, connect-failed 1, lb-no-pod 1, frozen 1, stray-dropped 1 |",
       '| lines in no session | derp 1 |',
     ].every((l) => acl.includes(l)),
     acl.filter((l) => /^\| (mesh relay[:( ]|\/derp|lines in no)/.test(l)).join(' | '),
@@ -2935,12 +2944,12 @@ function selfTest() {
   // --rows keeps a line to its kind's fields. The search for the relay's
   // values runs on the rows as the server returns them (before any scrub),
   // on --rows and on the report, and is shown to find a leak where one is.
-  const RELAY_SAID = ['central', 'example.net', '203.0.113', '198.51.100', '2001:db8', 'wss:', 'refused'];
+  const RELAY_SAID = ['central', 'example.net', '203.0.113', '198.51.100', '2001:db8', 'wss:', 'refused', 'c0ffee42'];
   const leaks = (s) => RELAY_SAID.filter((x) => String(s).includes(x));
   const derpServed = served.filter((x) => DERP_KINDS.includes(kindOf(x.m)));
-  check('address: the read returns the /derp lines with their counts and no relay, no e', derpServed.length === 14 && derpServed.every((x) => !('relay' in x.f) && !('e' in x.f)) && served.find((x) => x.m === SHED).f.dropped_stale === 41, JSON.stringify(derpServed[0]));
+  check('address: the read returns the /derp lines with their counts and no relay, no e, no peer', derpServed.length === 15 && derpServed.every((x) => KEPT.derp.every((k) => !(k in x.f))) && served.find((x) => x.m === SHED).f.dropped_stale === 41, JSON.stringify(derpServed[0]));
   check('address: the ICE line still leaves its relay, a yes or no', served.find((x) => kindOf(x.m) === 'ice').f.relay === false);
-  check('address: no relay value or error text in the rows the server returns, in --rows or in the report', leaks(JSON.stringify(served.map((x) => [x.m, x.f]))).length === 0 && leaks(acText).length === 0 && leaks(ac).length === 0, [leaks(JSON.stringify(served.map((x) => [x.m, x.f]))), leaks(acText), leaks(ac)].join(' / '));
+  check('address: no relay value, error text or peer key in the rows the server returns, in --rows or in the report', leaks(JSON.stringify(served.map((x) => [x.m, x.f]))).length === 0 && leaks(acText).length === 0 && leaks(ac).length === 0, [leaks(JSON.stringify(served.map((x) => [x.m, x.f]))), leaks(acText), leaks(ac)].join(' / '));
   check('address: and no address reached the scrub', !/<ip>/.test(acText) && !/<ip>/.test(ac));
   // The search finds a leak where there is one: a read whose shed branch lets
   // `relay` out as stored, built by hand (projectionOf refuses to).
@@ -3636,7 +3645,7 @@ function selfTest() {
   check("model: the floor's push-back, the rule, the fall and the measured reading's source leave as stored", ['model_floor_push_back', 'model_rule', 'model_fell', 'pipe_measured_by'].every((x) => asStored('model', x)));
   // FR-148 AC4: no relay address leaves. Neither /derp kind projects what
   // KEPT names, no kind projects `e`, and the counts leave as numbers only.
-  check('KEPT: no /derp kind projects relay or e, and no kind e', Object.keys(KEPT).every((k) => KEPT[k].every((x) => !(x in thenOf(k)))) && projecting('e') === '');
+  check('KEPT: no /derp kind projects relay, e or peer, and no kind e', Object.keys(KEPT).every((k) => KEPT[k].every((x) => !(x in thenOf(k)))) && projecting('e') === '');
   check(
     'the /derp lines leave their counts, as numbers only',
     FIELDS.shed.concat(FIELDS.drops, FIELDS.derp).length === 16 && DERP_KINDS.every((k) => FIELDS[k].every((x) => asNumber(k, x))) && DERP_KINDS.every((k) => NUMBER_KINDS.includes(k)),

@@ -675,7 +675,20 @@ back on its own node only, and that node then reads as the old release here:
 | The end that restarts | The silent end | What happens |
 |---|---|---|
 | any release | verifies | no split: the silent end's question is answered |
-| any release | older | split, then the holdoff: the old end follows the stray frame |
+| this release | older | no split where the stray frame is not sent; in one ordering it still is, and then as in the next row (below) |
+| older | older | split, then the holdoff: the silent end follows the stray frame |
+
+**The restarted end sends no stray frame** (P2), which is what protects a silent end on
+an older release. The `/derp` writer drops a frame that was queued before its socket
+registered, for a carrier a direct one has replaced since (`is_stray`,
+`agents/roomlerd/src/derp.rs`; `DerpMux::superseded` reads the route the floor retired
+when it was dropped). `ROOMLERD_OVERLAY_DERP_QUIET=0` sends it, as before. The restarted
+end says so in one INFO line a peer and socket, `overlay derp: dropped what was queued
+before /derp registered`. ⚠️ When the socket registers *before* the LAN carrier is up, 1
+of 10 restarts on 0.4.207, the frame still goes out, and an older silent end follows it.
+Where the frame overtakes the LAN initiation that costs a strike and no split. Where the
+initiation is first, as on a relay slower than the LAN, the follow drops the new LAN
+session and the pair splits for about 15 s, as between two older ends.
 
 **What to read.** `roomler status` prints a `follows` line
 (`NodeStatus.follow_verdicts`) when a follow has ended: `stay` climbing at a peer's

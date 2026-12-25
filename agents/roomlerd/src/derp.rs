@@ -27,7 +27,7 @@ use tracing::{debug, info, warn};
 
 use crate::relay_probe::DerpTicketSlot;
 use crate::ws_connect::{Credential, Dial};
-use tunnel_core::transport::derp::{DerpDrops, DerpMux};
+use tunnel_core::transport::derp::{DerpDrops, DerpMux, DerpPubKey, pubkey_hex};
 
 /// Hard upper bound on a single `/derp` connect attempt (mirrors the control
 /// WS's `WS_CONNECT_TIMEOUT`): a hung TLS handshake must not stall the backoff.
@@ -397,6 +397,7 @@ async fn run(
     // per-frame decision, and re-reading the env per frame would be the hot
     // path of the whole carrier.
     let max_queue_age = tunnel_core::transport::derp::queue_max_age();
+    let quiet = tunnel_core::overlay::direct::derp_quiet_enabled();
     // FR-18, FR-148 D52 — the counts last reported, so the keepalive line is
     // change-gated rather than a line every 25 s on a carrier that dropped
     // nothing. Held across reconnects, as the mux's counts are.
@@ -458,6 +459,8 @@ async fn run(
                     return;
                 }
                 info!(%relay, "overlay derp: /derp WS connected + registered");
+                // FR-139 — whose strays this socket has dropped, for the log.
+                let mut strays = std::collections::HashSet::new();
 
                 let mut keepalive = tokio::time::interval(DERP_KEEPALIVE);
                 keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -560,6 +563,16 @@ async fn run(
                                     }
                                     continue;
                                 }
+                                if quiet && is_stray(&mux, queued_at, connected_at, &frame) {
+                                    if let Some(peer) = first_stray(&mut strays, &frame) {
+                                        info!(
+                                            %relay, peer = %&pubkey_hex(&peer)[..8],
+                                            "overlay derp: dropped what was queued before /derp registered, \
+                                             for a carrier a direct one has replaced (FR-139)"
+                                        );
+                                    }
+                                    continue;
+                                }
                                 if tx.send(Message::Binary(frame.into())).await.is_err() {
                                     break;
                                 }
@@ -631,6 +644,35 @@ async fn run(
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(DERP_BACKOFF_MAX);
     }
+}
+
+/// FR-139 P2 — is this the stray frame of a restart? The DERP floor queues its
+/// first sends while the socket is still registering. When a direct probe has
+/// replaced the floor by then, they go out for a carrier that is gone, and a
+/// peer on an older release follows them: it drops the direct session this node
+/// has just made with it.
+///
+/// Only what was queued BEFORE the socket registered. Later, an upgrade off
+/// `/derp` leaves data in the queue that the peer still reads there.
+fn is_stray(
+    mux: &Weak<DerpMux>,
+    queued_at: std::time::Instant,
+    connected_at: std::time::Instant,
+    frame: &[u8],
+) -> bool {
+    queued_at < connected_at && mux.upgrade().is_some_and(|m| m.superseded(frame))
+}
+
+/// The peer of a dropped stray, the first time this socket drops one for it: one
+/// line per carrier change, however many frames the carrier had queued. What can
+/// be dropped is what this node queued before the socket registered, so no peer
+/// can add to it.
+fn first_stray(
+    seen: &mut std::collections::HashSet<DerpPubKey>,
+    frame: &[u8],
+) -> Option<DerpPubKey> {
+    let peer = *frame.first_chunk::<32>()?;
+    seen.insert(peer).then_some(peer)
 }
 
 /// #4802 — how long a `/derp` session has to live, counted from its accepted
@@ -961,6 +1003,86 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// One restart against a loopback `/derp`: frames for three peers are
+    /// queued before the socket registers, and the first peer's carrier is
+    /// dropped, as the LAN promote drops the floor. Returns the payloads that
+    /// reached the relay, by the peer's first key byte.
+    async fn frames_sent_at_registration() -> Vec<(u8, Vec<u8>)> {
+        use tunnel_core::transport::relay::RelayConn;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("ws://{}/ws", listener.local_addr().unwrap());
+        let (task, mux) = dialing_with(&base, crate::ws_connect::FlatRedial::on());
+        let (s, _) = listener.accept().await.unwrap();
+        // Between the TCP accept and the upgrade: the socket is not registered.
+        let init = [&[1u8, 0, 0, 0][..], &[7; 144]].concat();
+        let (gone, held) = (mux.conn_for([1; 32]), mux.conn_for([2; 32]));
+        let tunnel = mux.tunnel_conn_for([3; 32]);
+        for conn in [&gone, &held] {
+            conn.send_to(b"\x00", conn.synth_peer()).await.unwrap();
+            conn.send_to(&init, conn.synth_peer()).await.unwrap();
+        }
+        tunnel.send_to(b"quic", tunnel.synth_peer()).await.unwrap();
+        drop((gone, tunnel));
+        let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+        let mut got = Vec::new();
+        while let Ok(Some(Ok(m))) =
+            tokio::time::timeout(Duration::from_millis(500), ws.next()).await
+        {
+            if let Message::Binary(b) = m
+                && b.len() > 32
+            {
+                got.push((b[0], b[32..].to_vec()));
+            }
+        }
+        task.abort();
+        got
+    }
+
+    /// FR-139 AC4 — a restarted node says nothing on `/derp` for the floor its
+    /// LAN carrier has replaced, and still sends what a live carrier and a
+    /// tunnel queued. The writer also sheds a frame older than 100 ms, so a
+    /// machine that took longer to register proves nothing: ask it again.
+    #[tokio::test]
+    async fn a_replaced_carriers_queued_frames_never_reach_the_relay() {
+        for _ in 0..10 {
+            let got = frames_sent_at_registration().await;
+            let to = |pk: u8| got.iter().filter(|(p, _)| *p == pk).count();
+            if (to(2), to(3)) == (2, 1) {
+                assert_eq!(to(1), 0, "the stray frame went out: {got:?}");
+                return;
+            }
+        }
+        panic!("never registered within 100 ms");
+    }
+
+    /// The window: a frame queued once the socket is up is data the peer still
+    /// reads on `/derp`, whatever replaced the carrier since.
+    #[tokio::test]
+    async fn only_a_frame_queued_before_the_socket_registered_is_stray() {
+        let (mux, _rx) = DerpMux::new([1u8; 32]);
+        let frame = [&[2u8; 32][..], &[4, 0, 0, 0, 9]].concat();
+        let registered = std::time::Instant::now();
+        let before = registered - Duration::from_millis(47);
+        let weak = Arc::downgrade(&mux);
+        assert!(is_stray(&weak, before, registered, &frame));
+        assert!(!is_stray(&weak, registered, registered, &frame));
+        let _held = mux.conn_for([2; 32]);
+        assert!(!is_stray(&weak, before, registered, &frame));
+    }
+
+    /// The carrier's bootstrap byte and its initiation are one line, not two.
+    #[test]
+    fn a_dropped_stray_is_logged_once_a_peer() {
+        use std::collections::HashSet;
+        let mut seen = HashSet::new();
+        let frame = |peer: u8, payload: &[u8]| [&[peer; 32][..], payload].concat();
+        assert_eq!(first_stray(&mut seen, &frame(1, &[0])), Some([1; 32]));
+        assert_eq!(first_stray(&mut seen, &frame(1, &[1, 0, 0, 0])), None);
+        assert_eq!(first_stray(&mut seen, &frame(2, &[0])), Some([2; 32]));
+        // The next socket starts over: a new registration, a new carrier change.
+        assert!(first_stray(&mut HashSet::new(), &frame(1, &[0])).is_some());
     }
 
     /// FR-28 — the roll in one process: the front answers 502 until the

@@ -5739,6 +5739,51 @@ mod tests {
         );
     }
 
+    /// FR-139 P2 — what the DERP floor queued is superseded once a direct probe
+    /// took its place, and not before. The floor retires its route when it is
+    /// dropped, and that is what the `/derp` writer reads.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_floor_a_direct_probe_replaced_leaves_only_superseded_frames() {
+        let (kp, peer_kp) = (WgKeypair::generate(), WgKeypair::generate());
+        let pk = peer_kp.public.to_bytes();
+        let ip = Ipv4Addr::new(100, 65, 4, 29);
+        let nid = ObjectId::from_bytes([9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let (tx, _rx) = mpsc::channel::<ClientMsg>(16);
+        let (tun_mock, _inj, _del) = MockTun::new();
+        let tun: Arc<dyn TunIo> = tun_mock.clone();
+        let tf: TunFactory = Box::new(move |_, _, _| Ok(tun_mock.clone() as Arc<dyn TunIo>));
+        let rt = OverlayRuntime::new_relay(kp.clone(), tx.clone(), tf, 1280);
+        let (mux, mut out) = DerpMux::new(kp.public.to_bytes());
+        let mut coord =
+            RelayCoordinator::new(tx, kp.public.to_bytes(), true, vec![], Some(mux.clone()));
+        let cfg = peer_config_from_netmap(&test_netmap_peer(nid, ip, &peer_kp)).unwrap();
+        let link = coord.follow_peer_to_derp(nid, cfg).expect("a DERP link");
+        let (mut wg, _got) = WgDevice::new(kp.secret.clone());
+        let mut by_node = HashMap::new();
+        rt.install_ready(&mut wg, &mut by_node, &tun, link, &mut test_relay_bq())
+            .await;
+        let bootstrap = out.recv().await.unwrap().1;
+        assert_eq!(bootstrap, [&pk[..], &[0]].concat());
+        assert!(!mux.superseded(&bootstrap), "the floor carries the pair");
+
+        // The LAN probe latches and takes the floor's place.
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        wg.ensure_direct_demux(sock.clone());
+        wg.start_direct_probe(sock, pk, ip, "127.0.0.1:9".parse().unwrap(), false)
+            .await;
+        assert!(wg.promote_direct_probe(&pk));
+        // The floor's receive task lets go of its conn when its abort lands.
+        for _ in 0..100 {
+            if mux.superseded(&bootstrap) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(mux.superseded(&bootstrap));
+        // A tunnel to the same peer keeps its frames.
+        assert!(!mux.superseded(&[&pk[..], b"quic"].concat()));
+    }
+
     /// #27 — the demote-follow, end to end. A peer we hold on a DIRECT carrier
     /// that is relaying to us over `/derp` flips onto DERP immediately, instead
     /// of waiting for our own passive detectors — which, on the end whose

@@ -741,6 +741,15 @@ pub fn follow_mbb_enabled() -> bool {
     on_unless_switched_off("OVERLAY_FOLLOW_MBB")
 }
 
+/// FR-139 P2 — a restarted node sends no stray `/derp` frame
+/// (`ROOMLERD_OVERLAY_DERP_QUIET`, default ON): the `/derp` writer drops a
+/// carrier frame that was queued before its socket registered, for a carrier a
+/// direct one has replaced since. `=0` ⇒ it sends it, as before FR-139. The
+/// peer on the other end is the one this protects, whatever its release.
+pub fn derp_quiet_enabled() -> bool {
+    on_unless_switched_off("OVERLAY_DERP_QUIET")
+}
+
 /// A default-ON node switch: only an explicit `0`/`false`/`no`/`off` turns it
 /// off.
 fn on_unless_switched_off(suffix: &str) -> bool {

@@ -1,6 +1,6 @@
 # FR-139: A daemon restart never splits a pair — every carrier transition is make-before-break on both ends
 
-**Issue:** [#3618](https://github.com/gjovanov/roomler-ai/issues/3618) · **Status:** claimed 2026-11-10; P0 read on 0.4.207 (the RED, §9); D1–D5 ruled 2026-12-23 (§7); P1 built (§3.12), its lab matrix (§5) not run yet · **Owner:** the overlay's carrier state machine (`crates/tunnel-core/src/overlay`) · **Anchors:** master `0d0f55d55`, a doc-level pin: every `file:line` below is at that commit, and a later PR does not shift them · **Opened by:** [#3541](https://github.com/gjovanov/roomler-ai/issues/3541), found by #3528's lab and re-specced by its triage on 2026-11-08 · **Builds on:** [FR-9](FR-9-lan-pairs-converge-direct.md) (the promote grace), the demote-follow and its holdoff (#27, #31 and #34 in the code's notes), the DERP stamp probe (#2820), the shadow `Tunn` (#3602) · **Related:** #3528, [FR-140](FR-140-one-pause-signal.md) (#3619, from #3539)
+**Issue:** [#3618](https://github.com/gjovanov/roomler-ai/issues/3618) · **Status:** claimed 2026-11-10; P0 read on 0.4.207 (the RED, §9); D1–D5 ruled 2026-12-23 (§7); P1 and P2 built (§3.12, §3.13), the lab matrix (§5) not run yet · **Owner:** the overlay's carrier state machine (`crates/tunnel-core/src/overlay`) · **Anchors:** master `0d0f55d55`, a doc-level pin: every `file:line` below is at that commit, and a later PR does not shift them · **Opened by:** [#3541](https://github.com/gjovanov/roomler-ai/issues/3541), found by #3528's lab and re-specced by its triage on 2026-11-08 · **Builds on:** [FR-9](FR-9-lan-pairs-converge-direct.md) (the promote grace), the demote-follow and its holdoff (#27, #31 and #34 in the code's notes), the DERP stamp probe (#2820), the shadow `Tunn` (#3602) · **Related:** #3528, [FR-140](FR-140-one-pause-signal.md) (#3619, from #3539)
 
 ## Summary, for the operator
 
@@ -200,9 +200,10 @@ carrier that the follow has just installed.
 
 So three things race at A's birth: the LAN probe, the WS registration and the 100 ms bound. If the probe
 goes out first, the pair splits (9 of 10 runs in §5). If the WS registers first, B follows before the LAN
-initiation reaches it and takes that initiation as a probe, so the pair does not split (run 5). If the WS
-registers more than 100 ms after the floor's send, the writer sheds both frames, and B has nothing to
-follow. The lab has not produced that third case.
+initiation reaches it and takes that initiation as a probe, so the pair does not split (run 5). That holds
+only when the frame overtakes the initiation: §3.13 has the other half. If the WS registers more than 100 ms
+after the floor's send, the writer sheds both frames, and B has nothing to follow. The lab has not produced that
+third case.
 
 **The frame is load-bearing.** The floor exists so that a reachable peer is never carrier-less, and on a
 pair whose direct tiers never come up its first send is what opens the relay. So P2 defers it (§3.5); it
@@ -390,7 +391,8 @@ defers it and does not remove it. There are two shapes, and P2 picks one with it
 - **Hold the floor's first send while a direct probe is in flight.** The floor stays silent until the
   probe misses its deadline, or at once when no direct tier is a candidate. This also covers the ordering
   in which the WS registers first, which §5 measured once in 10 runs. In that ordering B follows before the
-  LAN initiation reaches it, so the pair does not split, but B still books a strike.
+  LAN initiation reaches it, so the pair does not split, but B still books a strike. When the initiation is
+  first, as on a relay slower than the LAN, the pair splits as today (§3.13).
 
 ### 3.6 Old meets new
 
@@ -400,7 +402,7 @@ A fleet roll is a mixed-version window, and **the end that restarts is always th
 |---|---|---|---|---|
 | old | old | split, then the holdoff | the same | the same |
 | old | new | split, then the holdoff | **no split**: the silent end's verify is answered | no split |
-| new | old | split, then the holdoff | split: the old end follows | **no split**: no stray frame is sent |
+| new | old | split, then the holdoff | split: the old end follows | **no split**: no stray frame is sent. Except where the `/derp` socket registers first (§3.13): then as today |
 | new | new | split, then the holdoff | no split | no split |
 
 So P1 alone fixes a pair only once its silent end has updated. P2 is what fixes a roll while it is running.
@@ -585,6 +587,41 @@ The grace stays the follow's first gate, so §3.6's reverse row with P1 alone he
 *moved* line is a WARN, as the follow's line is today, because the packaged Linux default writes the overlay's
 lines from WARN up. *stay* and *gone* are INFO. The counters are on `roomler status` (`follows`) and in
 `NodeStatus.follow_verdicts`.
+
+### 3.13 As built (P2)
+
+P2 takes §3.5's first shape, *drop what was superseded*. The `/derp` writer (`agents/roomlerd/src/derp.rs`,
+`is_stray`) drops a frame when both hold:
+
+- **It was queued before this socket registered.** Later, an upgrade off `/derp` leaves data in the queue
+  that the peer still reads there, so those frames go out as before.
+- **Its carrier is gone** (`DerpMux::superseded`): the mux holds no overlay route for that peer. A
+  `DerpConn` retires its own route when it drops (#32), and the LAN promote drops the floor. A tunnel's
+  frames are never dropped.
+
+This shape was picked because it delays nothing. Holding the floor's first send back would cost every pair
+whose direct tiers fail at birth the direct probe's deadline.
+
+**What it does not cover:** the ordering in which the socket registers before the LAN carrier is up, which §5
+read once in 10 runs. The floor still carries the pair then, so its frame goes out. A silent end with P1
+verifies it and stays. An older one follows it, and what that costs depends on what reaches it first:
+
+- **The frame.** It follows, then takes the LAN initiation as a probe: no split, but a strike and a holdoff on
+  its side. This is run 5 of §5.
+- **The LAN initiation.** It has made the new LAN session already, and the follow drops it. The pair splits for
+  about 15 s, until the restarted end's promote grace is over, and the silent end books the strike. This needs
+  only a relay slower than the LAN and a socket that registers at about the moment of the LAN promotion. The
+  review of this PR read it on two real runtimes with an emulated relay: 4 of 12 restarts swept over the
+  registration time, dark for 15.0 to 15.3 s, and 3 of 6 on a node with 20 further peers, whose route installs
+  widen that moment.
+
+It is today's split, so P2 makes this ordering no better and no worse, and it ends for a pair when both ends
+have P1.
+
+**How to see that it acted.** The restarted end writes one INFO line for each peer whose frames a socket
+dropped, `overlay derp: dropped what was queued before /derp registered`, with the peer's key prefix. Both
+default log levels write it. Not every restart without a split has one: a socket that needs more than 100 ms to
+register finds the frames past FR-18's age bound, and they are shed and counted as `dropped_stale`.
 
 ## 4. Phases
 
