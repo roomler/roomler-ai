@@ -600,6 +600,39 @@ fn utf8_wrapped(shell_program: &str, command: &str) -> String {
     }
 }
 
+/// `command` as the ONE argument `program` reads after its `-Command` or
+/// `/C`: what both spawns put on the child's command line, so that a command
+/// means the same whoever it runs as. The two shells read that line by two
+/// rules. The caller refuses a NUL, which would end the line.
+#[cfg(windows)]
+fn shell_argument(program: &str, command: &str) -> String {
+    // `cmd /C` has no escape for a quote. The line holds `&` and `>` (the
+    // UTF-8 prefix), and then it drops the first quote and the last one and
+    // runs the text between them as it stands.
+    if program.eq_ignore_ascii_case("cmd.exe") {
+        return format!("\"{command}\"");
+    }
+    // PowerShell takes an argv: a quote is `\"`, and the backslashes before a
+    // quote, the closing one too, are doubled.
+    let mut out = String::with_capacity(command.len() + 8);
+    out.push('"');
+    let mut backslashes = 0;
+    for c in command.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes + 1));
+                backslashes = 0;
+            }
+            _ => backslashes = 0,
+        }
+        out.push(c);
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes));
+    out.push('"');
+    out
+}
+
 fn resolve_shell(requested: &str) -> Result<(&'static str, Vec<&'static str>), String> {
     let want = requested.trim().to_ascii_lowercase();
     #[cfg(windows)]
@@ -2432,6 +2465,12 @@ impl ExecEngine {
         let command = utf8_wrapped(program, &req.command);
         #[cfg(not(windows))]
         let command = req.command.clone();
+        // A NUL ends a Windows command line: the rest of the command would be
+        // dropped, and what was left would run.
+        #[cfg(windows)]
+        if command.contains('\0') {
+            return ExecOutcome::failed("the command holds a NUL character");
+        }
 
         // Console-user sessions cannot go through `tokio::process`: on Windows
         // the identity is chosen at `CreateProcessAsUserW` time, so the token
@@ -2463,10 +2502,14 @@ impl ExecEngine {
         }
 
         let mut cmd = tokio::process::Command::new(program);
-        cmd.args(args)
-            // The caller's command is ONE argv element. Nothing in it can
-            // escape into our own argv.
-            .arg(&command)
+        cmd.args(args);
+        // The caller's command is ONE argument. Nothing in it can escape into
+        // our own argv.
+        #[cfg(windows)]
+        cmd.raw_arg(shell_argument(program, &command));
+        #[cfg(not(windows))]
+        cmd.arg(&command);
+        cmd
             // A pipe only when someone feeds it; otherwise NUL, as ever, so a
             // command that reads stdin sees end-of-input at once.
             .stdin(if stdin.is_some() {
@@ -4169,10 +4212,8 @@ mod win_console {
 
     /// Build the command line `CreateProcessAsUserW` receives.
     ///
-    /// Quoting matters more here than in the ordinary path: there is no argv
-    /// array, only one string the child re-parses. The command itself is
-    /// wrapped in double quotes with any embedded `"` doubled, which is what
-    /// both `cmd` and PowerShell expect for a single argument.
+    /// There is no argv array here, only one string the child re-parses. The
+    /// command is one argument of it ([`super::shell_argument`]).
     pub(super) fn build_cmdline(program: &str, args: &[&str], command: &str) -> String {
         let mut s = String::with_capacity(program.len() + command.len() + 32);
         s.push('"');
@@ -4183,9 +4224,7 @@ mod win_console {
             s.push_str(a);
         }
         s.push(' ');
-        s.push('"');
-        s.push_str(&command.replace('"', "\"\""));
-        s.push('"');
+        s.push_str(&super::shell_argument(program, command));
         s
     }
 
@@ -4530,16 +4569,135 @@ mod win_console {
         /// There is no argv array here — only a string the child re-parses — so
         /// an embedded quote that escaped the wrapper would let the caller's
         /// text become additional ARGUMENTS to the shell rather than its
-        /// command. Doubling is what both cmd and PowerShell expect.
+        /// command. PowerShell has an escape for one; `cmd /C` takes the text
+        /// between the first quote and the last. What the shells make of these
+        /// lines is the two cells below.
         #[test]
         fn embedded_quotes_cannot_break_out_of_the_argument() {
-            let line = build_cmdline("cmd", &["/c"], r#"echo "a" & whoami"#);
-            assert_eq!(line, r#""cmd" /c "echo ""a"" & whoami""#);
-            // The payload stays inside exactly one quoted run: count the quote
-            // characters after the program+flags and confirm they pair up.
-            let payload = &line[line.find("/c ").unwrap() + 3..];
-            assert!(payload.starts_with('"') && payload.ends_with('"'));
-            assert_eq!(payload.matches('"').count() % 2, 0);
+            assert_eq!(
+                build_cmdline("cmd.exe", &["/C"], r#"echo "a" & whoami"#),
+                r#""cmd.exe" /C "echo "a" & whoami""#
+            );
+            assert_eq!(
+                build_cmdline("powershell.exe", &["-Command"], r#"echo "C:\a\" \"#),
+                r#""powershell.exe" -Command "echo \"C:\a\\\" \\""#
+            );
+        }
+
+        /// A NUL would cut the line short, and the shell would run what was
+        /// left of the command.
+        #[tokio::test]
+        async fn a_command_with_a_nul_is_refused_on_both_roads() {
+            for run_as in [crate::exec::RunAs::Daemon, crate::exec::RunAs::ConsoleUser] {
+                let mut req = request("powershell", "Write-Output a\0b");
+                req.run_as = run_as;
+                let out = crate::exec::ExecEngine::new()
+                    .run(req, &crate::exec::Redactor::default())
+                    .await;
+                assert_eq!(
+                    out.error.as_deref(),
+                    Some("the command holds a NUL character")
+                );
+                assert_eq!(out.stdout, "");
+            }
+        }
+
+        fn request(shell: &str, command: &str) -> crate::exec::ExecRequest {
+            crate::exec::ExecRequest {
+                request_id: "quoting".into(),
+                shell: shell.into(),
+                command: command.into(),
+                timeout_ms: 60_000,
+                max_output_bytes: 0,
+                cwd: None,
+                caller: "test".into(),
+                run_as: crate::exec::RunAs::Daemon,
+                start_in_home: false,
+                session_owned: false,
+            }
+        }
+
+        /// What `shell` says to `command` on each road: from the very line
+        /// `CreateProcessAsUserW` would get (a real child; only the account is
+        /// this test's own), and from the engine's spawn as the daemon.
+        async fn on_both_roads(shell: &str, command: &str) -> [(&'static str, String, String); 2] {
+            use std::os::windows::process::CommandExt;
+            let (program, args) = crate::exec::resolve_shell(shell).unwrap();
+            let line = build_cmdline(program, &args, &crate::exec::utf8_wrapped(program, command));
+            let rest = line.strip_prefix(&format!("\"{program}\" ")).unwrap();
+            let person = std::process::Command::new(program)
+                .raw_arg(rest)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let daemon = crate::exec::ExecEngine::new()
+                .run(request(shell, command), &crate::exec::Redactor::default())
+                .await;
+            assert_eq!(daemon.error, None);
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+            [
+                ("console_user", text(&person.stdout), text(&person.stderr)),
+                (
+                    "daemon",
+                    daemon.stdout.replace("\r\n", "\n"),
+                    daemon.stderr.replace("\r\n", "\n"),
+                ),
+            ]
+        }
+
+        /// A command means the same whoever it runs as: each shell gets it as
+        /// it was sent, its quotes, spaces and backslashes included.
+        #[tokio::test]
+        async fn each_shell_gets_the_command_as_it_was_sent() {
+            let mut wrong = Vec::new();
+            for (shell, command, said) in [
+                ("powershell", r#""a b"; 'c d'"#, "a b\nc d\n"),
+                ("powershell", r#"("x" * 5)"#, "xxxxx\n"),
+                (
+                    "powershell",
+                    r#"Write-Output "two  spaces""#,
+                    "two  spaces\n",
+                ),
+                ("powershell", r#"Write-Output "C:\a b\""#, "C:\\a b\\\n"),
+                ("powershell", r"'x' + 'y\'; # \", "xy\\\n"),
+                ("powershell", "", ""),
+                ("cmd", r#"echo "a b""#, "\"a b\"\n"),
+                ("cmd", r#"echo "two  spaces""#, "\"two  spaces\"\n"),
+                ("cmd", r#"echo "a|b" ^& c"#, "\"a|b\" & c\n"),
+                ("cmd", r#"echo "C:\a b\""#, "\"C:\\a b\\\"\n"),
+                ("cmd", r"echo a\", "a\\\n"),
+                ("cmd", "", ""),
+            ] {
+                for (road, stdout, stderr) in on_both_roads(shell, command).await {
+                    if stdout != said {
+                        let why = stderr.lines().next().unwrap_or_default();
+                        wrong.push(format!(
+                            "{shell} as {road}: {command:?} said {stdout:?}, not {said:?} {why}"
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+
+        /// Text that looks like a shell's own argument stays the command: at
+        /// its start, and behind a quote that would close the argument.
+        #[tokio::test]
+        async fn nothing_sent_becomes_an_argument_of_the_shell() {
+            // `Write-Output 'ran'`, as `-EncodedCommand` takes it.
+            const RAN: &str = "VwByAGkAdABlAC0ATwB1AHQAcAB1AHQAIAAnAHIAYQBuACcA";
+            for command in [
+                format!("-EncodedCommand {RAN}"),
+                format!(r#"" -EncodedCommand {RAN}; # ""#),
+                format!(r#"\" -EncodedCommand {RAN}; # \""#),
+            ] {
+                for (road, stdout, _) in on_both_roads("powershell", &command).await {
+                    assert_ne!(stdout.trim(), "ran", "{road}: {command:?}");
+                }
+            }
+            for (road, stdout, _) in on_both_roads("cmd", r#"echo "a" /K echo b"#).await {
+                assert_eq!(stdout, "\"a\" /K echo b\n", "{road}");
+            }
         }
 
         /// FR-97 P4b — `sftp-server` runs itself: its quoted path, no shell, no

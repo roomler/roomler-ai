@@ -10,6 +10,7 @@ paths:
   - "crates/modules/fleet/src/agent_release.rs"
   - "agents/roomlerd/Cargo.toml"
   - "agents/roomlerd/src/updater.rs"
+  - "agents/roomlerd/src/held_release.rs"
   - "agents/roomlerd/src/win_service/boot_ops.rs"
   - "agents/roomlerd/src/win_service/boot_ops/**"
   - "agents/roomler-msi-ca/**"
@@ -148,9 +149,28 @@ paths:
 - In an upgrade only the OLD package's property counts (measured), so a change to it counts from the first update FROM the release that has it. A new action that replaces files needs a stop ahead of it: nothing else frees them.
 - `SilentRunNeverRestarts` stays with it: a file somebody else holds now ends in 3010, and a run that asks nobody (`/qn`, and `/passive` with its `REBOOTPROMPT=S`) and names no `REBOOT` (`msiexec /f` cannot name one) would restart Windows. `/f` drops the `REBOOTPROMPT` too, so a repair with a basic UI counts by `UILevel=3 AND REINSTALL`.
 - A held `roomlerd.exe` leaves the new product registered and the old file running. `held_files.rs` keeps the updater from installing that release again at every check: `msiexec /i` of an installed product replaces nothing and restarts the service. Only `REINSTALL=ALL` finishes it, once the file is free and at most once a day for a release. The retry after a killed installer never passes it: that product may not be installed.
+- Whoever a person sends, a push or the app, starts no install over such a file, and says what finishes it (#5132, `Asker`, `left_to_a_restart`, `docs/update-outcome.md` §11). A new path that installs a named release asks that first. ⚠️ A person's process, the worker of an attended install too, is refused the look: that is `Hold::Unknown`, never "free". A person's `self-update` and the app ask the daemon for both reasons (`update_holds.rs`); an elevated process never does.
 - In an update over a held file the NEW package's steps run the OLD `roomlerd.exe`, because the launcher starts the file beside it. ⚠️ So a new verb or flag on `EnableSystemContext`, the one step under `Return="check"`, would roll back every held device with SystemContext on. Ship the verb a release before the package uses it.
 - A program or library added to the per-Machine package goes into `held_files::PROGRAM_FILES` too (a test compares them).
 - installer-smoke keeps Restart Manager off by policy, for the runner's sake, in every per-Machine step of the main Windows job but the one that tests it. The job `windows-held-files` sets no policy: its packages have the property, and only its last step starts from a released one.
+
+⚠️ **A release that failed to install here twice, or that the device rolled back from, is left alone: one record a release, in one short list** (#5125, #3346, `agents/roomlerd/src/held_release.rs`, `docs/update-outcome.md` §10).
+- Everything that installs "the newest" goes through `probe_once_with`, which asks the list, and `download_newer` asks it again. A new path that installs without that check brings the loop back: an outage every 4 h.
+- What happens with one release never touches the record of another. With one record for all, a newer release that failed once and was pulled gave the held one its tries back.
+- A record matches one version by equality, and a list that cannot be read holds nothing: nothing in it may stop updates for good. One bad entry costs the others nothing. A list that is in use (a sharing violation) is never written over: that would drop every hold in it.
+- Only an installer that ran and failed counts: exit 1603, a double wedge, root's `dpkg` 1, `installer(8)`. A new exit code counts only once it is shown to be a verdict on the release.
+- A process that installs for the machine takes no hold from a file a person can write, and the watcher writes its own before it sees to the service: a daemon that starts first would take the release again.
+- The daemon's start clears a record only with no installer at work. A failing upgrade starts the new service for a moment.
+- A text about a held release names a way out that works on that device: `roomlerd self-update --retry-held` there. A pin from the CLI only where the server would send it (a root helper's device gets none).
+- An account that cannot read the machine's list (Setup closes the folders above it) says so, and never plainly "Update available" or "Up to date".
+- Not a held file (the block above): that release is installed, and counts nothing.
+
+⚠️ **The per-Machine MSI stops the service before Windows Installer looks for files in use, and any doubt means the old way** (#5196, `docs/installation.md`, `agents/roomler-msi-ca/src/stop_first.rs`).
+- `StopServiceFirst` stands right before `InstallValidate`: after everything slow, and before both looks of an upgrade. It runs in an upgrade, a repair and a reinstall, never in an uninstall or in the old product's removal.
+- Nothing is stopped while the updater that started the run lives: it starts the watcher of its install only after `msiexec`.
+- Another program at our files, no answer or no right to stop: the service runs through the look, and its own step stops it later. A program is the service's only where every process between it and the host runs a file of the package: the host starts the desktop app too, whose `roomlerd service status` every 10 s is the app's.
+- That run can be over in 19 ms, and a missed one means a stop at its worst moment. So the action's time passes in `watch`, never in a plain `sleep`, and every list of the processes is `Live::list`, which keeps those runs. Nothing there may wait with `recv_timeout`: it comes back with the scheduler's tick, 15 ms later. While the service is away the app runs twice a round.
+- Every way out that does not install starts the service again (`StartServiceAfterError`, `StartServiceAfterCancel`), and only where this run stopped it.
 
 ⚠️ **A per-Machine rollback puts back the SystemContext mode from before the install, never a fixed one** (#5113, `docs/installation.md`).
 - `RollbackSystemContext` runs the verb in the private property `RoomlerSystemContextUndo`. The table declares `disable-system-context`; `CaptureSystemContext` (`agents/roomler-msi-ca`, before `InstallInitialize`) writes `enable-system-context` when the live switch is on.

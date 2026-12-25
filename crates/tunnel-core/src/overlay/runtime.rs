@@ -7154,6 +7154,7 @@ mod tests {
     /// tears the relay down and installs direct immediately.
     #[tokio::test(flavor = "multi_thread")]
     async fn mbb_inbound_accepts_init_as_probe_and_holds_relay() {
+        let _env = direct::MBB_ENV.lock().await;
         let our = WgKeypair::generate();
         let peer_kp = WgKeypair::generate();
         let (out_tx, _out_rx) = mpsc::channel::<ClientMsg>(16);
@@ -7249,6 +7250,97 @@ mod tests {
             Some(v) => unsafe { std::env::set_var(key, v) },
             None => unsafe { std::env::remove_var(key) },
         };
+    }
+
+    /// An initiation from an address other than the probe's is not handed to the
+    /// probe: it is dropped, the probe stays out to its address, and the relay
+    /// stays. An initiation from the probe's own address is answered. The same on
+    /// the shared plane and on the device's own table (`OVERLAY_SHARED_CARRIER=0`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mbb_inbound_from_another_address_leaves_the_probe_alone() {
+        let _env = direct::MBB_ENV.lock().await;
+        for shared in [true, false] {
+            let our = WgKeypair::generate();
+            let peer_kp = WgKeypair::generate();
+            let (out_tx, _out_rx) = mpsc::channel::<ClientMsg>(16);
+            let (tun_mock, _inj, _del) = MockTun::new();
+            let tf: TunFactory = {
+                let m = tun_mock.clone();
+                Box::new(move |_, _, _| Ok(m.clone() as Arc<dyn TunIo>))
+            };
+            let rt = OverlayRuntime::new_relay(our.clone(), out_tx, tf, 1280);
+            let tun: Arc<dyn TunIo> = tun_mock;
+            let (mut wg, _rx) = WgDevice::new(our.secret.clone());
+            let plane = crate::overlay::carrier_plane::CarrierPlane::new();
+            if shared {
+                let hooks = wg.plane_hooks();
+                wg.set_plane(plane.attach(hooks));
+            }
+            let mut events = wg.take_direct_events().unwrap();
+
+            let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let own = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let np = peer(&peer_kp, "100.64.0.7");
+            let nid = np.node_id;
+            let current_peers = HashMap::from([(nid, np)]);
+            let mut by_node = HashMap::from([(
+                nid,
+                Installed::base(
+                    peer_kp.public.to_bytes(),
+                    Ipv4Addr::new(100, 64, 0, 7),
+                    DirectTier::Relay,
+                    Instant::now(),
+                ),
+            )]);
+            let mut relay: Option<RelayCoordinator> = None;
+            let mut probes = HashMap::new();
+
+            // The first one opens the probe, so `own` is the probe's address.
+            for (what, from, answered) in [
+                ("the one that opens the probe", &own, true),
+                ("one from another address", &other, false),
+                ("one from the probe's address", &own, true),
+            ] {
+                rt.handle_direct_inbound(
+                    &mut wg,
+                    &mut by_node,
+                    &mut relay,
+                    &tun,
+                    &current_peers,
+                    &mut probes,
+                    &mut test_relay_bq(),
+                    crate::overlay::wg::DirectInbound {
+                        src: from.local_addr().unwrap(),
+                        sock: sock.clone(),
+                        packet: crate::overlay::wg::test_genuine_init(
+                            &peer_kp.secret,
+                            our.public.to_bytes(),
+                        ),
+                    },
+                )
+                .await;
+                let wait = Duration::from_millis(if answered { 5_000 } else { 200 });
+                let mut buf = [0u8; 256];
+                let reply = tokio::time::timeout(wait, from.recv_from(&mut buf)).await;
+                assert_eq!(
+                    reply.is_ok() && buf[0] == 2,
+                    answered,
+                    "shared={shared}: {what}: a handshake response?"
+                );
+                assert!(
+                    events.try_recv().is_err(),
+                    "shared={shared}: {what}: dealt with"
+                );
+                assert_eq!(
+                    probes[&nid].dst,
+                    own.local_addr().unwrap(),
+                    "shared={shared}: {what}: the probe keeps its address"
+                );
+                assert_eq!(wg.probe_count(), 1, "shared={shared}: {what}");
+                assert!(!by_node[&nid].is_direct, "shared={shared}: {what}");
+            }
+        }
     }
 
     /// rc.206 — the silent-zombie backstop. An ESTABLISHED direct carrier whose

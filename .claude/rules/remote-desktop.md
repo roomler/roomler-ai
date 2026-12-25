@@ -45,7 +45,7 @@ Design: `docs/remote-control.md` · encoders: `docs/encoders.md` + the `encoder-
 
 - The arbiter reads `InputMsg::Key.mods`, and no backend does.
 - A key press naming a modifier the session does not hold (the soft keyboard's sticky keys, a controller's one-key chord) is tapped whole on its `down` frame, with nothing recorded as held (`chord_tap`, `docs/remote-control.md` §6).
-- ⚠️ **Don't split it into a press now and a release on the up frame, and don't have the viewer send modifier frames for it.** The input channel is `ordered: false, maxRetransmits: 0`, so a lost up frame is a stuck Ctrl on the host, which is worse than a bare letter.
+- ⚠️ **Don't split it into a press now and a release on the up frame, and don't have the viewer send modifier frames for it.** An older viewer's one input channel is `ordered: false, maxRetransmits: 0`, so a lost up frame is a stuck Ctrl on the host, which is worse than a bare letter.
 - ⚠️ On a Mac host a held Cmd answers the Ctrl bit, because a viewer rewrites Ctrl to Cmd in the key's code and not in `mods` (FR-13). Without it every Ctrl+C from a viewer presses a second, literal Ctrl.
 
 ### Input: a release always reaches the host (#3316, #3701)
@@ -54,7 +54,12 @@ Design: `docs/remote-control.md` · encoders: `docs/encoders.md` + the `encoder-
   - Keep busy's moves do not pass it: they have a lock gate of their own (`keep_busy::host_win`, `session`).
   - ⚠️ A FAILED lock read holds its own session alone (`Observed::host_holds`). Counted for everyone, one viewer's slow probe drops every other viewer's input in silence.
   - `peer.rs` reaches the arbiter through `SessionInput::takes` alone, which hands an event on BEFORE it asks whether the host is held. The other order loses the release.
-- ⚠️ The arbiter's queue never merges, evicts or reorders, and a full one still takes a release and a session's end (`Cmd::always_arrives`). A new command that ends something goes there too.
+- ⚠️ The arbiter's queue never merges, evicts or reorders, and a full one still takes a session's end (`Cmd::always_arrives`) and the release of what is down (`Door::pass`), and no other release. A new command that ends something goes there too.
+- ⚠️ Keys and buttons have a reliable, ordered channel of their own, motion the lossy one (`docs/remote-control.md` §6.5). Both are labelled `input`, so the INPUT check on the label covers both: never give one a label of its own.
+  - The viewer opens it only for a device that says `reliable-keys`, by equality, and never sends a press on one and its release on the other.
+  - Everything from either channel goes through the session's one `Door`, under its lock. It holds motion and the wheel to the order of the clicks around them, by `edge`, and moving motion for 400 ms at most: a wait with no end freezes the pointer.
+  - ⚠️ A relative press names the counts of the last 100 ms (`COUNTS_NAMED_MS`), and the door puts in those that did not come. Never name more: what a poor link lost earlier the person has made up for by hand, and it would throw the pointer off its target at the click.
+  - The motion channel's close releases nothing while the keys' channel lives.
 - ⚠️ An input is noted before it is injected (`input::noted`), and presence reads the idle clock before the notes. The other order makes the controller a person at the machine.
 
 ### Encoders — load the `encoder-cells` skill

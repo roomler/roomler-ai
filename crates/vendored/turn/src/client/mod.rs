@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod client_test;
+#[cfg(test)]
+mod no_answer_test;
 
 pub mod binding;
 pub mod periodic_timer;
@@ -115,6 +117,31 @@ impl RelayConnObserver for ClientInternal {
         to: &str,
         ignore_result: bool,
     ) -> Result<TransactionResult> {
+        let result_ch_rx = self.start_transaction(msg, to, ignore_result).await?;
+
+        // If dontWait is true, get the transaction going and return immediately
+        if ignore_result {
+            return Ok(TransactionResult::default());
+        }
+
+        // wait_for_result waits for the transaction result
+        if let Some(mut result_ch_rx) = result_ch_rx {
+            match result_ch_rx.recv().await {
+                Some(tr) => Ok(tr),
+                None => Err(Error::ErrTransactionClosed),
+            }
+        } else {
+            Err(Error::ErrWaitForResultOnNonResultTransaction)
+        }
+    }
+
+    /// Roomler patch (#4971): the sending half of `perform_transaction`.
+    async fn start_transaction(
+        &mut self,
+        msg: &Message,
+        to: &str,
+        ignore_result: bool,
+    ) -> Result<Option<mpsc::Receiver<TransactionResult>>> {
         let tr_key = BASE64_STANDARD.encode(msg.transaction_id.0);
 
         let mut tr = Transaction::new(TransactionConfig {
@@ -132,9 +159,12 @@ impl RelayConnObserver for ClientInternal {
             tm.insert(tr_key.clone(), tr);
         }
 
-        self.conn
-            .send_to(&msg.raw, SocketAddr::from_str(to)?)
-            .await?;
+        if let Err(err) = self.conn.send_to(&msg.raw, SocketAddr::from_str(to)?).await {
+            // Roomler patch (#4971): no timer runs for it, so nothing else
+            // would take it out.
+            self.tr_map.lock().await.delete(&tr_key);
+            return Err(err.into());
+        }
 
         let conn2 = Arc::clone(&self.conn);
         let tr_map2 = Arc::clone(&self.tr_map);
@@ -145,20 +175,7 @@ impl RelayConnObserver for ClientInternal {
             }
         }
 
-        // If dontWait is true, get the transaction going and return immediately
-        if ignore_result {
-            return Ok(TransactionResult::default());
-        }
-
-        // wait_for_result waits for the transaction result
-        if let Some(mut result_ch_rx) = result_ch_rx {
-            match result_ch_rx.recv().await {
-                Some(tr) => Ok(tr),
-                None => Err(Error::ErrTransactionClosed),
-            }
-        } else {
-            Err(Error::ErrWaitForResultOnNonResultTransaction)
-        }
+        Ok(result_ch_rx)
     }
 }
 
@@ -549,7 +566,7 @@ impl ClientInternal {
         let tr_res = self
             .perform_transaction(&msg, &self.turn_serv_addr.clone(), false)
             .await?;
-        let res = tr_res.msg;
+        let res = answered(tr_res)?;
 
         // Anonymous allocate failed, trying to authenticate.
         let nonce = Nonce::get_from_as(&res, ATTR_NONCE)?;
@@ -576,10 +593,13 @@ impl ClientInternal {
         ])?;
 
         log::debug!("client.Allocate call PerformTransaction 2");
-        let tr_res = self
+        // Roomler patch (#2781): the server was heard once, so a silence from
+        // here on is not that of a server nobody reaches.
+        let res = self
             .perform_transaction(&msg, &self.turn_serv_addr.clone(), false)
-            .await?;
-        let res = tr_res.msg;
+            .await
+            .and_then(answered)
+            .map_err(|err| Error::Other(format!("{err}, after its first answer")))?;
 
         if res.typ.class == CLASS_ERROR_RESPONSE {
             let mut code = ErrorCodeAttribute::default();
@@ -615,6 +635,19 @@ impl ClientInternal {
             binding_mgr: Arc::clone(&self.binding_mgr),
             read_ch_rx: Arc::new(Mutex::new(read_ch_rx)),
         })
+    }
+}
+
+/// Roomler patch (#2781): the message a transaction was answered with. One
+/// nobody answered ends with its error beside an empty message, and upstream's
+/// `allocate` read that message: "attribute not found", for a server that
+/// never said a word. A resend this host refused keeps its own error: that is
+/// this host's word, and not a silent server's.
+fn answered(res: TransactionResult) -> Result<Message> {
+    match res.err {
+        None => Ok(res.msg),
+        Some(err @ (Error::Util(_) | Error::Io(_))) => Err(err),
+        Some(_) => Err(Error::ErrAllRetransmissionsFailed),
     }
 }
 

@@ -100,7 +100,7 @@ answered:
 
 | Where the answer comes from | The device it passes |
 |---|---|
-| The device's control connection: fleet's read loop, on `rc:rpc.result` ([`socket.rs:802-819`](../crates/modules/fleet/src/socket.rs#L802)) | the connection's own agent id, from its authenticated socket |
+| The device's control connection: fleet's read loop, on `rc:rpc.result` ([`socket.rs:804-821`](../crates/modules/fleet/src/socket.rs#L804)) | the connection's own agent id, from its authenticated socket |
 | The device's SYSTEM service: `POST /api/agent/service/rpc/{request_id}/result` ([`exec_service.rs:416-447`](../crates/modules/fleet/src/exec_service.rs#L416)) | the service credential's device, once `complete` matched the shared row to it |
 
 `Hub::deliver_exec_result`
@@ -131,7 +131,7 @@ What each caller does with the delivery:
 |---|---|---|---|
 | `Resolved` | The answer came from the waiter's target, and its caller has the outcome. | nothing more | `delivered_here: true` |
 | `Unknown` | No caller on this pod waits on the request: it gave up, or it waits on another pod. | a DEBUG line | `delivered_here: false`; the shared row holds the outcome |
-| `NotTheTarget` | A caller waits on the request, and the answer did not come from its target. The waiter stays. | a WARN, once a second at most per connection, with the count since the last (`ResultLines`, [`socket.rs:2208`](../crates/modules/fleet/src/socket.rs#L2208)) | a WARN, and `delivered_here: false`; the shared row holds the outcome |
+| `NotTheTarget` | A caller waits on the request, and the answer did not come from its target. The waiter stays. | a WARN, once a second at most per connection, with the count since the last (`ResultLines`, [`socket.rs:2229`](../crates/modules/fleet/src/socket.rs#L2229)) | a WARN, and `delivered_here: false`; the shared row holds the outcome |
 
 **The prompt names the asking org** (#2815). `rc:rpc.exec` carries the org's
 display name, `tenant_name`, as `rc:request` does for a session. `authorize`
@@ -800,7 +800,7 @@ flowchart TD
   60 s window**, the origin's first of the window (`CLI_REFUSAL_WINDOW`,
   `agent_exec.rs:97`; `refusal_row_due`, `:883`). The key is the origin its
   socket authenticated, never anything in the frame. Every inbound frame is a
-  task of its own (`crates/modules/fleet/src/socket.rs:826`), so without the
+  task of its own (`crates/modules/fleet/src/socket.rs:828`), so without the
   window each refused frame wrote a row. The decision is made in memory
   (`FleetState::exec_cli_refusal_audited`, `crates/modules/fleet/src/lib.rs:162`)
   before the write (`agent_exec.rs:640`), so a refusal past the first costs
@@ -827,11 +827,23 @@ roomler diag host winhost-a
 roomler diag pair DEVBOX winhost-a
 ```
 
+The command reaches the device's shell as it was sent, whoever it runs as: its
+quotes, spaces and backslashes included. Windows hands a program one line, which
+PowerShell and `cmd /C` read by two rules, so each gets its own form
+(`shell_argument`, `agents/roomlerd/src/exec.rs:608`): PowerShell one argument
+with the quotes in it escaped, `cmd` the text between two quotes, of which it runs
+the first line only. Up to 0.4.256 a double quote broke a PowerShell command that ran
+as the signed-in person, and a `--shell cmd` command under any account. The shell you
+type in reads quotes too, so give the command as one argument, from bash or PowerShell 7:
+`roomler exec devbox -- 'Write-Output "two  spaces"'`. Windows PowerShell 5.1 drops the
+double quotes in an argument before `roomler` starts, so there each one is `\"`:
+`roomler exec devbox -- 'Write-Output \"two  spaces\"'`.
+
 Exit status mirrors the remote command's, so `roomler exec` composes in a
 script: a refusal or failure is non-zero here too, never a silent 0.
 
 The target is a device name or a hex agent id, resolved by the server within
-the caller's org (`crates/modules/fleet/src/socket.rs:1544` `resolve_exec_target`:
+the caller's org (`crates/modules/fleet/src/socket.rs:1565` `resolve_exec_target`:
 hex id → exact name → case-insensitive name). A dashboard **display name** is
 turned into the hex id by the CLI before the request leaves — only when no
 device name matches it, and refused when two devices share it
@@ -906,7 +918,7 @@ sends it.
 ### The gates, in order
 
 The leg is `handle_request` (`crates/modules/fleet/src/update_push.rs:934`),
-spawned from the origin's read loop (`crates/modules/fleet/src/socket.rs:851`).
+spawned from the origin's read loop (`crates/modules/fleet/src/socket.rs:853`).
 `tenant_id` and the origin are the authenticated socket's, never the frame's.
 
 | # | Gate | Refusal | Rows written | Anchor |
@@ -923,7 +935,7 @@ spawned from the origin's read loop (`crates/modules/fleet/src/socket.rs:851`).
 | 7b | The origin itself only as the request's only target: its daemon restarts under the caller | `self_not_alone` | one | `target_refusal`, `:371` |
 | 7c | The pin, as its canonical release tag (3b): FR-2's guard with no `force`, and stricter: a pin or a device version `release_ord` cannot order is refused | `pin_downgrade`, `pin_unordered` | one | `cli_pin_refusal`, `:260` |
 | 7d | **A pin the device already runs** (since 2026-12-21, the operator's ruling): the pin's release tag ordered equal to the device's reported version by `release_ord`, so `0.4.251`, `v0.4.251` and `agent-v0.4.251` all equal a reported `0.4.251`, and an `-rc.N` pin only the same rc. A daemon takes a pinned push without its own up-to-date check and installs the same release again, a restart. Not a refusal: nothing is sent, so the device's word and the live-work rule below do not apply | `up_to_date`, nothing sent | one, `refused_code: up_to_date`, decided when written | `pin_up_to_date`, `:315`; called at `:388` |
-| 7e | The device's own word (FR-67 P7's `device_refusal`) | `primary_org`, `auto_update_off` | one | `:392` |
+| 7e | The device's own word (FR-67 P7's `device_refusal`); `held_back` (#5125) only for a request with no pin, while the newest release the server knows is the one the device leaves alone. Its reason names the way out at the device, and the same push with a pin only where 7f would let that through | `primary_org`, `auto_update_off`, `held_back` | one | `:392` |
 | 7f | **The live-work rule**: `rc.update_wait` on **and** the target advertises `update-wait` (equality) | `would_cut`, nothing sent | one | `live_work_refusal`, `:334` |
 
 A request refused as a whole (gates 2 to 6) resolves no target, so it writes
@@ -1014,7 +1026,9 @@ newest first; `audit`, `update_push.rs:1334`, which decides its gate before it r
 
 A device that waits reports its `update_wait` word in its caps (FR-156 P2b).
 `roomler devices --json` carries each row's word, `waiting` with what it waits
-for and until when, then `installing`, `done`, `up_to_date` or `dropped`, but
+for and until when, then `installing`, `done`, `up_to_date`, `dropped`,
+`held_back` or `waits_for_restart`
+([update-outcome.md](update-outcome.md#11-a-release-that-is-installed-and-waits-for-its-file-5132)), but
 only to a flagged origin (`crates/api/src/routes/agent_self.rs:235`): the word
 names a peer's live work, which only a push's origin needs. The rows are the
 ones the origin's netmap carries, and always its own. The daemon serves the

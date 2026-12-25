@@ -249,6 +249,9 @@ impl SessionRow {
             "platform": info.platform,
             "country": country,
             "pod": state.pod.pod_id.clone(),
+            // #5059 — the process: a pod id is a node's address, which the
+            // next process on it takes over.
+            "epoch": state.pod.epoch.clone(),
         };
         let rows = state.db.collection::<bson::Document>(WS_SESSIONS);
         let insert = rows.clone();
@@ -308,25 +311,138 @@ where
 }
 
 /// Close a WS session row at `ended_at`, the socket's end, stamping its
-/// duration. Only an open row: a second close moves nothing.
+/// duration. Only an open row, or one another pod ended for this one
+/// ([`end_rows_of_gone_pods`]): the pod that held the socket knows its end
+/// best. A second close moves nothing.
 async fn close_row(rows: &mongodb::Collection<bson::Document>, id: ObjectId, ended_at: DateTime) {
-    let update = vec![doc! { "$set": {
-        "ended_at": bson::Bson::DateTime(ended_at),
-        "duration_s": { "$divide": [
-            { "$subtract": [ bson::Bson::DateTime(ended_at), "$started_at" ] },
-            1000,
-        ]},
-    }}];
-    if let Err(e) = rows
-        .update_one(doc! { "_id": id, "ended_at": bson::Bson::Null }, update)
-        .await
-    {
+    let update = vec![
+        doc! { "$set": {
+            "ended_at": bson::Bson::DateTime(ended_at),
+            "duration_s": { "$divide": [
+                { "$subtract": [ bson::Bson::DateTime(ended_at), "$started_at" ] },
+                1000,
+            ]},
+        }},
+        doc! { "$unset": "end_source" },
+    ];
+    let open = doc! {
+        "_id": id,
+        "$or": [ { "ended_at": bson::Bson::Null }, { "end_source": POD_GONE } ],
+    };
+    if let Err(e) = rows.update_one(open, update).await {
         tracing::debug!(%e, "ws session close persist failed");
     }
 }
 
 pub const WS_SESSIONS: &str = "ws_sessions";
 pub const PAGE_VIEWS: &str = "page_views";
+
+/// `end_source` of a row another pod ended, because the process that held the
+/// socket is gone.
+pub const POD_GONE: &str = "pod_gone";
+
+/// How often each pod looks for the rows of one that is gone.
+const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The core's own jobs, which the host runs beside its modules': the rows of
+/// pods that are gone, at this pod's boot and then each minute. On every pod:
+/// each write is a compare on the row being open.
+pub fn jobs(core: &crate::Core) -> Vec<crate::job::Job> {
+    let run = |core: crate::Core| async move {
+        let ended = end_rows_of_gone_pods(&core).await?;
+        if ended > 0 {
+            tracing::info!(ended, "socket rows of pods that are gone: ended");
+        }
+        Ok(())
+    };
+    let (boot, tick) = (core.clone(), core.clone());
+    vec![
+        crate::job::Job::at_startup("gone-pod-socket-rows", false, move || run(boot.clone())),
+        crate::job::Job::every(
+            "gone-pod-socket-rows-sweep",
+            SWEEP_EVERY,
+            false,
+            move || run(tick.clone()),
+        ),
+    ]
+}
+
+/// #5059 — end the rows of sockets whose process is gone
+/// ([`crate::cluster::process`]). A pod's exit closes no row: until this, each
+/// roll left every live socket's row open, and the analytics read an open row
+/// as connected until now.
+///
+/// A row ends at its process's last sign of life, never at the sweep's clock,
+/// and never before it began. A row that names no process on record (a server
+/// from before #5059 wrote it) is ended only when it began before the process
+/// now on its pod, or when nobody runs that pod. Nothing says when its socket
+/// ended, so it ends where it began: it stays a visit, and adds no time.
+/// Either way `end_source` says who ended it.
+///
+/// Returns how many rows this pod ended. Two pods at once end a row once.
+pub async fn end_rows_of_gone_pods(core: &crate::Core) -> anyhow::Result<u64> {
+    use crate::cluster::process::{Life, OnPod, lives, on_pod};
+    use futures::TryStreamExt;
+
+    if !core.settings.stats.enabled {
+        return Ok(0);
+    }
+    let rows = core.db.collection::<bson::Document>(WS_SESSIONS);
+    let open: Vec<bson::Document> = rows
+        .aggregate(vec![
+            doc! { "$match": { "ended_at": bson::Bson::Null } },
+            doc! { "$group": { "_id": { "pod": "$pod", "epoch": "$epoch" } } },
+        ])
+        .await?
+        .try_collect()
+        .await?;
+    let holders: Vec<(String, Option<String>)> = open
+        .iter()
+        .filter_map(|group| {
+            let of = group.get_document("_id").ok()?;
+            let epoch = of.get_str("epoch").ok().map(str::to_string);
+            Some((of.get_str("pod").ok()?.to_string(), epoch))
+        })
+        .collect();
+    let known = lives(
+        core,
+        holders.iter().filter_map(|(_, e)| e.clone()).collect(),
+    )
+    .await?;
+
+    let mut ended = 0;
+    for (pod, epoch) in holders {
+        let mut of = doc! { "ended_at": bson::Bson::Null, "pod": &pod, "epoch": epoch.clone() };
+        let last_seen = match epoch.and_then(|epoch| known.get(&epoch).copied()) {
+            Some(Life::Gone { last_seen, .. }) => Some(last_seen),
+            Some(Life::Running | Life::Unknown) => continue,
+            None => {
+                match on_pod(core, &pod).await? {
+                    OnPod::Since(began) => {
+                        of.insert("started_at", doc! { "$lt": began });
+                    }
+                    OnPod::Nobody => {}
+                    OnPod::Unknown => continue,
+                }
+                None
+            }
+        };
+        let mut no_earlier_than = vec![bson::Bson::from("$started_at")];
+        no_earlier_than.extend(last_seen.map(bson::Bson::DateTime));
+        let update = vec![
+            doc! { "$set": { "ended_at": { "$max": no_earlier_than } } },
+            doc! { "$set": {
+                "duration_s": { "$divide": [
+                    { "$subtract": [ "$ended_at", "$started_at" ] },
+                    1000,
+                ]},
+                "end_source": POD_GONE,
+            }},
+        ];
+        ended += rows.update_many(of, update).await?.modified_count;
+    }
+    Ok(ended)
+}
 
 #[cfg(test)]
 mod tests {

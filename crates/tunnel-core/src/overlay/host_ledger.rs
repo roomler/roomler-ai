@@ -144,6 +144,17 @@ impl ForwardingHolds {
         restore
     }
 
+    /// #5050 — every router ends at once, because the process does: all the
+    /// interfaces to switch back off, and nothing is held any more. One that
+    /// was forwarding before us is not among them.
+    pub(crate) fn release_all(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.by_identity)
+            .into_iter()
+            .filter(|(_, h)| h.restore)
+            .map(|(id, _)| id)
+            .collect()
+    }
+
     /// The persisted half: the GUID-identified interfaces we turned on and
     /// still hold. An `if:` identity is not written: after a reboot that
     /// index can belong to a different interface.
@@ -245,6 +256,32 @@ impl HostLedger {
     pub(crate) fn remove_pin(&mut self, ip: std::net::IpAddr) {
         self.pins.retain(|p| p.ip != ip);
     }
+
+    /// #5050 — what a purge undoes of this ledger. A Windows router's half is
+    /// not in it where the stop's own revert did not undo that: the revert may
+    /// still be at work, and it has tried what a purge would try.
+    fn due(mut self, router_undone: bool) -> Self {
+        if !router_undone {
+            self.nat.clear();
+            self.forwarding.clear();
+        }
+        self
+    }
+
+    /// #5050 — that purge has run. What it left alone stays recorded, for the
+    /// next start: forgotten, the next setup would find our forwarding on and
+    /// take it for the administrator's.
+    fn purged(&mut self, router_undone: bool) {
+        *self = if router_undone {
+            Self::default()
+        } else {
+            Self {
+                nat: std::mem::take(&mut self.nat),
+                forwarding: std::mem::take(&mut self.forwarding),
+                ..Self::default()
+            }
+        };
+    }
 }
 
 /// This process's ledger, the one writer of the persisted one. Both halves go
@@ -287,6 +324,12 @@ pub(crate) fn record_nat(names: &[String]) {
 #[cfg(windows)]
 pub(crate) fn forget_nat(names: &[String]) {
     with_ledger(|l| l.nat.retain(|n| !names.contains(n)));
+}
+
+/// #5050 — the WinNAT instances this process's routers have not taken out yet.
+#[cfg(windows)]
+pub(crate) fn recorded_nat() -> Vec<String> {
+    LEDGER.lock().unwrap_or_else(|e| e.into_inner()).nat.clone()
 }
 
 /// FR-97 P1b — a pf serve is in (or took another token): record it before
@@ -352,8 +395,12 @@ pub(crate) fn pin_record(ip: std::net::IpAddr) -> Option<PinRecord> {
 /// anything, and after every exit of the daemon (`roomlerd::purge_exit_routes`).
 /// Context-free and synchronous; a no-op when the ledger is empty. Each OS arm
 /// checks that a route still looks like our pin before it removes it.
+///
+/// #5050 — a stop's own revert of a Windows router comes first, within a bound,
+/// and clears what it undid. What it did not undo is left alone and recorded.
 pub fn purge() {
-    let on_disk = HostLedger::load();
+    let router_undone = super::nat::wait_for_stop_revert();
+    let on_disk = HostLedger::load().due(router_undone);
     if on_disk.is_empty() {
         return;
     }
@@ -362,8 +409,9 @@ pub fn purge() {
     super::pf::purge(&on_disk.pf);
     #[cfg(feature = "overlay-l3")]
     super::tun::purge_pins(&on_disk.pins);
-    *LEDGER.lock().unwrap_or_else(|e| e.into_inner()) = HostLedger::default();
-    HostLedger::default().store();
+    let mut ledger = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    ledger.purged(router_undone);
+    ledger.store();
 }
 
 impl HostLedger {
@@ -665,6 +713,59 @@ mod tests {
             !holds.release(&format!("guid:{GUID_A}")),
             "someone else's setting, never ours to turn off"
         );
+    }
+
+    /// #5050 — a stop ends every router at once: what we turned on goes back
+    /// off however many orgs hold it, and an administrator's setting stays.
+    #[test]
+    fn a_stop_releases_every_hold_and_leaves_what_was_on_before() {
+        let mut holds = ForwardingHolds::default();
+        holds.hold(&target(GUID_A, "Disabled"));
+        holds.hold(&target(GUID_A, "Enabled"));
+        holds.hold(&target(GUID_B, "Enabled"));
+        holds.hold(&parse_forwarding_report("FWD - 9 Disabled").pop().unwrap());
+        assert_eq!(
+            holds.release_all(),
+            [format!("guid:{GUID_A}"), "if:9".to_string()]
+        );
+        assert!(holds.forwarding_guids().is_empty());
+        assert!(holds.release_all().is_empty(), "and only once");
+    }
+
+    /// #5050 — a stop's revert that did not undo the router, or has not ended:
+    /// the purge behind it takes the rest, and the router's half stays recorded.
+    /// Everywhere else a purge undoes and forgets it all, as ever.
+    #[test]
+    fn a_purge_keeps_the_half_a_stop_did_not_undo() {
+        let all = HostLedger {
+            forwarding: vec![GUID_A.into()],
+            nat: vec!["roomler-overlay".into()],
+            pins: vec![PinRecord {
+                ip: "203.0.113.9".parse().unwrap(),
+                gateway: "192.0.2.1".into(),
+                interface: "12".into(),
+                onlink: false,
+            }],
+            pf: Vec::new(),
+        };
+        let router = HostLedger {
+            pins: Vec::new(),
+            ..all.clone()
+        };
+        let pins = HostLedger {
+            pins: all.pins.clone(),
+            ..HostLedger::default()
+        };
+
+        assert_eq!(all.clone().due(false), pins, "the pins alone are undone");
+        let mut after = all.clone();
+        after.purged(false);
+        assert_eq!(after, router, "and the router's half waits for a start");
+
+        assert_eq!(all.clone().due(true), all);
+        let mut after = all;
+        after.purged(true);
+        assert!(after.is_empty());
     }
 
     /// Only stable identities reach the disk, and only those we must restore.

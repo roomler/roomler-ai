@@ -1508,6 +1508,16 @@ match this node`), and an org-relay grant that needs them is refused.
   A sample that panics still stops the monitor, as it did inline: the panic
   hook records one crash, and a sampler that panicked on every burst would
   otherwise record one per burst.
+* **So do the registration with the OS and the first sample** (#3471,
+  `netstate::start`). They ran inline in whatever asked for the monitor first,
+  which is the signalling loop just before its first connect, and every other
+  caller waited for them on its own worker: 45 s once, on a loaded guest. Now
+  `netstate::handle` returns at once, and a start over 30 s is a WARN. A
+  subscription taken before the monitor is up hears its first delta;
+  `snapshot()` is `None` until then, which its readers (a wake's log line, the
+  desktop app's facts, a peer's network line) already took for a host without
+  the monitor; and where the OS refuses the registration, the subscriptions
+  close and their owners go back to their timers.
 * **Evict a competing route only when it wins, and stop when it is futile**
   (#1405, Windows). AnyConnect mirrors our prefixes onto its miniport: every
   peer `/32`, the floor `/24`s, and the derived ULA `/96`. It re-adds a
@@ -1955,14 +1965,14 @@ to a third, with a live SSH session on it, while `roomler peers` on each printed
 `(no peers)`. The LocalAPI's answer returned nothing whenever the primary's
 control socket was down, under a rule written before the runtime outlived it.
 
-Each org's list is now decided by that org's own control socket (`fn peers`,
-`agents/roomlerd/src/localapi_state.rs:1247`, through `Listing`, `:2674`):
+Each org's list is now decided by that org's own control socket and runtime (`fn peers`,
+`agents/roomlerd/src/localapi_state.rs:1264`, through `Listing`, `:2753`):
 
 | That org's control socket | Its overlay runtime | Listed |
 |---|---|---|
-| up | any | the live list, unmarked |
+| up | running | the live list, unmarked |
 | down | running | what its mesh still holds, each peer marked `control_down` |
-| down | gone: never started since the daemon's start, the overlay off, or ended on its own | none |
+| up or down | gone: never started since the daemon's start, the overlay off, or ended on its own (#4461) | none |
 | down | the org ended: disabled, or its loop stopped for good | none |
 
 - **The data plane decides, never the last list the server sent.** A runtime's
@@ -1983,7 +1993,13 @@ Each org's list is now decided by that org's own control socket (`fn peers`,
   middlebox the machine trusts can answer one while the mesh runs on.
 - **Several orgs.** Each org's rows carry their own mark and time: the primary's
   outage no longer hides a secondary's live peers, and a secondary's outage no
-  longer lists its peers as live.
+  longer lists its peers as live. An org has one view for the daemon's life
+  (`org_view`, `localapi_state.rs:593`), its loop spawned again included: the
+  runtime may be the one the loop before started, re-attached with its view, so a
+  new view could stay empty while the old one holds the live peers (#4461). The
+  view is kept by the org's tenant, as its runtime is, and the org's row gives
+  the name: `org rm` frees a label while the daemon runs on and ends no runtime,
+  so by its label the next org to take it was shown the left org's peers.
 - **What reads it.** `roomler peers` prints the rows as it always did, then one
   line per org whose socket is down and which columns are live
   (`control_down_lines`, `agents/roomler-cli/src/localclient.rs:3418`):

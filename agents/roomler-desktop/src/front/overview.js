@@ -191,6 +191,24 @@
     return 'Checked at ' + new Date().toLocaleTimeString() + '.';
   }
 
+  // The release the card's "Install update" installs; null while it offers none.
+  let offer = null;
+
+  // The card's second button: the install the answer offers, or (#5132) what is
+  // left to do once a release is installed and its file waits. That one starts
+  // nothing. Returns the answer's text.
+  function paintApply(answer) {
+    const restart = answer.restart;
+    offer = answer.offer;
+    const btn = $('btn-apply-update');
+    if (btn) {
+      btn.textContent = restart ? 'Restart Windows to finish' : 'Install update';
+      btn.disabled = restart;
+      btn.hidden = !restart && offer === null;
+    }
+    return answer.text;
+  }
+
   // The one update check, for the card's button and the tray's menu item
   // alike. A stale "Install update" from an earlier check is hidden first;
   // a second click while a check runs is ignored. `reveal` (the tray) brings
@@ -204,19 +222,15 @@
     hide($('btn-apply-update'));
     pushOutput('Checking for updates…');
     const started = Date.now();
-    let text;
-    let available = false;
+    let answer = { offer: null, restart: false };
     try {
-      const out = String(await invoke('cmd_check_update'));
-      available = out.toLowerCase().includes('update available');
-      text = out;
+      answer = await invoke('cmd_check_update');
     } catch (e) {
-      text = 'Error: ' + e;
+      answer.text = 'Error: ' + e;
     }
     const wait = MIN_CHECKING_MS - (Date.now() - started);
     if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-    pushOutput(text + '\n' + checkedAt());
-    if (available) show($('btn-apply-update'));
+    pushOutput(paintApply(answer) + '\n' + checkedAt());
     if (btn) btn.disabled = false;
     checking = false;
     if (reveal) scrollToUpdates();
@@ -808,8 +822,9 @@
         // that is the whole answer: a non-root invocation queues the ROOT
         // update helper and says where to watch. Discarding it made the
         // button look inert on the platform where it worked correctly.
-        const out = await invoke('cmd_apply_update');
-        pushOutput(out || 'Update started.');
+        pushOutput(
+          paintApply(await invoke('cmd_apply_update', { offer })) || 'Update started.',
+        );
       } catch (e) {
         pushOutput('Error: ' + e);
       }

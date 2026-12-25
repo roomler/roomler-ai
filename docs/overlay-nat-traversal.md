@@ -253,6 +253,11 @@ that traversed both NATs is proof the pair can reach each other, so it clears
 the peer's srflx penalty and strikes and books a strong inbound credit on the
 path monitor — the packet's arrival is itself the measurement.
 
+While a direct probe is out to that peer, an INIT from an address other than the
+probe's (or the carrier's in use) is dropped, not handed to the probe: it proves one
+direction only, and the probe's answer may be on its way. The carrier in use goes on,
+and the peer's next INIT after the probe's end is taken as above.
+
 ## Path selection: the two-plane PathMonitor (CC1 lives on)
 
 Since the overlay consolidation (shadow rc.245 → consumed rc.271 → default

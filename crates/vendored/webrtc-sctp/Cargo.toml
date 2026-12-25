@@ -314,7 +314,8 @@
 #     everything small passes. Unset (0), nothing changes, byte for byte:
 #     upstream's `INITIAL_MTU` (1,228) and upstream's count in the bundler
 #     and in fast retransmit (the FR-148 P4b-1 golden in deadline_test.rs
-#     holds it). Set, the size is held to `MIN_PACKET_SIZE` (512) ..=
+#     holds it, and a second one, #5063, what 1,188 sends: the size every
+#     association of the agent's sets, its tunnels since #5063). Set, the size is held to `MIN_PACKET_SIZE` (512) ..=
 #     `INITIAL_MTU` and rounded down to a multiple of 4 (1,191 asked =
 #     1,188, so a full chunk's data is 1,160 and its packet 1,188), and
 #     `exact_packets` makes the bundler and fast retransmit count each

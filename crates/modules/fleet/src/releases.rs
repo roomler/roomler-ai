@@ -49,7 +49,7 @@ use roomler_core::ApiError;
 use crate::{FleetState, agent_release::AgentRelease};
 
 /// GitHub repo slug. A fork can override here without touching agents.
-const RELEASES_REPO: &str = "gjovanov/roomler-ai";
+const RELEASES_REPO: &str = "roomler/roomler-ai";
 
 /// GitHub page size — the API max. See the module docs: the shallow
 /// 30-deep page the agent/tunnel caches used loses the rarely-tagged
@@ -217,7 +217,9 @@ impl ReleasesCache {
         }
     }
 
-    async fn store(&self, payload: Vec<AgentRelease>) {
+    /// Keep `payload` as just fetched. Public for the integration tests, which
+    /// never ask GitHub.
+    pub async fn store(&self, payload: Vec<AgentRelease>) {
         let mut g = self.inner.write().await;
         *g = Some(CacheEntry {
             fetched_at: Instant::now(),
@@ -233,6 +235,21 @@ pub async fn cached(state: &FleetState) -> Result<Vec<AgentRelease>, ApiError> {
         .releases_cache
         .get(Duration::from_secs(state.settings.releases.cache_ttl_secs))
         .await
+}
+
+/// #5125 — the newest daemon release this server knows, for a push that names none,
+/// or `None` when it does not know in time. With nothing cached a push waits for
+/// GitHub, 3 s at most.
+pub async fn newest_daemon(state: &FleetState) -> Option<String> {
+    const WITHIN: Duration = Duration::from_secs(3);
+    let releases = tokio::time::timeout(WITHIN, cached(state))
+        .await
+        .ok()?
+        .ok()?;
+    crate::agent_release::filter_component_releases(releases, "agent-v")
+        .into_iter()
+        .next()
+        .map(|r| r.tag_name)
 }
 
 /// One release by exact tag — GitHub's by-tag endpoint stays consistent
@@ -682,6 +699,14 @@ mod tests {
         assert!(n.setup.is_some(), "setup: {n:?}");
         assert!(n.tunnel.is_some(), "tunnel: {n:?}");
         eprintln!("newest: {n:?} ({} releases)", releases.len());
+    }
+
+    /// #4968 — the feed asks the repository where it is, not where it was until
+    /// 2026-12-08: the old name answers only through GitHub's redirect, which
+    /// ends for good if anything ever takes that name.
+    #[test]
+    fn the_feed_reads_the_repository_under_its_own_name() {
+        assert_eq!(RELEASES_REPO, "roomler/roomler-ai");
     }
 
     #[test]

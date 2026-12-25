@@ -69,6 +69,8 @@ import {
   RC_STALL_PROBE_TICKS,
   RC_STALL_FAIL_TICKS,
   isRetryableTerminateReason,
+  endedForNoPath,
+  noPathRetryMs,
   friendlyEndReason,
   parseConsentAsks,
   awaitingConsentLabel,
@@ -205,6 +207,8 @@ import {
   DEFAULT_RCAS_SHARPNESS,
 } from '@/workers/rc-fsr-render'
 import { codecMimeForShort } from '@/workers/rc-webcodecs-worker'
+import { RC_OVERLAY_ITEMS } from '@/components/admin/devicePolicy'
+import en from '@/locales/en.json'
 import { RC_DECODER_COLOR_SPACE, rcDecoderConfig } from '@/workers/rc-decoder-config'
 import { parseFrameHeader, isKeyframe, shouldDecodeFrame, classifyCrop } from '@/workers/rc-dc-worker'
 import {
@@ -5981,6 +5985,30 @@ describe('S3 resilience: isRetryableTerminateReason', () => {
     expect(isRetryableTerminateReason('error', 'some_future_limit')).toBe(true)
     expect(isRetryableTerminateReason('agent_disconnect', undefined)).toBe(true)
   })
+
+  it('#2781: no network path is a reason of its own, matched by equality and with `error` only', () => {
+    expect(endedForNoPath('error', 'no_path_mesh_off')).toBe(true)
+    expect(endedForNoPath('error', 'no_path')).toBe(true)
+    // A word of a newer device is a plain error.
+    expect(endedForNoPath('error', 'no_path_some_day')).toBe(false)
+    expect(endedForNoPath('agent_disconnect', 'no_path')).toBe(false)
+    expect(endedForNoPath('error', undefined)).toBe(false)
+  })
+})
+
+describe('#2781: noPathRetryMs, the page\'s patience with a device that names no path', () => {
+  const waits = (s: { everConnected: boolean; external: boolean }) => [1, 2, 3, 4, 5, 6, 7, 50].map((run) => noPathRetryMs(run, s))
+
+  it('never connected: again after 5 s, once more after 30 s, then no more', () => {
+    expect(waits({ everConnected: false, external: false })).toEqual([5_000, 30_000, ...Array(6).fill(null)])
+  })
+  it('once connected: never the end, two quick tries, then never more than 30 s apart', () => {
+    expect(waits({ everConnected: true, external: false })).toEqual([0, 0, ...Array(6).fill(30_000)])
+  })
+  it('external: never, since its login opened one session', () => {
+    expect(waits({ everConnected: false, external: true })).toEqual(Array(8).fill(null))
+    expect(waits({ everConnected: true, external: true })).toEqual(Array(8).fill(null))
+  })
 })
 
 describe('FR-27: friendlyEndReason', () => {
@@ -6073,6 +6101,33 @@ describe('FR-27: friendlyEndReason', () => {
     // The code explains only the `error` it rides on; a bare error is unchanged.
     expect(friendlyEndReason('error', undefined)).toBe('The session could not be established.')
     expect(friendlyEndReason('idle_timeout', 'no_common_codec')).toBeNull()
+  })
+
+  it('#2781: says that no connection can form, and the way out the policy leaves', () => {
+    const off = friendlyEndReason('error', 'no_path_mesh_off')!
+    const on = friendlyEndReason('error', 'no_path')!
+    for (const msg of [off, on]) {
+      expect(msg).toMatch(/^This device can't reach a relay server/)
+      expect(msg).toMatch(/connect from a computer on the same mesh/i)
+      expect(msg).toMatch(/another network/)
+      // Short, and no word of the wire in it.
+      expect(msg.length).toBeLessThan(260)
+      expect(msg).not.toMatch(/no_path|TURN|UDP|ICE|DTLS/)
+    }
+    // The setting is named as the Devices page shows it, only where changing
+    // it is the way out, and so is who can change it.
+    const shown = RC_OVERLAY_ITEMS.find((i) => i.value === 'on')!.title
+    expect(shown).toBe('Mesh: on')
+    expect(off).toContain(`Whoever manages the device can set it to "${shown}" under ${en.nav.devices}`)
+    expect(on).not.toContain('Mesh:')
+    // The words explain only the `error` they ride on.
+    expect(friendlyEndReason('idle_timeout', 'no_path')).toBeNull()
+    // Someone from outside the organization can follow none of the advice:
+    // the cause alone, and the same for both.
+    const cause = "This device can't reach a relay server: its network seems to block them."
+    expect(friendlyEndReason('error', 'no_path_mesh_off', null, true)).toBe(cause)
+    expect(friendlyEndReason('error', 'no_path', null, true)).toBe(cause)
+    expect(friendlyEndReason('consent_timeout', undefined, null, true)).toBe(friendlyEndReason('consent_timeout'))
   })
 })
 

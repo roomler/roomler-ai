@@ -106,6 +106,9 @@ pub struct AgentInternal {
     // Roomler patch (#4549): where the server-reflexive and relay gathers bind
     // their sockets (`AgentConfig::server_socket_bind`).
     pub(crate) server_socket_bind: ServerSocketBind,
+    // Roomler patch (#2781): what each TURN URL came to
+    // (`AgentConfig::relay_report`, or the agent's own).
+    pub(crate) relay_report: Arc<super::relay_report::RelayReport>,
 }
 
 /// Roomler patch (FR-148 P4 step 2): rule 2's sibling, from the config: a TURN
@@ -245,6 +248,7 @@ impl AgentInternal {
                 0
             }),
             server_socket_bind: config.server_socket_bind,
+            relay_report: config.relay_report.clone().unwrap_or_default(),
         };
 
         let chan_receivers = ChanReceivers {

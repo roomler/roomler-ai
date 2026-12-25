@@ -28,6 +28,14 @@ use std::sync::OnceLock;
 
 type SetDisclaim = unsafe extern "C" fn(*mut libc::posix_spawnattr_t, c_int) -> c_int;
 
+unsafe extern "C" {
+    /// libSystem's, since macOS 10.7; the `libc` crate does not declare it.
+    fn posix_spawn_file_actions_addinherit_np(
+        actions: *mut libc::posix_spawn_file_actions_t,
+        fd: c_int,
+    ) -> c_int;
+}
+
 /// The private call, looked up once.
 fn set_disclaim() -> Option<SetDisclaim> {
     static FN: OnceLock<usize> = OnceLock::new();
@@ -101,8 +109,10 @@ pub fn spawn_disclaimed(
     let mut pid: libc::pid_t = 0;
     // SAFETY: every pointer outlives the call; the attribute and file-action
     // objects are initialised before use and destroyed after; the child's ends
-    // are dup'd onto 0 and 1, and every pipe end is close-on-exec, so the child
-    // keeps only its stdio (stderr is ours, inherited).
+    // are dup'd onto 0 and 1.
+    // #3082 — `CLOEXEC_DEFAULT` closes every descriptor no file action names,
+    // so the child keeps only its stdio, also when another thread has a pipe
+    // open that is not close-on-exec yet. Stderr is ours, and is named too.
     let rc = unsafe {
         let mut fa: libc::posix_spawn_file_actions_t = std::mem::zeroed();
         let mut attr: libc::posix_spawnattr_t = std::mem::zeroed();
@@ -110,6 +120,7 @@ pub fn spawn_disclaimed(
         libc::posix_spawnattr_init(&mut attr);
         libc::posix_spawn_file_actions_adddup2(&mut fa, raw(&in_r), 0);
         libc::posix_spawn_file_actions_adddup2(&mut fa, raw(&out_w), 1);
+        posix_spawn_file_actions_addinherit_np(&mut fa, 2);
         // What std's own spawn gives a child: no blocked signals, and SIGPIPE
         // back at its default, whatever the spawning thread had.
         let mut empty: libc::sigset_t = std::mem::zeroed();
@@ -121,7 +132,9 @@ pub fn spawn_disclaimed(
         libc::posix_spawnattr_setsigdefault(&mut attr, &defaults);
         libc::posix_spawnattr_setflags(
             &mut attr,
-            (libc::POSIX_SPAWN_SETSIGMASK | libc::POSIX_SPAWN_SETSIGDEF) as libc::c_short,
+            (libc::POSIX_SPAWN_SETSIGMASK
+                | libc::POSIX_SPAWN_SETSIGDEF
+                | libc::POSIX_SPAWN_CLOEXEC_DEFAULT) as libc::c_short,
         );
         let d = disclaim(&mut attr, 1);
         let rc = if d != 0 {
@@ -216,6 +229,36 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         panic!("cat never exited");
+    }
+
+    /// #3082 — the child keeps its stdio and nothing else: a descriptor that
+    /// this process holds open without close-on-exec, as a pipe another thread
+    /// has just made is, stays here. Its stderr is still ours.
+    #[test]
+    fn a_disclaimed_child_keeps_only_its_stdio() {
+        // From 100 up: a shell keeps its own copy of a redirected descriptor at 10,
+        // and asked about that number it answers that it is open.
+        // SAFETY: a copy of stderr; `F_DUPFD` sets no close-on-exec.
+        let n = unsafe { libc::fcntl(2, libc::F_DUPFD, 100) };
+        assert!(n >= 100, "F_DUPFD answered {n}");
+        // SAFETY: just made, and ours alone to close.
+        let stray = unsafe { OwnedFd::from_raw_fd(n) };
+        let script = format!(
+            "if true >&2; then echo stderr; fi; \
+             if true 2>/dev/null >&{n}; then echo stray; else echo closed; fi"
+        );
+        let s = spawn_disclaimed(Path::new("/bin/sh"), &["-c".into(), script.into()], &[])
+            .expect("spawn");
+        drop(s.stdin);
+        let mut out = String::new();
+        std::fs::File::from(s.stdout)
+            .read_to_string(&mut out)
+            .unwrap();
+        assert_eq!(out, "stderr\nclosed\n", "descriptor {n}");
+        drop(stray);
+        while !try_reap(s.pid) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     #[test]

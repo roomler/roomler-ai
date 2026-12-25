@@ -124,7 +124,7 @@ already polls every 30 s; the poller resolves network → tenant and writes the 
 > baseline **both pods share** in Redis, one per (region, endpoint, network), and one Lua
 > compare-and-advance decides which pod books the growth (`book_network_bytes`,
 > `crates/core/src/relay_load.rs:495`; `RedisPubSub::advance_baseline`,
-> `crates/core/src/ws/redis_pubsub.rs:314`).
+> `crates/core/src/ws/redis_pubsub.rs:354`).
 
 | The sample, against the shared baseline | Books | The baseline |
 |---|---|---|

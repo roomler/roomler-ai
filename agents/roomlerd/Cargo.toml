@@ -443,6 +443,10 @@ zbus = { version = "5", default-features = false, features = ["blocking-api", "t
 # are already in the lockfile (tauri pulls them for the desktop companion), so
 # this is a target-scoped direct dep rather than new supply-chain surface.
 [target.'cfg(target_os = "macos")'.dependencies]
+# #5125 — the root update helper clears a folder that lies at the path of an ask for a
+# held release as the Linux one clears its wake (`updater::consume_wake`): moved into a
+# fresh folder of root's own, then removed. Already a dev-dep below and in the lockfile.
+tempfile = { workspace = true }
 objc2 = { version = "0.6", optional = true }
 objc2-app-kit = { version = "0.3", optional = true, features = [
     "NSApplication",
@@ -553,6 +557,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Environment",          # CreateEnvironmentBlock
     "Win32_System_StationsAndDesktops",  # winsta0\default desktop attach
     "Win32_System_Diagnostics_ToolHelp", # CreateToolhelp32Snapshot (find winlogon.exe pid for M3 A1)
+    "Wdk_Foundation", # with _Storage_FileSystem: NtCreateFile — a look at a file that waits for nobody (held_files.rs, #5132)
+    "Wdk_Storage_FileSystem",
     "Wdk_System_Threading", # NtQueryInformationProcess(ProcessCommandLineInformation) — #2465: is a roomlerd an earlier host's SCM worker?
     "Win32_System_ProcessStatus",        # K32GetModuleFileNameExW (kernel32) — a running companion's STARTED-from path, which survives a rename/POSIX delete of its file (#1686)
     "Win32_UI_HiDpi",                    # SetProcessDpiAwarenessContext (mouse offset fix)

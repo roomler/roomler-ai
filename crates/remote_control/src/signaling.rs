@@ -134,6 +134,20 @@ pub const NET_GRANT_REFUSED: &str = "net_grant_refused";
 /// reword.
 pub const LIMIT_NO_COMMON_CODEC: &str = "no_common_codec";
 
+/// #2781 — the `limit` an agent's `rc:terminate` names, with `reason`
+/// `Error`, when no network path can carry the session: the device reached no
+/// relay, no STUN server saw an address of it, no pair's check was answered,
+/// and its policy keeps remote desktop off the mesh, which leaves the policy as
+/// a way out. It is one attempt's finding, and a short fault reads the same: a
+/// viewer says why and asks again within bounds (docs/remote-control.md
+/// §11.7.1). Honoured and dropped as [`LIMIT_NO_COMMON_CODEC`] is. It says
+/// nothing about the network but that. Wire-stable, do not reword.
+pub const LIMIT_NO_PATH_MESH_OFF: &str = "no_path_mesh_off";
+
+/// #2781 — [`LIMIT_NO_PATH_MESH_OFF`] where the policy let the session use the
+/// mesh, and the mesh carried nothing either. Wire-stable, do not reword.
+pub const LIMIT_NO_PATH: &str = "no_path";
+
 /// #4690 — the `limit` an agent's `rc:terminate` names, with `reason`
 /// `Error`, when an offer reaches it for a session it holds no request for:
 /// a session's peer is built only from the setup its `rc:request` resolved.
@@ -1353,7 +1367,9 @@ pub enum ClientMsg {
         /// (with `IdleTimeout`) when the agent ended a session that sat idle
         /// past its `Request.idle_secs`; #2251 — or `no_common_codec` (with
         /// `Error`, [`LIMIT_NO_COMMON_CODEC`]) when the offer carried no
-        /// codec its RTP video track can send. The hub honours each only from
+        /// codec its RTP video track can send; #2781 — or `no_path_mesh_off` or
+        /// `no_path` (with `Error`) when no network path can carry the
+        /// session. The hub honours each only from
         /// the agent and only with its reason, and names it on the
         /// `rc:terminate` it sends both ends. Absent otherwise; an older
         /// server ignores it and still ends the session on the reason.
@@ -2760,7 +2776,10 @@ pub enum ServerMsg {
         /// `reason` `IdleTimeout`, the variant every reader already knows.
         /// #2251 — or `no_common_codec` with `reason` `Error`: the device can
         /// send none of the codecs the browser offered, so asking again fails
-        /// the same way. Lets a viewer say which, and not retry that one.
+        /// the same way. #2781 — or `no_path_mesh_off` or `no_path`, likewise
+        /// with `Error`: no network path from the device can carry it. Lets a
+        /// viewer say which, not retry the first, and ask again within bounds
+        /// for the other two.
         /// Absent otherwise; older readers ignore it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<String>,

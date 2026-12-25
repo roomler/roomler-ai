@@ -39,6 +39,8 @@ mod desktop_log;
 mod editor;
 mod first_run;
 mod full_screen;
+#[cfg(target_os = "linux")]
+mod helpers;
 mod panels;
 #[cfg(target_os = "linux")]
 mod pin;
@@ -47,6 +49,11 @@ mod tray;
 use tauri::{AppHandle, Manager, Runtime};
 
 fn main() {
+    // #3972 — before anything else: a fork, which only a process of one thread
+    // may go on from. It ends the tray's own WebKit helpers after the tray.
+    #[cfg(target_os = "linux")]
+    helpers::end_with_the_tray();
+
     // #2286 — FIRST, before GTK starts and before any thread exists: on GNOME
     // the companion runs under Xwayland, the only way its banner can sit at
     // the top of the screen there.

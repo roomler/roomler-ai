@@ -828,7 +828,7 @@ fn growth_default_bing_api_url() -> String {
 }
 
 fn growth_default_github_repo() -> String {
-    "gjovanov/roomler-ai".to_string()
+    "roomler/roomler-ai".to_string()
 }
 
 fn growth_default_github_api_url() -> String {
@@ -2431,8 +2431,8 @@ mod growth_settings_tests {
         // P7 — the GitHub puller reads the hosted repo by default and needs
         // no token for its counters; traffic needs one. A repo that is not
         // `owner/name` switches the puller off rather than build a path.
-        assert_eq!(d.github_repo(), Some("gjovanov/roomler-ai"));
-        assert_eq!(absent.github_repo(), Some("gjovanov/roomler-ai"));
+        assert_eq!(d.github_repo(), Some("roomler/roomler-ai"));
+        assert_eq!(absent.github_repo(), Some("roomler/roomler-ai"));
         assert_eq!(d.github_api_url, "https://api.github.com");
         assert!(!d.github_traffic_configured());
         for bad in [

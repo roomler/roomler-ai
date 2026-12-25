@@ -548,6 +548,46 @@ EOF
         rc=1
     fi
 
+    # The repository moved to the `roomler` organisation on 2026-12-08, and the
+    # old name answers only through GitHub's redirect. That ends for good the
+    # day a repository takes the old name, with no build or test to notice
+    # (#4968). So nothing here fetches by it: no API, raw, release or clone
+    # address, no `--repo`, `-R` or `GH_REPO`, and no bare slug held as a string.
+    # A link to an issue or a commit is history and stays.
+    #
+    # Three files hold the old slug because it is what they compare with, never
+    # an address: the two that check a release built before the move, whose
+    # provenance GitHub keeps under the old owner (docs/code-signing.md §7),
+    # and the reader of the counters stored under it. The site's tests
+    # and the account hook's feed those old links on purpose.
+    #
+    # The same search is asked for the present name first, which it has to find
+    # where the server and the daemon hold it: a pattern that finds nothing, or a
+    # search that did not run, is not a clean tree.
+    fetches_from() {
+        git grep -I -nE \
+            "(raw\.githubusercontent\.com|codeload\.github\.com|repos)/$1|github\.com[/:]$1(\.git|/(releases|archive|raw|tarball|zipball))|clone (.* )?([^ ]*github\.com[/:])?$1|(--repo[= ]|-R[= ]?|REPO[:=] ?)$1|[\"']$1[\"']" \
+            -- . ':!*.md' ':!ui/**/__tests__/**' ':!scripts/name-audit.sh' ':!.claude/hooks/*-selftest.sh' \
+            ':!scripts/signing/90-verify-release.sh' ':!scripts/signing/_common.ps1' \
+            ':!crates/api/src/growth/github.rs'
+    }
+    OLD_REPO='gjovanov/roomler-ai'
+    if [ "$(fetches_from roomler/roomler-ai | grep -c 'const RELEASES_REPO: ')" -lt 2 ]; then
+        echo "FAIL  the search for the repository's name does not find roomler/roomler-ai in both"
+        echo "      RELEASES_REPO lines (the server's and the daemon's), so it proves nothing."
+        rc=1
+    fi
+    # git grep ends 1 for "nothing found", and higher when it could not search.
+    old_repo=$(fetches_from "$OLD_REPO") || [ $? = 1 ] || {
+        echo "FAIL  the search for the repository's old place did not run."
+        rc=1
+    }
+    if [ -n "$old_repo" ]; then
+        echo "FAIL  a client names the repository's old place (it is roomler/roomler-ai):"
+        printf '%s\n' "$old_repo" | cut -c1-160 | sed 's/^/        /'
+        rc=1
+    fi
+
     base_unclassified=$(read_baseline unclassified 999999)
     base_anchors=$(read_baseline anchors 0)
     base_records=$(read_baseline records 0)

@@ -210,6 +210,10 @@ so a session that ends mid-drag still has its button released, where the pointer
 relative event notes remote input, so keep busy and display match read it as the controller's, not a
 person's.
 
+A `mouse_press` has no position, so what comes before it matters. Where the device takes buttons on a
+channel of their own, a press can come ahead of the motion sent right before it. It names that motion,
+and the device puts in what is not there yet ([remote-control.md §6.5](remote-control.md#65-two-input-channels-3316)).
+
 ## Switching it off
 
 | Where | How |
