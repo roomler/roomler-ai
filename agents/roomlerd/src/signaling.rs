@@ -15,7 +15,7 @@
 use anyhow::{Context, Result};
 use futures::{SinkExt, StreamExt};
 use roomler_ai_remote_control::{
-    models::{AgentCaps, DisplayInfo, EndReason, OsKind, ProtocolKind, RpcCap},
+    models::{AgentCaps, EndReason, OsKind, ProtocolKind, RpcCap},
     signaling::{
         AgentCloseReason, ClientMsg, CloseReason, LIMIT_NO_COMMON_CODEC, LIMIT_NO_REQUEST,
         ServerMsg,
@@ -871,6 +871,10 @@ pub struct OrgCtx {
     /// `tunnel_sessions_survive_reattach` from the environment once per
     /// connection: an in-process test cannot set the environment for one loop.
     tunnel_keep: Option<bool>,
+    /// #3471 — where the hellos of this loop look at the computer: production's
+    /// is this computer ([`crate::host_looks::HERE`]), a test passes its own
+    /// ([`Self::with_host_looks`]).
+    host_looks: &'static crate::host_looks::HostLooks,
     /// FR-155 P3-2 — this loop's re-key ([`crate::credential_rotation`]):
     /// inert unless `run_cmd` gave it one ([`Self::with_rekey`]), which root's
     /// daemon on a Mac does for each `[[orgs]]` loop.
@@ -905,6 +909,7 @@ impl OrgCtx {
             path_wake: crate::ws_connect::path_wake_from_config(),
             rc_gather: Gather::AllInterfaces,
             tunnel_keep: None,
+            host_looks: &crate::host_looks::HERE,
             rekey: Default::default(),
             key_orders: crate::key_order::KeyOrders::inert(),
             write_kept: Default::default(),
@@ -930,6 +935,7 @@ impl OrgCtx {
             path_wake: crate::ws_connect::path_wake_from_config(),
             rc_gather: Gather::AllInterfaces,
             tunnel_keep: None,
+            host_looks: &crate::host_looks::HERE,
             rekey: Default::default(),
             key_orders: crate::key_order::KeyOrders::inert(),
             write_kept: Default::default(),
@@ -978,6 +984,13 @@ impl OrgCtx {
     /// a daemon reads `tunnel_sessions_survive_reattach` per connection.
     pub fn with_tunnel_keep(mut self, on: bool) -> Self {
         self.tunnel_keep = Some(on);
+        self
+    }
+
+    /// #3471 — where the hellos look at the computer (`host_looks`, the
+    /// field), for a test's slow one. Production never calls it.
+    pub fn with_host_looks(mut self, looks: &'static crate::host_looks::HostLooks) -> Self {
+        self.host_looks = looks;
         self
     }
 
@@ -1368,6 +1381,8 @@ pub async fn run(
     // config reloaded from the file (a runtime org join) holds the owner's
     // `ssh_enabled` and not that this run's start could not mint the host key.
     remote_cfg.carry_run_state(&mut cfg);
+    // #3471 — before the wait for the probe: a busy computer takes its time.
+    ctx.host_looks.begin(&cfg);
     // #2551 — the encoder capability probe runs at the process's first
     // `caps::detect()` (memoized after). That used to be the hello's, inside
     // `connect_once` with the pump already counting. On a probe-cache miss
@@ -2401,6 +2416,7 @@ async fn connect_once(
     // same hello every connection says.
     handed: Option<crate::handover::Replacement>,
 ) -> Result<(), ConnectError> {
+    let mut way = crate::host_looks::Way::begin(ctx.pump, "dial");
     let (mut ws, token) = if let Some(replacement) = handed {
         info!(
             server = %cfg.ws_url(),
@@ -2458,6 +2474,7 @@ async fn connect_once(
         debug!(status = ?response.status(), "ws upgrade complete");
         (ws, token)
     };
+    way.next("setup");
     // FR-156 P2b1b — the address this control socket reached, a dialled one
     // or the hand-over's: netstate looks up the route toward it, and a move
     // of that route is a move of the control path.
@@ -2495,6 +2512,20 @@ async fn connect_once(
         );
     }
 
+    // #3471 — the hello's looks at this computer run on threads of their own.
+    // It waits 2 s for them at most, and what the last connection kept is
+    // served meanwhile, as at the dial.
+    way.next(crate::host_looks::LOOKS);
+    let (displays, advertised_routes) = serving_kept(
+        ctx.host_looks.for_hello(cfg),
+        peers,
+        side,
+        kill_rx,
+        idle_rx,
+        &indicator,
+    )
+    .await;
+    way.next("setup.kept");
     // Say hello.
     // #3439 — subscribed before the generation is read, so an answer that lands
     // after this wakes the loop, which announces it at once.
@@ -2536,6 +2567,7 @@ async fn connect_once(
     // passes it: the primary, and on a one-row Mac every org (FR-43 P3b).
     // Each such loop subscribes to what the worker says after the hello before
     // the hello reads its words.
+    way.next("setup.caps");
     let announcer = Announcer {
         agent_id: &cfg.agent_id,
         ssh_enabled: cfg.ssh_on_this_run(),
@@ -2562,6 +2594,7 @@ async fn connect_once(
     } = announcer.hello(delegation.host());
     let hello_permissions = hello_caps.permissions.clone();
     let hello_session_policy = hello_caps.session_policy;
+    way.next("setup.keys");
     let (arch, arch_emulated) = crate::arch::native();
     let hello = ClientMsg::AgentHello {
         machine_name: cfg.machine_name.clone(),
@@ -2570,13 +2603,14 @@ async fn connect_once(
         arch,
         arch_emulated,
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
-        displays: stub_displays(),
+        displays,
         caps: Box::new(hello_caps),
         // Tunnel mesh subnet-router: advertise the CIDRs this host offers to
         // route — explicit `advertise_routes` config unioned with auto-detected
         // local subnets. Admin-gated server-side (untrusted until an admin
-        // approves them into this agent's `routes`).
-        advertised_routes: crate::subnet_detect::local_advertised_routes(cfg),
+        // approves them into this agent's `routes`). #3471 — left out while the
+        // subnets are not known.
+        advertised_routes,
         // Multi-region relay PoPs: advertise the probe capability so the
         // server may push `rc:relay.regions` (it never sends the variant to
         // an agent that didn't flag it — our deserializer would error).
@@ -2607,6 +2641,7 @@ async fn connect_once(
             .chain(kept_client_tunnels)
             .collect(),
     };
+    way.next("setup.send");
     // FR-138 P2a-2 (L8) — the send can take `WS_SEND_TIMEOUT`, and what the
     // last connection kept is served meanwhile: its deadlines, its ends.
     serving_kept(
@@ -2619,6 +2654,7 @@ async fn connect_once(
     )
     .await
     .context("sending hello")?;
+    way.next("setup");
     // rc.58: explicit tick on hello — the 25 s keepalive timer hasn't
     // fired yet, and a slow first server response (no inbound frame
     // for 30+ s) would otherwise leave the pump's `last_tick` at the
@@ -9115,16 +9151,6 @@ fn detect_os() -> OsKind {
         "windows" => OsKind::Windows,
         _ => OsKind::Linux,
     }
-}
-
-fn stub_displays() -> Vec<DisplayInfo> {
-    // Real enumeration via `crate::displays::enumerate` (scrap-backed on
-    // Windows / Linux / macOS). Falls back to a single 1920×1080 entry
-    // on builds without `scrap-capture` or hosts where enumeration
-    // fails. Kept named `stub_displays` for continuity with the
-    // pre-0.1.31 call site; can be renamed once the rest of the
-    // hello-preamble stubs are audited.
-    crate::displays::enumerate()
 }
 
 /// What [`access_ends`] reads, after one of `tunnel_core::env::PREFIXES`.

@@ -32,9 +32,10 @@ use roomler_ai_remote_control::models::DisplayInfo;
 /// `DisplayInfo` — a `1920×1080` "primary" stub on builds without
 /// `scrap-capture` or hosts where enumeration failed.
 ///
-/// Cheap one-shot call, safe to invoke from the signaling hello
-/// preamble. On Windows + DXGI the enumeration takes <5 ms; on X11
-/// slightly more but still sub-frame.
+/// ⚠️ Never on a runtime thread (#3471). It takes milliseconds on an idle
+/// computer, but on Windows `CreateDXGIFactory1` asks a service first, and on
+/// a busy one that wait held the hello for 27 s. The hello asks through
+/// [`crate::host_looks`].
 pub fn enumerate() -> Vec<DisplayInfo> {
     #[cfg(feature = "scrap-capture")]
     {
@@ -68,9 +69,10 @@ pub fn enumerate() -> Vec<DisplayInfo> {
 }
 
 /// Single 1920×1080 "primary" entry. Used on builds compiled without
-/// `scrap-capture` (signalling-only CI images) and as a safety-net
-/// return value when enumeration fails on a real host.
-fn stub_primary() -> DisplayInfo {
+/// `scrap-capture` (signalling-only CI images), as a safety-net
+/// return value when enumeration fails on a real host, and by a hello
+/// whose look at the displays has not answered yet.
+pub(crate) fn stub_primary() -> DisplayInfo {
     DisplayInfo {
         index: 0,
         name: "primary".into(),

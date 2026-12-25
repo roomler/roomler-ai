@@ -515,7 +515,7 @@ async fn a_displaced_connections_late_offline_leaves_the_newer_hello_online() {
             "0.4.147",
             &[],
             &AgentCaps::default(),
-            &[],
+            Some(&[]),
             "",
             "",
             "",

@@ -10697,8 +10697,10 @@ is silent while it waits.
   `ws.close` / `ws.error` / `ws.other`
   (`agents/roomlerd/src/signaling.rs:2883` onwards).
 - The connection's setup awaits too, with the pump already counting.
-  It reads `setup`, and `setup.overlay` while the overlay runtime
-  starts or re-attaches (`agents/roomlerd/src/signaling.rs:2454`).
+  It reads `setup`, one of `setup.looks`, `setup.kept`, `setup.caps`,
+  `setup.keys` and `setup.send` on the way to the hello (#3471, below),
+  and `setup.overlay` while the overlay runtime starts or re-attaches
+  (`connect_once`, `agents/roomlerd/src/signaling.rs`).
   Only the loop waiting for its next event reads `select`.
 - A `ws.text` arm is refined to the message it is handling, read
   from the JSON's `t` (`ws.text:rc:ssh.response`; `server_msg_tag`,
@@ -10762,6 +10764,40 @@ table), on a host whose adapters and routes churn.
   - It is now warmed at the top of `run`, while the pump is gated off, and
     since #3439 the connect waits for its first answer `FIRST_ANSWER_WAIT`
     at most (`agents/roomlerd/src/signaling.rs:1389`).
+
+**What the hello asks the computer** (#3471). The hello names the
+attached displays and suggests the local subnets as routes. Both were
+asked while it was built, on a runtime thread. Each takes milliseconds
+on an idle computer, but on Windows each asks a system service first.
+On a guest with 4 processors and 8 busy loops at High priority, the
+daemon at High too, those services got no turn: in four starts of
+0.4.260 the hello came 0.2, 27.2, 47.7 and 73.5 s after `connecting to
+signaling server`. Thread dumps showed a runtime thread in
+`CreateDXGIFactory1` in one of them and in `GetAdaptersAddresses` in
+another.
+- Each look now runs on a thread of its own
+  ([`host_looks.rs`](../agents/roomlerd/src/host_looks.rs)), and at most
+  one thread for each. It is detached, not `spawn_blocking`: a look can
+  hang for good, and a runtime's shutdown waits for the blocking pool.
+- Every hello looks again and waits 2 s at most for both. What the last
+  connection kept is served meanwhile. The first look starts with the
+  loop, before the wait for the encoder probe.
+- After that it goes out with the last answer there was. With none:
+
+  | Look | What the hello says | Who reads it |
+  |---|---|---|
+  | the displays | the stub every device without a list sends, one display of 1920×1080 | nothing: the server stores the list, and no route, page or viewer reads it |
+  | the local subnets (`advertise_local_subnets`) | no `advertised_routes` at all, never an empty or a shorter list; the server then leaves the list of the hello before (`AgentDao::update_hello`) | an admin, as suggestions for the device's routes. What was approved is a list of its own (`Agent.routes`) and does not change |
+
+- The late answer goes with the next hello. The overlay's own routes are
+  another list: it comes from the config, on `rc:overlay.join`.
+- The log names what was slow, each at WARN: a hello that went without a
+  look (once for a look, so a hung one is not a line at every reconnect),
+  a look that took over 1 s once it ends, and every other step from the
+  dial to the hello that took over 1 s (`a step on the way to the hello
+  took over 1 s`, with `step` and `took_ms`).
+- ⚠️ This does not give the daemon processor time. On such a computer the
+  runtime's own timers can fire late too, and the 2 s with them.
 
 **What a stall leaves behind** (#3018). Until #3018 the
 watchdog-of-watchdog wrote one stderr line and exited. On 2026-10-26

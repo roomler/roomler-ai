@@ -115,7 +115,7 @@ async fn browser_offer() -> (Arc<webrtc::peer_connection::RTCPeerConnection>, St
 }
 
 /// One control connection the device dialled. Dropping it closes the socket.
-struct Conn {
+pub(crate) struct Conn {
     to_device: mpsc::Sender<String>,
     said: mpsc::Receiver<String>,
     #[cfg_attr(
@@ -145,7 +145,7 @@ impl Conn {
 
     /// The first line the device says, within `patience`, that holds every one
     /// of `needles`.
-    async fn says(&mut self, needles: &[&str], patience: Duration) -> Option<String> {
+    pub(crate) async fn says(&mut self, needles: &[&str], patience: Duration) -> Option<String> {
         tokio::time::timeout(patience, async {
             while let Some(line) = self.said.recv().await {
                 if needles.iter().all(|n| line.contains(n)) {
@@ -183,13 +183,13 @@ impl Conn {
 }
 
 /// The stand-in control plane: each dial is a new [`Conn`].
-struct Plane {
+pub(crate) struct Plane {
     conns: mpsc::Receiver<Conn>,
     refuse: Arc<AtomicBool>,
 }
 
 impl Plane {
-    async fn next(&mut self) -> Conn {
+    pub(crate) async fn next(&mut self) -> Conn {
         tokio::time::timeout(PATIENCE, self.conns.recv())
             .await
             .expect("the device dials within PATIENCE")
@@ -299,7 +299,7 @@ async fn plane() -> (String, String, Plane) {
 
 /// One org's real signalling loop, dialling the stand-in plane, with an
 /// auto-granting consent broker.
-struct Device {
+pub(crate) struct Device {
     stopping: watch::Sender<bool>,
     task: tokio::task::JoinHandle<anyhow::Result<()>>,
     sessions: RcSessionRegistry,
@@ -329,12 +329,30 @@ impl Device {
         handover: Option<&str>,
         rekey: crate::credential_rotation::Rekey,
     ) -> (Self, Plane) {
+        Self::start_as(handover, &[], |ctx| ctx.with_rekey(rekey)).await
+    }
+
+    /// The device, whose config offers `routes` and whose hellos look at the
+    /// computer through `looks` (#3471).
+    pub(crate) async fn start_asking(
+        looks: &'static crate::host_looks::HostLooks,
+        routes: &[&str],
+    ) -> (Self, Plane) {
+        Self::start_as(None, routes, |ctx| ctx.with_host_looks(looks)).await
+    }
+
+    async fn start_as(
+        handover: Option<&str>,
+        routes: &[&str],
+        with: impl FnOnce(crate::signaling::OrgCtx) -> crate::signaling::OrgCtx,
+    ) -> (Self, Plane) {
         let dir = tempfile::tempdir().unwrap();
         let (server, ws, plane) = plane().await;
         let mut cfg = crate::config::test_fixture();
         cfg.server_url = server;
         cfg.ws_url = Some(ws);
         cfg.agent_token = "tok".into();
+        cfg.advertise_routes = routes.iter().map(|r| r.to_string()).collect();
         let (stopping, stop_rx) = watch::channel(false);
         let (view_tx, view) = watch::channel(tunnel_core::localapi::OverlayView::default());
         let broker = crate::consent::ConsentBroker::new(
@@ -355,8 +373,10 @@ impl Device {
         let config = cfg.clone();
         let sessions = RcSessionRegistry::new();
         let task = tokio::spawn(crate::signaling::run(
-            crate::signaling::OrgCtx::secondary("acme", crate::token_slot::TokenSlot::new("tok"))
-                .with_rekey(rekey),
+            with(crate::signaling::OrgCtx::secondary(
+                "acme",
+                crate::token_slot::TokenSlot::new("tok"),
+            )),
             crate::delegate::Delegation::Off,
             cfg,
             crate::encode::EncoderPreference::Software,
@@ -411,7 +431,7 @@ impl Device {
         .expect("the session ends within PATIENCE");
     }
 
-    async fn stop(self) {
+    pub(crate) async fn stop(self) {
         let _ = self.stopping.send(true);
         let _ = tokio::time::timeout(PATIENCE, self.task).await;
         assert_eq!(

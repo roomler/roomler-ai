@@ -17,20 +17,11 @@
 
 use std::net::Ipv4Addr;
 
-use crate::config::AgentConfig;
-
-/// The full set of subnet CIDRs this agent advertises on hello: explicit
-/// `advertise_routes` config (validated + canonicalized) unioned with
-/// auto-detected local IPv4 subnets (unless `advertise_local_subnets` is off).
-pub fn local_advertised_routes(cfg: &AgentConfig) -> Vec<String> {
-    advertised_routes(&cfg.advertise_routes, cfg.advertise_local_subnets)
-}
-
-/// Core of [`local_advertised_routes`], split out so it's testable without a
-/// full `AgentConfig`: canonicalize + dedup the explicit CIDRs (skipping
-/// invalid), then — if `include_local` — union the auto-detected local subnets.
-/// Order-preserving.
-fn advertised_routes(explicit: &[String], include_local: bool) -> Vec<String> {
+/// The full set of subnet CIDRs this agent advertises on hello: the explicit
+/// `advertise_routes` config (canonicalized, deduplicated, the invalid ones
+/// skipped) unioned with `local`, the auto-detected subnets (none with
+/// `advertise_local_subnets` off). Order-preserving.
+pub(crate) fn advertised_routes(explicit: &[String], local: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for r in explicit {
         match r.trim().parse::<ipnet::IpNet>() {
@@ -43,11 +34,9 @@ fn advertised_routes(explicit: &[String], include_local: bool) -> Vec<String> {
             Err(_) => tracing::warn!(route = %r, "advertise_routes: skipping invalid CIDR"),
         }
     }
-    if include_local {
-        for c in detect_local_subnets() {
-            if !out.contains(&c) {
-                out.push(c);
-            }
+    for c in local {
+        if !out.contains(&c) {
+            out.push(c);
         }
     }
     out
@@ -56,11 +45,12 @@ fn advertised_routes(explicit: &[String], include_local: bool) -> Vec<String> {
 /// Enumerate the host's network interfaces and return each directly-connected
 /// IPv4 subnet as a canonical CIDR (network address / prefix). IPv6 is skipped
 /// for auto-detect (privacy / temporary addresses are noisy — advertise IPv6
-/// explicitly via `advertise_routes`). Returns empty on enumeration failure.
-pub fn detect_local_subnets() -> Vec<String> {
-    let Ok(ifaces) = if_addrs::get_if_addrs() else {
-        return Vec::new();
-    };
+/// explicitly via `advertise_routes`). `None` on enumeration failure.
+///
+/// ⚠️ Never on a runtime thread: on a busy Windows host the call has waited
+/// over a minute for a service (#3471, [`crate::host_looks`]).
+pub fn detect_local_subnets() -> Option<Vec<String>> {
+    let ifaces = if_addrs::get_if_addrs().ok()?;
     let mut out: Vec<String> = Vec::new();
     for iface in ifaces {
         let if_addrs::IfAddr::V4(v4) = iface.addr else {
@@ -82,7 +72,7 @@ pub fn detect_local_subnets() -> Vec<String> {
             out.push(cidr);
         }
     }
-    out
+    Some(out)
 }
 
 /// True when `ip` could be a routable LAN address worth advertising. Excludes
@@ -182,17 +172,15 @@ mod tests {
 
     #[test]
     fn explicit_routes_canonicalize_dedup_and_skip_invalid() {
-        // `include_local = false` isolates the explicit path from the host's
-        // real interfaces so the assertion is deterministic.
         let out = advertised_routes(
             &[
                 "10.0.0.5/24".into(), // host bits set → masked to network
                 "bad-cidr".into(),    // invalid → skipped
                 "10.0.0.0/24".into(), // dup once canonicalized
             ],
-            false,
+            vec!["10.0.0.0/24".into(), "192.0.2.0/24".into()],
         );
-        assert_eq!(out, vec!["10.0.0.0/24".to_string()]);
+        assert_eq!(out, ["10.0.0.0/24", "192.0.2.0/24"]);
     }
 
     #[test]
