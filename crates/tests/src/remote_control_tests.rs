@@ -934,9 +934,6 @@ async fn rc_session_request_omits_preferred_transport_when_unset() {
 #[tokio::test]
 async fn a_session_request_reaches_a_device_whose_hello_write_is_slow() {
     const HELD_FOR: std::time::Duration = std::time::Duration::from_secs(2);
-    // Declared before the app, so it is dropped after it: the app's teardown
-    // drops its database through the forwarder. Borrowed below, never moved
-    // out, for the same reason.
     let mut forwarder = None;
     let app = TestApp::spawn_with_settings(|s| {
         let started = MongoStall::start(&s.database.url);

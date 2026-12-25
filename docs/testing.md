@@ -45,6 +45,20 @@ UUID-named database** (dropped on teardown). The agent-facing modules drive the
 actual `roomlerd` library in-process for full `rc:*` round-trips against a
 TestApp — enrollment, sessions, tunnels, overlay joins, exec.
 
+**The teardown** (`DropDatabase` in `crates/tests/src/fixtures/test_app.rs`) runs when the
+`TestApp` is dropped, before the drop returns, also when the test or its setup panics:
+
+- It drops the database at the server's own address, whatever `database.url` a mutator gave the
+  app, so a forwarder in front of the database may go before the app does.
+- It closes the app's MongoDB client. A `TestApp` dropped in the middle of a test leaves its
+  server's tasks running in the test's runtime, and one of them, the process's 15 s beat, is an
+  upsert: it made the dropped database again (#5238). A closed client refuses every later write,
+  so do not read through `app.db` or `app.state` once the app is dropped.
+- With `ROOMLER_TEST_DB_LEDGER=<file>` it appends one line an event: the time in ms, `made`,
+  `drop-begins`, `dropped` or `drop-failed: <why>`, the database, the test. The CI lane sets it.
+  At its end each shard warns about every database that is left, with its test, how its teardown
+  ended and the collections that hold rows, and fails above five. The number to expect is 0.
+
 Coverage areas: auth · tenant (+archive) · member · role · room/channel · message ·
 reaction · recording · file · invite · notification · oauth · billing ·
 multi-tenancy · pagination · rate-limit · CORS · export (xlsx/pdf) · conference

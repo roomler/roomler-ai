@@ -136,8 +136,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # TEMPORARY (#5238): shard 6, three times, to name what it leaves.
-        shard: [1]
+        # TEMPORARY (#5238): shard 6 ten times.
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
       max-parallel: 3
     timeout-minutes: 45
     # FR-6 wave 22 (#773): a master push publishes this job's cargo cache as a
@@ -161,6 +161,9 @@ jobs:
 
     env:
       ROOMLER__DATABASE__URL: mongodb://localhost:27019
+      # #5238: `TestApp` writes here which test made each database and how its
+      # teardown ended; "Assert the harness cleaned up after itself" reads it.
+      ROOMLER_TEST_DB_LEDGER: /tmp/test-dbs.tsv
       # File storage defaults to local disk in dev/test (see
       # crates/api/src/storage.rs), so no MinIO/S3 is needed here. Leaving
       # ROOMLER__S3__* unset is what selects that backend.
@@ -320,12 +323,11 @@ jobs:
       - name: Run the suite
         id: run
         env:
-          FILTER: harness_tests
+          FILTER: ${{ github.event.inputs.filter }}
           THREADS: ${{ github.event.inputs.threads || '2' }}
           REPORT_TIME: ${{ github.event.inputs.report_time || 'false' }}
-          SHARD_INDEX: 0
-          SHARD_TOTAL: 1
-          ROOMLER_TEST_DB_LEDGER: /tmp/test-dbs.tsv
+          SHARD_INDEX: 5
+          SHARD_TOTAL: 8
           # FR-69 P4/P5a — the test binary is a DEBUG build whose frames are
           # enormous, and `peer_relay_mint_tests::every_refusal_is_audited…`
           # builds SEVEN servers in one body. On the harness's default 2 MiB
@@ -492,24 +494,6 @@ jobs:
             exit 1
           fi
 
-      - name: TEMPORARY - the life of each database left (#5238)
-        if: always()
-        run: |
-          set -uo pipefail
-          docker logs roomler-test-mongo > /tmp/mongod.log 2>&1
-          docker exec roomler-test-mongo mongosh --quiet --eval \
-            'db.adminCommand({listDatabases:1,nameOnly:true}).databases.filter(d=>d.name.startsWith("roomler_ai_test")).forEach(d=>{const x=db.getSiblingDB(d.name);print(d.name);x.getCollectionNames().forEach(c=>{print("  "+c+" n="+x[c].countDocuments({})+" "+JSON.stringify(x[c].findOne()).slice(0,700))})})' | tee /tmp/left.txt
-          echo "drops that failed: $(grep -c drop-failed /tmp/test-dbs.tsv)"
-          grep drop-failed /tmp/test-dbs.tsv | head -20
-          for d in $(grep '^roomler' /tmp/left.txt); do
-            echo "=== $d"
-            awk -F'\t' -v d="$d" '$3 == d' /tmp/test-dbs.tsv
-            grep -F "$d" /tmp/mongod.log | grep -E '"msg":"(dropDatabase|createCollection)|"s":"[EFW]"|Slow query' > /tmp/one.txt
-            wc -l < /tmp/one.txt
-            n=$(grep -n -m1 'dropDatabase' /tmp/one.txt | cut -d: -f1)
-            tail -n +"${n:-1}" /tmp/one.txt | head -40 | cut -c1-900
-          done
-
       - name: Assert the harness cleaned up after itself
         # This began as a diagnostic and is now a regression check, because the
         # measurement came back: `impl Drop for TestApp` cleaned up with a
@@ -529,24 +513,115 @@ jobs:
         # ⚠️ Keep this a FAILURE, not a print. A teardown that silently stops
         # running is invisible until it takes the database server down with
         # it — which is precisely how this cost a day.
+        #
+        # #5238: it names what is left, from three sources. The server says
+        # which databases and which of their collections hold rows; the
+        # ledger (`ROOMLER_TEST_DB_LEDGER`) says which test made each and how
+        # its teardown ended. "dropped", and here all the same, is a database
+        # something wrote to after its teardown: the rows say what.
         if: always()
         run: |
           set -uo pipefail
-          n=$(docker exec roomler-test-mongo mongosh --quiet --eval \
-                'print(db.adminCommand({listDatabases:1,nameOnly:true}).databases.filter(d=>d.name.startsWith("roomler_ai_test")).length)' \
-                2>/dev/null) || n=""
+          touch "$ROOMLER_TEST_DB_LEDGER"
+          if left=$(docker exec roomler-test-mongo mongosh --quiet --eval \
+                'db.adminCommand({listDatabases:1,nameOnly:true}).databases.filter(d=>d.name.startsWith("roomler_ai_test")).forEach((d,i)=>{const x=db.getSiblingDB(d.name);const rows=i<20?x.getCollectionNames().map(c=>[c,x[c].countDocuments({})]).filter(r=>r[1]>0).map(r=>r.join("=")).join(" "):"(not read)";print(d.name+"\t"+rows)})' \
+                2>/dev/null); then
+            n=$(grep -c . <<< "$left") || true
+          else
+            n=""
+          fi
           peak=$(grep -oE 'leaked_dbs=[0-9]+' /tmp/mongo-watch.log 2>/dev/null \
-                 | grep -oE '[0-9]+' | sort -n | tail -1)
+                 | grep -oE '[0-9]+' | sort -n | tail -1) || true
           echo "test databases still present: ${n:-<unreadable>}   (peak during the run: ${peak:-<none>})"
+          # A teardown that failed, whether or not its database is still here.
+          awk -F'\t' '$2 ~ /^drop-failed/ { print "::warning::the teardown of " $4 " did not drop " $3 ": " substr($2, 14, 300) }' "$ROOMLER_TEST_DB_LEDGER"
           if [ -z "$n" ]; then
             echo "::notice::mongod did not outlive the suite, so the final count could not be read — the watch log above is the evidence. Not failing the job twice for one fault."
             exit 0
           fi
-          # A handful is fine: a test may hold a TestApp past the suite, and
-          # the count races the last teardown. Hundreds is the bug.
+          while IFS=$'\t' read -r name rows; do
+            [ -n "$name" ] || continue
+            awk -F'\t' -v d="$name" -v rows="$rows" '
+              $3 == d { test = $4; end = $2 }
+              END {
+                if (test == "") { test = "a test that is not in the ledger"; end = "unknown" }
+                sub(/^drop-failed.*/, "drop-failed", end)
+                print "::warning::" d " was left behind by " test " (its teardown: " end "). Rows in: " rows
+              }' "$ROOMLER_TEST_DB_LEDGER"
+          done <<< "$left"
+          # Every teardown is done before its test returns, so the count to
+          # expect is 0. A few harm nothing. Hundreds stop mongod.
           MAX=5
           if [ "$n" -gt "$MAX" ]; then
-            echo "::error::$n test databases were left behind (max $MAX). TestApp's teardown is not running — see impl Drop for TestApp in crates/tests/src/fixtures/test_app.rs. Left unchecked this exhausts mongod's file descriptors mid-suite."
+            echo "::error::$n test databases were left behind (max $MAX); the warnings above name them and their tests. Their teardown is impl Drop for DropDatabase in crates/tests/src/fixtures/test_app.rs. Left unchecked this exhausts mongod's file descriptors mid-suite."
+            exit 1
+          fi
+
+      - name: TEMPORARY - plant a database and a failed teardown
+        if: always()
+        run: |
+          docker exec roomler-test-mongo mongosh --quiet --eval 'db.getSiblingDB("roomler_ai_test_planted").pod_processes.insertOne({x:1})'
+          printf '1\tmade\troomler_ai_test_planted\tplanted::by_hand\n2\tdrop-failed: Kind: planted\troomler_ai_test_planted\tplanted::by_hand\n' >> "$ROOMLER_TEST_DB_LEDGER"
+      - name: TEMPORARY - rehearse - Assert the harness cleaned up after itself
+        # This began as a diagnostic and is now a regression check, because the
+        # measurement came back: `impl Drop for TestApp` cleaned up with a
+        # DETACHED `tokio::spawn`, and every test here is a plain
+        # `#[tokio::test]` — a current-thread runtime that is dropped the
+        # instant the body returns, taking the queued-but-never-polled cleanup
+        # task with it. Run 32767662554: 29 tests ran, 29 databases remained.
+        #
+        # That is what killed mongod. Sampled mid-run, connections were FLAT
+        # (conns 5 -> 11) while files exploded (wt_files 14 -> 5166 across 21
+        # databases) — ~246 WiredTiger files per database, one per collection
+        # and per index. `fds ~= 26 + 246 x databases` reaches the 64 000
+        # nofile ceiling at ~260 databases, i.e. mid-suite, which is exactly
+        # where EMFILE -> WiredTiger error 24 -> fatal assertion 50853 landed.
+        # Raising nofile could never have fixed it; it only moved the wall.
+        #
+        # ⚠️ Keep this a FAILURE, not a print. A teardown that silently stops
+        # running is invisible until it takes the database server down with
+        # it — which is precisely how this cost a day.
+        #
+        # #5238: it names what is left, from three sources. The server says
+        # which databases and which of their collections hold rows; the
+        # ledger (`ROOMLER_TEST_DB_LEDGER`) says which test made each and how
+        # its teardown ended. "dropped", and here all the same, is a database
+        # something wrote to after its teardown: the rows say what.
+        if: always()
+        run: |
+          set -uo pipefail
+          touch "$ROOMLER_TEST_DB_LEDGER"
+          if left=$(docker exec roomler-test-mongo mongosh --quiet --eval \
+                'db.adminCommand({listDatabases:1,nameOnly:true}).databases.filter(d=>d.name.startsWith("roomler_ai_test")).forEach((d,i)=>{const x=db.getSiblingDB(d.name);const rows=i<20?x.getCollectionNames().map(c=>[c,x[c].countDocuments({})]).filter(r=>r[1]>0).map(r=>r.join("=")).join(" "):"(not read)";print(d.name+"\t"+rows)})' \
+                2>/dev/null); then
+            n=$(grep -c . <<< "$left") || true
+          else
+            n=""
+          fi
+          peak=$(grep -oE 'leaked_dbs=[0-9]+' /tmp/mongo-watch.log 2>/dev/null \
+                 | grep -oE '[0-9]+' | sort -n | tail -1) || true
+          echo "test databases still present: ${n:-<unreadable>}   (peak during the run: ${peak:-<none>})"
+          # A teardown that failed, whether or not its database is still here.
+          awk -F'\t' '$2 ~ /^drop-failed/ { print "::warning::the teardown of " $4 " did not drop " $3 ": " substr($2, 14, 300) }' "$ROOMLER_TEST_DB_LEDGER"
+          if [ -z "$n" ]; then
+            echo "::notice::mongod did not outlive the suite, so the final count could not be read — the watch log above is the evidence. Not failing the job twice for one fault."
+            exit 0
+          fi
+          while IFS=$'\t' read -r name rows; do
+            [ -n "$name" ] || continue
+            awk -F'\t' -v d="$name" -v rows="$rows" '
+              $3 == d { test = $4; end = $2 }
+              END {
+                if (test == "") { test = "a test that is not in the ledger"; end = "unknown" }
+                sub(/^drop-failed.*/, "drop-failed", end)
+                print "::warning::" d " was left behind by " test " (its teardown: " end "). Rows in: " rows
+              }' "$ROOMLER_TEST_DB_LEDGER"
+          done <<< "$left"
+          # Every teardown is done before its test returns, so the count to
+          # expect is 0. A few harm nothing. Hundreds stop mongod.
+          MAX=5
+          if [ "$n" -gt "$MAX" ]; then
+            echo "::error::$n test databases were left behind (max $MAX); the warnings above name them and their tests. Their teardown is impl Drop for DropDatabase in crates/tests/src/fixtures/test_app.rs. Left unchecked this exhausts mongod's file descriptors mid-suite."
             exit 1
           fi
 
