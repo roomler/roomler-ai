@@ -91,10 +91,15 @@ pub const QUIC_UPGRADE_RETRY_GAP: Duration = Duration::from_secs(4);
 /// several of quinn's searches, each of three probes and 2 s from the next.
 pub const QUIC_NO_ROOM_DEADLINE: Duration = Duration::from_secs(10);
 
-/// #2819: how many of its probes must have been lost by then: one search. quinn
+/// #2819: how many of its probes must have been lost by then: three searches. quinn
 /// calls one lost only when a packet it sent later was acknowledged, so these are
 /// the proof that small packets pass. An outage counts none.
-const QUIC_NO_ROOM_PROBES: u64 = 3;
+///
+/// Not one search: a radio that loses most packets for a second or a few takes all
+/// three of its probes in one such spell. In a simulation of 36 h with quinn's own
+/// code, spells of 1 to 4 s that lose 70 % brought 13 false verdicts at 3, 11 at 6
+/// and 1 at 9.
+const QUIC_NO_ROOM_PROBES: u64 = 9;
 
 /// #2819: since when a carrier has had no room for a full packet, and what quinn
 /// had counted by then: how often it had lowered the connection, and its probes lost.

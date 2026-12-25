@@ -402,6 +402,11 @@ pub struct RelayCoordinator {
     /// #2819: until when a pair keeps to `/derp` because the path under its TURN
     /// carrier takes no full packet ([`note_too_small`](Self::note_too_small)).
     too_small_until: HashMap<ObjectId, Instant>,
+    /// #2819: when a pair's question over `/derp` last ended that had a full packet's
+    /// bytes ahead of it, and whether the peer answered. For all pairs of the node: they
+    /// share its way out, and its connection to the relay
+    /// ([`derp_takes_no_question`](Self::derp_takes_no_question)).
+    long_question: Option<(Instant, bool)>,
     /// P7 — per-peer force-DERP pins from the server's `OverlayForceDerp`
     /// escalation push (sustained TURN churn on the pair). While a pin is
     /// unexpired, [`relay_strategy`](Self::relay_strategy) returns
@@ -604,6 +609,7 @@ impl RelayCoordinator {
             derp_mux,
             roles: HashMap::new(),
             stamp_probe_failed: HashMap::new(),
+            long_question: None,
             too_small_until: HashMap::new(),
             forced_derp_until: HashMap::new(),
             org_sessions: HashMap::new(),
@@ -1242,6 +1248,14 @@ impl RelayCoordinator {
         if self.derp_unanswered(&node_id, now) {
             return None;
         }
+        if too_small && self.derp_takes_no_question(now) {
+            self.note_derp_wait(
+                node_id,
+                5,
+                "the path is too small for a full packet over TURN, and another pair's question over /derp was not answered — asking after that one's 10 minutes, and TURN keeps the small packets",
+            );
+            return None;
+        }
         // #2992 — no mux (a node whose DERP floor is off and whose STUN works
         // never opened one): open it, and probe once it registers. Field
         // 2026-10-27 on 0.4.177: without this the stamp did nothing at all,
@@ -1300,6 +1314,10 @@ impl RelayCoordinator {
     pub fn commit_stamp_derp(&mut self, node_id: ObjectId) {
         self.forget(&node_id);
         self.stamp_probe_failed.remove(&node_id);
+        let now = Instant::now();
+        if self.in_its_half_hour(&node_id, now) {
+            self.long_question = Some((now, true));
+        }
     }
 
     /// #2820 — the peer did not answer the `/derp` probe: the pair stays on
@@ -1307,6 +1325,23 @@ impl RelayCoordinator {
     /// [`STAMP_PROBE_BACKOFF`].
     pub fn note_stamp_probe_failed(&mut self, node_id: ObjectId, now: Instant) {
         self.stamp_probe_failed.insert(node_id, now);
+        // One that was answered a moment ago says it is this peer, not the way there.
+        let long_ones_pass = self.long_question.is_some_and(|(at, answered)| {
+            answered && now.saturating_duration_since(at) < STAMP_PROBE_BACKOFF
+        });
+        if self.in_its_half_hour(&node_id, now) && !long_ones_pass {
+            self.long_question = Some((now, false));
+        }
+    }
+
+    /// #2819: did a pair's question with a full packet's bytes ahead of it go unanswered
+    /// within [`STAMP_PROBE_BACKOFF`]? On a hop that loses long TCP segments and says
+    /// nothing it holds up the node's `/derp` for 90 s, for the pairs that rest there as
+    /// well. So the next pair does not ask right behind it.
+    fn derp_takes_no_question(&self, now: Instant) -> bool {
+        self.long_question.is_some_and(|(at, answered)| {
+            !answered && now.saturating_duration_since(at) < STAMP_PROBE_BACKOFF
+        })
     }
 
     /// Did the peer leave a `/derp` probe unanswered within [`STAMP_PROBE_BACKOFF`]?
@@ -1342,27 +1377,36 @@ impl RelayCoordinator {
     /// #2819: this node is on another network now, so nothing is known of its paths.
     pub fn forget_too_small(&mut self) {
         self.too_small_until.clear();
+        self.long_question = None;
     }
 
     /// #2819: does the pair keep to `/derp` because TURN is too small for it? Never
     /// on a node that cannot have `/derp`: that is no fault to report to the server
     /// (`derp_mux_failed`), which asked for nothing.
     pub fn too_small_for_turn(&self, node_id: &ObjectId) -> bool {
+        self.in_its_half_hour(node_id, Instant::now()) && self.derp_servable(node_id)
+    }
+
+    /// #2819: is the finding about the pair still good? One that has run out stays in the
+    /// map until the next finding, and then the stamp's question goes there with nothing
+    /// long ahead of it.
+    fn in_its_half_hour(&self, node_id: &ObjectId, now: Instant) -> bool {
         self.too_small_until
             .get(node_id)
-            .is_some_and(|until| Instant::now() < *until)
-            && self.derp_servable(node_id)
+            .is_some_and(|until| now < *until)
     }
 
     /// #2819: does an establishment of such a pair wait for `/derp`? Only while it is
-    /// up, and not when the peer has just left a probe there unanswered. A pin and a
-    /// stamp give it [`DERP_WS_DOWN_EVIDENCE`] to come back, because both ends hold them.
+    /// up, and not when the peer, or another pair's, has just left a probe there
+    /// unanswered. A pin and a stamp give it [`DERP_WS_DOWN_EVIDENCE`] to come back,
+    /// because both ends hold them.
     /// This is one end's finding, and a relay that passes small packets is better than
     /// no carrier: a `/derp` one that nobody answers on is given up after 45 s.
     fn keeps_to_derp(&self, node_id: &ObjectId) -> bool {
         self.too_small_for_turn(node_id)
             && self.mux_for(node_id).is_some_and(|m| m.is_alive())
             && !self.derp_unanswered(node_id, Instant::now())
+            && !self.derp_takes_no_question(Instant::now())
     }
 
     /// The `/derp` conn a link to `peer` is built on. #2819: one that a pair is to rest
@@ -4895,7 +4939,7 @@ mod tests {
             ..peer(9)
         };
         coord.server_strategy = true;
-        let link = coord.stamp_to_derp(ObjectId::new(), stamped, sec(725));
+        let link = coord.stamp_to_derp(ObjectId::new(), stamped.clone(), sec(725));
         assert!(link.is_some());
         // Those 10 minutes are over for all of them at once.
         let next = sec(720) + STAMP_PROBE_BACKOFF;
@@ -4905,8 +4949,21 @@ mod tests {
         assert!(!asks(&mut coord, 5, next + Duration::from_secs(20)));
         // Another network has another way out.
         coord.forget_too_small();
-        coord.note_too_small(pairs[5], now);
+        for pair in &pairs[5..] {
+            coord.note_too_small(*pair, now);
+        }
         assert!(asks(&mut coord, 5, next + Duration::from_secs(20)));
+
+        // Nor does the stamp send anything long ahead for a pair whose half hour is over:
+        // neither silence nor an answer there says how long ones fare.
+        let over = ObjectId::new();
+        coord.too_small_until.insert(over, now);
+        assert!(coord.stamp_to_derp(over, stamped, sec(20)).is_some());
+        coord.note_stamp_probe_failed(over, sec(35));
+        assert!(asks(&mut coord, 6, sec(40)), "silence");
+        coord.commit_stamp_derp(over);
+        coord.note_stamp_probe_failed(pairs[6], sec(55));
+        assert!(!asks(&mut coord, 7, sec(60)), "an answer");
     }
 
     /// #2992 — the agent's `/derp` factory, played by a test: it hands out
