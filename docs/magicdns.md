@@ -223,7 +223,7 @@ Since #1363 the probe is one task that the ladder and the status share
 hosts rung is switched on it keeps the ladder's cadence: one lookup a minute.
 It never runs on the runtime loop, because a host whose DNS drops queries
 rather than refusing them holds `getaddrinfo` for the whole 5 s timeout. The
-ladder reads the latest reading on each tick (`hosts.rs:520`) and counts any
+ladder reads the latest reading on each tick (`hosts.rs:519`) and counts any
 answer as the DNS rung, as before. The status is stricter: it says `active` only
 when the answer is this node's own address.
 
@@ -242,7 +242,10 @@ before its tombstone.
 | an **unterminated block is discarded**, up to the next BEGIN of ours | a process killed mid-write must not have its half-block adopted as live entries. One that stays, because its organisation still wants it, gets its END back in the next pass of any ladder: a foreign line below the next block would else be the open one's once that block goes |
 | cleared on teardown, on climb-back, **and at construction**; with it goes any block that no ladder of this process wants | the boot reconciler: what a dead process left is removed and re-derived, never trusted, also where its organisation has left the device. A ladder on DNS wants none and does not look at the file again, so where someone saves an old copy after the climb back, the next pass of another organisation's ladder takes the stale entries out. With no other one on the rung they stay until its own ladder is back there, or the next start |
 | **FQDNs only** | a bare `mars` would shadow a real corporate host of that name |
-| temp + rename, falling back to a direct write | refusing to write when an AV holds a handle would silently disable the fallback on exactly the hosts it exists for |
+| the names are **checked** before they are written: letters, digits, `-` and `_`, in parts of 1 to 63 bytes, 253 in all | every program on the device must be able to read the file. A name that does not pass is left out, and the log says it once. Where the organisation's domain does not pass, no name of it does: it gets no block, and the status claims none |
+| **a new file takes the old one's place in one step**: a temp file beside it, flushed to the disk, then a rename (`crates/tunnel-core/src/overlay/hosts/file.rs`) | whatever stops the daemon or the PC, the file with that name is a whole one, the old or the new |
+| the new file has **the owner, the group and the access rights** of the old one, on Linux and macOS its mode, on Linux its SELinux label, on Windows its attributes | the file stays as somebody set it up (#5247). Not carried over: on Windows named streams and auditing entries, on Linux and macOS ACLs, flags and other extended attributes |
+| **written in place** where no new file can take its place (a container's mount, an owner that cannot be given), and always where the file is a link | writing nothing would disable the fallback on exactly the hosts it exists for. The file stays the one it was, and a link a link. It is written from the first byte that differs, so not the lines above the block, and a write that fails puts back what was there. A power cut in that moment can still leave a part of it. The log says once why a file is written in place. A link into a store that is read-only (NixOS) cannot be written: there the rung does not work, and the log says that |
 
 Field-verified on an enforced-DNS corporate laptop: with the switch off, zero
 entries and no resolution; with it on, names resolve to overlay v4 + v6 and

@@ -185,6 +185,7 @@ features = [
     "Win32_Foundation",                                 # HANDLE, FWP_E_ALREADY_EXISTS, WIN32_ERROR, LocalFree (free the converted SD)
     "Win32_Security",                                   # PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES
     "Win32_Security_Authorization",                     # ConvertStringSecurityDescriptorToSecurityDescriptorW (LocalAPI pipe SDDL)
+    "Win32_Storage_FileSystem",                         # WRITE_DAC/WRITE_OWNER, FILE_ATTRIBUTE_* — the hosts file keeps its rights (#5247)
     "Win32_System_Rpc",                                 # RPC_C_AUTHN_WINNT, SEC_WINNT_AUTH_IDENTITY_W
     "Win32_NetworkManagement_WindowsFilteringPlatform", # Fwpm*, FWPM_* structs/flags/layer GUIDs
     "Win32_NetworkManagement_IpHelper",                 # ConvertInterfaceAliasToLuid (fallback)
