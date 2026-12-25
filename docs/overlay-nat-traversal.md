@@ -80,7 +80,7 @@ flowchart TB
 
 FR-33 gates the LAN tier off when a packet to a LAN neighbour would leave
 through another interface. That is a corporate VPN's split-prefix capture
-(`crates/tunnel-core/src/overlay/path.rs:918`). Routing around a capture is
+(`crates/tunnel-core/src/overlay/path.rs:900`). Routing around a capture is
 VPN policy evasion, so the gate only reports it. The fix belongs in the VPN
 profile.
 
@@ -505,12 +505,12 @@ cascade's guarantees while replacing its reactive counters:
   Hive replica streams put `RMHIVE01` · a 12-byte tag · a QUIC packet on a DERP payload
   ([`derp.rs:171`](../crates/tunnel-core/src/transport/derp.rs#L171)). Hive is parked and no build sends one, but a 0.4.199
   peer still does, so `deliver` drops such a frame FIRST and counts it in `hive_drops()`
-  ([`derp.rs:601`](../crates/tunnel-core/src/transport/derp.rs#L601), [`derp.rs:516`](../crates/tunnel-core/src/transport/derp.rs#L516)).
+  ([`derp.rs:580`](../crates/tunnel-core/src/transport/derp.rs#L580), [`derp.rs:516`](../crates/tunnel-core/src/transport/derp.rs#L516)).
   Left to the tunnel/WG split below it, the frame would reach a tunnel's QUIC endpoint,
   boringtun or `Unrouted`, and `Unrouted` sends the overlay after a healthy DIRECT pair onto
   the relay, with a hold-down that grows to 15 minutes. The test is
   `a_parked_hive_frame_is_dropped_and_never_unrouted`
-  ([`derp.rs:942`](../crates/tunnel-core/src/transport/derp.rs#L942)). ⚠️ Nothing outside `derp.rs` reads `hive_drops()`, so
+  ([`derp.rs:921`](../crates/tunnel-core/src/transport/derp.rs#L921)). ⚠️ Nothing outside `derp.rs` reads `hive_drops()`, so
   `roomler status` does not print it. ⚠️ The stub goes only once no deployed agent can send
   the magic: past the rollback reach of the last release that compiled Hive
   ([retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137)).
