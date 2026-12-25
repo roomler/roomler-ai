@@ -385,20 +385,18 @@ pub mod ws_connect;
 /// P5 exit-node crash-safety (A2) — synchronously purge what the overlay leaves
 /// in the host as a process ends: the split-default routes, the peer/subnet
 /// routes on a persisted TUN, the exit-DNS steer and the host ledger. A start
-/// runs the same purges through [`purge_exit_routes_at_start`], and the two
-/// watchdog exits through [`purge_exit_routes_before_restart`]. This one runs:
+/// runs the same purges through [`purge_exit_routes_at_start`], and an exit a
+/// replacement follows through [`purge_exit_routes_before_restart`]. This one
+/// runs:
 ///
 /// - in `app::purge_after_daemon`, once a process that ran the daemon has
-///   dropped its runtime: every end of the daemon, a plain stop and an
-///   update's exit included (FR-97 P0e);
+///   dropped its runtime: a plain stop, and an end with an error (FR-97 P0e);
 /// - immediately before each `std::process::exit` that skips the runtime's RAII
 ///   teardown with nothing to replace it: a fatal goodbye and a
 ///   duplicate-instance loser (`signaling`), and `roomlerd self-update` with no
 ///   daemon running ([`purge_exit_routes_unless_owned`]). Those paths run NO
 ///   destructors, so without this a Windows host keeps a stale `0.0.0.0/1`
-///   pointed at a dead Wintun adapter and blackholes all egress until reboot;
-/// - once more as a requested restart leaves, a belt after
-///   `app::purge_after_daemon`.
+///   pointed at a dead Wintun adapter and blackholes all egress until reboot.
 ///
 /// Lives at the crate root (always compiled), like its siblings, so the exit
 /// paths in `app`, `signaling` and `watchdog` can call them WITHOUT an
@@ -407,18 +405,38 @@ pub mod ws_connect;
 /// routes; the userspace netstack has none). Best-effort + scoped to the
 /// roomler NIC.
 pub fn purge_exit_routes() {
+    purge_at_exit(None, true);
+}
+
+/// [`purge_exit_routes`], which waits for the exit-DNS purge for `dns_wait` at
+/// most, or to its end. Returns `false` when it handed that purge over.
+///
+/// #5223 — each step's time goes into the line the exit ends with
+/// ([`runtime_exit::say`]). `say_look`: whether a purge with a bound logs what it
+/// found of our DNS rules; one without a bound always does.
+fn purge_at_exit(dns_wait: Option<std::time::Duration>, say_look: bool) -> bool {
     #[cfg(feature = "overlay-l3")]
     {
+        // #5223 — an exit that skipped the run loop's stop says it here.
+        tunnel_core::overlay::dns::note_stopping();
         // Multi-org v2 — the purges are per-adapter now; this exit path
         // heals the LEGACY/PRIMARY adapter (per-org adapters are Phase
         // 2c, whose reconciler will walk the configured set).
         tunnel_core::overlay::tun::purge_split_default(tunnel_core::overlay::tun::IF_NAME);
         purge_peer_routes_at_exit();
+        runtime_exit::ended("the routes");
         // S4b — also drop any leftover exit-node DNS steer. On Windows the `.`-root
         // NRPT rule is machine-global and PERSISTS across a crash/reboot, so a stale
         // rule pointing at a dead resolver would blackhole ALL DNS until removed —
         // this purge (and a start's) is the load-bearing cleanup for it.
-        tunnel_core::overlay::dns::purge_exit_dns();
+        let dns_ended = match dns_wait {
+            Some(wait) => tunnel_core::overlay::dns::purge_exit_dns_before_exit(wait, say_look),
+            None => {
+                tunnel_core::overlay::dns::purge_exit_dns();
+                true
+            }
+        };
+        runtime_exit::ended("the DNS rules");
         // FR-97 P0b-2b / P0e — and what the host ledger records: the IPv4
         // forwarding a Windows router turned on (its revert runs in `Drop`,
         // which these exits skip, #2077 defect 2), and every exit-client pin
@@ -426,6 +444,13 @@ pub fn purge_exit_routes() {
         // leftover pin on the server's address blocks the next start's
         // control WS after a network change). A no-op when it is empty.
         tunnel_core::overlay::host_ledger::purge();
+        runtime_exit::ended("the router and the pins");
+        dns_ended
+    }
+    #[cfg(not(feature = "overlay-l3"))]
+    {
+        let _ = (dns_wait, say_look);
+        true
     }
 }
 
@@ -528,37 +553,50 @@ fn exit_dns_purge_wait_from(setting: Option<&str>) -> Option<std::time::Duration
 }
 
 /// #3440 — [`purge_exit_routes`] for an exit a replacement follows: the two
-/// watchdog exits, whose code the supervisor restarts. The same purges in the same order,
-/// but the exit waits for the exit-DNS purge for at most
-/// [`EXIT_DNS_PURGE_WAIT`] and hands one still running to the replacement
+/// watchdog exits, whose code the supervisor restarts, and since #5223 the end of
+/// a daemon that leaves for an update, a rollback or a requested restart
+/// (`app::purge_after_daemon`). The same purges in the same order, but the exit
+/// waits for the exit-DNS purge for at most [`EXIT_DNS_PURGE_WAIT`] and hands one
+/// still running to the replacement
 /// (`tunnel_core::overlay::dns::purge_exit_dns_before_exit`). Before the bound
 /// a stalled worker on a starved host waited for that purge as long as the
 /// load lasted, and the supervisor could not start the worker that replaces it.
 ///
 /// The exits nothing replaces keep [`purge_exit_routes`]: a plain stop, a fatal
 /// goodbye and a duplicate-instance loser. Nothing waits on them, and a purge
-/// they cut short would have no next start behind it. A requested restart
-/// keeps it too: `purge_after_daemon` has run the whole purge before it.
+/// they cut short would have no next start behind it.
 ///
 /// Returns `false` when it handed the DNS purge over.
 pub fn purge_exit_routes_before_restart() -> bool {
+    purge_before_restart(false)
+}
+
+/// [`purge_exit_routes_before_restart`], which logs what it found of our DNS rules
+/// if `say_look`: never for a watchdog, whose exit may wait on no log line.
+fn purge_before_restart(say_look: bool) -> bool {
     #[cfg(feature = "overlay-l3")]
-    {
-        tunnel_core::overlay::tun::purge_split_default(tunnel_core::overlay::tun::IF_NAME);
-        purge_peer_routes_at_exit();
-        let ended = match exit_dns_purge_wait() {
-            Some(wait) => tunnel_core::overlay::dns::purge_exit_dns_before_exit(wait),
-            None => {
-                tunnel_core::overlay::dns::purge_exit_dns();
-                true
-            }
-        };
-        tunnel_core::overlay::host_ledger::purge();
-        ended
-    }
+    let wait = exit_dns_purge_wait();
     #[cfg(not(feature = "overlay-l3"))]
-    {
-        true
+    let wait = None;
+    purge_at_exit(wait, say_look)
+}
+
+/// #5223 — the purge of a daemon that has ended (`app::purge_after_daemon`): the
+/// bounded one where a replacement follows ([`runtime_exit::leaves`]), else the
+/// whole. Then the exit's line, with its slow steps.
+pub fn purge_exit_routes_after_daemon() {
+    purge_after_daemon_by(purge_exit_routes, || purge_before_restart(true));
+    runtime_exit::say();
+}
+
+/// [`purge_exit_routes_after_daemon`]'s choice between the two purges.
+fn purge_after_daemon_by(whole: impl FnOnce(), bounded: impl FnOnce() -> bool) {
+    if !runtime_exit::is_replaced() {
+        whole();
+    } else if !bounded() {
+        tracing::info!(
+            "exit: the DNS purge still runs; the next start's DNS changes wait for it (#3440)"
+        );
     }
 }
 
@@ -591,7 +629,14 @@ pub fn purge_exit_routes_unless_owned(daemon_running: bool) -> bool {
 /// #5050 — and a Windows router's revert starts here, first and beside the rest
 /// of the stop (`tunnel_core::overlay::nat::note_stopping`): left to the
 /// overlay's task it ran as the runtime was let go, and its budget cut it off.
+///
+/// #5223 — and no DNS change starts on Windows any more: the exit's purge removes
+/// what there is (`tunnel_core::overlay::dns::note_stopping`). Only a build whose
+/// exit has that purge says so. The exit's clock starts here too.
 pub fn note_stopping() {
+    runtime_exit::begin();
+    #[cfg(feature = "overlay-l3")]
+    tunnel_core::overlay::dns::note_stopping();
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     {
         tunnel_core::overlay::netstate::note_stopping();
@@ -645,6 +690,29 @@ mod tests {
     #[test]
     fn a_running_daemon_keeps_its_routes() {
         assert!(!super::purge_exit_routes_unless_owned(true));
+    }
+
+    /// #5223 — the bounded purge, which may hand its end over, runs only where the
+    /// daemon's end said that a replacement follows. The one test that says so in
+    /// this process.
+    #[test]
+    fn only_a_replaced_daemon_takes_the_bounded_purge() {
+        let taken = || {
+            let taken = std::cell::RefCell::new(Vec::new());
+            super::purge_after_daemon_by(
+                || taken.borrow_mut().push("whole"),
+                || {
+                    taken.borrow_mut().push("bounded");
+                    true
+                },
+            );
+            taken.into_inner()
+        };
+        assert_eq!(taken(), ["whole"], "an end that said nothing");
+        super::runtime_exit::leaves(true, false);
+        assert_eq!(taken(), ["bounded"], "an update, a requested restart");
+        super::runtime_exit::leaves(true, true);
+        assert_eq!(taken(), ["whole"], "an OS stop");
     }
 
     /// #3440 — an exit's wait for the DNS purge: 5 s, a number of seconds, or

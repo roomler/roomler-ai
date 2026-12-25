@@ -19,9 +19,14 @@
 //! [`shut_down`] waits for at most a budget and then leaves what is still
 //! blocked behind; the process exit that follows ends it. By then the
 //! graceful teardown has run (the clean-stop mark is on disk), and the drops
-//! that still have work to do, such as the MagicDNS revert (~0.85 s measured),
-//! run on the runtime's own threads inside the budget.
+//! that still have work to do run on the runtime's own threads inside the budget.
+//! On Windows the MagicDNS revert is none of them since #5223: a `powershell` a
+//! zone took 3.7 to 4.7 s on two PCs in use, and was what stayed blocked there.
+//!
+//! #5223 — an exit says in one line how long its slow steps took ([`say`]).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// How long the daemon waits for its runtime's tasks and blocking work after
@@ -41,12 +46,137 @@ pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(3);
 pub fn shut_down(rt: tokio::runtime::Runtime, budget: Duration) -> Duration {
     let started = Instant::now();
     rt.shutdown_timeout(budget);
+    ended("the runtime");
     started.elapsed()
+}
+
+/// #5223 — whether something starts a daemon again behind this process, set by
+/// [`leaves`].
+static REPLACED: AtomicBool = AtomicBool::new(false);
+
+/// #5223 — the daemon's own stop is done, and the process leaves next. Returns
+/// whether a replacement follows, which takes over what this exit leaves running
+/// (`purge_exit_routes_after_daemon`): after a graceful shutdown of the daemon's
+/// own, which only an update, a rollback and a requested restart begin. An OS stop
+/// asks it to stay down, and an exit with an error is nobody's plan.
+pub fn leaves(graceful: bool, os_initiated_stop: bool) -> bool {
+    ended("the clean stop");
+    let replaced = replacement_follows(graceful, os_initiated_stop);
+    REPLACED.store(replaced, Ordering::SeqCst);
+    replaced
+}
+
+fn replacement_follows(graceful: bool, os_initiated_stop: bool) -> bool {
+    graceful && !os_initiated_stop
+}
+
+/// #5223 — what [`leaves`] said. `false` for a process that never got there.
+pub(crate) fn is_replaced() -> bool {
+    REPLACED.load(Ordering::SeqCst)
+}
+
+/// #5223 — a step of an exit that took longer than this is named in its line.
+const SLOW: Duration = Duration::from_secs(1);
+
+/// #5223 — an exit's steps, one after another.
+struct Clock {
+    /// When the last step ended, or the exit began.
+    last: Option<Instant>,
+    steps: Vec<(&'static str, Duration)>,
+}
+
+static CLOCK: Mutex<Clock> = Mutex::new(Clock {
+    last: None,
+    steps: Vec::new(),
+});
+
+fn clock() -> MutexGuard<'static, Clock> {
+    CLOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// #5223 — the exit begins, and its first step with it. Only the first call counts.
+pub fn begin() {
+    clock().last.get_or_insert_with(Instant::now);
+}
+
+/// #5223 — `step` has ended: it ran since the step before it. In a process whose
+/// exit never began it is where the next one starts.
+pub fn ended(step: &'static str) {
+    clock().ended(step, Instant::now());
+}
+
+/// #5223 — the exit's line: how long it took, and each step over a second.
+pub fn say() {
+    let (total, slow) = clock().told();
+    // The clock is let go: a line can wait for whatever reads stdout, and a
+    // watchdog's exit asks the clock too.
+    tracing::info!(
+        elapsed_ms = total.as_millis() as u64,
+        "exit: every step has ended, {slow} (#5223)"
+    );
+}
+
+impl Clock {
+    fn ended(&mut self, step: &'static str, now: Instant) {
+        if let Some(last) = self.last.replace(now) {
+            self.steps.push((step, now - last));
+        }
+    }
+
+    /// How long the exit took so far, and its slow steps in words.
+    fn told(&self) -> (Duration, String) {
+        let total = self.steps.iter().map(|(_, took)| *took).sum();
+        let slow = self.steps.iter().filter(|(_, took)| *took > SLOW);
+        let slow: Vec<String> = slow
+            .map(|(step, took)| format!("{step} {:.1} s", took.as_secs_f32()))
+            .collect();
+        let words = if slow.is_empty() {
+            "none over 1 s".to_string()
+        } else {
+            format!("over 1 s: {}", slow.join(", "))
+        };
+        (total, words)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A DNS purge is handed over only where the next start waits for it.
+    #[test]
+    fn only_the_daemons_own_graceful_exit_has_a_replacement_behind_it() {
+        assert!(replacement_follows(true, false), "an update, a restart");
+        assert!(!replacement_follows(true, true), "an OS stop");
+        assert!(!replacement_follows(false, false), "an error");
+        assert!(!replacement_follows(false, true));
+    }
+
+    /// One PC's exit, as its log had to be read line by line for the issue.
+    #[test]
+    fn an_exits_line_names_the_steps_over_a_second() {
+        let mut clock = Clock {
+            last: None,
+            steps: Vec::new(),
+        };
+        let begins = Instant::now();
+        clock.ended("before the exit", begins);
+        let nothing = (Duration::ZERO, "none over 1 s".to_string());
+        assert_eq!(clock.told(), nothing, "it only says where the next starts");
+        let mut now = begins;
+        for (step, ms) in [
+            ("the clean stop", 90),
+            ("the runtime", 3_010),
+            ("the routes", 30),
+            ("the DNS rules", 1_900),
+            ("the router and the pins", 1_000),
+        ] {
+            now += Duration::from_millis(ms);
+            clock.ended(step, now);
+        }
+        let words = "over 1 s: the runtime 3.0 s, the DNS rules 1.9 s";
+        assert_eq!(clock.told(), (now - begins, words.to_string()));
+    }
 
     /// A runtime with one blocking task that will not return for 3 s, as an
     /// exec's read on a pipe something else holds.

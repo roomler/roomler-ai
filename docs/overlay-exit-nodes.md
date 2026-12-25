@@ -353,21 +353,24 @@ into `roomlerd::purge_exit_routes()` and called:
   reinstalls anything, regardless of `overlay_enabled`), through
   `roomlerd::purge_exit_routes_at_start()`, which waits for the DNS purge for
   10 s at most: [below](#a-start-waits-for-the-dns-purge-10-s-at-most-3291),
-- immediately **before every `process::exit`** on the hard-exit paths, where the
-  two watchdog exits wait for the DNS purge 5 s at most and hand the rest to
-  their replacement: [below](#a-stall-exit-hands-a-slow-dns-purge-to-its-replacement-3440),
-  and
+- immediately **before every `process::exit`** on the hard-exit paths, and
 - (FR-97 P0e) **after every exit of the daemon**, clean ones included, once the
-  runtime is dropped (`purge_after_daemon`, `agents/roomlerd/src/app.rs:2377`):
+  runtime is dropped (`purge_after_daemon`, `agents/roomlerd/src/app.rs:2384`):
   see [exit-client pins](#exit-client-pins-fr-97-p0e) below.
+
+An exit a replacement follows (the two watchdog exits, and since #5223 an update's,
+a rollback's and a requested restart's) waits for the DNS purge 5 s at most and hands
+the rest over: [below](#a-stall-exit-hands-a-slow-dns-purge-to-its-replacement-3440).
+On Windows the DNS purge starts its `powershell` only where a rule of ours is
+stored: [below](#the-dns-purge-looks-before-it-starts-a-powershell-5223).
 
 The stale-route purge drops the peer and subnet routes it finds on the overlay's
 TUN, and the end of a generation that logs it tells the two cases apart:
 
 | Line | Logged by | Means |
 |---|---|---|
-| `overlay: boot reconcile — dropped stale routes left by a previous generation …` | a start (`agents/roomlerd/src/lib.rs:483`) | the process before it never purged them: it crashed, was killed or lost power, or its purge failed |
-| `overlay: exit purge — dropped the overlay's routes from its TUN …` | an exit (`agents/roomlerd/src/lib.rs:440`) | routine: an exit drops the routes it leaves, so none black-holes while no daemon runs |
+| `overlay: boot reconcile — dropped stale routes left by a previous generation …` | a start (`agents/roomlerd/src/lib.rs:515`) | the process before it never purged them: it crashed, was killed or lost power, or its purge failed |
+| `overlay: exit purge — dropped the overlay's routes from its TUN …` | an exit (`agents/roomlerd/src/lib.rs:472`) | routine: an exit drops the routes it leaves, so none black-holes while no daemon runs |
 
 Older agents log the boot line at both ends, so on them an update's own exit
 reads like a stale-route find.
@@ -388,9 +391,45 @@ NIC until the next clean run. On Linux the `dev`-scoped routes auto-cull, but th
 boot-reconciler covers kill-9/reboot there too. The NRPT DNS rule likewise
 persists across reboot, so `purge_exit_dns()` removes the tagged rule.
 
+### The DNS purge looks before it starts a `powershell` (#5223)
+
+Every start and every exit on Windows ran one to remove a rule that nearly always was
+not there. Read on two PCs in use, 0.4.258 on its way to 0.4.259:
+
+| Step | Took |
+|---|---|
+| a start's purge, before the device goes online | 2.1 s |
+| an exit's purge | 2.0 and 2.6 s |
+| one more `powershell` for each MagicDNS zone, as the runtime was let go | ended 4.1 to 4.7 s after the clean stop. The runtime's budget is 3 s, so the exit waited all of it, said "a blocking task was left behind", and went on with that program still at work and nobody waiting for it |
+
+```mermaid
+flowchart TD
+    P["a start's or an exit's DNS purge"] --> R{"a DNS change of ours still running?"}
+    R -->|yes| U["not sure"]
+    R -->|no| L{"both stores in the registry read whole:<br/>any rule with a comment of ours?"}
+    L -->|"something does not read"| U
+    L -->|none| N["nothing is started"]
+    L -->|"the zones' alone"| Z["one powershell, nobody waits for it:<br/>it is on record for the next start"]
+    L -->|"the exit node's catch-all"| C["one powershell, waited for:<br/>10 s by a start, 5 s by an exit with a replacement,<br/>to its end by every other exit"]
+    U --> C
+```
+
+| Rule | Where | Why |
+|---|---|---|
+| Ours is a rule with one of two comments: `roomler-exit-dns`, the catch-all, and `roomler-magic-dns`, a zone's | `crates/tunnel-core/src/overlay/dns/ours.rs` (`judge`, `purge_script`) | Another program's rule can be for the same namespace, and stays. A zone's rule written before #5223 has no comment: its own daemon removes it, or the zone's next setup, both by its namespace as before |
+| Two stores are read: `HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig`, where the cmdlets write, and the Group Policy's | `dns_probe.rs` (`whole_stores`) | Both are Microsoft's own description of the table ([MS-GPNRPT](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gpnrpt/9f511a7b-8314-49f4-b795-f49e21e20275)). It does not name the comment, so `dns/hosted_rules.rs` reads rules the cmdlets really wrote, on GitHub's own runners alone |
+| Any doubt runs the `powershell`, as before | `ours::Left::Unsure` | A store or a rule that does not open, a comment that is not text, a list that ended early, a change of ours still on its way |
+| Once a stop has begun no DNS change starts, and a zone's end runs nothing | `dns::note_stopping`, called by `roomlerd::note_stopping` | The exit's one `powershell` removes the zones' rules with the catch-all, and it is the one the exit waits for or hands over |
+| A purge that is waited for to its end is on the next start's record too | `dns.rs` (`run_exit_dns_purge`) | The service host ends a worker 8 s after a stop, and the `powershell` lives on: late, it would delete the rule the next start sets |
+
+An exit ends with one line that names its slow steps: `exit: every step has ended, over
+1 s: the runtime 3.0 s, the DNS rules 2.0 s` with the whole time in `elapsed_ms`, or `none
+over 1 s` (`runtime_exit::say`, `agents/roomlerd/src/runtime_exit.rs`). What the look found is a line of its own (`say_left` in `dns.rs`), except on a watchdog's exit, which waits on no log line.
+
 ### A start waits for the DNS purge 10 s at most (#3291)
 
-On Windows the boot purge of the exit-DNS rule is a `powershell` child, and its
+On Windows the boot purge of the exit-DNS rule is a `powershell` child (since #5223 only
+where [a rule of ours is stored](#the-dns-purge-looks-before-it-starts-a-powershell-5223)), and its
 NRPT cmdlets go through WMI. Both run at Normal priority. A host kept busy by
 higher-priority work held that child for as long as the load lasted, and nothing
 before it could bring the device online: no hello, no remote control, no exec.
@@ -446,19 +485,20 @@ sequenceDiagram
 
 | Rule | Where | Why |
 |---|---|---|
-| The start waits for the DNS purge for `START_DNS_PURGE_WAIT`, 10 s | `agents/roomlerd/src/lib.rs:450`, `:466`, called at `agents/roomlerd/src/app.rs:4534` | Unloaded, the purge ends in under 2 s. Only a host that cannot run the child reaches the bound |
-| Past the bound the purge still runs to its end | `crates/tunnel-core/src/overlay/dns.rs:910` (`purge_exit_dns_within`), `:1293` (`run_within`) | A stale `.`-root rule outlives a crash and a reboot, and it must still go |
-| Every DNS change waits while a purge is in flight | `crates/tunnel-core/src/overlay/dns.rs:633` (`run_cmd`), `:1335` (`wait_idle`) | A purge that ended after a steer would delete the steer. The wait has no bound on purpose: the steer needs the order, and the change it holds is itself a child the same load would hold |
-| A purge counts in before its thread starts, and out however it ends | `crates/tunnel-core/src/overlay/dns.rs:1277` (`PurgeGate`) | No DNS change slips in between, and a purge that panics holds nothing |
-| With no thread to run it on, the purge runs inline and unbounded, as before | `crates/tunnel-core/src/overlay/dns.rs:1317` | The purge is load-bearing and the bound is not |
-| The purge's child has null stdio | `crates/tunnel-core/src/overlay/dns.rs:851` | A child that outlives its waiter must not hold pipes to it |
-| The route purges stay synchronous | `agents/roomlerd/src/lib.rs:466` | They are typed IP Helper calls, with no child to wait for |
+| The start waits for the DNS purge for `START_DNS_PURGE_WAIT`, 10 s | `agents/roomlerd/src/lib.rs:482`, `:498`, called at `agents/roomlerd/src/app.rs:4541` | Unloaded, the purge ends in under 2 s. Only a host that cannot run the child reaches the bound |
+| Past the bound the purge still runs to its end | `crates/tunnel-core/src/overlay/dns.rs:986` (`purge_exit_dns_within`), `:1386` (`run_within`) | A stale `.`-root rule outlives a crash and a reboot, and it must still go |
+| Every DNS change waits while a purge is in flight | `crates/tunnel-core/src/overlay/dns.rs:652` (`run_cmd`), `:1428` (`wait_idle`) | A purge that ended after a steer would delete the steer. Only a stop ends the wait, on Windows (#5223): then no change starts any more. The wait has no bound on purpose: the steer needs the order, and the change it holds is itself a child the same load would hold |
+| A purge counts in before its thread starts, and out however it ends | `crates/tunnel-core/src/overlay/dns.rs:1367` (`PurgeGate`) | No DNS change slips in between, and a purge that panics holds nothing |
+| With no thread to run it on, the purge runs inline and unbounded, as before | `crates/tunnel-core/src/overlay/dns.rs:1410` | The purge is load-bearing and the bound is not |
+| The purge's child has null stdio | `crates/tunnel-core/src/overlay/dns.rs:875` | A child that outlives its waiter must not hold pipes to it |
+| The route purges stay synchronous | `agents/roomlerd/src/lib.rs:498` | They are typed IP Helper calls, with no child to wait for |
 
 What the bound leaves as it was:
 
-- The hard-exit paths and `purge_after_daemon` still call `purge_exit_routes()`
+- The hard-exit paths and a plain stop still call `purge_exit_routes()`
   synchronously. A process on its way out has nothing to come online for. The
-  two watchdog exits are the exception since #3440: their replacement does
+  two watchdog exits are the exception since #3440, and since #5223 every exit
+  with a replacement: that one does
   ([below](#a-stall-exit-hands-a-slow-dns-purge-to-its-replacement-3440)).
 - `host_ledger::purge()` runs `Remove-NetNat` only after a crashed router left a
   NAT behind, and still waits for it.
@@ -513,22 +553,22 @@ sequenceDiagram
 
 | Rule | Where | Why |
 |---|---|---|
-| The two watchdog exits wait for the DNS purge for `EXIT_DNS_PURGE_WAIT`, 5 s | `agents/roomlerd/src/lib.rs:502`, `:536`, called at `agents/roomlerd/src/watchdog.rs:749`, `:842` | Unloaded, the purge ends in under 2 s, so an unloaded exit still finishes it |
-| A purge still running at the bound is recorded and left running, never killed | `crates/tunnel-core/src/overlay/dns.rs:944` (`purge_exit_dns_before_exit`), `:1095` (`hand_over`) | If nothing comes back on the host, it still removes the rule |
-| If the record cannot be written, the exit waits with no bound, as before | `crates/tunnel-core/src/overlay/dns.rs:944` | The bound is only safe with the handoff |
-| The record lives below `HKLM\SOFTWARE`, beside the host ledger, never in a file | `crates/tunnel-core/src/overlay/dns.rs:1015`, `crates/tunnel-core/src/overlay/host_ledger.rs:405` | Any account may create a file under `%ProgramData%`, and a planted record would hold the SYSTEM daemon's DNS changes for a process of the planter's |
-| A start counts every live entry in flight before its own purge | `crates/tunnel-core/src/overlay/dns.rs:975` (`adopt_handed_over_purges`), called at `agents/roomlerd/src/lib.rs:469` | None of its DNS changes can come before the old purge ends, so the old purge cannot delete a steer the start makes |
-| An entry is live only if its pid runs and was created when the entry says | `crates/tunnel-core/src/overlay/dns.rs:1064` (`open_running`) | A pid is reused; an ended process stays openable while a handle to it is held |
-| The live entries stay in the record, the newest 16 | `crates/tunnel-core/src/overlay/dns.rs:975`, `:1017` | A second stall before the first purge ends hands both over |
-| `ROOMLERD_EXIT_PURGE_WAIT_S=0` waits with no bound | `agents/roomlerd/src/lib.rs:507` | The kill switch |
+| The two watchdog exits wait for the DNS purge for `EXIT_DNS_PURGE_WAIT`, 5 s | `agents/roomlerd/src/lib.rs:534`, `:569`, called at `agents/roomlerd/src/watchdog.rs:749`, `:842` | Unloaded, the purge ends in under 2 s, so an unloaded exit still finishes it |
+| So does a daemon that leaves for an update, a rollback or a requested restart (#5223) | `purge_exit_routes_after_daemon`, `agents/roomlerd/src/lib.rs:580`, by `runtime_exit::leaves` | The package waits for that worker to be gone, and the next one for the service host. A requested restart purged twice, and waited for each slow step twice |
+| With the MagicDNS zones' rules alone to remove it does not wait (#5223) | `ours::Left::wait` | Only the overlay's names go to the resolver that is gone, and the next start sets those rules again, behind this purge |
+| A purge still running at the bound is recorded and left running, never killed | `crates/tunnel-core/src/overlay/dns.rs:1031` (`purge_exit_dns_before_exit`), `:1185` (`hand_over`) | If nothing comes back on the host, it still removes the rule |
+| If the record cannot be written, the exit waits with no bound, as before | `crates/tunnel-core/src/overlay/dns.rs:1031` | The bound is only safe with the handoff |
+| The record lives below `HKLM\SOFTWARE`, beside the host ledger, never in a file | `crates/tunnel-core/src/overlay/dns.rs:1105`, `crates/tunnel-core/src/overlay/host_ledger.rs:405` | Any account may create a file under `%ProgramData%`, and a planted record would hold the SYSTEM daemon's DNS changes for a process of the planter's |
+| A start counts every live entry in flight before its own purge | `crates/tunnel-core/src/overlay/dns.rs:1065` (`adopt_handed_over_purges`), called at `agents/roomlerd/src/lib.rs:501` | None of its DNS changes can come before the old purge ends, so the old purge cannot delete a steer the start makes |
+| An entry is live only if its pid runs and was created when the entry says | `crates/tunnel-core/src/overlay/dns.rs:1154` (`open_running`) | A pid is reused; an ended process stays openable while a handle to it is held |
+| The live entries stay in the record, the newest 16 | `crates/tunnel-core/src/overlay/dns.rs:1065`, `:1107` | A second stall before the first purge ends hands both over |
+| `ROOMLERD_EXIT_PURGE_WAIT_S=0` waits with no bound | `agents/roomlerd/src/lib.rs:539` | The kill switch |
 
 What it leaves as it was:
 
 - The exits nothing replaces wait for the purge with no bound: a plain stop, a
   fatal goodbye and a duplicate-instance loser. Nothing waits on them, and a
-  purge they cut short would have no next start behind it. A requested restart
-  waits too, because `purge_after_daemon` runs the whole purge before it
-  (`agents/roomlerd/src/app.rs:1376`, `:1383`).
+  purge they cut short would have no next start behind it.
 - Linux waits as before. A daemon outside systemd (a container, a hand run)
   would leave `resolvectl revert` running beside its replacement's steer, and
   the link config dies with `roomler0` anyway. macOS has nothing to purge.
@@ -626,7 +666,7 @@ sequenceDiagram
 | How the daemon ends | What undoes the router | Bound |
 |---|---|---|
 | A service stop: `Stop-Service`, the MSI's stop for an upgrade, Windows shutting down | the stop's revert, from the moment the worker hears it | `WORKER_GRACEFUL_STOP_BUDGET`, 8 s (`agents/roomlerd/src/win_service/supervisor.rs:681`), then the worker is terminated. The revert runs beside the rest of the stop and adds no time to it |
-| The updater's own exit once it has started the MSI, `roomler restart` | the same | `STOP_REVERT_WAIT`, 10 s (`nat.rs`), once for all of an exit's purges. A setup step whose PowerShell never answers held the exit with no bound otherwise. It comes behind the runtime's 3 s and the exit-DNS purge, under 2 s on an idle host, so the exit ends well before the thread watchdog's 60 to 90 s. A service stop never gets that far: the host's 8 s end the worker first, and the 35 s an installer waits for STOPPED are built on those |
+| The updater's own exit once it has started the MSI, `roomler restart` | the same | `STOP_REVERT_WAIT`, 10 s (`nat.rs`), once for all of an exit's purges. A setup step whose PowerShell never answers held the exit with no bound otherwise. It comes behind the runtime's 3 s and the exit-DNS purge, 5 s at most since #5223, so the exit ends well before the thread watchdog's 60 to 90 s. A service stop never gets that far: the host's 8 s end the worker first, and the 35 s an installer waits for STOPPED are built on those |
 | A fatal goodbye, a duplicate-instance loser, a watchdog exit | the exit's purge, from the ledger | none, as before |
 | A crash, a kill, a power loss, a stop that ran out of its 8 s | the next start's purge, from the ledger | the next start |
 

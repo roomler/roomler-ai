@@ -1453,7 +1453,7 @@ flowchart TD
   an install (its mutex, `Global\_MSIExecute`) leaves with 75 before it takes the instance
   lock, so it holds no file the install replaces. The person's log says why: `an install of
   Roomler is running …` (`leave_if_an_install_runs`,
-  `agents/roomlerd/src/daemon_error.rs:362-377`). Either sign alone starts the daemon as
+  `agents/roomlerd/src/daemon_error.rs:367-382`). Either sign alone starts the daemon as
   before. The new task's one-shots start it after the install, and the last, ten minutes
   after the registration, finds the marker stale whatever install still runs: the per-user
   MSI touches the marker in `StopOldDaemon`, before `RegisterAutostart` writes the task.
@@ -1737,7 +1737,7 @@ apart (`lifecycle.rs:85`, pinned by the test
 
 | Bound | Value | What it covers |
 |---|---|---|
-| `HOST_STOP_BOUND` | 17.5 s | the supervisor's whole shutdown (`agents/roomlerd/src/win_service/supervisor.rs:693`: a 0.5 s poll tick, the 3 s crash sweep a start waits for (#3799), the worker's 8 s graceful budget at `:681`, the terminate and netd's reap at 1.5 s each), then the 3 s the host process gives its runtime after it reports STOPPED (`agents/roomlerd/src/runtime_exit.rs:30`) |
+| `HOST_STOP_BOUND` | 17.5 s | the supervisor's whole shutdown (`agents/roomlerd/src/win_service/supervisor.rs:693`: a 0.5 s poll tick, the 3 s crash sweep a start waits for (#3799), the worker's 8 s graceful budget at `:681`, the terminate and netd's reap at 1.5 s each), then the 3 s the host process gives its runtime after it reports STOPPED (`agents/roomlerd/src/runtime_exit.rs:35`) |
 | `STOP_WAIT_BOUND` | 35 s | twice that, for a loaded box. A retire waits this long for STOPPED **and** for the host process to exit (`lifecycle.rs:281`), and only then deletes |
 | `GONE_WAIT_BOUND` | 10 s | after the delete, for the SCM to answer 1060. A handle held elsewhere (services.msc on the service's properties) outlasts it, and the retire says so |
 | `MARKED_WAIT_BOUND` | 45 s | how long an install waits for an entry that an earlier delete marked (1072) before it creates the service |
@@ -2103,7 +2103,7 @@ there, by an action of the NEW package: it counts from the first update INTO a r
 flowchart TD
     A["an upgrade or a repair, before InstallValidate"] --> R{"does the service run, and may this run stop and start it?"}
     R -->|no| T["as before #5196: Windows Installer looks,<br/>and the service's own step stops it later"]
-    R -->|yes| U{"is the updater that started this run gone within 30 s?"}
+    R -->|yes| U{"is the updater that started this run gone within 75 s?"}
     U -->|no| T
     U -->|yes| H{"watched for 3 s or more: is nobody else at our files, nor due there?"}
     H -->|"somebody stays, or comes again and again, or no answer"| T
@@ -2158,7 +2158,10 @@ flowchart TD
 - **It waits for the updater**, because that starts the watcher of its install only after
   `msiexec`: 1 to 5 s later, and its process was gone after up to 11 s (one PC, seven updates). A stop
   before that could end it first, and nobody would watch the install. On a hosted runner the wait
-  took 0.8 to 2.5 s, with the service running.
+  took 0.8 to 2.5 s, with the service running. A worker of 0.4.258 on a PC that routes for its
+  network was gone 32 s after `msiexec`, past the 30 s the action waited then, and both looks came: 257 s in
+  all (#5223). It waits 75 s now (`LAUNCHER_BOUND`). Where that program never goes, the
+  install takes that much longer and the service runs on.
 - **The time offline** stays about what it was: 1.4 to 2.0 s in the hosted cells, 1.1 to 1.3 s
   without the action. The install itself takes 3 s longer, and with an app up to 0.4.259 running 3 to 12 s, 7 s on
   average, less the time it waits for the updater anyway.

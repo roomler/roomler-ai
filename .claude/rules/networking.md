@@ -59,6 +59,9 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 - ⚠️ **What must be undone on a stop starts with the stop, never in a `Drop` the runtime runs** (#5050): the runtime is let go within 3 s and the service host ends the worker at 8 s, so a Windows router's revert behind the DNS reverts never came.
   - A new step a Windows router takes on the host enters `STOP` (`overlay/nat/stop.rs`) and is in the host ledger BEFORE it changes anything. One recorded after reads as the administrator's own setting to the next start, and stays on for good.
   - ⚠️ Its script outlives the daemon, so it looks for the daemon before each change, and a read-back that fails is never "nothing left": the ledger keeps the entry.
+- ⚠️ **A DNS rule of ours on Windows is known by its comment, never by its namespace** (#5223, `overlay/dns/ours.rs`, `docs/overlay-exit-nodes.md`): another program's rule can be for the same one.
+  - The purge starts its `powershell` only where the registry shows such a rule. Whatever does not read is a doubt, and a doubt runs it: never turn an error there into "nothing left".
+  - A new change of the rules holds `ours::CHANGES` while its program runs, and none starts once a stop has begun: a late one outlives the daemon and works against the next start's.
 - ⚠️ An exit reroutes the host's own inbound-reply traffic, so it breaks un-exempted SSH. Never run the exit field-test on a prod cluster node.
 
 #### Multi-org (`docs/multi-org.md`)

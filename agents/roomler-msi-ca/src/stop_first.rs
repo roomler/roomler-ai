@@ -19,11 +19,11 @@ pub const BACK_ACTIONS: [(&str, &str); 2] = [
 pub const STOPPED_PROPERTY: &str = "RoomlerServiceStopped";
 
 /// How long the action waits for the program of ours that started `msiexec` to be
-/// gone. The updater starts the watcher of its install only after `msiexec`: up to
-/// 5.3 s later, and the worker it runs in was gone after 11 s (one PC, seven
-/// updates). A stop before that could end the worker first, and nobody would watch
-/// the install.
-pub const LAUNCHER_BOUND: Duration = Duration::from_secs(30);
+/// gone. The updater starts the watcher of its install up to 5.3 s after `msiexec`: a
+/// stop before its worker is gone could leave the install unwatched. That took 11 s on
+/// one PC (seven updates), and 32 s on one that routes for its network, with 0.4.258
+/// (#5223). This is more than twice that, and the service runs meanwhile.
+pub const LAUNCHER_BOUND: Duration = Duration::from_secs(75);
 /// How long the action watches who else is at our files before it stops the service.
 /// Whoever is there at the stop is there at the look, for which the service is away.
 /// Nothing is offline meanwhile.
@@ -745,6 +745,36 @@ mod tests {
         stop_first(&m);
         assert_eq!(m.acts(), [""; 0]);
         assert!(m.said().contains("still runs"), "{}", m.said());
+    }
+
+    /// #5223 — a worker of 0.4.258 left 32 s after `msiexec` on one PC that routes for its
+    /// network. Given up on at 30 s, it cost that PC two looks of 103 and 109 s.
+    #[test]
+    fn a_worker_that_leaves_slowly_is_waited_for() {
+        for leaves in [32, 45, 70] {
+            let m = Script {
+                launcher_until: S(leaves),
+                ..Script::default()
+            };
+            stop_first(&m);
+            assert_eq!(m.acts(), ["stop"], "gone after {leaves} s: {}", m.said());
+            assert!(m.now() >= S(leaves), "never while it runs: {:?}", m.now());
+            assert!(m.now() < S(leaves + 2), "{:?}", m.now());
+        }
+
+        // One that never leaves keeps the service running, and costs the wait alone: a
+        // small part of the 600 s its updater gives an install (`INSTALLER_BUDGET`,
+        // `post_install.rs`; `UPDATE_STOP_WINDOW`, `updater.rs`).
+        let m = Script {
+            launcher_until: S(3600),
+            ..Script::default()
+        };
+        stop_first(&m);
+        assert_eq!(m.acts(), [""; 0]);
+        assert_eq!(m.state(), Ok(State::Running));
+        assert!(m.now() <= LAUNCHER_BOUND + POLL, "{:?}", m.now());
+        let longest = LAUNCHER_BOUND + AGAIN_BOUND + STOP_BOUND + START_BOUND;
+        assert!(longest <= S(600) / 3, "{longest:?}");
     }
 
     #[test]

@@ -1387,8 +1387,8 @@ pub fn main() -> Result<()> {
             // FR-84 D3 — a requested restart leaves with its own code (launchd
             // relaunches only a non-zero exit). Diverges when it applies.
             exit_for_requested_restart();
-            // The daemon returning normally is a shutdown. The main thread is
-            // inside AppKit and will not notice, so say so explicitly.
+            // A shutdown, which the main thread inside AppKit will not notice: say so.
+            logging::finish();
             std::process::exit(0);
         })
         .context("spawning the daemon thread")?;
@@ -2395,7 +2395,7 @@ static DAEMON_RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// once the runtime is dropped, so no overlay task can re-pin behind it.
 fn purge_after_daemon() {
     if DAEMON_RAN.load(std::sync::atomic::Ordering::SeqCst) {
-        roomlerd::purge_exit_routes();
+        roomlerd::purge_exit_routes_after_daemon();
     }
 }
 
@@ -2415,10 +2415,10 @@ fn exit_for_requested_restart() {
     let Some(&code) = REQUESTED_RESTART_EXIT.get() else {
         return;
     };
-    // Belt, not load-bearing: the teardown above already ran. A requested
-    // restart must never leave the host blackholed for the seconds until the
-    // relaunched daemon's own boot reconciler runs (P5/A2).
-    roomlerd::purge_exit_routes();
+    // #5223 — the host is purged by now (`purge_after_daemon`), on every road here.
+    // A second purge waited for each of its slow steps once more: the DNS purge,
+    // and the revert a stop began, which can take its whole bound (#5050).
+    //
     // #1684 — likewise idempotent: `run_cmd` already tore the virtual desktop
     // down on its way here, so this only matters if a future exit path reaches
     // `exit_for_requested_restart` without unwinding `run_cmd`. Cheap insurance
@@ -6501,7 +6501,7 @@ async fn run_cmd(
     // against an OS stop that landed in the same instant: `systemctl stop`,
     // a `launchctl bootout`, an admin's `kill` asked this process to STAY
     // down, and relaunching it would fight them.
-    let restart_exit = if graceful_shutdown && !os_initiated_stop {
+    let restart_exit = if roomlerd::runtime_exit::leaves(graceful_shutdown, os_initiated_stop) {
         restart.accepted_exit_code()
     } else {
         None
