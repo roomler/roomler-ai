@@ -14,7 +14,6 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use association_internal::*;
 use association_stats::*;
@@ -22,6 +21,7 @@ use bytes::{Bytes, BytesMut};
 use portable_atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize};
 use rand::random;
 use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::time::Instant; // roomler (#5211)
 use util::Conn;
 
 use crate::chunk::chunk_abort::ChunkAbort;
