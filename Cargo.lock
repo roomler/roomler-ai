@@ -11067,6 +11067,7 @@ dependencies = [
  "turn",
  "webpki-roots 0.26.11",
  "webrtc-util",
+ "x509-parser",
 ]
 
 [[package]]

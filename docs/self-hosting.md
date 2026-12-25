@@ -294,7 +294,8 @@ to use nothing else. It is optional: the DERP floor over the API's own port keep
 remote desktop, tunnels, SSH and the overlay connected without it. That is also
 how a broken coturn goes unnoticed. `/health` stays 200, the server keeps
 advertising the TURN URLs, and the only sign is in a client's log:
-`TURN allocate failed … attribute not found` when nothing answers on 3478.
+`TURN allocate failed … no answer to any try` when nothing answers on 3478
+(`attribute not found` from a daemon older than #2781).
 
 ### How to tell that it is healthy
 

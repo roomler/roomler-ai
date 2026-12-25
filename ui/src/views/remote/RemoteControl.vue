@@ -1105,6 +1105,27 @@
             {{ t('remote.session.endedByHost.reconnect') }}
           </v-btn>
         </template>
+        <!-- #2781 - the device's network lets nothing through. The alert above
+             says why and what helps; trying again is the person's to ask for,
+             since this page no longer does it on its own. -->
+        <template v-else-if="rc.endedBy.value === 'no_path'">
+          <v-icon size="96" color="warning">mdi-lan-disconnect</v-icon>
+          <p class="text-h6 mt-2" data-testid="rc-no-path">
+            {{ t('remote.session.noPath.title') }}
+          </p>
+          <v-btn
+            color="primary"
+            variant="flat"
+            size="small"
+            class="mt-3"
+            prepend-icon="mdi-refresh"
+            :disabled="!canConnect"
+            data-testid="rc-no-path-retry"
+            @click="startSession"
+          >
+            {{ t('remote.session.noPath.retry') }}
+          </v-btn>
+        </template>
         <template v-else>
           <v-icon size="96" color="grey-lighten-1">mdi-desktop-classic</v-icon>
           <p class="text-body-1 mt-2">
@@ -1185,6 +1206,36 @@
           </v-card-actions>
         </v-card>
         </v-dialog>
+      </div>
+
+      <!-- #2781 - the device named no network path, and this page asks again by
+           itself, half a minute later at most. The notice above says why and
+           what helps. Ahead of the two stages below, which say what a session
+           before the redial left (the computer sleeps, no picture): the device
+           has spoken since, and only here can the person ask at once. -->
+      <div
+        v-else-if="rc.phase.value === 'reconnecting' && rc.noPathRetrying.value"
+        class="empty-state"
+        data-testid="rc-no-path-waiting"
+      >
+        <v-icon size="96" color="warning">mdi-lan-disconnect</v-icon>
+        <p class="text-h6 mt-2">{{ t('remote.session.noPath.title') }}</p>
+        <p class="text-body-2 text-medium-emphasis">{{ t('remote.session.noPath.waiting') }}</p>
+        <div class="d-flex justify-center ga-2 mt-3">
+          <v-btn
+            color="primary"
+            variant="flat"
+            size="small"
+            prepend-icon="mdi-refresh"
+            data-testid="rc-no-path-retry-now"
+            @click="rc.retryNow()"
+          >
+            {{ t('remote.session.noPath.retry') }}
+          </v-btn>
+          <v-btn variant="tonal" size="small" data-testid="rc-no-path-cancel" @click="leave()">
+            Cancel
+          </v-btn>
+        </div>
       </div>
 
       <!-- FR-93 P5j — the computer said it was going to sleep, and this viewer

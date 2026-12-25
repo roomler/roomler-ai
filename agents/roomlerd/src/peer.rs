@@ -519,6 +519,8 @@ impl AgentPeer {
         }
         // FR-148 P4 — the carrier rank, when its switch is on (`rc_overlay`).
         rc_overlay.rank_ice(&mut setting);
+        // #2781 — what each TURN server's allocation comes to (`no_path`).
+        let relay_report = no_path::report_into(&mut setting);
         // FR-101 P1: GCM-only DTLS, replay windows at 64; FR-167 D36: the paths' SCTP packet.
         let transport = crate::rc_transport::Policy::from_env().for_paths(&media_paths);
         transport.apply(&mut setting);
@@ -1179,6 +1181,16 @@ impl AgentPeer {
                 }
             });
         }
+
+        // #2781 — a session no network path can carry ends by name, before the
+        // viewer gives it up.
+        no_path::watch(
+            &pc,
+            session_id,
+            relay_report,
+            rc_overlay.clone(),
+            outbound.clone(),
+        );
 
         // Spawn the lock-screen monitor BEFORE wiring the data-channel
         // callback so the input handler can subscribe to LockState
@@ -16294,6 +16306,8 @@ mod encode_stage_ffmpeg;
 // FR-167 D33 row 4 (R10b) — the DataChannel dispatcher with `cell_table` on,
 // at the pump's spawn: the binding's pump, its pre-open, the binding held.
 mod dc_on;
+// #2781 — a session no network path can carry ends by name.
+mod no_path;
 // #5099 — the pumps' two reads of the constrained flag, on a relay learnt as
 // peer-reflexive, through real peers.
 #[cfg(all(test, any(feature = "vp9-444", feature = "ffmpeg-encoder")))]

@@ -3427,13 +3427,13 @@ jobs:
             timeout: 15
             patches: webrtc-sctp webrtc-ice rtp
             args: --lib
-          # Since FR-148 P4 the fork holds the carrier rank, and
-          # agent_carrier_rank_test.rs is its only proof: the candidates'
-          # priorities, the pair order, the follow gate and the checks after
-          # the first selection, against a real TURN server on vnet.
+          # agent_carrier_rank_test.rs is the only proof of FR-148 P4's rank,
+          # against a real TURN server on vnet; #2781's gather cell reads what
+          # the turn fork says of a server that never answers.
           - crate: webrtc-ice
             runner: ubuntu-latest
             timeout: 15
+            patches: turn
             args: --lib
           - crate: webrtc-sctp
             runner: ubuntu-latest
