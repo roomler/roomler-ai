@@ -1092,13 +1092,15 @@ pub fn purge_exit_dns_before_exit(wait: Duration, say_look: bool) -> bool {
 /// processes end, so every DNS change this start makes waits for them as it
 /// waits for its own. Returns their pids.
 ///
-/// #5236 — a DNS change that outlived its process counts as well, for
-/// [`handoff::CHANGE_WAIT`] at most. It may have added a rule after this start's own
-/// look at the store, one that nothing of this start knows of. So once it has
-/// ended, [`purge_exit_dns`] looks again. That is still in flight: every DNS change
-/// of this start comes after it, so it can only find what an earlier start left. A
-/// stop in between does not call it off: the exit's own look may have come too early
-/// as well, and a purge started here is on the next start's record too.
+/// #5236 — a DNS change that outlived its process counts as well, until
+/// [`handoff::CHANGE_WAIT`] after its program began. It may have added a rule after
+/// this start's own look at the store, one that nothing of this start knows of. So
+/// once it has ended, [`purge_exit_dns`] looks again. That is still in flight: every
+/// DNS change of this start comes after it, so it can only find what an earlier start
+/// left. A stop in between does not call it off for as long as this process lives:
+/// the exit's own look may have come too early as well, and a purge started here is
+/// on the next start's record too. Once the process has ended nobody waits and
+/// nobody looks, but the program stays on the record for the next start.
 ///
 /// An entry whose process has ended, or whose pid now names a process created
 /// at another time, is dropped from the record. The live ones stay in it, so an
@@ -1110,7 +1112,7 @@ pub fn adopt_handed_over_purges() -> Vec<u32> {
             .into_iter()
             .map(|(entry, process)| {
                 EXIT_DNS_PURGES.run_within(Duration::ZERO, move || {
-                    handoff::see_out(entry, &process, entry.bound(), purge_exit_dns);
+                    handoff::see_out(entry, &process, purge_exit_dns);
                 });
                 entry.pid
             })
@@ -1133,7 +1135,7 @@ pub fn adopt_handed_over_purges() -> Vec<u32> {
 mod handoff {
     use std::os::windows::io::AsRawHandle;
     use std::sync::{Mutex, MutexGuard};
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -1149,11 +1151,14 @@ mod handoff {
     const VALUE: &str = "ExitDnsPurge";
     /// More purges left running at once than this is not one host's exits.
     const MAX_ENTRIES: usize = 16;
-    /// #5236 — how long a start's DNS changes wait for one of the start before.
-    /// Unloaded it ends within 3 s, and on a guest under full load a purge took 45 s
-    /// (#3440). The bound is for one that never ends: the overlay's bring-up waits
-    /// for its DNS change, so without it the overlay would stay down for as long as
-    /// that program is there, a restart of the daemon included.
+    /// #5236 — how long after its program began a start's DNS changes still wait for
+    /// one of the start before. Unloaded it ends within 3 s. On a guest under full
+    /// load a purge took 45 s (#3440) and 158.68 s (#3291), and both ended with the
+    /// load, so neither is a ceiling. The bound is a choice, not a measured one: how
+    /// long the overlay may stay down for such a program. The bring-up waits for its
+    /// DNS change, so the whole overlay of every organisation waits, not the names
+    /// alone. Without a bound a program that never ends would keep it down for as
+    /// long as it is there, a restart of the daemon included.
     pub(super) const CHANGE_WAIT: Duration = Duration::from_secs(120);
 
     #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -1168,10 +1173,23 @@ mod handoff {
     }
 
     impl Entry {
-        /// How long a start waits for it. A purge is waited for to its end.
-        pub(super) fn bound(&self) -> Option<Duration> {
-            self.change.then_some(CHANGE_WAIT)
+        /// How long a start still waits for it, `now` as [`Self::created`]. A purge is
+        /// waited for to its end. A change's time counts from its program's birth, so
+        /// one that hangs costs [`CHANGE_WAIT`] once and not at every start. A clock set
+        /// forward since makes the wait shorter, and one set back never longer than that.
+        fn bound(&self, now: u64) -> Option<Duration> {
+            let age = Duration::from_nanos(now.saturating_sub(self.created).saturating_mul(100));
+            self.change.then(|| CHANGE_WAIT.saturating_sub(age))
         }
+    }
+
+    /// The time of day in [`Entry::created`]'s units.
+    fn now() -> u64 {
+        const UNIX_EPOCH_HERE: u64 = 116_444_736_000_000_000;
+        let since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        UNIX_EPOCH_HERE + u64::try_from(since.as_nanos() / 100).unwrap_or_default()
     }
 
     /// Held from a read of the record to its write: two organisations' DNS changes
@@ -1200,7 +1218,7 @@ mod handoff {
     impl Process {
         /// Until the process ends, or for `bound` at most: false where that came
         /// first.
-        pub(super) fn wait(&self, bound: Option<Duration>) -> bool {
+        fn wait(&self, bound: Option<Duration>) -> bool {
             // SAFETY: a live handle opened with SYNCHRONIZE.
             unsafe { WaitForSingleObject(self.0, bound.map_or(INFINITE, millis)) != WAIT_TIMEOUT }
         }
@@ -1294,18 +1312,13 @@ mod handoff {
         live
     }
 
-    /// #5236 — wait for `entry`'s program, for `bound` at most. `look` then sees to what
-    /// it left, if it was a DNS change's.
+    /// #5236 — wait for `entry`'s program, for as long as [`Entry::bound`] says and no
+    /// caller. `look` then sees to what it left, if it was a DNS change's.
     ///
     /// ⚠️ Not where the bound came first: this start's own DNS changes go on then, and
     /// a purge beside them would take their rules out.
-    pub(super) fn see_out(
-        entry: Entry,
-        process: &Process,
-        bound: Option<Duration>,
-        look: impl FnOnce(),
-    ) {
-        if !process.wait(bound) {
+    pub(super) fn see_out(entry: Entry, process: &Process, look: impl FnOnce()) {
+        if !process.wait(entry.bound(now())) {
             tracing::warn!(
                 pid = entry.pid,
                 "dns: a DNS change of the start before has not ended; this start's go on \
@@ -1535,7 +1548,7 @@ mod handoff {
                 let process = open_running(entry).expect("the live child");
                 let (looked_tx, looked) = std::sync::mpsc::channel();
                 gate.run_within(Duration::ZERO, move || {
-                    see_out(entry, &process, entry.bound(), || {
+                    see_out(entry, &process, || {
                         let ended = open_running(entry).is_none();
                         std::thread::sleep(Duration::from_millis(500));
                         let _ = looked_tx.send(ended);
@@ -1547,25 +1560,66 @@ mod handoff {
             }
         }
 
-        /// #5236 — a purge is waited for to its end, a DNS change for a bound: one
-        /// that never ends holds the next start's changes no longer than that, and no
-        /// look follows it.
+        /// #5236 — a purge is waited for to its end, a DNS change until its program is
+        /// 2 min old, whatever a start finds it at and whatever the clock says.
+        #[test]
+        fn a_change_is_waited_for_until_2_min_after_it_began() {
+            const SECOND: u64 = 10_000_000;
+            let born = 133_000_000_000_000_000;
+            let entry = |change| Entry {
+                pid: 7,
+                created: born,
+                change,
+            };
+            for (now, left) in [
+                (born, 120),
+                (born + 30 * SECOND, 90),
+                (born + 120 * SECOND, 0),
+                (born + 86_400 * SECOND, 0),
+                (born - 86_400 * SECOND, 120),
+                (0, 120),
+                (u64::MAX, 0),
+            ] {
+                let bound = Some(Duration::from_secs(left));
+                assert_eq!(entry(true).bound(now), bound, "{now}");
+                assert_eq!(entry(false).bound(now), None, "{now}");
+            }
+
+            // And the clock it is held against is the one of a program's birth.
+            let mut child = sleeper(5);
+            let left = Entry {
+                change: true,
+                ..entry_of(&child)
+            }
+            .bound(now())
+            .expect("a change has a bound");
+            let _ = child.kill();
+            let _ = child.wait();
+            assert!(
+                left > CHANGE_WAIT - Duration::from_secs(20) && left <= CHANGE_WAIT,
+                "{left:?}"
+            );
+        }
+
+        /// #5236 — a DNS change that never ends holds the next start's changes for its
+        /// bound and no longer, and no look follows it.
         #[test]
         fn a_change_that_does_not_end_holds_the_gate_for_its_bound_alone() {
             static GATE: PurgeGate = PurgeGate::new();
             let mut child = sleeper(30);
-            let purge = entry_of(&child);
-            assert_eq!(purge.bound(), None);
             let change = Entry {
                 change: true,
-                ..purge
+                ..entry_of(&child)
             };
-            assert_eq!(change.bound(), Some(CHANGE_WAIT));
             let process = open_running(change).expect("the live child");
-            let bound = Some(Duration::from_millis(500));
+            // As one that is half a second short of its 2 min.
+            let old = Entry {
+                created: change.created - 1_195_000_000,
+                ..change
+            };
             let (looked_tx, looked) = std::sync::mpsc::channel();
             assert!(!GATE.run_within(Duration::ZERO, move || {
-                see_out(change, &process, bound, || {
+                see_out(old, &process, || {
                     let _ = looked_tx.send(());
                 });
             }));
