@@ -20,8 +20,8 @@
 //! ⚠️ Fail CLOSED. A reading older than [`STALE`] (the watcher died, logind
 //! went away) is `Away`, and so is a seat logind cannot vouch for.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::WaitFor;
@@ -117,6 +117,10 @@ fn store(on_screen: Option<OnScreen>) {
 /// The seat's active session, from the watcher (started on first use, with
 /// one reading taken here first so the answer is never "not yet looked").
 pub(crate) fn on_screen() -> Option<OnScreen> {
+    #[cfg(test)]
+    if let Some(here) = SEAT_HERE.with(|s| s.borrow().clone()) {
+        return here;
+    }
     start();
     let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     seen.as_ref()
@@ -136,10 +140,28 @@ pub(crate) fn now(bound: &str) -> Guard {
 /// with only [`VIEWING`] to go by, opened enigo.
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 
-/// Automatic captures whose guard is open at this moment. Input that a system
-/// install switched on by itself (uinput, FR-95 P2) is injected only while
-/// one is: a controller who cannot see the screen must not type into it.
+/// Automatic captures whose guard is open at this moment, and whose viewer has
+/// had the time to see a picture (#3696, `drm_backend`'s `PICTURE_MARGIN`).
+/// Input that a system install switched on by itself (uinput, FR-95 P2) is
+/// injected only while one is: a controller who cannot see the screen must not
+/// type into it. Without one, a wake is let through ([`waking`], #3696), and
+/// the release of what is down.
 static VIEWING: AtomicUsize = AtomicUsize::new(0);
+
+/// #3696 — automatic captures whose OPEN waits for a display that is off, and
+/// those which opened through that wait a moment ago ([`WakingMark`]). The
+/// controller of each has no picture yet, so none is counted in [`VIEWING`].
+static WAKING: Mutex<Vec<Waking>> = Mutex::new(Vec::new());
+
+/// One entry of [`WAKING`].
+struct Waking {
+    id: u64,
+    /// The person's session the capture is bound to.
+    session: String,
+    /// Set once nobody waits for that open any more: its session ended. Once
+    /// the capture is open, one that nobody sets ([`WakingMark::opened`]).
+    abandoned: Arc<AtomicBool>,
+}
 
 /// Whether an automatic capture is alive (its guard open or not).
 pub(crate) fn live() -> bool {
@@ -156,11 +178,95 @@ thread_local! {
     /// input arbiter's tests read no other test's automatic capture.
     pub(crate) static LIVE_HERE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    /// #3696 — as [`LIVE_HERE`], for [`viewing`].
+    pub(crate) static VIEWING_HERE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// #3696 — `Some(seat)` answers [`on_screen`] on this thread: a test's
+    /// seat, with no logind asked and no watcher started.
+    pub(crate) static SEAT_HERE: std::cell::RefCell<Option<Option<OnScreen>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Whether an automatic capture is reading a person's unlocked session now.
 pub(crate) fn viewing() -> bool {
+    #[cfg(test)]
+    if let Some(here) = VIEWING_HERE.with(std::cell::Cell::get) {
+        return here;
+    }
     VIEWING.load(Ordering::Relaxed) > 0
+}
+
+/// #3696 — whether an automatic capture's open waits for a display that is
+/// off, or its first picture is still on the way to the controller, while the
+/// person it is bound to is on screen, unlocked: a controller's input may wake
+/// that display, and do nothing else (`uinput_backend`).
+///
+/// ⚠️ The seat is read here, at each input, never when the wait began: a
+/// screen that locked in the dark, the login screen, another person's session
+/// and a logout are each closed from logind's word on, as [`guard`] says. So
+/// is a wait whose session has ended.
+pub(crate) fn waking() -> bool {
+    let waiting = WAKING.lock().unwrap_or_else(|e| e.into_inner());
+    waiting
+        .iter()
+        .any(|w| !w.abandoned.load(Ordering::Relaxed) && now(&w.session) == Guard::Open)
+}
+
+/// #3696 — one automatic capture whose open waits for a display that is off,
+/// from the moment the wait is told until its first picture had the time to
+/// reach the controller (`DrmCapture::guarded` holds it from the open on). In
+/// [`WAKING`], and in [`LIVE`] too: the input a session opens meanwhile is the
+/// automatic uinput. Never in [`VIEWING`].
+#[derive(Debug)]
+pub(crate) struct WakingMark {
+    id: u64,
+    _live: ViewingMark,
+}
+
+impl WakingMark {
+    /// For a capture bound to `session`, whose open is dropped once
+    /// `abandoned` is set.
+    pub(crate) fn new(session: &str, abandoned: Arc<AtomicBool>) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        // First: the live edge below opens the input, which may ask at once.
+        WAKING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Waking {
+                id,
+                session: session.to_string(),
+                abandoned,
+            });
+        Self {
+            id,
+            _live: ViewingMark::default(),
+        }
+    }
+
+    /// The wait is over and the capture is open: the mark now ends with the
+    /// capture that holds it.
+    ///
+    /// ⚠️ No longer with `abandoned`: an open's flag is set as soon as the open
+    /// has returned, successful or not (`capture::SetOnDrop`), and with it the
+    /// mark would let nothing through from that moment.
+    pub(crate) fn opened(self) -> Self {
+        let mut waiting = WAKING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = waiting.iter_mut().find(|w| w.id == self.id) {
+            w.abandoned = Arc::default();
+        }
+        drop(waiting);
+        self
+    }
+}
+
+impl Drop for WakingMark {
+    fn drop(&mut self) {
+        WAKING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|w| w.id != self.id);
+    }
 }
 
 /// One automatic capture's share of both counts: in [`LIVE`] from creation
@@ -198,6 +304,63 @@ impl Drop for ViewingMark {
         self.set(false);
         LIVE.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// #3696 — a test's seat on this thread: what [`on_screen`] answers, with
+/// [`viewing`] reading `false` unless the test says otherwise. It holds the
+/// tests that make marks apart, because [`LIVE`] and [`VIEWING`] are the
+/// process's.
+#[cfg(test)]
+pub(crate) struct Seat(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl Seat {
+    /// Session `id` of a person is on screen, unlocked.
+    pub(crate) fn unlocked(id: &str) -> Self {
+        let seat = Self(marks_of_one_test());
+        VIEWING_HERE.with(|v| v.set(Some(false)));
+        seat.shows(Some(OnScreen {
+            id: id.into(),
+            class: "user".into(),
+            locked: false,
+            closing: false,
+        }));
+        seat
+    }
+
+    pub(crate) fn shows(&self, on_screen: Option<OnScreen>) {
+        SEAT_HERE.with(|s| *s.borrow_mut() = Some(on_screen));
+    }
+
+    /// The session on screen locks, or unlocks.
+    pub(crate) fn locks(&self, locked: bool) {
+        self.shows(on_screen().map(|s| OnScreen { locked, ..s }));
+    }
+
+    /// [`viewing`] reads the marks themselves: this test's, since no other
+    /// test makes one meanwhile.
+    pub(crate) fn reads_the_marks(&self) {
+        VIEWING_HERE.with(|v| v.set(None));
+    }
+
+    /// An automatic capture reads the session on screen, or stops.
+    pub(crate) fn is_viewed(&self, viewed: bool) {
+        VIEWING_HERE.with(|v| v.set(Some(viewed)));
+    }
+}
+
+#[cfg(test)]
+impl Drop for Seat {
+    fn drop(&mut self) {
+        VIEWING_HERE.with(|v| v.set(None));
+        SEAT_HERE.with(|s| *s.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+fn marks_of_one_test() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// #4069 — what an automatic capture's live edge runs: the input arbiter sets
@@ -442,6 +605,7 @@ mod tests {
     /// mark gives both shares back.
     #[test]
     fn a_viewing_mark_counts_while_alive_and_open_and_never_after_drop() {
+        let _alone = marks_of_one_test();
         let (live0, view0) = (
             LIVE.load(Ordering::Relaxed),
             VIEWING.load(Ordering::Relaxed),
@@ -470,6 +634,41 @@ mod tests {
         a.set(true);
         drop(a);
         assert_eq!(VIEWING.load(Ordering::Relaxed), view0);
+        assert_eq!(LIVE.load(Ordering::Relaxed), live0);
+    }
+
+    /// #3696 — an open that waits for a dark display counts as alive, so the
+    /// input a session opens meanwhile is the automatic uinput, and never as
+    /// viewing. It may wake while its own person is on screen, unlocked: not
+    /// for another person, not behind a lock, and not once its session ended
+    /// or it is dropped.
+    #[test]
+    fn a_waking_mark_is_alive_never_viewing_and_wakes_only_for_its_own_person() {
+        let seat = Seat::unlocked("3696-a");
+        let (live0, view0) = (
+            LIVE.load(Ordering::Relaxed),
+            VIEWING.load(Ordering::Relaxed),
+        );
+        assert!(!waking(), "nobody waits");
+        let gone = Arc::new(AtomicBool::new(false));
+        let mark = WakingMark::new("3696-a", gone.clone());
+        assert_eq!(LIVE.load(Ordering::Relaxed), live0 + 1);
+        assert_eq!(VIEWING.load(Ordering::Relaxed), view0);
+        assert!(waking());
+        seat.locks(true);
+        assert!(!waking(), "locked");
+        seat.locks(false);
+        assert!(waking(), "unlocked again");
+        seat.shows(Some(s("3696-b", "user", false)));
+        assert!(!waking(), "another person's session");
+        seat.shows(None);
+        assert!(!waking(), "a seat nobody vouches for");
+        seat.shows(Some(s("3696-a", "user", false)));
+        gone.store(true, Ordering::Relaxed);
+        assert!(!waking(), "its session ended");
+        gone.store(false, Ordering::Relaxed);
+        drop(mark);
+        assert!(!waking(), "dropped");
         assert_eq!(LIVE.load(Ordering::Relaxed), live0);
     }
 

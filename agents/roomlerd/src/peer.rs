@@ -6138,6 +6138,8 @@ fn media_waiting_payload(wait: crate::capture::OpenWait) -> String {
         // does; a system install's own sentence.
         WaitFor::GuardLocked => ("screen_unlock", MEDIA_WAITING_HINT_UNLOCK_SYSTEM),
         WaitFor::GuardAway => ("session_away", MEDIA_WAITING_HINT_AWAY_SYSTEM),
+        // #3696 — its open waits for a display that is off.
+        WaitFor::GuardDark => ("display_wake", MEDIA_WAITING_HINT_WAKE_SYSTEM),
     };
     format!(
         r#"{{"t":"rc:media-waiting","for":"{for_}","waits_ms":{},"hint":"{hint}"}}"#,
@@ -6188,6 +6190,19 @@ const MEDIA_WAITING_HINT_WAKE: &str = "This computer's display is off: it went t
      mouse or pressing a key wakes it, from this viewer when it controls the computer, or at the \
      computer itself; the picture comes back by itself.";
 
+/// #3696 — the hint while a system install's automatic capture waits, at its
+/// open, for a display that is off. Its input only wakes the display until about
+/// a second after the first picture left (`drm_backend`, `PICTURE_MARGIN`), so
+/// the sentence says what becomes of a click or a key, and until when.
+#[cfg_attr(
+    not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
+    allow(dead_code)
+)]
+const MEDIA_WAITING_HINT_WAKE_SYSTEM: &str = "This computer's display is off: it went to sleep. \
+     Moving the mouse or pressing a key wakes it, from this viewer when it controls the computer, \
+     or at the computer itself. Until the picture is back, and for a moment after it, a click or a \
+     key from this viewer does nothing but wake the display. The picture comes back by itself.";
+
 /// FR-93 P5f — the hint while this user's session is in the background. A
 /// per-user install shares only its own user's session, and it is switched
 /// back at the computer.
@@ -6201,7 +6216,7 @@ const MEDIA_WAITING_HINT_AWAY: &str = "This computer is showing the login screen
 
 /// FR-95 P2 — the hint while the person a system install's automatic capture
 /// is bound to has locked their screen. It reads nothing and injects nothing
-/// there, so the screen is unlocked at the computer.
+/// but a release there, so the screen is unlocked at the computer.
 #[cfg_attr(
     not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
     allow(dead_code)
@@ -15965,6 +15980,16 @@ mod codec_cap_tests {
         assert_eq!(f, "display_wake");
         assert!(hint.contains("display is off"), "{hint}");
         assert!(hint.contains("wakes it"), "{hint}");
+        assert!(!hint.contains("nothing but"), "{hint}");
+        // #3696 — a system install's automatic capture, before its first
+        // picture: the same `for`, what becomes of a click or a key, and until
+        // when.
+        let (f, hint, _) = read(WaitFor::GuardDark);
+        assert_eq!(f, "display_wake");
+        assert!(hint.contains("display is off"), "{hint}");
+        assert!(hint.contains("wakes it"), "{hint}");
+        assert!(hint.contains("does nothing but wake"), "{hint}");
+        assert!(hint.contains("and for a moment after it"), "{hint}");
         // FR-93 P5f — this user's session in the background.
         let (f, hint, _) = read(WaitFor::SessionAway);
         assert_eq!(f, "session_away");

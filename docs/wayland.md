@@ -135,7 +135,7 @@ Two messages carry it (`useRemoteControl.ts`, `mediaWaitingCopy`).
 | `rc:media-unavailable` | `backend_error`: *"…reading the scanout needs CAP_SYS_ADMIN (root)…"* (the same release; before it, the session re-created itself with no reason) | `drm_capture` is set on a per-user install, which cannot read the scanout | `roomler config clear drm_capture`: the desktop's own screencast takes over |
 | `rc:media-waiting` | `person_at_screen` | the desktop portal is asking the person at the screen to share it (or to allow remote control) | someone at the computer answers; the viewer waits for the dialog's deadline instead of reconnecting |
 | `rc:media-waiting` | `screen_unlock` | GNOME's screen is locked, and GNOME shares no locked screen | unlock it at the computer; the picture comes back by itself |
-| `rc:media-waiting` | `display_wake` | the display is off, so DRM has no scanout to read | move the viewer's mouse, or any input at the computer |
+| `rc:media-waiting` | `display_wake` | the display is off, so DRM has no scanout to read | move the viewer's mouse, or any input at the computer. On a system install that captures by itself, a click or a key from the viewer only wakes the display until the picture is there, and for a moment after it (#3696) |
 | `rc:media-waiting` | `session_away` (0.4.136) | the computer shows the login screen or another user's session, and a per-user install shares only its own user's | switch back to that session at the computer |
 | `rc:media-waiting` | `host_sleep` (FR-93 P5h) | the computer is going to sleep; the viewer then loses the connection | wake the computer; the viewer reconnects by itself, and the new session names what still holds the picture back (often the lock) |
 

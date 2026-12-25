@@ -657,7 +657,9 @@ pub trait InputInjector: Send {
 
     /// FR-95 P2 — this injector was switched on by a system install by itself
     /// (uinput for the automatic DRM capture), and injects only while that
-    /// capture reads the person's unlocked session. Default: `false`.
+    /// capture reads the person's unlocked session, or (#3696) as much as wakes
+    /// their display until the picture is there, and lets go of what is down.
+    /// Default: `false`.
     fn automatic(&self) -> bool {
         false
     }

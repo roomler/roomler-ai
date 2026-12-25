@@ -861,21 +861,73 @@ struct Guarded {
     /// Counted in `seat_guard::viewing` while open, so the automatic input
     /// injects only then.
     mark: super::seat_guard::ViewingMark,
+    /// #3696 — set for a capture that opened through the wait for a dark
+    /// display, until its viewer has had the time to see the first picture. It
+    /// is not counted as viewing before that: the input that woke the display
+    /// goes on waking it, and does nothing else.
+    unseen: Option<Unseen>,
+}
+
+/// #3696 — a capture whose viewer has no picture yet.
+struct Unseen {
+    _waking: super::seat_guard::WakingMark,
+    /// When the first frame went to the pump.
+    first_frame: Option<Instant>,
+}
+
+/// #3696 — how long after its first frame went to the pump a capture that
+/// opened through the wait for a dark display is counted as viewing. An open is
+/// no picture: the frame is still to be encoded, sent and painted, and the
+/// viewer takes its notice down at a tick of its own, one a second
+/// (`RC_WATCHDOG_TICK_MS`). Measured with the viewer on the same machine
+/// (0.4.258): painted 0.15 and 0.17 s after the open, the notice down within
+/// 1.1 s of it.
+const PICTURE_MARGIN: Duration = Duration::from_secs(1);
+
+impl Guarded {
+    /// What the guard says now, with the mark set to it: viewing while it is
+    /// open and the viewer has had the time to see a picture.
+    fn look(&mut self, now: Instant) -> super::seat_guard::Guard {
+        let guard = super::seat_guard::now(&self.session);
+        let seen = self.unseen.as_ref().is_none_or(|u| {
+            u.first_frame
+                .is_some_and(|at| now.saturating_duration_since(at) >= PICTURE_MARGIN)
+        });
+        // This mark first, then the wake's away, so the input never sees a gap.
+        self.mark
+            .set(guard == super::seat_guard::Guard::Open && seen);
+        if seen {
+            self.unseen = None;
+        }
+        guard
+    }
 }
 
 impl DrmCapture {
     /// FR-95 P2 — bind this capture to `session`: it reads the scanout only
     /// while that session is on screen, unlocked (`seat_guard`).
-    pub fn guarded(mut self, session: String) -> Self {
-        // Counted from the open, not the first frame: the session's input
+    ///
+    /// #3696 — `waking` is the mark of an open that waited for a dark display
+    /// (`capture::open_through_dark`), kept until the first picture had the time
+    /// to reach the viewer.
+    pub(crate) fn guarded(
+        mut self,
+        session: String,
+        waking: Option<super::seat_guard::WakingMark>,
+    ) -> Self {
+        // Alive from the open, not the first frame: the session's input
         // reach is read as the capture opens, and must already see it.
-        let mut mark = super::seat_guard::ViewingMark::default();
-        mark.set(super::seat_guard::now(&session) == super::seat_guard::Guard::Open);
-        self.guard = Some(Guarded {
+        let mut guarded = Guarded {
             session,
             closed: None,
-            mark,
-        });
+            mark: super::seat_guard::ViewingMark::default(),
+            unseen: waking.map(|waking| Unseen {
+                _waking: waking,
+                first_frame: None,
+            }),
+        };
+        guarded.look(Instant::now());
+        self.guard = Some(guarded);
         self
     }
 
@@ -1624,8 +1676,7 @@ impl ScreenCapture for DrmCapture {
             // pixels never leave the card. Looked at again a quarter of a
             // second on, like a dark display.
             if let Some(g) = self.guard.as_mut() {
-                let now = super::seat_guard::now(&g.session);
-                g.mark.set(now == super::seat_guard::Guard::Open);
+                let now = g.look(Instant::now());
                 if now != super::seat_guard::Guard::Open {
                     if g.closed != Some(now) {
                         info!(session = %g.session, guard = ?now, "drm capture: the person's session is not on screen, unlocked; reading nothing until it is (FR-95 P2)");
@@ -1666,6 +1717,9 @@ impl ScreenCapture for DrmCapture {
                 WorkerReply::Grabbed(Grabbed::Frame(frame)) => {
                     self.width = frame.width;
                     self.height = frame.height;
+                    if let Some(u) = self.guard.as_mut().and_then(|g| g.unseen.as_mut()) {
+                        u.first_frame.get_or_insert_with(Instant::now);
+                    }
                     return Ok(Some(*frame));
                 }
                 WorkerReply::Grabbed(Grabbed::Nothing) => return Ok(None),
@@ -2311,6 +2365,128 @@ mod tests {
             panic!("the run's end reaches the pump as an error");
         };
         assert!(format!("{e:#}").contains("grabs in a row"), "{e:#}");
+    }
+
+    /// #3696 — an open is no picture. A capture that opened through the wait for
+    /// a dark display goes on as the wait did, a click and a key waking and doing
+    /// nothing else, until its first frame has gone out and a second has passed;
+    /// then they go through whole, on a still screen too. The open's own flag,
+    /// set as soon as the open has returned (`SetOnDrop`), does not end it, and a
+    /// lock in that time closes it at once. A capture whose open did not wait
+    /// counts from its open, as before.
+    #[cfg(feature = "uinput-input")]
+    #[test]
+    fn a_click_and_a_key_only_wake_until_the_first_picture_had_time_to_arrive() {
+        use crate::capture::seat_guard::Seat;
+        use crate::input::uinput_backend::on_paper;
+        use crate::input::{Button, InputInjector, InputMsg};
+        use std::cell::Cell;
+        use std::sync::atomic::AtomicBool;
+        const PERSON: &str = "3696-handover";
+        let seat = Seat::unlocked(PERSON);
+        seat.reads_the_marks();
+        let (mut inj, mut paper) = on_paper::automatic();
+        // One Enter and one click, each to a place of its own: what they did.
+        #[derive(Debug, PartialEq)]
+        enum Did {
+            Nothing,
+            Woke,
+            Pressed,
+        }
+        let mut n = 0.0;
+        let mut types = || {
+            n += 0.001;
+            for msg in [
+                InputMsg::Key {
+                    code: 0x28,
+                    down: true,
+                    mods: 0,
+                },
+                InputMsg::MouseButton {
+                    btn: Button::Left,
+                    down: true,
+                    x: n,
+                    y: 0.5,
+                    mon: 0,
+                },
+            ] {
+                inj.inject(msg).expect("inject");
+            }
+            let written = paper.new_events();
+            if on_paper::presses_or_scrolls(&written) {
+                Did::Pressed
+            } else if on_paper::wakes(&written) {
+                Did::Woke
+            } else {
+                Did::Nothing
+            }
+        };
+        let frame = Frame {
+            width: 2,
+            height: 2,
+            stride: 8,
+            pixel_format: PixelFormat::Bgra,
+            data: vec![0u8; 16].into(),
+            monotonic_us: 0,
+            monitor: 0,
+            damage: Damage::Unknown,
+            source: None,
+        };
+        // Nothing scanned out yet, the first picture, then a still screen.
+        let mut replies = vec![
+            WorkerReply::Grabbed(Grabbed::Nothing),
+            WorkerReply::Grabbed(Grabbed::Frame(Box::new(frame))),
+        ];
+        replies.resize_with(30_000, || WorkerReply::Grabbed(Grabbed::Unchanged));
+        let mut replies = Some(replies);
+        let lit = Cell::new(false);
+        let returned = Arc::new(AtomicBool::new(false));
+        let (capture, waking) = crate::capture::open_through_dark(
+            Some(PERSON),
+            || {
+                if lit.get() {
+                    Ok(answering(replies.take().expect("one open")))
+                } else {
+                    Err("no plane is bound to a CRTC with a live framebuffer".into())
+                }
+            },
+            || Some(!lit.get()),
+            returned.clone(),
+            |_| {},
+            |_| lit.set(true),
+            Instant::now,
+        )
+        .expect("the display is lit");
+        let mut capture = capture.guarded(PERSON.into(), waking);
+        returned.store(true, Ordering::Relaxed);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        assert_eq!(types(), Did::Woke, "open, and no picture yet");
+        assert!(rt.block_on(capture.next_frame()).expect("a grab").is_none());
+        assert_eq!(types(), Did::Woke, "a grab with nothing in it");
+        let asked = Instant::now();
+        assert!(rt.block_on(capture.next_frame()).expect("a grab").is_some());
+        assert_eq!(types(), Did::Woke, "the first picture only just left");
+        seat.locks(true);
+        assert_eq!(types(), Did::Nothing, "locked");
+        seat.locks(false);
+        loop {
+            assert!(rt.block_on(capture.next_frame()).expect("a grab").is_none());
+            match types() {
+                Did::Pressed => break,
+                did => assert_eq!(did, Did::Woke),
+            }
+            assert!(asked.elapsed() < 20 * PICTURE_MARGIN, "never let through");
+        }
+        assert!(asked.elapsed() >= PICTURE_MARGIN, "{:?}", asked.elapsed());
+        drop(capture);
+        assert_eq!(types(), Did::Nothing, "the capture has gone, and its marks");
+
+        let _at_once = answering(Vec::new()).guarded(PERSON.into(), None);
+        assert_eq!(types(), Did::Pressed, "an open that did not wait");
     }
 
     /// The open's answer, the framebuffer ids GETFB2 was asked for, and the
