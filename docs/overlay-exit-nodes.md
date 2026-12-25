@@ -558,7 +558,7 @@ sequenceDiagram
 | With the MagicDNS zones' rules alone to remove it does not wait (#5223) | `ours::Left::wait` | Only the overlay's names go to the resolver that is gone, and the next start sets those rules again, behind this purge |
 | A purge still running at the bound is recorded and left running, never killed | `crates/tunnel-core/src/overlay/dns.rs:1031` (`purge_exit_dns_before_exit`), `:1185` (`hand_over`) | If nothing comes back on the host, it still removes the rule |
 | If the record cannot be written, the exit waits with no bound, as before | `crates/tunnel-core/src/overlay/dns.rs:1031` | The bound is only safe with the handoff |
-| The record lives below `HKLM\SOFTWARE`, beside the host ledger, never in a file | `crates/tunnel-core/src/overlay/dns.rs:1105`, `crates/tunnel-core/src/overlay/host_ledger.rs:405` | Any account may create a file under `%ProgramData%`, and a planted record would hold the SYSTEM daemon's DNS changes for a process of the planter's |
+| The record lives below `HKLM\SOFTWARE`, beside the host ledger, never in a file | `crates/tunnel-core/src/overlay/dns.rs:1105`, `crates/tunnel-core/src/overlay/host_ledger.rs:477` | Any account may create a file under `%ProgramData%`, and a planted record would hold the SYSTEM daemon's DNS changes for a process of the planter's |
 | A start counts every live entry in flight before its own purge | `crates/tunnel-core/src/overlay/dns.rs:1065` (`adopt_handed_over_purges`), called at `agents/roomlerd/src/lib.rs:501` | None of its DNS changes can come before the old purge ends, so the old purge cannot delete a steer the start makes |
 | An entry is live only if its pid runs and was created when the entry says | `crates/tunnel-core/src/overlay/dns.rs:1154` (`open_running`) | A pid is reused; an ended process stays openable while a handle to it is held |
 | The live entries stay in the record, the newest 16 | `crates/tunnel-core/src/overlay/dns.rs:1065`, `:1107` | A second stall before the first purge ends hands both over |
@@ -648,8 +648,9 @@ sequenceDiagram
     par the revert
         R->>R: wait for a setup step on its way
         R->>P: forwarding off, WinNAT out, read both back (a second try if that fails)
+        P->>L: nothing of ours is left: clear this run's record
         P-->>R: exit 0: both lists were read, and nothing of ours is in them
-        R->>L: forget what went
+        R->>L: forget what went, but for an adapter that was not there
     and the rest of the stop
         W->>W: clean stop, runtime let go (3 s at most), the exit's purges
     end
@@ -660,7 +661,7 @@ sequenceDiagram
         W->>L: purge the pins alone, and keep the router's half for the next start
     end
     W-->>H: gone
-    Note over P: the host ends the worker, never its children: a started PowerShell ends its work
+    Note over P: the host ends the worker, never its children: a started PowerShell ends its work, and clears the record behind it
 ```
 
 | How the daemon ends | What undoes the router | Bound |
@@ -672,8 +673,10 @@ sequenceDiagram
 
 | Rule | Where | Why |
 |---|---|---|
-| Every step a router takes on the host, setup or revert, enters the gate, and a stop closes it | `StopGate`, `crates/tunnel-core/src/overlay/nat/stop.rs:31` | An update's stop often finds a worker a few seconds old, in the middle of its setup. That step is waited for and undone, and the next is refused |
+| Every step a router takes on the host, setup or revert, enters the gate, and a stop closes it | `StopGate`, `crates/tunnel-core/src/overlay/nat/stop.rs:34` | An update's stop often finds a worker a few seconds old, in the middle of its setup. That step is waited for and undone, and the next is refused |
 | The ledger is cleared only once PowerShell has read both lists back whole; a read that fails is no answer | `stop::undo_script`, `stop::revert` | A provider that does not answer fails the change and the read alike. Read as "nothing left", it dropped the only record, and the next setup took our forwarding for the administrator's |
+| The PowerShell clears the record itself, right behind that read | `stop::undo_script`, `stop::Record` | It outlives a worker that is ended at the 8 s, and the clearing was the worker's. Field, 0.4.259 on a Windows 11 lab computer: in two of four stops the host ended up clean and the record did not, and the next start purged a router that was gone. It would also have switched off forwarding an administrator had turned on there since. A record with a pin in it, or with an adapter that Windows no longer knows, still waits for the next start. **Known limit:** an adapter that is only unplugged or switched off still has an index, so it counts as undone and its record goes, though it may forward again when it is back |
+| Each record names the run that wrote it, and the PowerShell ends at the first step that finds another run's, or finds its own gone where it stood as the PowerShell began | `HostLedger::run`, `host_ledger::this_run`, `stop::Record` | It can still be at work when the next start sets its router up, and that one records an adapter or an instance before it turns it on. The two records read the same but for the run: the same adapters, an instance of the same name. Before that, the start's purge undoes the old router and then takes its record out; nothing in the stopping daemon takes it out before the PowerShell has ended. A record that does not read holds nothing up |
 | What the stop did not undo, or had not yet at the bound, stays recorded, and the exit's purge leaves it alone | `HostLedger::due`, `HostLedger::purged` | That purge clears without reading back. The next start's purge undoes it |
 | Only what we turned on goes off, all orgs at once | `ForwardingHolds::release_all` | The process ends, and every org's router with it. While it runs, one org's end still leaves an interface another holds (the refcount above) |
 | A router's guard does nothing once a stop has begun | `nat.rs` `Drop` | A second PowerShell there would only hold the runtime's end up |
@@ -684,13 +687,15 @@ An update cuts an exit's clients off no longer than before: the overlay itself e
 new version finds no router in the ledger, where its purge took 9 s before it went online.
 
 > ⚠️ A PowerShell of the stop's that outlives its daemon is not waited for by the next
-> start, as an exit-DNS purge is (#3440). One still at work once that start has set its
-> router up would switch it off again. It would have to run on past the whole start.
+> start, as an exit-DNS purge is (#3440). It gives way instead: before each change, and
+> before it clears the record, it looks whose record stands. What is left is one step
+> that had already begun when the start's purge took the old record out.
 
 Held by `router_stop_tests` (`agents/roomlerd/src/router_stop_tests.rs`), on
 GitHub's own Windows runner alone since it changes the host's network: a worker
-that serves a route is stopped and ends at the runtime's budget, and the host must
-then be as it was before, for the interfaces set to forward after a restart too. The
+that serves a route is stopped and ends at the runtime's budget, or while the
+PowerShell is still at work. The host must then be as it was before, for the interfaces
+set to forward after a restart too, and the ledger must be empty. The
 scripts' own order and answers are held by the tests of `nat/stop.rs`, behind functions
 named like the network cmdlets, which change no host.
 

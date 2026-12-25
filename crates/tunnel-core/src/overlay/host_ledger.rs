@@ -344,6 +344,17 @@ pub(crate) fn forget_nat(names: &[String]) {
     with_ledger(|l| l.nat.retain(|n| !names.contains(n)));
 }
 
+/// #5050 — the stop has undone every router of this process, all but the
+/// adapters `absent` names. In one write: the worker can be ended at any point,
+/// and its child may have cleared the record before it.
+#[cfg(windows)]
+pub(crate) fn forget_routers(nat: &[String], absent: Vec<String>) {
+    with_ledger(|l| {
+        l.nat.retain(|n| !nat.contains(n));
+        l.forwarding = absent;
+    });
+}
+
 /// #5050 — the WinNAT instances this process's routers have not taken out yet.
 #[cfg(windows)]
 pub(crate) fn recorded_nat() -> Vec<String> {
@@ -453,9 +464,13 @@ impl HostLedger {
         }
     }
 
-    /// What [`Self::store`] writes.
+    /// What [`Self::store`] writes: on Windows, by this run (#5050).
     fn body(&self) -> Option<String> {
-        serde_json::to_string(self).ok()
+        let mut l = self.clone();
+        if cfg!(windows) {
+            l.run = this_run().to_string();
+        }
+        serde_json::to_string(&l).ok()
     }
 }
 
@@ -480,7 +495,8 @@ pub(super) mod store {
         RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegGetValueW, RegSetValueExW,
     };
 
-    const SUBKEY: &str = r"SOFTWARE\Roomler\Overlay";
+    pub(crate) const SUBKEY: &str = r"SOFTWARE\Roomler\Overlay";
+    /// ⚠️ `nat::stop::undo_script` names it too.
     const VALUE: &str = "HostLedger";
     /// A ledger is a few GUIDs and pins; anything near this is not one.
     const MAX_BYTES: u32 = 256 * 1024;
