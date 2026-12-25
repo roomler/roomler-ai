@@ -264,16 +264,11 @@ pub(super) fn revert() -> bool {
         return true;
     }
     let started = std::time::Instant::now();
-    let (mut if_indexes, mut gone) = (Vec::new(), Vec::new());
-    for id in &ours {
-        match id.strip_prefix("guid:") {
-            // An adapter that is not there now: the ledger keeps it.
-            Some(guid) => match if_index_of(guid) {
-                Some(i) => if_indexes.push(i),
-                None => gone.push(guid.to_string()),
-            },
-            None => if_indexes.extend(id.strip_prefix("if:").and_then(|i| i.parse::<u32>().ok())),
-        }
+    // An adapter that is not there now: the ledger keeps it. With no other, there
+    // is nothing for a PowerShell to do.
+    let (if_indexes, gone) = here_and_gone(&ours, if_index_of);
+    if if_indexes.is_empty() && nat.is_empty() {
+        return false;
     }
     // Another run's record there already is one that this run could not
     // replace: nothing newer than us, so nothing to spare.
@@ -322,16 +317,40 @@ pub(super) fn revert() -> bool {
     all
 }
 
+/// `identities` as a forwarding hold names them: the interfaces to switch off
+/// now, by index, and the GUIDs whose adapter is not there to be.
+pub(super) fn here_and_gone(
+    identities: &[String],
+    if_index_of: impl Fn(&str) -> Option<u32>,
+) -> (Vec<u32>, Vec<String>) {
+    let (mut here, mut gone) = (Vec::new(), Vec::new());
+    for id in identities {
+        match id.strip_prefix("guid:") {
+            Some(guid) => match if_index_of(guid) {
+                Some(i) => here.push(i),
+                None => gone.push(guid.to_string()),
+            },
+            None => here.extend(id.strip_prefix("if:").and_then(|i| i.parse::<u32>().ok())),
+        }
+    }
+    (here, gone)
+}
+
 /// The interface index of an adapter GUID as the ledger writes it. Typed and
 /// read-only: `Get-NetAdapter -IncludeHidden` takes seconds, and a stop has
-/// few. `None` when no such adapter is there now.
+/// few. `None` when no such adapter is there now. One that is unplugged, or
+/// switched off, is not: Windows has an index for it still, and no IPv4
+/// interface, so nothing can be switched off on it. Windows keeps the setting
+/// for it, and it may forward again once it is back.
 #[cfg(target_os = "windows")]
-fn if_index_of(guid: &str) -> Option<u32> {
-    use windows_sys::Win32::Foundation::NO_ERROR;
+pub(super) fn if_index_of(guid: &str) -> Option<u32> {
+    use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToIndex,
+        ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToIndex, GetIpInterfaceEntry,
+        InitializeIpInterfaceEntry, MIB_IPINTERFACE_ROW,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
     if !crate::overlay::host_ledger::is_guid(guid) {
         return None;
     }
@@ -344,7 +363,20 @@ fn if_index_of(guid: &str) -> Option<u32> {
         ConvertInterfaceGuidToLuid(&guid, &mut luid) == NO_ERROR
             && ConvertInterfaceLuidToIndex(&luid, &mut index) == NO_ERROR
     };
-    (found && index != 0).then_some(index)
+    if !found || index == 0 {
+        return None;
+    }
+    // SAFETY: Initialize fills a plain row with its defaults, and Get fills the
+    // one for (AF_INET, luid).
+    let ipv4 = unsafe {
+        let mut row: MIB_IPINTERFACE_ROW = std::mem::zeroed();
+        InitializeIpInterfaceEntry(&mut row);
+        row.Family = AF_INET;
+        row.InterfaceLuid = luid;
+        GetIpInterfaceEntry(&mut row)
+    };
+    // Any other answer says nothing about the adapter: it is tried, as before.
+    (ipv4 != ERROR_NOT_FOUND).then_some(index)
 }
 
 #[cfg(test)]
@@ -566,6 +598,16 @@ mod tests {
             assert!(s.contains(r#"'"run":"7-1"'"#), "{s}");
             assert_eq!(s.contains("Remove-ItemProperty"), whole, "{s}");
         }
+    }
+
+    #[test]
+    fn what_a_stop_switches_off_and_what_it_leaves_recorded() {
+        let ids = ["guid:{here}", "guid:{away}", "if:9"].map(String::from);
+        let look = |guid: &str| (guid == "{here}").then_some(7);
+        assert_eq!(
+            here_and_gone(&ids, look),
+            (vec![7, 9], vec!["{away}".to_string()])
+        );
     }
 
     /// `script` as the daemon runs it, behind functions named like the network
@@ -946,16 +988,42 @@ mod tests {
         assert_eq!(lines, ["FWD - 7 Disabled", "on"]);
     }
 
-    /// Read-only: every adapter this host has leads back to its own index.
+    /// The LUIDs of all that have an IPv4 interface.
+    #[cfg(windows)]
+    fn ipv4_luids() -> Vec<u64> {
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            FreeMibTable, GetIpInterfaceTable, MIB_IPINTERFACE_ROW, MIB_IPINTERFACE_TABLE,
+        };
+        use windows_sys::Win32::Networking::WinSock::AF_INET;
+        let mut table: *mut MIB_IPINTERFACE_TABLE = std::ptr::null_mut();
+        // SAFETY: the call allocates the table and says how many rows it has;
+        // they are copied out before it is freed.
+        unsafe {
+            assert_eq!(GetIpInterfaceTable(AF_INET, &mut table), 0);
+            let rows: &[MIB_IPINTERFACE_ROW] = std::slice::from_raw_parts(
+                (&raw const (*table).Table).cast(),
+                (*table).NumEntries as usize,
+            );
+            let out = rows.iter().map(|r| r.InterfaceLuid.Value).collect();
+            FreeMibTable(table.cast());
+            out
+        }
+    }
+
+    /// Read-only: every adapter this host has leads back to its own index, where
+    /// it has an IPv4 interface. #5050 — one that is unplugged, or switched off,
+    /// has an index and none of those: nothing can be switched off on it, and it
+    /// may forward again once it is back. Any Windows has some without one.
     #[cfg(windows)]
     #[test]
-    fn an_adapters_guid_leads_to_its_index() {
+    fn an_adapters_guid_leads_to_its_index_where_it_has_ipv4() {
         use windows_sys::Win32::Foundation::NO_ERROR;
         use windows_sys::Win32::NetworkManagement::IpHelper::{
             ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid,
         };
         use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
-        let mut read = 0;
+        let ipv4 = ipv4_luids();
+        let (mut with, mut without) = (0, 0);
         for index in 1..200u32 {
             let mut luid = NET_LUID_LH { Value: 0 };
             // SAFETY: all-zero is a valid GUID; the calls write out-parameters
@@ -978,10 +1046,15 @@ mod tests {
                 &d[..4],
                 &d[4..]
             );
-            assert_eq!(if_index_of(&guid), Some(index), "{guid}");
-            read += 1;
+            // SAFETY: the call above wrote the whole union as a value.
+            let want = ipv4.contains(&unsafe { luid.Value }).then_some(index);
+            match want {
+                Some(_) => with += 1,
+                None => without += 1,
+            }
+            assert_eq!(if_index_of(&guid), want, "{guid}");
         }
-        assert!(read > 0, "this host has an adapter");
+        assert!(with > 0 && without > 0, "{with} with, {without} without");
         assert_eq!(if_index_of("{4D36E972-E325-11CE-BFC1-08002BE10318}"), None);
         assert_eq!(if_index_of("{not-a-guid}"), None);
     }

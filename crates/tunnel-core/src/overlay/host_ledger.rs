@@ -93,6 +93,10 @@ pub(crate) fn parse_forwarding_report(out: &str) -> Vec<FwdTarget> {
         .collect()
 }
 
+/// #5050 — how many adapters that are away the ledger remembers.
+#[cfg(any(windows, test))]
+const MOST_AWAY: usize = 16;
+
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Hold {
@@ -106,6 +110,9 @@ struct Hold {
 #[derive(Debug, Default)]
 pub(crate) struct ForwardingHolds {
     by_identity: BTreeMap<String, Hold>,
+    /// #5050 — the GUIDs a purge found no adapter for, oldest first: forwarding
+    /// an earlier run turned on, to switch off once the adapter is back.
+    away: Vec<String>,
 }
 
 #[cfg(any(windows, test))]
@@ -115,16 +122,30 @@ impl ForwardingHolds {
     pub(crate) const fn new() -> Self {
         Self {
             by_identity: BTreeMap::new(),
+            away: Vec::new(),
         }
     }
 
-    /// A router now relies on forwarding on `t`'s interface.
+    /// #5050 — a purge found no adapter for these GUIDs: they stay recorded, the
+    /// newest [`MOST_AWAY`] of them. An entry ends with a purge or a stop that
+    /// finds the adapter there, or with the router that holds it next.
+    pub(crate) fn keep_away(&mut self, mut guids: Vec<String>) {
+        guids.drain(..guids.len().saturating_sub(MOST_AWAY));
+        self.away = guids;
+    }
+
+    /// A router now relies on forwarding on `t`'s interface. One that was away
+    /// and is back forwards because an earlier run of ours turned it on.
     pub(crate) fn hold(&mut self, t: &FwdTarget) {
+        let away = self.away.len();
+        self.away
+            .retain(|g| t.identity.strip_prefix("guid:") != Some(g.as_str()));
+        let ours = self.away.len() < away;
         self.by_identity
             .entry(t.identity.clone())
             .and_modify(|h| h.holders += 1)
             .or_insert(Hold {
-                restore: t.was_disabled,
+                restore: t.was_disabled || ours,
                 holders: 1,
             });
     }
@@ -146,24 +167,32 @@ impl ForwardingHolds {
 
     /// #5050 — every router ends at once, because the process does: all the
     /// interfaces to switch back off, and nothing is held any more. One that
-    /// was forwarding before us is not among them.
+    /// was forwarding before us is not among them. One that was away at the
+    /// start is: it may be back.
     pub(crate) fn release_all(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.by_identity)
-            .into_iter()
-            .filter(|(_, h)| h.restore)
-            .map(|(id, _)| id)
+        let away = std::mem::take(&mut self.away);
+        let held = std::mem::take(&mut self.by_identity);
+        away.into_iter()
+            .map(|guid| format!("guid:{guid}"))
+            .chain(
+                held.into_iter()
+                    .filter(|(_, h)| h.restore)
+                    .map(|(id, _)| id),
+            )
             .collect()
     }
 
     /// The persisted half: the GUID-identified interfaces we turned on and
-    /// still hold. An `if:` identity is not written: after a reboot that
+    /// still hold, behind those that are away. An `if:` identity is not written: after a reboot that
     /// index can belong to a different interface.
     pub(crate) fn forwarding_guids(&self) -> Vec<String> {
-        self.by_identity
+        let held = self
+            .by_identity
             .iter()
-            .filter(|(id, h)| h.restore && id.starts_with("guid:"))
-            .map(|(id, _)| id.trim_start_matches("guid:").to_string())
-            .collect()
+            .filter(|(_, h)| h.restore)
+            .filter_map(|(id, _)| id.strip_prefix("guid:"));
+        let away = self.away.iter().map(String::as_str);
+        away.chain(held).map(String::from).collect()
     }
 }
 
@@ -287,10 +316,13 @@ impl HostLedger {
 
     /// #5050 — that purge has run. What it left alone stays recorded, for the
     /// next start: forgotten, the next setup would find our forwarding on and
-    /// take it for the administrator's.
-    fn purged(&mut self, router_undone: bool) {
+    /// take it for the administrator's. So does what it found no adapter for.
+    fn purged(&mut self, router_undone: bool, away: Vec<String>) {
         *self = if router_undone {
-            Self::default()
+            Self {
+                forwarding: away,
+                ..Self::default()
+            }
         } else {
             Self {
                 nat: std::mem::take(&mut self.nat),
@@ -434,12 +466,12 @@ pub fn purge() {
         return;
     }
     super::nat::remove_nat_instances(&on_disk.nat);
-    super::nat::restore_forwarding_guids(&on_disk.forwarding);
+    let away = super::nat::restore_forwarding_guids(&on_disk.forwarding);
     super::pf::purge(&on_disk.pf);
     #[cfg(feature = "overlay-l3")]
     super::tun::purge_pins(&on_disk.pins);
     let mut ledger = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
-    ledger.purged(router_undone);
+    ledger.purged(router_undone, away);
     ledger.store();
 }
 
@@ -799,13 +831,58 @@ mod tests {
 
         assert_eq!(all.clone().due(false), pins, "the pins alone are undone");
         let mut after = all.clone();
-        after.purged(false);
+        after.purged(false, Vec::new());
         assert_eq!(after, router, "and the router's half waits for a start");
 
         assert_eq!(all.clone().due(true), all);
-        let mut after = all;
-        after.purged(true);
+        let mut after = all.clone();
+        after.purged(true, Vec::new());
         assert!(after.is_empty());
+
+        // An adapter that was not there to switch off waits for a start too.
+        let mut after = all;
+        after.purged(true, vec![GUID_A.into()]);
+        let away = HostLedger {
+            forwarding: vec![GUID_A.into()],
+            ..HostLedger::default()
+        };
+        assert_eq!(after, away);
+    }
+
+    /// #5050 — a start found no adapter for an entry. The entry stays while the
+    /// routers of this run come and go, and it ends with the adapter: at the
+    /// next stop that finds it there, or with a router that holds it.
+    #[test]
+    fn an_adapter_that_was_away_stays_recorded_until_it_is_switched_off() {
+        let id = |guid: &str| format!("guid:{guid}");
+        let mut holds = ForwardingHolds::default();
+        holds.keep_away(vec![GUID_A.into()]);
+        assert_eq!(holds.forwarding_guids(), [GUID_A], "the ledger keeps it");
+        holds.hold(&target(GUID_B, "Disabled"));
+        assert_eq!(holds.forwarding_guids(), [GUID_A, GUID_B]);
+        assert!(holds.release(&id(GUID_B)));
+        assert_eq!(holds.forwarding_guids(), [GUID_A]);
+        assert_eq!(holds.release_all(), [id(GUID_A)], "the stop looks again");
+        assert!(holds.forwarding_guids().is_empty());
+
+        // It is back, forwarding, and a router leaves through it: that is our
+        // doing, not the administrator's, so the router's end switches it off.
+        holds.keep_away(vec![GUID_A.into()]);
+        holds.hold(&target(GUID_A, "Enabled"));
+        assert_eq!(holds.forwarding_guids(), [GUID_A], "once");
+        assert!(holds.release(&id(GUID_A)));
+        assert!(holds.forwarding_guids().is_empty());
+    }
+
+    /// An adapter that never comes back keeps its entry, so there is a bound:
+    /// some clients make an adapter with a new GUID for every connection.
+    #[test]
+    fn the_newest_entries_of_adapters_that_are_away_are_kept() {
+        let guid = |n: usize| format!("{{4D36E972-E325-11CE-BFC1-{n:012X}}}");
+        let mut holds = ForwardingHolds::default();
+        holds.keep_away((0..MOST_AWAY + 3).map(guid).collect());
+        let kept: Vec<String> = (3..MOST_AWAY + 3).map(guid).collect();
+        assert_eq!(holds.forwarding_guids(), kept);
     }
 
     /// Only stable identities reach the disk, and only those we must restore.
