@@ -6248,7 +6248,7 @@ precisely so corporate networks can allow-list `roomler.ai` instead of
 - **Windows**: uninstall **Roomler** (per-user) or **Roomler (per-Machine)** from
   Apps (the names [above](#windows)), or run
   `install.ps1 -Uninstall`; `roomlerd sweep-old-versions` removes older
-  same-flavour MSIs when run (nothing runs it after an upgrade). `roomlerd service uninstall` removes a
+  same-flavour MSIs when run (nothing runs it after an upgrade), and with `--dry-run` only lists each product it finds, with its version and what would happen to it (#3331). `roomlerd service uninstall` removes a
   manually-installed service/task.
   From a PowerShell started as administrator, `install.ps1 -Uninstall` removes the machine-wide install,
   a per-user one of the account that shell runs as, and the companion it placed in `C:\Program Files\Roomler`
