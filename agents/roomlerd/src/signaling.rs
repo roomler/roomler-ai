@@ -15,7 +15,7 @@
 use anyhow::{Context, Result};
 use futures::{SinkExt, StreamExt};
 use roomler_ai_remote_control::{
-    models::{AgentCaps, DisplayInfo, EndReason, OsKind, ProtocolKind, RpcCap},
+    models::{AgentCaps, EndReason, OsKind, ProtocolKind, RpcCap},
     signaling::{
         AgentCloseReason, ClientMsg, CloseReason, LIMIT_NO_COMMON_CODEC, LIMIT_NO_REQUEST,
         ServerMsg,
@@ -871,6 +871,10 @@ pub struct OrgCtx {
     /// `tunnel_sessions_survive_reattach` from the environment once per
     /// connection: an in-process test cannot set the environment for one loop.
     tunnel_keep: Option<bool>,
+    /// #3471 — where the hellos of this loop look at the computer: production's
+    /// is this computer ([`crate::host_looks::HERE`]), a test passes its own
+    /// ([`Self::with_host_looks`]).
+    host_looks: &'static crate::host_looks::HostLooks,
     /// FR-155 P3-2 — this loop's re-key ([`crate::credential_rotation`]):
     /// inert unless `run_cmd` gave it one ([`Self::with_rekey`]), which root's
     /// daemon on a Mac does for each `[[orgs]]` loop.
@@ -905,6 +909,7 @@ impl OrgCtx {
             path_wake: crate::ws_connect::path_wake_from_config(),
             rc_gather: Gather::AllInterfaces,
             tunnel_keep: None,
+            host_looks: &crate::host_looks::HERE,
             rekey: Default::default(),
             key_orders: crate::key_order::KeyOrders::inert(),
             write_kept: Default::default(),
@@ -930,6 +935,7 @@ impl OrgCtx {
             path_wake: crate::ws_connect::path_wake_from_config(),
             rc_gather: Gather::AllInterfaces,
             tunnel_keep: None,
+            host_looks: &crate::host_looks::HERE,
             rekey: Default::default(),
             key_orders: crate::key_order::KeyOrders::inert(),
             write_kept: Default::default(),
@@ -978,6 +984,13 @@ impl OrgCtx {
     /// a daemon reads `tunnel_sessions_survive_reattach` per connection.
     pub fn with_tunnel_keep(mut self, on: bool) -> Self {
         self.tunnel_keep = Some(on);
+        self
+    }
+
+    /// #3471 — where the hellos look at the computer (`host_looks`, the
+    /// field), for a test's slow one. Production never calls it.
+    pub fn with_host_looks(mut self, looks: &'static crate::host_looks::HostLooks) -> Self {
+        self.host_looks = looks;
         self
     }
 
@@ -2563,6 +2576,7 @@ async fn connect_once(
     let hello_permissions = hello_caps.permissions.clone();
     let hello_session_policy = hello_caps.session_policy;
     let (arch, arch_emulated) = crate::arch::native();
+    let (displays, advertised_routes) = ctx.host_looks.for_hello(cfg).await;
     let hello = ClientMsg::AgentHello {
         machine_name: cfg.machine_name.clone(),
         os: detect_os(),
@@ -2570,13 +2584,13 @@ async fn connect_once(
         arch,
         arch_emulated,
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
-        displays: stub_displays(),
+        displays,
         caps: Box::new(hello_caps),
         // Tunnel mesh subnet-router: advertise the CIDRs this host offers to
         // route — explicit `advertise_routes` config unioned with auto-detected
         // local subnets. Admin-gated server-side (untrusted until an admin
         // approves them into this agent's `routes`).
-        advertised_routes: crate::subnet_detect::local_advertised_routes(cfg),
+        advertised_routes,
         // Multi-region relay PoPs: advertise the probe capability so the
         // server may push `rc:relay.regions` (it never sends the variant to
         // an agent that didn't flag it — our deserializer would error).
@@ -9115,16 +9129,6 @@ fn detect_os() -> OsKind {
         "windows" => OsKind::Windows,
         _ => OsKind::Linux,
     }
-}
-
-fn stub_displays() -> Vec<DisplayInfo> {
-    // Real enumeration via `crate::displays::enumerate` (scrap-backed on
-    // Windows / Linux / macOS). Falls back to a single 1920×1080 entry
-    // on builds without `scrap-capture` or hosts where enumeration
-    // fails. Kept named `stub_displays` for continuity with the
-    // pre-0.1.31 call site; can be renamed once the rest of the
-    // hello-preamble stubs are audited.
-    crate::displays::enumerate()
 }
 
 /// What [`access_ends`] reads, after one of `tunnel_core::env::PREFIXES`.

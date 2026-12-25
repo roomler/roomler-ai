@@ -121,6 +121,8 @@ pub mod held_release;
 /// #3439 — a session asked for before the capability probe's first answer waits
 /// for it, in its connection.
 pub mod held_requests;
+/// #3471 — what the hello asks the operating system, on threads of its own.
+pub mod host_looks;
 /// FR-99 P4 — the host's speakers are muted while a privacy curtain is up, and
 /// restored after it, after a crash too; the controller keeps the audio.
 pub mod host_mute;
