@@ -922,11 +922,10 @@ mod tests {
         // A real teardown.
         p.answerer.close().await;
 
-        let (reason, dst_eof) = tokio::time::timeout(Duration::from_secs(2), async {
+        let (reason, at_dst) = tokio::time::timeout(Duration::from_secs(2), async {
             let reason = (&mut flow).await.unwrap();
             let mut b = [0u8; 1];
-            let eof = matches!(far.read(&mut b).await, Ok(0) | Err(_));
-            (reason, eof)
+            (reason, far.read(&mut b).await)
         })
         .await
         .expect("close() must end the live flow within 2 s");
@@ -935,8 +934,8 @@ mod tests {
             "the flow reports the teardown, got {reason:?}"
         );
         assert!(
-            dst_eof,
-            "the dst socket must be closed, not left in CLOSE-WAIT"
+            at_dst.is_err(),
+            "the dst socket is closed as cut (#5211), not left in CLOSE-WAIT: {at_dst:?}"
         );
 
         p.drain.abort();

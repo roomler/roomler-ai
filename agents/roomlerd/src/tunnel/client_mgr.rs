@@ -4491,7 +4491,7 @@ mod tests {
         let end = tokio::time::timeout(Duration::from_secs(5), app.read(&mut b))
             .await
             .expect("the connection it carried ends within 5 s");
-        assert!(matches!(end, Ok(0) | Err(_)), "EOF or RST, got {end:?}");
+        assert!(end.is_err(), "cut, not ended: {end:?}");
         assert_ne!(
             hub.flows_snapshot()[0].transport,
             TRANSPORT_WEBRTC_DC_V1,
@@ -4511,7 +4511,7 @@ mod tests {
         let end = tokio::time::timeout(Duration::from_secs(5), app.read(&mut b))
             .await
             .expect("the kill ends the connection");
-        assert!(matches!(end, Ok(0) | Err(_)), "EOF or RST, got {end:?}");
+        assert!(end.is_err(), "cut, not ended: {end:?}");
         // Twice the backoff a third session would have waited.
         tokio::time::sleep(Duration::from_secs(4)).await;
         assert_eq!(exit.opens(), 2, "a killed flow opens nothing more");

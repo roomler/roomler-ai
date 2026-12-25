@@ -565,6 +565,60 @@ mod tests {
             .expect("answerer pool error");
     }
 
+    /// #5211 — a remote that falls silent is heard as `pc_failed` when ICE
+    /// gives it up, and not when the pair first reads `disconnected`, which a
+    /// live remote crosses during a blip. ICE's two limits are cut from 5 and
+    /// 25 s to 1 and 3 s.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_remote_is_heard_when_ice_fails_not_before() {
+        let secs = Duration::from_secs;
+        let mut engine = TunnelPeer::setting_engine(Gather::LoopbackOnly).await;
+        engine.set_ice_timeouts(
+            Some(secs(1)),
+            Some(secs(3)),
+            Some(Duration::from_millis(200)),
+        );
+        let client = TunnelPeer::over(engine, vec![]).await.unwrap();
+        let mut ended = client.watch_end();
+        let exit = TunnelPeer::new(vec![]).await.unwrap();
+        for (from, to) in [(&client, &exit), (&exit, &client)] {
+            let to = to.peer_connection();
+            from.on_local_ice_candidate(move |c| {
+                let to = Arc::clone(&to);
+                Box::pin(async move {
+                    if let Some(init) = c.and_then(|c| c.to_json().ok()) {
+                        let _ = to.add_ice_candidate(init).await;
+                    }
+                })
+            });
+        }
+        let offer = client.create_offer().await.unwrap();
+        let answer = exit.accept_offer(&offer.sdp).await.unwrap();
+        client.accept_answer(&answer.sdp).await.unwrap();
+        for peer in [&client, &exit] {
+            tokio::time::timeout(secs(30), peer.wait_pool_open())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(*ended.borrow(), None, "nothing ends while the pair is up");
+
+        // Its sockets go, without a word of DTLS or SCTP before.
+        let silent_from = std::time::Instant::now();
+        let dtls = exit.peer_connection().sctp().transport();
+        dtls.ice_transport().stop().await.unwrap();
+
+        let end = *tokio::time::timeout(secs(20), ended.wait_for(Option::is_some))
+            .await
+            .expect("a silent remote is heard")
+            .expect("the peer holds the sender");
+        let took = silent_from.elapsed();
+        assert_eq!(end, Some(PeerEnd::PcFailed));
+        assert!(took >= secs(2), "not at the first silence: {took:?}");
+        client.close().await;
+        exit.close().await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn ping_roundtrip_on_pooled_dc() {
         let offerer = TunnelPeer::new(vec![]).await.unwrap();

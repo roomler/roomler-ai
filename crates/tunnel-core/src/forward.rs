@@ -2565,4 +2565,114 @@ pub(crate) mod tests {
         offerer.close().await;
         answerer.close().await;
     }
+
+    /// #5211 — a transfer cut by its session's end does not look complete, at
+    /// either end. An app and a target that read until the end of the stream
+    /// (a download without a length, an upload into a file) get an error, not
+    /// the end of a shorter stream.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cut_flow_ends_in_an_error_not_in_an_end_of_stream() {
+        let (offerer, answerer) = open_dc_pair().await;
+        let cancels = [FlowCanceller::new(), FlowCanceller::new()];
+        let noop: HalfCloseSink = Arc::new(|_fid: u32| {});
+        // Of each end, the socket the cell holds: the app, then the target.
+        let mut held = Vec::new();
+        for (peer, cancel) in [&offerer, &answerer].into_iter().zip(&cancels) {
+            let dc = peer.dc(0).unwrap();
+            let demux = FlowDemux::install(Arc::clone(&dc), None).await;
+            let (near, far) = tcp_pair().await;
+            let (from_dc, stats) = demux.register(1).await;
+            tokio::spawn(run_flow(
+                far,
+                dc,
+                1,
+                from_dc,
+                noop.clone(),
+                stats,
+                cancel.handle(),
+            ));
+            held.push((near, demux));
+        }
+        let [(app, _), (target, _)] = &mut held[..] else {
+            unreachable!("two ends")
+        };
+        // Half-way through a transfer, in both directions.
+        let mut got = [0u8; 4];
+        for upload in [true, false] {
+            let (from, to) = match upload {
+                true => (&mut *app, &mut *target),
+                false => (&mut *target, &mut *app),
+            };
+            from.write_all(b"part").await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), to.read_exact(&mut got))
+                .await
+                .expect("the bytes arrive")
+                .unwrap();
+        }
+
+        for cancel in &cancels {
+            cancel.cancel();
+        }
+        for (who, held) in [("app", app), ("target", target)] {
+            let mut rest = Vec::new();
+            let end = tokio::time::timeout(Duration::from_secs(2), held.read_to_end(&mut rest))
+                .await
+                .unwrap_or_else(|_| panic!("the {who} hears the end within 2 s"));
+            assert!(end.is_err(), "the {who} takes the cut for the end: {end:?}");
+        }
+        offerer.close().await;
+        answerer.close().await;
+    }
+
+    /// #5211 — the other side of the cell above: a stream whose end was already
+    /// written is whole, whatever ends the session after it. The app reads late,
+    /// and gets every byte and the end of the stream.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stream_that_had_ended_stays_whole_when_its_session_is_cancelled() {
+        const LEN: usize = 32 * 1024;
+        let (offerer, answerer) = open_dc_pair().await;
+        let demux = FlowDemux::install(offerer.dc(0).unwrap(), None).await;
+        let (from_dc, stats) = demux.register(1).await;
+        let cancel = FlowCanceller::new();
+        let (mut app, client_tcp) = tcp_pair().await;
+        let flow = tokio::spawn(run_flow(
+            client_tcp,
+            offerer.dc(0).unwrap(),
+            1,
+            from_dc,
+            Arc::new(|_fid: u32| {}),
+            Arc::clone(&stats),
+            cancel.handle(),
+        ));
+        // The exit's half of a download: the bytes, then its end.
+        let exit_dc = answerer.dc(0).unwrap();
+        let bytes = Bytes::from(mux::encode(1, &[7u8; LEN]));
+        exit_dc.send(&bytes).await.unwrap();
+        send_half_close(&exit_dc, 1).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while demux.is_registered(1).await
+                || stats.tcp_write_bytes.load(Ordering::Relaxed) < LEN as u64
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the download reaches the app's socket");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!flow.is_finished(), "the app has not closed its half");
+
+        cancel.cancel();
+        let reason = tokio::time::timeout(Duration::from_secs(2), flow)
+            .await
+            .expect("the flow ends with its session")
+            .unwrap();
+        assert!(matches!(reason, CloseReason::ServerTerminated));
+        let mut got = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(2), app.read_to_end(&mut got))
+            .await
+            .expect("the app reads to the end");
+        assert!(matches!(end, Ok(LEN)), "all of it and its end: {end:?}");
+        offerer.close().await;
+        answerer.close().await;
+    }
 }

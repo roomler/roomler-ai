@@ -3857,10 +3857,7 @@ mod tests {
         let eof = tokio::time::timeout(Duration::from_secs(2), app.read(&mut b))
             .await
             .expect("dropping the carrier must end the live connection within 2 s");
-        assert!(
-            matches!(eof, Ok(0) | Err(_)),
-            "the app sees EOF or RST, not live bytes: {eof:?}"
-        );
+        assert!(eof.is_err(), "cut, not ended (#5211): {eof:?}");
 
         // Keep the exit peer alive until here, so only the carrier drop could
         // have ended the flow.
@@ -3934,7 +3931,7 @@ mod tests {
         let end = tokio::time::timeout(Duration::from_secs(2), app.read(&mut b))
             .await
             .expect("the live connection ends with its carrier");
-        assert!(matches!(end, Ok(0) | Err(_)), "EOF or RST, got {end:?}");
+        assert!(end.is_err(), "cut, not ended: {end:?}");
         let pc = client_peer.peer_connection();
         drop(client_peer);
         tokio::time::timeout(Duration::from_secs(5), async {
