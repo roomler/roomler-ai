@@ -505,7 +505,9 @@ async fn ping_target(
 /// `status` reads the same field ([`dark_orgs_line`]). Where the root half lent
 /// no network this time, `half` says what is known of it. One that runs answered
 /// too late to be named: whose mesh it is stays unsaid, and nothing is advised
-/// either.
+/// either. One that is installed and does not answer is said to be so: this
+/// Mac's mesh is still its, and joining would leave a second node behind once
+/// it is back.
 fn dark_org_lines(
     status: &NodeStatus,
     org: Option<&str>,
@@ -527,6 +529,15 @@ fn dark_org_lines(
                  on it already.)",
                 from.name
             ));
+            continue;
+        }
+        if half == SystemHalf::Silent {
+            out.push(
+                "  (overlay OFF — this per-user half stays off the mesh by design. This Mac's \
+                 mesh comes from the system half, the root daemon, which does not answer right \
+                 now.)"
+                    .to_string(),
+            );
             continue;
         }
         out.push(
@@ -2595,12 +2606,13 @@ fn network_from_line(from: &tunnel_core::localapi::NetworkOrigin) -> String {
 /// FR-49's closing line of the enrollments block, and #2892's reading of it
 /// on a two-half Mac: a per-user half beside a root half is off the mesh BY
 /// DESIGN (FR-43) — the machine's mesh is the root half's — so the netstack
-/// advice would put a second node on a Mac that has one. Byte-identical to
+/// advice would put a second node on a Mac that has one. The same while the
+/// root half does not answer (#3762), without its name. Byte-identical to
 /// before for every daemon that carries its own network.
 fn dark_orgs_line(
     dark: &[&str],
     from: Option<&tunnel_core::localapi::NetworkOrigin>,
-    _half: SystemHalf,
+    half: SystemHalf,
 ) -> String {
     match from {
         Some(from) => format!(
@@ -2608,6 +2620,11 @@ fn dark_orgs_line(
              a per-user half stays off it by design (FR-43)",
             dark.join(", "),
             from.name
+        ),
+        None if half == SystemHalf::Silent => format!(
+            "not on the mesh itself: {} — this Mac's mesh is the root daemon's, which does not \
+             answer right now; a per-user half stays off it by design (FR-43)",
+            dark.join(", ")
         ),
         None => format!(
             "⚠️ enrolled but NOT on the mesh: {} (`roomlerd org overlay <label> netstack`)",
@@ -3513,6 +3530,7 @@ fn unix_now() -> i64 {
 /// `network_from` (#2892): the root daemon whose network this status carries,
 /// on a two-half Mac's per-user half — its enrollments are off the mesh by
 /// design, and the closing line says so instead of prescribing netstack.
+/// `half` (#3762) says the same where that daemon does not answer.
 fn print_orgs(
     orgs: &[tunnel_core::localapi::OrgStatus],
     network_from: Option<&tunnel_core::localapi::NetworkOrigin>,
