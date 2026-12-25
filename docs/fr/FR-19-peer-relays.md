@@ -179,7 +179,7 @@ first draft's claim that demux is *"unambiguous without a magic number"*; it is 
 | `0x01`–`0x04` (Opt Len 1–4) | **WireGuard types 1–4, every one of them** |
 
 What actually keeps WireGuard disjoint on the existing plane is a **four**-byte test —
-`is_wg_shaped` (`crates/tunnel-core/src/overlay/wg.rs:2920`) requires `pkt[1..4] == 0`, and
+`is_wg_shaped` (`crates/tunnel-core/src/overlay/wg.rs:2903`) requires `pkt[1..4] == 0`, and
 Geneve's bytes 2–3 carry a nonzero Protocol Type. One byte is not enough, and
 `payload_is_wg_or_disco` (`crates/remote_control/src/derp_frame.rs:39`) classifies on the
 first byte alone.
@@ -242,7 +242,7 @@ Four requirements, all in P0:
 3. The variant stays a **unit variant**. The session is pushed **out-of-band** as its own
    `rc:overlay.relay_session` message keyed by node id. ⚠️ `RelayStrategyWire` derives
    **`Copy`** (`crates/remote_control/src/signaling.rs:4060`); a `session` payload would break that derive and ripple through
-   `netmap.rs:94`, `relay_link.rs:1380-1403` and three by-value returns at
+   `netmap.rs:94`, `relay_link.rs:1363-1386` and three by-value returns at
    `crates/modules/network/src/overlay.rs:2889/3003/3075` — and would also change the JSON from a string tag to a map.
 4. A test decoding `"org-relay"` against a **pre-FR-19 `NetmapPeer` shape**.
 
@@ -339,7 +339,7 @@ Plus a **per-source bind-attempt limiter** modelled on `unknown_init_fresh`
   serialise identically (IPv4 vs IPv6 forms; digits sliding into the adjacent field).
 - **Constant-time comparison, using `subtle`.** ⚠️ Every MAC compare in this tree today is a
   plain slice compare — `disco.rs:225` (whose comment says *"Constant-time-ish"* and is not),
-  `wg.rs:2959`, `crates/modules/network/src/derp.rs:688`. For WireGuard's `mac1` that is
+  `wg.rs:2942`, `crates/modules/network/src/derp.rs:688`. For WireGuard's `mac1` that is
   defensible; its own doc calls it *"a ROUTER's pre-filter … not an authenticator"*. Here the
   MAC **is** the authenticator, so "model it on the existing one" would propagate the defect.
   P2a (#881) built the relay's bind check that way: `tag₁`, the cookie and `tag₂` are each
@@ -400,7 +400,7 @@ Verdict machinery to extend, verified against master:
 | …delegating to the pure decision | `crates/modules/network/src/overlay.rs:3094` `relay_verdict_core` |
 | Measured caps supersede presence | `crates/modules/network/src/overlay.rs:3039-3050` (in `verdict_from_nodes`, `:3022`) |
 | Wire verdict enum | `crates/remote_control/src/signaling.rs:4062` `RelayStrategyWire` |
-| Client-side cascade consuming it | `crates/tunnel-core/src/overlay/relay_link.rs:1341` `relay_strategy` |
+| Client-side cascade consuming it | `crates/tunnel-core/src/overlay/relay_link.rs:1324` `relay_strategy` |
 
 ### 2. Gates — and an honest account of which are actually armed
 
@@ -642,7 +642,7 @@ row makes `roomler why` unable to answer 'why am I on DERP when there is a relay
 there'."*
 
 **That reason describes the status quo the codebase already accepts.** `explain`
-(`path.rs:980`) iterates `DIRECT_TIERS.chain(once(&DirectTier::Relay))`, and
+(`path.rs:962`) iterates `DIRECT_TIERS.chain(once(&DirectTier::Relay))`, and
 `base(Relay) = B_RELAY` for **both TURN and DERP** — so `roomler why` *already* cannot
 distinguish a 52 ms coturn hop from a 175 ms DERP hop. That distinction has never lived in
 the tier ladder; it lives in `PeerInfo.relay_kind` + `relay_transport`, rendered by
@@ -660,7 +660,7 @@ So the design is:
   peer off a shared connection — and there are already **three** production impls
   (`DerpConn`, `TurnRelayConn` `transport/relay.rs:415`, `UdpRelayConn` `:566`). An org relay
   is a fourth, plus an `OrgRelayMux` shaped like `DerpMux`.
-- **`relay_strategy` (`relay_link.rs:1341`) gains a branch**; the server verdict picks Org
+- **`relay_strategy` (`relay_link.rs:1324`) gains a branch**; the server verdict picks Org
   over Turn/Derp when a session exists.
 
 ⚠️ **What this avoids is the whole point.** The first draft's §9 named
@@ -677,14 +677,14 @@ A new tier would additionally have required navigating four hazards, three of th
 
 | hazard | anchor | why it fails silently |
 |---|---|---|
-| `is_direct()` = `!matches!(self, Relay)` | `lifecycle.rs:98` | a new variant reads as **direct** everywhere: `rx_stale_deadline` gives it the 60 s direct deadline (`:148`), `establish.rs:2958` makes **both ends initiate** the WG handshake, `:2920` books a direct-tier failure on demote-follow |
-| `is_sticky` `_ =>` catch-all | `path.rs:880` | silently inherits LAN/public's 2-strike escalation |
+| `is_direct()` = `!matches!(self, Relay)` | `lifecycle.rs:98` | a new variant reads as **direct** everywhere: `rx_stale_deadline` gives it the 60 s direct deadline (`:148`), `establish.rs:2898` makes **both ends initiate** the WG handshake, `:2864` books a direct-tier failure on demote-follow |
+| `is_sticky` `_ =>` catch-all | `path.rs:862` | silently inherits LAN/public's 2-strike escalation |
 | `suppression_half_life` `_ =>` catch-all | `path.rs:287` | same |
-| `PathAction` / `Incumbent` | `path.rs:459`, `:447` | neither can represent an org relay; `decide` (`:1091`) iterates `DIRECT_TIERS` and its executor dials directly (`establish.rs:1530`, `:1618`, `:1690`) — an org relay needs a server mint plus an async 3-way bind, so `Install(OrgRelay)` would be handed to a direct-dial executor |
+| `PathAction` / `Incumbent` | `path.rs:459`, `:447` | neither can represent an org relay; `decide` (`:1073`) iterates `DIRECT_TIERS` and its executor dials directly (`establish.rs:1525`, `:1613`, `:1685`) — an org relay needs a server mint plus an async 3-way bind, so `Install(OrgRelay)` would be handed to a direct-dial executor |
 
 ⚠️ **And one of the first draft's own "blockers" was a misreading, retracted here.** It
 claimed the eligibility floor `base(tier) - penalty >= B_RELAY - ELIGIBILITY_EPS`
-(`path.rs:905`) would leave a BASE-230 tier only **30 points** of penalty headroom against
+(`path.rs:887`) would leave a BASE-230 tier only **30 points** of penalty headroom against
 srflx's 60. But the penalty is **scaled to each tier's own headroom** —
 `weight(tier) = 2.0 * (base(tier) - B_RELAY)` (`path.rs:276-280`), whose doc states the
 invariant: *"eligibility … is re-crossed after exactly one half-life."* Every tier is
@@ -707,7 +707,7 @@ evidence that justifies it.
   `relay_max_bitrate_per_session`; the relay's own carriers are exempt from its forwarding
   budget. An org must not be able to cost its HQ box its own remote access.
 - **Failure is a downgrade, never a black hole**, convicted by `sweep_carrier_health`
-  (`runtime/establish.rs:319`). ⚠️ FR-9's lesson: the dangerous bug was never "the carrier
+  (`runtime/establish.rs:315`). ⚠️ FR-9's lesson: the dangerous bug was never "the carrier
   failed", it was *"both ends held a hold-down and went mutually deaf"* (#746).
 - **Revocation is a push, not an expiry.** ⚠️ The first draft had no unmint at all, so
   flipping `peer_relay_mode` to `off` would have left live sessions forwarding indefinitely
@@ -730,14 +730,14 @@ evidence that justifies it.
 ⚠️ **The precedent:** FR-18's field log records `dropped_stale` *"could NOT be evaluated —
 the counter was added without a reader"*. It has one now: the agent's `/derp` loop logs
 the count `stale_drops()` reads (`transport/derp.rs:461`) as `dropped_stale` whenever it moves
-(`agents/roomlerd/src/derp.rs:527`, through `drops()` since FR-148 D52, on the drop line).
+(`agents/roomlerd/src/derp.rs:526`, through `drops()` since FR-148 D52, on the drop line).
 
 | surface | addition |
 |---|---|
 | `roomler peers` | `CONN` reads `relay:org/udp` — free via `relay_qualified_label` (`agents/roomler-cli/src/localclient.rs:2251`) |
-| `roomler peers --json` | `relay_kind: "org"`, `relay_transport: "udp"` and `relay_server`, the relay node's name (`PeerInfo`, `crates/localapi/src/lib.rs:1002`; `OrgRelayConn::relay_server`, `crates/tunnel-core/src/overlay/orgrelay/client.rs:347-349`) |
+| `roomler peers --json` | `relay_kind: "org"`, `relay_transport: "udp"` and `relay_server`, the relay node's name (`PeerInfo`, `crates/localapi/src/lib.rs:992`; `OrgRelayConn::relay_server`, `crates/tunnel-core/src/overlay/orgrelay/client.rs:347-349`) |
 | `roomler why <peer>` | the relay row names the kind; the tier ladder is unchanged (§6) |
-| `roomler status` | relay node: an `org relay` line with the bound `ip:port` and `reachable (probes answered)`, or `bound — NOT yet proven reachable` until a probe is answered, then `answered=… refused: shape=… not-probe=… rate=…` (`print_status`, `agents/roomler-cli/src/localclient.rs:2858-2879`). `roomler netcheck` prints no org-relay line |
+| `roomler status` | relay node: an `org relay` line with the bound `ip:port` and `reachable (probes answered)`, or `bound — NOT yet proven reachable` until a probe is answered, then `answered=… refused: shape=… not-probe=… rate=…` (`print_status`, `agents/roomler-cli/src/localclient.rs:2858-2872`). `roomler netcheck` prints no org-relay line |
 | relay node | **one counter per refusal reason** in `RelayStats` (`crates/tunnel-core/src/overlay/orgrelay/server.rs:44-69`): unknown VNI, unbound source, not yet bound, session expired or idle, past the bind deadline, at the session cap, rate-limited, not relay-shaped, unknown control, and `drop_bad_tag1` / `drop_bad_cookie` / `drop_bad_tag2`, beside `forwarded`, `bound` and the session counts. ⚠️ One counter for six causes cannot tell an attack from a misconfiguration during a flood. Two readers: `roomler status` (the probe responder's counters, above) and a daemon log line, `org-relay server counters`, every 300 s when they have changed (`report_loop`, `agents/roomlerd/src/relay_server.rs:143`). ⚠️ That line carries 13 counters. The session cap, `refused_not_shaped`, `refused_unknown_control` and the not-yet-bound, expired, idle and bind-deadline drops have no reader (`relay_stats()`, `:66`, has no caller). There are no per-session packet or byte counts, and no wrong-tenant reason |
 | process-global | none for the org relay. `ORG_RELAY_SESSIONS_OPENED_TOTAL` / `_CLOSED_TOTAL` were never added, and `crates/tunnel-core/src/evidence.rs` holds no org-relay counter. The session counts are the relay's own `sessions_installed`, `_revoked` and `_reaped` (above). ⚠️ **Not a gauge**: like the overlay's evidence counters (`crates/tunnel-core/src/evidence.rs:3-6`), they are *"cumulative since start; readers DIFF two snapshots, they never judge an absolute"* (`server.rs:44-45`). No surface shows the live session count |
 | server | `peer_relay_audit` (90 d TTL) — every **approval**, mint and refusal, reason enumerated, written in one place via `decide() -> Result<Granted, DenyReason>`, read behind `VIEW_EXEC_AUDIT` (`VIEW_RELAY_AUDIT` after #888). **P3b:** `GET …/peer-relay-audit` (`?agent_id=`), one row shape for both actions (`action: approve \| mint`) so "who made this device a relay, and what went through it?" is one query on `agent_id`; `PeerRelayDenyReason` is the enumerated vocabulary (12 arms, wire-locked) |
@@ -749,7 +749,7 @@ never have measured, and an unmeasured capability is `None`, never `false` (`Cap
 device has N per-tenant rows with independently-set names; resolving from any other would
 leak tenant A's label for a shared device to tenant B, against `docs/multi-org.md:144-146`.
 It does: the name is the one this network's netmap gives the relay node
-(`crates/tunnel-core/src/overlay/runtime.rs:3346`, `:4536`), and the netmap takes it from that
+(`crates/tunnel-core/src/overlay/runtime.rs:3305`, `:4489`), and the netmap takes it from that
 network's own row (`to_netmap_peer`, `crates/modules/network/src/overlay.rs:3256-3260`). A
 relay node missing from the map shows as its node id in hex.
 
@@ -761,15 +761,15 @@ Verified against `origin/master`, 2026-08-28.
 |---|---|
 | Relay sub-kind gains `Org` | `crates/tunnel-core/src/overlay/relay_link.rs:165` `RelayKind` |
 | **Transport: a 4th `RelayConn` impl + `OrgRelayMux`** | model on `transport/derp.rs:281` (`impl RelayConn for DerpConn`) and `derp.rs:486` (`conn_for`). **P4a:** `crates/tunnel-core/src/overlay/orgrelay/client.rs` — `bind` / `bind_any` (the member's half of §4; a Challenge is the success signal, the wire has no ack) + `OrgRelayConn: RelayConn` (8-byte header on send, only this session's frames from the relay's address on recv, synthetic peer addr, `close()` → dead latch). One socket per session rather than a mux: the relay binds a member by observed source, so each session needs its own source anyway |
-| Client cascade branch | `relay_link.rs:1341` `relay_strategy` |
+| Client cascade branch | `relay_link.rs:1324` `relay_strategy` |
 | Server verdict | `crates/modules/network/src/overlay.rs:2889` `server_relay_verdict` / `:3094` `relay_verdict_core` |
 | Mint + ACL gate + rate limit | `crates/modules/network/src/overlay.rs:1158` `handle_overlay_relay_request` (cross-tenant `:1170-1188`, ACL `:1190-1218`) — **P3c:** it now calls `crate::org_relay::maybe_mint` beside the TURN grant (`:1224`) |
 | **The mint itself (P3c)** | `crates/modules/network/src/org_relay.rs` — `maybe_mint` (gate 1 + idempotency + audit), `plan_mint` (gates 2–5, candidate ranking by probe reports), `revoke_where` + the four trigger wrappers, `reconcile_acl` (on every policy refan), `handle_relay_probe`; `OrgRelayState` holds sessions / per-relay VNI cursors / the Lamport clock / join extras / probes, pod-local |
 | Netmap shaping | `crates/modules/network/src/overlay.rs:3198` `shape_peer` |
 | Wire model | `crates/remote_control/src/signaling.rs:4189` `NetmapPeer`; `:4062` `RelayStrategyWire` |
 | Reachability report | new `rc:overlay.relay_probe`; **not** `CapVector` (`netcheck.rs:62`) |
-| Carrier health / demotion | `crates/tunnel-core/src/overlay/runtime/establish.rs:319` `sweep_carrier_health` |
-| Shape disjointness standard | `overlay/disco.rs:47-54`; `is_wg_shaped` `wg.rs:2920`; fix `payload_is_wg_or_disco` `remote_control/src/derp_frame.rs:39` |
+| Carrier health / demotion | `crates/tunnel-core/src/overlay/runtime/establish.rs:315` `sweep_carrier_health` |
+| Shape disjointness standard | `overlay/disco.rs:47-54`; `is_wg_shaped` `wg.rs:2903`; fix `payload_is_wg_or_disco` `remote_control/src/derp_frame.rs:39` |
 | Anti-amplification standard | `overlay/disco.rs:71-72` (`FRAME_LEN = 85`) |
 | Per-source limiter model | `overlay/carrier_plane.rs:712` `unknown_init_fresh`; `wg.rs:1009-1010` |
 | SSRF validator to reuse | `crates/api/src/routes/push.rs:24` `validate_push_endpoint` |
@@ -1262,7 +1262,7 @@ property to test (E2E-2, E2E-4), not to assert.
 
 | date | build | result |
 |---|---|---|
-| 2026-08-28 | 0.4.10 | **Pre-implementation evidence sweep.** Fleet-wide `netcheck` + `peers` + `why` from the utility server over Fleet RPC. 3/12 online peers on `relay:derp/tcp`, **all TCP**. `relay band/udp` **BLOCKED** on a corporate laptop (symmetric NAT) and on the two cluster hosts; `stun/udp: NO MAPPING` on another corporate laptop (whose relay-band cell is **derived, not probed**). Live tier ladder captured for `<overlay address>`. ⇒ cluster-host firewall provisioning promoted to its own phase (P5); default port set to **3478 as a hypothesis**, with E2E-3 to settle it. ⚠️ Also found while specifying: `blocked_by: "peer-relays-instead"` (`path.rs:601`) already uses "peer relay" for nearly the opposite thing — the product keeps the industry term, the wire uses `relay_kind:"org"`. |
+| 2026-08-28 | 0.4.10 | **Pre-implementation evidence sweep.** Fleet-wide `netcheck` + `peers` + `why` from the utility server over Fleet RPC. 3/12 online peers on `relay:derp/tcp`, **all TCP**. `relay band/udp` **BLOCKED** on a corporate laptop (symmetric NAT) and on the two cluster hosts; `stun/udp: NO MAPPING` on another corporate laptop (whose relay-band cell is **derived, not probed**). Live tier ladder captured for `<overlay address>`. ⇒ cluster-host firewall provisioning promoted to its own phase (P5); default port set to **3478 as a hypothesis**, with E2E-3 to settle it. ⚠️ Also found while specifying: `blocked_by: "peer-relays-instead"` (`path.rs:590`) already uses "peer relay" for nearly the opposite thing — the product keeps the industry term, the wire uses `relay_kind:"org"`. |
 | 2026-08-28 | — | **Independent review, three lenses, before publication.** Three material corrections, each retained inline as a warning rather than silently fixed: (1) **§6 inverted** — a fifth carrier tier was the wrong design; `RelayKind::Org` plus a fourth `RelayConn` impl needs zero changes to `send_ip_packet`/`SendPeer`/`Router`/`CarrierPlane`, and avoids four hazards in `path.rs`/`lifecycle.rs`, three of them silent. The first draft's own "30 points of headroom" blocker was a **misreading** of `weight() = 2×(base − B_RELAY)` and is retracted. (2) **§4 was insecure** — the bind proved return-routability only; it now carries a per-member `bind_secret` delivered over the authenticated control WS, plus nonce, domain separation, constant-time compare and anti-amplification padding. (3) **§2b overread its instrument** — `relay_band_udp` probes coturn's ~10–13k band and never touches 40000, so the port choice is a hypothesis for E2E-3, which must additionally use Geneve-shaped payloads because a STUN ALG on 3478 may pass STUN and drop us. Also corrected: gate 2 is inert (`OverlayAclMode` defaults `Off`), "fail closed" is unreachable through `load_acl`'s `AclCtx` return, VNI scoping was self-contradictory, P1 was not inert, `roomler config set` is not live outside a two-key allowlist, `three_node_relay_roundtrip` was not implementable (overlay isn't compiled into `crates/tests`), and several acceptance criteria named instruments that do not exist. |
 | 2026-08-28 | 0.4.11 | **E2E-3 RUN — open decision #3 CLOSED: the default port is 3478.** Geneve-shaped 64-byte frames (`Opt Len 0`, pinned proto `0x7788`, deliberately not STUN-shaped) from three clients to a non-amplifying responder on the utility server; arrivals verified server-side, not inferred from client timeouts. **The symmetric-NAT laptop — corp-managed, the host this FR exists for — reached 3478 and NOTHING else** (11000 ✗, 41641 ✗); CORPLAP-1 reached all three; the no-UDP laptop reached none, confirming the DERP floor. ⇒ 3478 confirmed, 41641 dead as a fallback, 443 retained only as a documented alternative. Two corrections fell out: the codebase's *"drops the ~10-13k relay band"* is **narrower than measured** (the symmetric-NAT laptop allows *only* 3478, not "all but the band"), and the STUN-ALG risk §5 flagged **did not materialise**. ⚠️ The run's first probe FAILED on 3478 and nearly produced the opposite conclusion — the cause was the utility server's own `COTURN_DNAT` redirecting udp/3478 on both public IPs in `PREROUTING`, invisible to `ss -ulnp` and downstream of an ACCEPTing `HOST_FW_INPUT`. Isolated by a STUN-shaped control (also blocked ⇒ not payload inspection), then by reading the nat table. **The utility server therefore cannot host an org relay on 3478 without displacing coturn** — a new open question for E2E-1. Test rig fully torn down and verified: DNAT restored, temp accepts removed, nothing bound, mesh carriers unchanged. |
 | 2026-08-28 | 0.4.11 | **Relay-host question ANSWERED: a hosted box, the org relay host.** The utility server was ruled out by its own `COTURN_DNAT`, so three further candidates were measured rather than argued about. **The org relay host (a rented ARM server running Linux): public IP, 3478 free, no DNAT, firewalld the only gate — with 3478 opened, the symmetric-NAT laptop reached it** (arrival confirmed server-side from its srflx `<its srflx address>:10400`), as did `CORPLAP-1`; the no-UDP laptop did not, consistent with having no UDP at all. **`MacBook-1` and `neo16` REJECTED**: they share one consumer NAT behind `<its public IP>`, and a listener on the MacBook's `0.0.0.0:3478` reported `NO-INBOUND (timeout)` against four datagrams from the utility server ⇒ no port forward, so neither can serve anyone off that LAN. ⚠️ Two traps caught on the way, each of which would have produced a false answer: `timeout` does not exist on macOS, so the first listener never ran and its "33 bytes received" was the shell's own error text; and the first inbound probe was sent from the no-UDP laptop, which has no UDP and would have failed against a *working* host. ⇒ E2E-1 is re-planned around the org relay host, which also removes any need to touch a prod cluster host to run it. Rig fully torn down: responder stopped, firewalld port removed (`ports:` empty again), scratch files deleted, service list unchanged. |

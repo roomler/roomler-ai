@@ -52,7 +52,7 @@ behaviour too. Adding a transport behind the existing `RelayConn` seam (`OrgRela
 changed none of the send path, the router or the carrier plane.
 
 Which relay a pair uses is decided in this order
-([`relay_link.rs:1342`](../crates/tunnel-core/src/overlay/relay_link.rs#L1342)):
+([`relay_link.rs:1325`](../crates/tunnel-core/src/overlay/relay_link.rs#L1325)):
 
 | priority | source | why it sits there |
 |---|---|---|
@@ -78,7 +78,7 @@ actor can turn one device into the org's traffic chokepoint.
 | 2 | overlay ACL grants **each** member the relay node | the policy author | no grant | [`org_relay.rs:377`](../crates/modules/network/src/org_relay.rs#L377) |
 | 3 | per-device approval `peer_relay_policy.serve` | the fleet admin (`MANAGE_AGENTS` **and** `EXEC_DEVICE`) | `false` | [`routes/peer_relay.rs:53`](../crates/modules/network/src/routes/peer_relay.rs#L53) |
 | 4 | the relay device's own `relay_server_enabled` | the relay host's owner, **locally** | off | [`orgrelay/mod.rs:36`](../crates/tunnel-core/src/overlay/orgrelay/mod.rs#L36) |
-| 5 | each member's own `overlay_org_relay` | each member's owner | off | [`direct.rs:887`](../crates/tunnel-core/src/overlay/direct.rs#L887) |
+| 5 | each member's own `overlay_org_relay` | each member's owner | off | [`direct.rs:862`](../crates/tunnel-core/src/overlay/direct.rs#L862) |
 
 ⚠️ **Gate 2 is evaluated regardless of `acl_mode`.** The overlay ACL's own default is
 `off`, which permits everything, and nothing has yet run under `enforce` in the field.
@@ -394,7 +394,7 @@ the capacity gained: the relay was in France and the members in Austria and Germ
 | the relay's session table (pure) | [`orgrelay/session.rs`](../crates/tunnel-core/src/overlay/orgrelay/session.rs) |
 | the relay server + counters | [`orgrelay/server.rs`](../crates/tunnel-core/src/overlay/orgrelay/server.rs), [`agents/roomlerd/src/relay_server.rs`](../agents/roomlerd/src/relay_server.rs) |
 | the member: bind + `OrgRelayConn` | [`orgrelay/client.rs`](../crates/tunnel-core/src/overlay/orgrelay/client.rs) |
-| the member's coordinator | [`relay_link.rs`](../crates/tunnel-core/src/overlay/relay_link.rs) — `relay_strategy` `:1342`, `org_request_bind` `:2292`, `commit_org_bind` `:2318` |
+| the member's coordinator | [`relay_link.rs`](../crates/tunnel-core/src/overlay/relay_link.rs) — `relay_strategy` `:1325`, `org_request_bind` `:2275`, `commit_org_bind` `:2301` |
 | pod-offload metric | `derp_bytes_relayed_total`, [`crates/api/src/cluster/metrics.rs:66`](../crates/api/src/cluster/metrics.rs#L66) |
 
 ## Not built
