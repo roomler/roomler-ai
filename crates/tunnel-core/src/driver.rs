@@ -3823,6 +3823,118 @@ mod tests {
         drop(_client_peer);
     }
 
+    /// #5211 — the client's own SCTP association ends under a live connection
+    /// while ICE and DTLS stay up and the exit hears nothing: no message on the
+    /// control plane, no terminate. The carrier must read dead at once and tell
+    /// the server, and its drop must end the connection and close the peer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dc_carrier_is_dead_when_its_association_ends() {
+        use tokio::io::AsyncReadExt;
+        use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+
+        let session_id = ObjectId::new();
+        let (carrier, mut ctl, client_peer, exit_peer) = dc_carrier_for_test(session_id).await;
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut app = tokio::net::TcpStream::connect(local.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (tcp, peer_addr) = local.accept().await.unwrap();
+        carrier.carry(tcp, peer_addr);
+        let flow_id = match next_client_msg(&mut ctl.sink_rx, "TcpForwardRequest").await {
+            ClientMsg::TcpForwardRequest { flow_id, .. } => flow_id,
+            other => panic!("expected TcpForwardRequest, got {other:?}"),
+        };
+        ctl.src_tx
+            .send(ServerMsg::TcpForwardAccept {
+                session_id,
+                flow_id,
+                dc_index: 0,
+            })
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), carrier.dead())
+                .await
+                .is_err(),
+            "the carrier serves while its association lives"
+        );
+
+        client_peer.peer_connection().sctp().stop().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), carrier.dead())
+            .await
+            .expect("the carrier reads dead once its association ended");
+        assert!(
+            client_peer.is_connected() && exit_peer.is_connected(),
+            "ICE and DTLS outlived the association at both ends"
+        );
+        loop {
+            match next_client_msg(&mut ctl.sink_rx, "TunnelTerminate").await {
+                ClientMsg::TunnelTerminate {
+                    session_id: sid,
+                    reason,
+                } => {
+                    assert_eq!((sid, reason), (session_id, CloseReason::IoError));
+                    break;
+                }
+                // The flow may have seen its channel go first.
+                ClientMsg::TcpClosed { .. } | ClientMsg::TcpHalfClose { .. } => {}
+                other => panic!("expected TunnelTerminate, got {other:?}"),
+            }
+        }
+
+        // What a dead carrier's owner does with it.
+        drop(carrier);
+        let mut b = [0u8; 1];
+        let end = tokio::time::timeout(Duration::from_secs(2), app.read(&mut b))
+            .await
+            .expect("the live connection ends with its carrier");
+        assert!(matches!(end, Ok(0) | Err(_)), "EOF or RST, got {end:?}");
+        let pc = client_peer.peer_connection();
+        drop(client_peer);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pc.connection_state() != RTCPeerConnectionState::Closed {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the peer is closed, not only dropped");
+    }
+
+    /// #5211 — a SOCKS5 UDP association of a DC carrier ends with the carrier,
+    /// as its TCP connections do (#2129): the app sees its control connection
+    /// close, and does not send datagrams into a session that is gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_a_dc_carrier_ends_its_udp_association() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut carrier, _ctl, _client_peer, _exit_peer) =
+            dc_carrier_for_test(ObjectId::new()).await;
+        carrier.target = Target::Socks5;
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut app = tokio::net::TcpStream::connect(local.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (tcp, peer_addr) = local.accept().await.unwrap();
+        carrier.carry(tcp, peer_addr);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::socks5::client_udp_associate(&mut app),
+        )
+        .await
+        .expect("the relay answers")
+        .expect("UDP ASSOCIATE is granted");
+        assert_eq!(carrier.active(), 1, "the association is in flight");
+
+        drop(carrier);
+
+        let mut b = [0u8; 1];
+        let end = tokio::time::timeout(Duration::from_secs(2), app.read(&mut b))
+            .await
+            .expect("the association's control connection closes with the carrier");
+        assert!(matches!(end, Ok(0) | Err(_)), "EOF or RST, got {end:?}");
+    }
+
     /// #4639 — the open's two refusals leave the driver typed, so a client
     /// sorts them by their code (`refusal::refused_for_good`) and never by
     /// their text, and their text is the one the driver's error always had.
