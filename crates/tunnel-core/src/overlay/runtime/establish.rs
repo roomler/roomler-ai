@@ -883,6 +883,19 @@ impl OverlayRuntime {
                     );
                 }
             }
+            // #24 — the carrier is gone either way, so the birth-floor
+            // bookkeeping is stale NOW. `forget` (relay deaths only)
+            // used to be the sole path that cleared it, which left a
+            // floored→direct→dead peer permanently unable to re-floor:
+            // the establish walk's `!is_floored()` gate saw a floor that
+            // no longer existed and fell through to a ladder that, with
+            // no srflx and no dialer role, could not build either.
+            // Ahead of the look at the peer: one the server calls gone gets
+            // no request below, and the mark it left made its return read as
+            // a fault the walk had repaired.
+            if let Some(coord) = relay.as_mut() {
+                coord.clear_floor(&nid);
+            }
             // (Re)request the relay now (don't wait for the next netmap). For a
             // relay refresh we first forget the stale allocation so a fresh one
             // is made; a direct→relay fall has no prior allocation to forget.
@@ -920,14 +933,6 @@ impl OverlayRuntime {
                 coord.set_relay_band_udp(
                     crate::overlay::netcheck::current_fresh().and_then(|v| v.relay_band_udp),
                 );
-                // #24 — the carrier is gone either way, so the birth-floor
-                // bookkeeping is stale NOW. `forget` (relay deaths only)
-                // used to be the sole path that cleared it, which left a
-                // floored→direct→dead peer permanently unable to re-floor:
-                // the establish walk's `!is_floored()` gate saw a floor that
-                // no longer existed and fell through to a ladder that, with
-                // no srflx and no dialer role, could not build either.
-                coord.clear_floor(&nid);
                 if !tier.is_direct() {
                     coord.forget(&nid);
                 }

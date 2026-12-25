@@ -6470,6 +6470,41 @@ mod tests {
         }
     }
 
+    /// A peer that goes offline on its `/derp` floor is an everyday event: the
+    /// sweep takes the carrier out, and the mark that says "the floor is this
+    /// peer's carrier" goes with it, though nothing is asked for a peer the
+    /// server calls gone. The mark stayed, and the peer's return read as a
+    /// fault that had been repaired. The repair is for a mark that is really
+    /// left behind, and still says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_gone_peer_takes_the_mark_of_its_floor_along() {
+        const REPAIR: &str = "repaired STALE floor bookkeeping";
+        let marked = |g: &GiveUp| g.relay.as_ref().unwrap().is_floored(&g.nid);
+        let floor = Some(Some(RelayKind::Derp));
+        let mut g = GiveUp::new().await;
+        g.walk("netmap").await;
+        assert_eq!((g.on(), marked(&g)), (floor, true), "on its floor");
+
+        g.on_a_dead(DirectTier::Relay, Some(RelayKind::Derp)).await;
+        g.peers.get_mut(&g.nid).unwrap().reachable = false;
+        g.sweep().await;
+        assert_eq!((g.on(), marked(&g)), (None, false), "gone, mark and all");
+
+        let (lines, _guard) = crate::overlay::said::Lines::start();
+        g.peers.get_mut(&g.nid).unwrap().reachable = true;
+        g.walk("delta").await;
+        assert_eq!((g.on(), marked(&g)), (floor, true), "back on its floor");
+        assert_eq!(lines.with(REPAIR).len(), 0, "nothing was out of order");
+
+        // The fault itself: the carrier is out and nothing cleared the mark.
+        g.by_node.remove(&g.nid);
+        g.walk("netmap").await;
+        assert_eq!((g.on(), marked(&g)), (floor, true), "it is built again");
+        let said = lines.with(REPAIR);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].level, tracing::Level::WARN);
+    }
+
     /// #5213 — a `/derp` probe of the peer is already asking on the one session
     /// `/derp` has for it. A floor beside it would take its answers away.
     #[tokio::test(flavor = "multi_thread")]
