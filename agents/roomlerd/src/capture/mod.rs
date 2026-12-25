@@ -1517,7 +1517,13 @@ enum SystemPlan {
     /// DRM and uinput as if their keys were set, bound to this logind
     /// session: the screen is read only while it is on screen, unlocked
     /// (`seat_guard`).
-    Auto { session: String },
+    Auto {
+        session: String,
+        /// #3696 — a viewer's input may wake this session's display while the
+        /// open waits for it: a Wayland session, whose desktop reports its lock.
+        /// An X11 seat's wait stays as it was: nobody measured one.
+        wakes: bool,
+    },
 }
 
 /// FR-113 P1 — the kinds of session on screen [`system_plan`] may switch on
@@ -1590,6 +1596,7 @@ fn system_plan(
     if surface(&person) {
         SystemPlan::Auto {
             session: person.session,
+            wakes: !person.x11 && person.lock_reported,
         }
     } else {
         SystemPlan::NoSurface
@@ -1613,9 +1620,9 @@ struct Person {
     /// FR-113 — an X11 session (logind `Type=x11`), not a Wayland one.
     x11: bool,
     /// FR-113 D4 — the session's desktop reports its lock to logind
-    /// (`LockedHint`), so the seat guard can see it. Always true on Wayland,
-    /// as FR-95 shipped; on X11, a lock-reporting shell runs for the person
-    /// ([`lock_reporting_shell`]).
+    /// (`LockedHint`), so the seat guard can see it: a lock-reporting shell runs
+    /// for the person ([`lock_reporting_shell`]). Asked by the X11 rule, and by
+    /// the wake of a dark display (#3696).
     lock_reported: bool,
 }
 
@@ -1670,20 +1677,19 @@ fn person_on_screen() -> Option<Person> {
     let id = seat_guard::on_screen()?.id;
     crate::keep_busy::logind::show(&id)
         .filter(|s| s.is_user() && (s.kind == "wayland" || s.kind == "x11"))
-        .map(|s| {
-            let x11 = s.kind == "x11";
-            Person {
-                lock_reported: !x11 || lock_reporting_shell(s.uid),
-                x11,
-                session: s.id,
-                uid: s.uid,
-            }
+        .map(|s| Person {
+            lock_reported: lock_reporting_shell(s.uid),
+            x11: s.kind == "x11",
+            session: s.id,
+            uid: s.uid,
         })
 }
 
 /// FR-113 D4 — the shells whose screen lockers set logind's `LockedHint`:
 /// GNOME Shell (its screen shield, on Xorg as on Wayland) and KDE's session
-/// manager (`ksmserver`, which drives kscreenlocker). logind cannot name the
+/// manager (`ksmserver`, which drives kscreenlocker; on Wayland KWin does, and
+/// `ksmserver` runs beside it: Plasma's core target starts it on both, read in
+/// plasma-workspace 5.27 and its master of 2026-12-25). logind cannot name the
 /// desktop (its `Desktop` is empty for GDM's auto-login session, measured on
 /// Ubuntu 24.04), so the person's own processes are asked. Anything else on
 /// X11 (xscreensaver, i3lock, slock, light-locker inside a session, older
@@ -2195,8 +2201,13 @@ fn open_through_wait<T>(
 /// the wait for the display then waited for someone at the computer. What the
 /// controller is told follows the same guard at every look: that its input
 /// wakes the display, or that the screen is locked or away, where it does not.
-/// With `None` (a DRM capture switched on by hand, an X11 seat) there is no
-/// mark, and one sentence, as before.
+/// While another automatic capture is viewing, input goes through whole, this
+/// controller's too, and the sentence says no more than that it wakes the
+/// display. With `None` (a DRM capture switched on by hand, a session whose plan
+/// says no `wakes`) there is no mark, and one sentence, as before.
+///
+/// The mark is handed on with the capture: an open is no picture yet
+/// (`DrmCapture::guarded`).
 #[cfg(all(target_os = "linux", feature = "drm-capture"))]
 pub(crate) fn open_through_dark<T>(
     bound: Option<&str>,
@@ -2206,14 +2217,18 @@ pub(crate) fn open_through_dark<T>(
     tell: impl Fn(OpenWait),
     sleep: impl FnMut(std::time::Duration),
     now: impl Fn() -> std::time::Instant,
-) -> Result<T, String> {
+) -> Result<(T, Option<seat_guard::WakingMark>), String> {
     let gives_up_at = now() + HOST_WAIT_MAX;
     let told = std::cell::Cell::new(None);
     let say = |gives_up_in: std::time::Duration| {
         let why = bound.map_or(WaitFor::DisplayWake, |session| {
             seat_guard::now(session)
                 .wait()
-                .unwrap_or(WaitFor::GuardDark)
+                .unwrap_or(if seat_guard::viewing() {
+                    WaitFor::DisplayWake
+                } else {
+                    WaitFor::GuardDark
+                })
         });
         if told.replace(Some(why)) != Some(why) {
             tracing::info!(
@@ -2225,10 +2240,8 @@ pub(crate) fn open_through_dark<T>(
             tell(OpenWait { gives_up_in, why });
         }
     };
-    // Held until the open is over: a capture that opened has its own mark by
-    // then (`DrmCapture::guarded`), so the input never sees a gap.
-    let mut _mark = None;
-    open_through_wait(
+    let mut mark = None;
+    let opened = open_through_wait(
         DISPLAY_OFF,
         open,
         || {
@@ -2240,12 +2253,13 @@ pub(crate) fn open_through_dark<T>(
         },
         || abandoned.load(std::sync::atomic::Ordering::Relaxed),
         |gives_up_in| {
-            _mark = bound.map(|s| seat_guard::WakingMark::new(s, abandoned.clone()));
+            mark = bound.map(|s| seat_guard::WakingMark::new(s, abandoned.clone()));
             say(gives_up_in);
         },
         sleep,
         &now,
-    )
+    )?;
+    Ok((opened, mark.map(seat_guard::WakingMark::opened)))
 }
 
 /// #3696 — the open that waits for a dark display, with the automatic uinput
@@ -2298,7 +2312,8 @@ mod dark_open_tests {
             },
             || start + Duration::from_secs(look.get() as u64),
         );
-        (opened, told.into_inner())
+        // Its mark ends here: the handover is `drm_backend`'s to test.
+        (opened.map(|(t, _mark)| t), told.into_inner())
     }
 
     /// One of everything a controller sends, each to a place of its own.
@@ -2377,7 +2392,7 @@ mod dark_open_tests {
                 (8, woke, !nothing),
             ]
         );
-        assert_eq!(sends(98), [], "the wait is over, and its mark with it");
+        assert_eq!(sends(98), [], "nobody holds the wait's mark any more");
     }
 
     /// #3696 — a wait whose session has ended wakes nothing from that moment
@@ -2430,6 +2445,27 @@ mod dark_open_tests {
                 WaitFor::GuardDark,
             ]
         );
+    }
+
+    /// #3696 — while another automatic capture is viewing, a second viewer's
+    /// input goes through whole, though its own capture still waits. So it is
+    /// not told that a click or a key only wakes, until that capture is gone.
+    #[test]
+    fn beside_a_capture_that_is_viewing_nobody_is_told_that_input_only_wakes() {
+        let seat = Seat::unlocked(PERSON);
+        seat.is_viewed(true);
+        let (mut inj, mut paper) = on_paper::automatic();
+        let mut whole = Vec::new();
+        let (opened, told) = waits(Some(PERSON), &Arc::default(), 4, |look| {
+            seat.is_viewed(look < 3);
+            for msg in everything(look) {
+                inj.inject(msg).expect("inject");
+            }
+            whole.push(on_paper::presses_or_scrolls(&paper.new_events()));
+        });
+        assert_eq!(opened, Ok("the picture"));
+        assert_eq!(whole, [true, true, false, false]);
+        assert_eq!(told, [WaitFor::DisplayWake, WaitFor::GuardDark]);
     }
 
     /// #3696 — a DRM capture an operator switched on is bound to nobody: it
@@ -3563,8 +3599,8 @@ pub enum WaitFor {
     /// nothing, and the viewer otherwise saw its picture stop with no reason.
     HostSleep,
     /// FR-95 P2 — the person a system install's automatic capture is bound to
-    /// locked their screen: it reads nothing and injects nothing until the
-    /// unlock. `screen_unlock` on the wire, with the system install's words.
+    /// locked their screen: it reads nothing and injects nothing but a release
+    /// until the unlock. `screen_unlock` on the wire, with the system install's words.
     GuardLocked,
     /// FR-95 P2 — the person it is bound to is not on screen (the login
     /// screen, another person's session). `session_away` on the wire, with
@@ -3572,9 +3608,10 @@ pub enum WaitFor {
     GuardAway,
     /// #3696 — the open of a system install's automatic capture waits for a
     /// display that is off, and the person it is bound to is on screen,
-    /// unlocked. The viewer's input wakes the display and does nothing else
-    /// until there is a picture. `display_wake` on the wire, with words that
-    /// say so.
+    /// unlocked, with no other automatic capture viewing. The viewer's input
+    /// wakes the display and does nothing else until the picture is there, and
+    /// for a moment after it. `display_wake` on the wire, with words that say
+    /// so.
     GuardDark,
 }
 
@@ -3966,7 +4003,7 @@ fn open_with(
     ))]
     let auto_system = if running_as_root() {
         match system_plan_now() {
-            SystemPlan::Auto { session } => Some(session),
+            SystemPlan::Auto { session, wakes } => Some((session, wakes)),
             SystemPlan::AsConfigured | SystemPlan::NoSurface | SystemPlan::LockUnreported => None,
         }
     } else {
@@ -3977,7 +4014,7 @@ fn open_with(
         feature = "drm-capture",
         not(feature = "portal-capture")
     ))]
-    let auto_system: Option<String> = None;
+    let auto_system: Option<(String, bool)> = None;
 
     #[cfg(all(target_os = "linux", feature = "drm-capture"))]
     {
@@ -3999,10 +4036,6 @@ fn open_with(
             };
             let open = || {
                 drm_backend::DrmCapture::primary(_target_fps, _downscale, idle_skip)
-                    .map(|c| match auto_system.clone() {
-                        Some(session) => c.guarded(session),
-                        None => c,
-                    })
                     .map_err(|e| format!("{e:#}"))
             };
             // FR-93 P3e — a display the compositor switched off has no scanout
@@ -4011,11 +4044,10 @@ fn open_with(
             // either. The recorder and capture-smoke fail at once, as before.
             let opened = if drm_backend::wake_wait_enabled() && open_has_session() {
                 open_through_dark(
-                    // #3696 — measured on Wayland alone: an X11 seat's wait
-                    // stays as it was.
+                    // #3696 — the plan's word on the session it is bound to.
                     auto_system
-                        .as_deref()
-                        .filter(|_| automatic_seat_kind() == Some(SeatKind::Wayland)),
+                        .as_ref()
+                        .and_then(|(session, wakes)| wakes.then_some(session.as_str())),
                     open,
                     drm_backend::display_is_off,
                     open_abandoned_flag(),
@@ -4024,9 +4056,13 @@ fn open_with(
                     std::time::Instant::now,
                 )
             } else {
-                open()
-            };
-            match (opened, auto_system.as_deref()) {
+                open().map(|c| (c, None))
+            }
+            .map(|(c, waking)| match &auto_system {
+                Some((session, _)) => c.guarded(session.clone(), waking),
+                None => c,
+            });
+            match (opened, auto_system.as_ref().map(|(session, _)| session)) {
                 (Ok(c), None) => {
                     tracing::info!(
                         width = c.width(),
@@ -5089,7 +5125,8 @@ mod system_auto_tests {
                 told(true)
             ),
             SystemPlan::Auto {
-                session: "3".into()
+                session: "3".into(),
+                wakes: false
             }
         );
         let x11_off = AutoKinds {
@@ -5146,9 +5183,33 @@ mod system_auto_tests {
         assert_eq!(
             system_plan(true, true, BOTH, false, false, alice(), told(true)),
             SystemPlan::Auto {
-                session: "3".into()
+                session: "3".into(),
+                wakes: true
             }
         );
+    }
+
+    /// #3696 — which session's dark display a viewer's input may wake: a
+    /// Wayland one, whose desktop reports its lock, as the X11 rule asks. The
+    /// answer is the bound session's own, from the read that bound it.
+    #[test]
+    fn a_wake_is_for_a_wayland_session_whose_desktop_reports_its_lock() {
+        let wakes = |x11: bool, lock_reported: bool| {
+            let person = Person {
+                session: "3".into(),
+                uid: 1000,
+                x11,
+                lock_reported,
+            };
+            match system_plan(true, true, BOTH, false, false, || Some(person), |_| true) {
+                SystemPlan::Auto { wakes, .. } => Some(wakes),
+                _ => None,
+            }
+        };
+        assert_eq!(wakes(false, true), Some(true));
+        assert_eq!(wakes(false, false), Some(false));
+        assert_eq!(wakes(true, true), Some(false));
+        assert_eq!(wakes(true, false), None, "refused, as before (D4)");
     }
 
     /// AC3 — nobody to tell: nothing switches on, and the hint says why.
@@ -5191,6 +5252,7 @@ mod system_auto_tests {
         };
         let on = SystemPlan::Auto {
             session: "3".into(),
+            wakes: true,
         };
         let late = read + TOLD_WITHIN + Duration::from_millis(1);
         // It runs, and cannot reach the daemon: the probe decides.
@@ -5263,7 +5325,8 @@ mod system_auto_tests {
         assert_eq!(
             system_plan(true, true, BOTH, false, false, bob_on_x11(), told(true)),
             SystemPlan::Auto {
-                session: "5".into()
+                session: "5".into(),
+                wakes: false
             }
         );
         assert_eq!(
@@ -5288,7 +5351,8 @@ mod system_auto_tests {
         assert_eq!(
             system_plan(true, true, x11_off, false, false, alice(), told(true)),
             SystemPlan::Auto {
-                session: "3".into()
+                session: "3".into(),
+                wakes: true
             }
         );
         let wayland_off = AutoKinds {
@@ -5306,7 +5370,8 @@ mod system_auto_tests {
                 told(true)
             ),
             SystemPlan::Auto {
-                session: "5".into()
+                session: "5".into(),
+                wakes: false
             }
         );
     }

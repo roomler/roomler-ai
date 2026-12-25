@@ -62,11 +62,13 @@ Design: `docs/remote-control.md` · encoders: `docs/encoders.md` + the `encoder-
   - The motion channel's close releases nothing while the keys' channel lives.
 - ⚠️ An input is noted before it is injected (`input::noted`), and presence reads the idle clock before the notes. The other order makes the controller a person at the machine.
 
-### Input: before the first picture, only a wake (#3696)
+### Input: until the first picture, only a wake (#3696)
 
-- ⚠️ While a system install's automatic capture waits, at its open, for a display that is off, the viewer's input moves the pointer and does nothing else (`only_wakes`, `docs/linux-capture.md` §1.2.1).
+- ⚠️ While a system install's automatic capture waits, at its open, for a display that is off, and until a second after its first frame went out, the viewer's input moves the pointer and does nothing else (`only_wakes`, `docs/linux-capture.md` §1.2.1).
   - **Don't count that wait as viewing** (`ViewingMark`): it reads as the shorter fix, and it lets a click and typed text into a screen nobody at the viewer's end has seen.
+  - **Don't end it with the open** (`DrmCapture::guarded`): the rest of what a person types to wake the screen then lands in an application they cannot see yet.
   - The seat is read at each input (`seat_guard::waking`), never when the wait began: the screen can lock in the dark.
+- A release goes through while everything else is dropped, a button's without its position (`lets_go`): the device outlives the session, and a dropped one leaves the key down.
 
 ### Encoders — load the `encoder-cells` skill
 

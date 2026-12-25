@@ -382,8 +382,8 @@ flowchart TD
     T -- yes --> D["DRM + uinput, AUTOMATIC,<br/>BOUND to that session"]
     D --> G{"the seat guard, every frame:<br/>that session on screen, unlocked?"}
     G -- yes --> R["the scanout is read, input injected,<br/>and P6g's notice says who is viewing"]
-    G -- locked --> W1["nothing read, nothing injected:<br/>screen_unlock"]
-    G -- "the greeter, another person,<br/>a logout (closing)" --> W2["nothing read, nothing injected:<br/>session_away"]
+    G -- locked --> W1["nothing read, nothing injected<br/>but a release: screen_unlock"]
+    G -- "the greeter, another person,<br/>a logout (closing)" --> W2["nothing read, nothing injected<br/>but a release: session_away"]
 ```
 
 The capture is **bound** to the session that was on screen when it opened
@@ -409,8 +409,10 @@ nothing said. Read with `State`, the same logout is `session_away`.
 The automatic `uinput` is the injector whenever an automatic capture is
 **alive** (`capture::seat_guard::live`), locked or not, and it injects only
 while one **views** a person's unlocked session (`seat_guard::viewing`),
-dropping every event otherwise but for the one exception below, a wake. The
-input arbiter swaps it in when such a
+dropping every event otherwise but for two: a wake (below), and the release of
+a key or a button (#3696). What went down before a lock is let go after it, a
+button without its position, so nothing stays down and nothing moves on the
+lock screen. The input arbiter swaps it in when such a
 capture starts, and swaps it out only once no such capture is left and the
 seat no longer shows a Wayland desktop (or, FR-113, an X11 one while
 `x11_auto_system` is on: `capture::automatic_seat_kind`). It never does so for a lock: what
@@ -421,9 +423,9 @@ Chosen on "alive", the same move opened the automatic `uinput`, which said
 *dropping input while the person's session is not on screen, unlocked*, and
 the first move after the unlock said *injecting again*.
 
-⚠️ **Before the first picture, input wakes a dark display and does nothing
-else** (#3696). A capture counts as viewing only once it is open, and an open
-that finds the display off waits for it to wake (§3.3). Until #3696 the
+⚠️ **Until the first picture is there, input wakes a dark display and does
+nothing else** (#3696). A capture counts as viewing only once it is open, and an
+open that finds the display off waits for it to wake (§3.3). Until #3696 the
 viewer's input was dropped for as long as that wait lasted, so a display that
 only the viewer could have woken stayed off. Now the waiting open has a mark of
 its own (`seat_guard::WakingMark`), and what gets through is the pointer's
@@ -433,23 +435,36 @@ movement alone:
 |---|---|
 | moves the pointer | the move |
 | clicks | the pointer moves to where the click points; no button goes down |
-| presses a key, types, scrolls | the pointer stirs in its place, 1/128 of the width aside and back |
+| presses a key, types, scrolls | the pointer goes to the place the viewer last put it, or to the middle of the screen, by way of a step of 1/128 of the width aside |
 | lets go of a key or a button | the release: it types nothing, and the kernel drops one for a key that is not down |
 
 - **Why no more than that.** The viewer sees nothing yet, so a click or a key
   would land in an application it cannot see. And a screen can lock in the same
   moment: a pointer that moves does nothing to an unlock dialog, a key does.
+- **It ends with the picture, not with the open.** A frame is still to be
+  encoded, sent and painted when the capture opens, and the viewer takes its
+  notice down once a second. So the capture keeps the mark, and counts as viewing
+  only a second after its first frame went out (`Guarded::look`,
+  `PICTURE_MARGIN` in `drm_backend.rs`). Ended with the open, the rule let
+  through the rest of what a person typed to wake the screen. A path on which the
+  first picture takes longer than that second lets input through before it is
+  painted, as after any open.
 - **The seat is read at each input** (`seat_guard::waking`), never when the wait
   began. A lock in the dark, the login screen, another person's session, a logout
-  and the end of the viewer's session each close it at once, and nothing at all
-  gets through.
+  and the end of the viewer's session each close it at once, and nothing but a
+  release gets through.
 - **Who may** is decided before this, as ever: a view-only viewer, and one
   without the floor in exclusive mode, wake nothing. Keep busy's own moves do not
   either.
-- **Only the automatic capture of a Wayland session.** A `uinput` set by hand
-  injects always, as before. An X11 seat waits as before.
+- **Only the automatic capture of a Wayland session**, on a desktop that reports
+  its lock, as the X11 rule asks (§1.2.2, `lock_reporting_shell`). Both are the
+  bound session's own, read with the plan that bound it (`SystemPlan::Auto`'s
+  `wakes`). A `uinput` set by hand injects always, as before. An X11 seat waits
+  as before.
 - A capture that is already running keeps its input when the display goes dark,
-  as before: its viewer has seen the screen.
+  as before: its viewer has seen the screen. While one runs, a second viewer's
+  input goes through whole too, though its own capture still waits, and that
+  viewer is told only that input wakes the display.
 
 ⚠️ **Bound to a session, not a user.** A second login of the same person is a
 different session, told nothing. So after a user switch the capture reads
@@ -1721,7 +1736,7 @@ sequenceDiagram
 | the pumps | a "no frame" whose capture waits goes to `CaptureWait`. It tells the controller once (`rc:media-waiting`, `for: "display_wake"`, 60 minutes) and again every 30 minutes, and no keepalive goes out. A frame ends the wait | the viewer clears its notice at the first decoded frame, and a keepalive would be one; the viewer holds its watchdog only until the deadline it was told |
 | the open | a session that opens during the blank waits for the wake: `open_through_wait` with `DISPLAY_OFF` (§5.3's wait, which P3e generalised). Told once, the display asked every second, the open tried again as it wakes, up to an hour, and dropped when the session ends. `capture-smoke` and the recorder fail at once, as before | the same wait GNOME's lock screen gets, with the DRM node's own state as the signal |
 | the hint | *This computer's display is off: it went to sleep. Moving the mouse or pressing a key wakes it, from this viewer when it controls the computer, or at the computer itself* | a system install's input goes through `uinput`, which the compositor counts as someone at the computer |
-| a system install that captures by itself (§1.2.1), at the open (#3696) | the viewer's input wakes the display while the person's session is on screen, unlocked, and does nothing else until the picture is there. The hint adds *Until the picture is back, a click or a key from this viewer does nothing but wake the display* (`WaitFor::GuardDark`, still `display_wake` on the wire). If the screen locks in the dark or the person leaves it, the viewer is told `screen_unlock` or `session_away` instead, and back (`open_through_dark`) | the capture is not open yet, so without this its input was dropped, and the wait lasted until someone touched the computer |
+| a system install that captures by itself (§1.2.1), at the open (#3696) | the viewer's input wakes the display while the person's session is on screen, unlocked, and does nothing else until a second after the first frame went out. The hint adds *Until the picture is back, and for a moment after it, a click or a key from this viewer does nothing but wake the display* (`WaitFor::GuardDark`, still `display_wake` on the wire), unless another automatic capture is viewing. If the screen locks in the dark or the person leaves it, the viewer is told `screen_unlock` or `session_away` instead, and back (`open_through_dark`) | the capture is not open yet, so without this its input was dropped, and the wait lasted until someone touched the computer |
 | `ROOMLERD_MEDIA_WAITING=0` | nothing is said, and the keepalives stay | without the notice, a viewer that saw no frames would re-create its session every ~10 s |
 
 The viewer titles the notice *This computer's display is asleep*, with no "if
@@ -3114,9 +3129,9 @@ is still in its file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/media_share.rs` | #3671: the shared pipelines retired with the desktop's X server (`retire_all`); #3918: a joiner under a marked owner (`try_join`), from what the owner published (`names_a_capture_off_x`) |
 | `agents/roomlerd/src/input/x_follow.rs` | #3918: the X11 injector's follow (`gate`, `let_go`, `opened_under`) and its kill switch (`enabled`); the marks (`no_picture`) and who is left behind (`Sessions`) |
 | `agents/roomlerd/src/input/mod.rs` · `arbiter.rs` | #3918: where a session is marked and a mark is read (`told_no_picture`, `mark_no_picture`, `has_no_picture`); the gate before each lazy open (`follow_the_desktop`) and a marked session left behind (`leave_behind`); FR-93 P4c's warm-up (`warm`) and its kill switch (`warm_on`); #4069: the wait for a planned automatic capture (`awaits_automatic_capture`), the one prediction it and the caps' word share (`automatic_uinput_planned`), and the capture's live edge (`live_edge`, `CaptureLive`) |
-| `agents/roomlerd/src/capture/seat_guard.rs` | FR-95 P2: the automatic captures alive and viewing (`live`, `viewing`, `ViewingMark`); #3696: the ones whose open waits for a dark display (`waking`, `WakingMark`; what then gets through is `only_wakes`, `agents/roomlerd/src/input/uinput_backend.rs`); #4069: the live edge and the hook the input arbiter sets for it (`on_live`, `LiveHook`, `goes_live`, `tell_live`) |
+| `agents/roomlerd/src/capture/seat_guard.rs` | FR-95 P2: the automatic captures alive and viewing (`live`, `viewing`, `ViewingMark`); #3696: the ones whose open waits for a dark display, until their first picture is there (`waking`, `WakingMark`; what then gets through is `only_wakes`, and behind a lock `lets_go`, `agents/roomlerd/src/input/uinput_backend.rs`); #4069: the live edge and the hook the input arbiter sets for it (`on_live`, `LiveHook`, `goes_live`, `tell_live`) |
 | `agents/roomlerd/src/clipboard.rs` | #3671: the worker's follow of the desktop's X server (`x11_follow`, `Follow`, `connect_anew`, `REBUILD_BOUND`), the retry that `shared` and `available` read (`Retry`), and the teardown that holds back arboard's dead-connection lines (`quietly_drop`) |
-| `agents/roomlerd/src/capture/drm_backend.rs` | the DRM/KMS arm (`env_enabled`, `primary`) and the scanout's channel order, both depths (`Layout::of`, `repack_to_bgra`, `repack_bgra_half`); FR-93 P3c: the plane table with each plane's type (`read_planes`), the primary by type (`primary_plane`), the cursor caps (`enable_cursor_caps`) and the per-frame cursor read (`CursorReader`, `read_cursor_pixels`); FR-93 P3d/P3f: the buffer's identity (`BufferId`) and the mapping's key (`maps`), the kill switch (`idle_skip_enabled`), the gate in `grab`, and the still screen waited out in `next_frame`; FR-93 P3e: a display switched off (`display_off`, for an open `display_is_off`), told apart in the worker loop (`worker`), waited out in `next_frame` (`DARK_POLL`) and reported by `waits_for`, and its kill switch (`wake_wait_enabled`); FR-93 P3h: a scanout this daemon may not read, refused at open (`unreadable`); #4035: a framebuffer freed between the plane read and GETFB2 costs its grab a tick, bounded (`FreedRun`, `FREED_RUN_MAX`, `freed`), answered as `Grabbed::Raced` and waited out in `next_frame`; #4040: at the open, the same race reads the plane again, bounded (`open_framebuffer`, `OPEN_FREED_MAX`, `OPEN_REREAD_WAIT`), and a read that finds nothing scanned out fails in the words it always had (`NO_SCANOUT`) |
+| `agents/roomlerd/src/capture/drm_backend.rs` | the DRM/KMS arm (`env_enabled`, `primary`) and the scanout's channel order, both depths (`Layout::of`, `repack_to_bgra`, `repack_bgra_half`); FR-93 P3c: the plane table with each plane's type (`read_planes`), the primary by type (`primary_plane`), the cursor caps (`enable_cursor_caps`) and the per-frame cursor read (`CursorReader`, `read_cursor_pixels`); FR-93 P3d/P3f: the buffer's identity (`BufferId`) and the mapping's key (`maps`), the kill switch (`idle_skip_enabled`), the gate in `grab`, and the still screen waited out in `next_frame`; FR-93 P3e: a display switched off (`display_off`, for an open `display_is_off`), told apart in the worker loop (`worker`), waited out in `next_frame` (`DARK_POLL`) and reported by `waits_for`, and its kill switch (`wake_wait_enabled`); FR-93 P3h: a scanout this daemon may not read, refused at open (`unreadable`); #4035: a framebuffer freed between the plane read and GETFB2 costs its grab a tick, bounded (`FreedRun`, `FREED_RUN_MAX`, `freed`), answered as `Grabbed::Raced` and waited out in `next_frame`; #4040: at the open, the same race reads the plane again, bounded (`open_framebuffer`, `OPEN_FREED_MAX`, `OPEN_REREAD_WAIT`), and a read that finds nothing scanned out fails in the words it always had (`NO_SCANOUT`); #3696: a capture that opened through the wait for a dark display counts as viewing a second after its first frame (`Guarded`, `Unseen`, `PICTURE_MARGIN`) |
 | `agents/roomlerd/src/capture/drm_cursor.rs` | FR-93 P3c: the published cursor (`publish`, `latest`) and the pure conversions (`straighten_and_crop`, `place`, `shape_id`, `pick_primary`) |
 | `agents/roomlerd/src/capture/drm_idle.rs` | FR-93 P3d: the bounds (`MAX_SKIP`, `IDLE_WAIT`, `SAMPLE_ROWS`), what a tick showed (`Shown`), the gate (`IdleGate`, `unchanged`) and the row hash (`sample_rows`, `sampled_row`) |
 | `agents/roomlerd/src/capture/portal/mod.rs` | `PortalStatus` and the detector (`detect`, P2d-3's bounded `detect_within`, `detect_in_session`); the brief's non-activating `reachable`; `pub mod helper`: the `portal-helper` subcommand, `spawn_streaming`, `spawn_child`; FR-93 P5b: the helper ends with its mutter session, exit 3 on `Closed` (`EXIT_SESSION_CLOSED`, armed in `run_stream_mutter`); FR-93 P5c: and with its stream, exit 4 once that has left *streaming* for good (`EXIT_STREAM_ENDED`, `SOURCE_GONE_AFTER`, `source_gone`, read in the frame loop both arms share, P5d: `write_frames`, which since P5e writes the first frame first); FR-93 P2d-4: a helper that fails before its stream says why (`STREAM_FAILED_MARKER`, `fail_stream`, read in `read_stream_handshake`); FR-93 P6c: who closed the session (`ClosedBy`, mutter's `closed_mutter`, the portal's `closed_portal`, `end_closed`), the person's stop as exit 5 (`EXIT_STOPPED_AT_SCREEN`), the portal arm's watcher armed in `run_stream`, with KWin's bus owner telling a crash apart (`KWIN_BUS`) |

@@ -235,7 +235,9 @@ pub struct UinputInjector {
     /// What the automatic injector let through last: a change is said once,
     /// not per event.
     passes: Passes,
-    /// #3696 — where the tablet was last put, so a wake can bring it back.
+    /// #3696 — where the tablet was last put, so a wake can end there. Not
+    /// where the pointer is: relative motion, and the person's own mouse, move
+    /// that on.
     at: Option<(i32, i32)>,
     /// FR-93 P4c — the shift keys a viewer holds down through `Key` (left,
     /// right), so KeyText neither presses shift again nor lets go of the
@@ -254,6 +256,7 @@ enum Passes {
     All,
     /// #3696 — only what wakes a display that is off ([`only_wakes`]).
     Wake,
+    /// Only the release of what is down ([`lets_go`]).
     Nothing,
 }
 
@@ -261,14 +264,14 @@ enum Passes {
 enum Wakes {
     /// This event: it presses, types and scrolls nothing.
     By(InputMsg),
-    /// The pointer, stirred in its place ([`UinputInjector::stir`]).
+    /// The pointer, stirred ([`UinputInjector::stir`]).
     ByStirring,
     /// It is nobody's input, or this backend injects nothing for it.
     Not,
 }
 
-/// #3696 — `event`, while the display is off and the automatic capture has no
-/// picture yet.
+/// #3696 — `event`, while the display is off, and until the first picture after
+/// it had the time to reach the viewer.
 ///
 /// The controller sees nothing, so a click or a key would land in an
 /// application it cannot see, or, where the screen locks in the same moment, in
@@ -299,6 +302,22 @@ fn only_wakes(event: InputMsg) -> Wakes {
     }
 }
 
+/// #3696 — `event` while nothing is let through, if it lets go of a key or a
+/// button. Its press may have gone through before the screen locked, and this
+/// device outlives the session, so a dropped release leaves it down: the next
+/// move, a wake's too, would then drag. A button lets go where the pointer is,
+/// so nothing moves on a lock screen, and the kernel drops the release of what
+/// is not down.
+fn lets_go(event: InputMsg) -> Option<InputMsg> {
+    match event {
+        InputMsg::MouseButton {
+            btn, down: false, ..
+        } => Some(InputMsg::MouseRelease { btn }),
+        InputMsg::MouseRelease { .. } | InputMsg::Key { down: false, .. } => Some(event),
+        _ => None,
+    }
+}
+
 impl UinputInjector {
     /// FR-95 P2 — mark this injector as the automatic system capture's.
     pub fn for_auto_system(mut self) -> Self {
@@ -311,7 +330,8 @@ impl UinputInjector {
     /// reads the person's unlocked session, so a controller who cannot see
     /// the screen (the lock screen, the greeter) cannot type into it. #3696 —
     /// and a wake while that capture's open waits for the display of that same
-    /// session, unlocked: nothing else at the viewer's end could end the wait.
+    /// session, unlocked, and until the picture is there: nothing else at the
+    /// viewer's end could end the wait.
     fn may_inject(&mut self) -> Passes {
         if !self.auto_system {
             return Passes::All;
@@ -505,11 +525,12 @@ impl UinputInjector {
         self.emit(EV_ABS, ABS_Y, y)
     }
 
-    /// #3696 — wake the display with the pointer alone: aside, towards the
-    /// middle of the screen, and back, each in a report of its own. The kernel
-    /// drops an axis value that repeats, so a move to where the tablet already
-    /// is would wake nothing. A tablet nobody moved yet stirs in the middle: its
-    /// axes stand at (0, 0), GNOME's hot corner.
+    /// #3696 — wake the display with the pointer alone: to the place the viewer
+    /// last put it, by way of a step aside, towards the middle of the screen,
+    /// each in a report of its own. The kernel drops an axis value that repeats,
+    /// so a move to where the tablet already is would wake nothing. A tablet
+    /// nobody moved yet stirs in the middle: its axes stand at (0, 0), GNOME's
+    /// hot corner.
     fn stir(&mut self) -> Result<()> {
         let (x, y) = self.at.unwrap_or((ABS_MAX / 2, ABS_MAX / 2));
         let aside = if x > ABS_MAX / 2 {
@@ -641,7 +662,10 @@ impl InputInjector for UinputInjector {
                 Wakes::ByStirring => return self.stir(),
                 Wakes::Not => return Ok(()),
             },
-            Passes::Nothing => return Ok(()),
+            Passes::Nothing => match lets_go(event) {
+                Some(release) => release,
+                None => return Ok(()),
+            },
         };
         match event {
             InputMsg::MouseMove { x, y, .. } => {
@@ -1354,11 +1378,77 @@ mod tests {
         assert_eq!(paper.new_events(), [(EV_KEY, BTN_LEFT, 0), SYN]);
     }
 
+    /// #3696 — what went down while the viewer saw the screen is let go after the
+    /// screen locked: the key and the button, and nothing moves there. Any other
+    /// event is dropped, as before.
+    #[cfg(feature = "drm-capture")]
+    #[test]
+    fn a_release_after_the_lock_lets_go_and_moves_nothing() {
+        use crate::capture::seat_guard::Seat;
+        const KEY_LEFTMETA: u16 = 125;
+        let seat = Seat::unlocked("3696-lock");
+        seat.is_viewed(true);
+        let (mut inj, mut paper) = on_paper::automatic();
+        let button = |btn, down| InputMsg::MouseButton {
+            btn,
+            down,
+            x: 0.25,
+            y: 0.75,
+            mon: 0,
+        };
+        let key = |code, down| InputMsg::Key {
+            code,
+            down,
+            mods: 0,
+        };
+        let mut sends = |msg| {
+            inj.inject(msg).expect("inject");
+            paper.new_events()
+        };
+        for down in [
+            key(0xe3, true),
+            button(Button::Left, true),
+            button(Button::Right, true),
+        ] {
+            assert!(on_paper::presses_or_scrolls(&sends(down)));
+        }
+        seat.is_viewed(false);
+        seat.locks(true);
+        assert_eq!(sends(key(0xe3, false)), [(EV_KEY, KEY_LEFTMETA, 0), SYN]);
+        assert_eq!(
+            sends(button(Button::Left, false)),
+            [(EV_KEY, BTN_LEFT, 0), SYN]
+        );
+        assert_eq!(
+            sends(InputMsg::MouseRelease { btn: Button::Right }),
+            [(EV_KEY, BTN_RIGHT, 0), SYN]
+        );
+        for msg in [
+            InputMsg::MouseMove {
+                x: 0.5,
+                y: 0.5,
+                mon: 0,
+            },
+            InputMsg::MouseRel { dx: 5, dy: 5 },
+            button(Button::Left, true),
+            InputMsg::MousePress { btn: Button::Left },
+            key(0x28, true),
+            InputMsg::KeyText { text: "a".into() },
+            InputMsg::MouseWheel {
+                dx: 0.0,
+                dy: 530.0,
+                mode: WheelMode::Pixel,
+            },
+        ] {
+            assert_eq!(sends(msg.clone()), [], "{msg:?}");
+        }
+    }
+
     /// #3696 — a pointer the tablet never placed stirs in the middle of the
     /// screen, never at (0, 0), GNOME's hot corner, and one it placed ends
-    /// where it was.
+    /// where the tablet last put it.
     #[test]
-    fn a_wake_stirs_the_pointer_in_its_place() {
+    fn a_wake_stirs_the_pointer_where_the_viewer_last_put_it() {
         let mid = ABS_MAX / 2;
         let (mut inj, mut paper) = on_paper::automatic();
         inj.stir().expect("stir");

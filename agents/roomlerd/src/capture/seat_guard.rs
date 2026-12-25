@@ -140,15 +140,17 @@ pub(crate) fn now(bound: &str) -> Guard {
 /// with only [`VIEWING`] to go by, opened enigo.
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 
-/// Automatic captures whose guard is open at this moment. Input that a system
-/// install switched on by itself (uinput, FR-95 P2) is injected only while
-/// one is: a controller who cannot see the screen must not type into it. The
-/// one thing let through without it is a wake ([`waking`], #3696).
+/// Automatic captures whose guard is open at this moment, and whose viewer has
+/// had the time to see a picture (#3696, `drm_backend`'s `PICTURE_MARGIN`).
+/// Input that a system install switched on by itself (uinput, FR-95 P2) is
+/// injected only while one is: a controller who cannot see the screen must not
+/// type into it. Without one, a wake is let through ([`waking`], #3696), and
+/// the release of what is down.
 static VIEWING: AtomicUsize = AtomicUsize::new(0);
 
-/// #3696 — automatic captures whose OPEN waits for a display that is off
-/// ([`WakingMark`]). None of them reads anything yet, so none is counted in
-/// [`VIEWING`], and its controller sees no picture.
+/// #3696 — automatic captures whose OPEN waits for a display that is off, and
+/// those which opened through that wait a moment ago ([`WakingMark`]). The
+/// controller of each has no picture yet, so none is counted in [`VIEWING`].
 static WAKING: Mutex<Vec<Waking>> = Mutex::new(Vec::new());
 
 /// One entry of [`WAKING`].
@@ -156,7 +158,8 @@ struct Waking {
     id: u64,
     /// The person's session the capture is bound to.
     session: String,
-    /// Set once nobody waits for that open any more: its session ended.
+    /// Set once nobody waits for that open any more: its session ended. Once
+    /// the capture is open, one that nobody sets ([`WakingMark::opened`]).
     abandoned: Arc<AtomicBool>,
 }
 
@@ -194,8 +197,9 @@ pub(crate) fn viewing() -> bool {
 }
 
 /// #3696 — whether an automatic capture's open waits for a display that is
-/// off while the person it is bound to is on screen, unlocked: a controller's
-/// input may wake that display, and do nothing else (`uinput_backend`).
+/// off, or its first picture is still on the way to the controller, while the
+/// person it is bound to is on screen, unlocked: a controller's input may wake
+/// that display, and do nothing else (`uinput_backend`).
 ///
 /// ⚠️ The seat is read here, at each input, never when the wait began: a
 /// screen that locked in the dark, the login screen, another person's session
@@ -209,9 +213,10 @@ pub(crate) fn waking() -> bool {
 }
 
 /// #3696 — one automatic capture whose open waits for a display that is off,
-/// from the moment the wait is told to its end. In [`WAKING`], and in [`LIVE`]
-/// too: the input a session opens meanwhile is the automatic uinput. Never in
-/// [`VIEWING`].
+/// from the moment the wait is told until its first picture had the time to
+/// reach the controller (`DrmCapture::guarded` holds it from the open on). In
+/// [`WAKING`], and in [`LIVE`] too: the input a session opens meanwhile is the
+/// automatic uinput. Never in [`VIEWING`].
 #[derive(Debug)]
 pub(crate) struct WakingMark {
     id: u64,
@@ -237,6 +242,21 @@ impl WakingMark {
             id,
             _live: ViewingMark::default(),
         }
+    }
+
+    /// The wait is over and the capture is open: the mark now ends with the
+    /// capture that holds it.
+    ///
+    /// ⚠️ No longer with `abandoned`: an open's flag is set as soon as the open
+    /// has returned, successful or not (`capture::SetOnDrop`), and with it the
+    /// mark would let nothing through from that moment.
+    pub(crate) fn opened(self) -> Self {
+        let mut waiting = WAKING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = waiting.iter_mut().find(|w| w.id == self.id) {
+            w.abandoned = Arc::default();
+        }
+        drop(waiting);
+        self
     }
 }
 
@@ -315,6 +335,12 @@ impl Seat {
     /// The session on screen locks, or unlocks.
     pub(crate) fn locks(&self, locked: bool) {
         self.shows(on_screen().map(|s| OnScreen { locked, ..s }));
+    }
+
+    /// [`viewing`] reads the marks themselves: this test's, since no other
+    /// test makes one meanwhile.
+    pub(crate) fn reads_the_marks(&self) {
+        VIEWING_HERE.with(|v| v.set(None));
     }
 
     /// An automatic capture reads the session on screen, or stops.
