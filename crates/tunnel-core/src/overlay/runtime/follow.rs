@@ -24,7 +24,9 @@
 //!   peer's own stray initiation, and a peer on an older release that gets a
 //!   `/derp` frame past its promote grace follows it, break-before-make.
 //! - **A strike is booked only for a direct carrier the peer really left.** The
-//!   relayed-instead holdoff keeps direct off for 3 to 15 minutes.
+//!   relayed-instead holdoff keeps direct off for 3 to 15 minutes. One follow in 30
+//!   minutes is spared it: the first, off a carrier that was silent by itself, books
+//!   what this end's own give-up books ([`carrier_was_silent`], #5213).
 //! - **A follow is about ONE carrier**, named by its [`Installed::since`]. When
 //!   something else replaced it, the follow ends with no verdict, so it can
 //!   never promote over a carrier it did not ask.
@@ -74,6 +76,39 @@ const FOLLOW_ASK_LATE: Duration = Duration::from_secs(1);
 /// this end puts ONE initiation on `/derp`: a peer on an older release that
 /// has just restarted gets it inside its promote grace, never past it.
 const FOLLOW_PACKETS_WITHIN: Duration = Duration::from_secs(4);
+
+/// A carrier that brought nothing for longer than this when the peer's frame came
+/// was silent by itself: one sweep, and the 2 s in which a live path answers.
+///
+/// What it tells apart depends on whose packets are lost. Only THIS end's: the peer
+/// still sent in the sweep in which it gave up (`carrier_tick`), so this end heard it
+/// within that time, and the carrier was not silent. Only the PEER's: this end hears
+/// nothing, as on a path that is dead both ways, and cannot tell the two apart. So
+/// silence is cheap once in 30 minutes, and not each time
+/// ([`on_silent_follow`](path::PathMonitor::on_silent_follow)).
+const CARRIER_SILENT_AFTER: Duration =
+    Duration::from_secs(FALLBACK_TICK.as_secs() + MAJOR_POKE_DEADLINE.as_secs());
+
+/// #5213 — was the direct carrier `e` silent by itself when the peer's `/derp`
+/// frame came, at `at`? Then the frame is no news of the path: this end's own check
+/// was about to find the same, or would have if this end had been sending.
+///
+/// - It never finished a handshake, or
+/// - it had brought the peer's packets, and then nothing for
+///   [`CARRIER_SILENT_AFTER`] before the frame, and nothing since.
+///
+/// One that latched and never brought a packet is not silent: a path that passes
+/// handshakes and nothing else is what the holdoff is for (#30). One that passes small
+/// packets too did bring some. There it is the question that tells: it is answered,
+/// and the next follow does not believe that ([`Follow::believed`]).
+pub(super) fn carrier_was_silent(wg: &WgDevice, e: &Installed, at: Instant) -> bool {
+    if wg.peer_handshake_done(&e.pubkey) != Some(true) {
+        return true;
+    }
+    wg.peer_traffic(&e.pubkey).is_some_and(|(_, rx)| rx > 0)
+        && !wg.peer_heard_since_the_sweep(&e.pubkey)
+        && at.saturating_duration_since(e.last_rx_at) > CARRIER_SILENT_AFTER
+}
 
 /// A follow in flight: what [`UpgradeProbe`] needs beyond a probe's own fields.
 /// The entry's `since` is when the follow began.
@@ -180,6 +215,33 @@ pub(super) fn follows_due(
 }
 
 impl OverlayRuntime {
+    /// Book a follow on the direct tier it left, for both ways to follow. Returns
+    /// what was booked, for the log line.
+    ///
+    /// #29, #30: make-before-break would dial the tier again the moment its penalty
+    /// lapses, the peer would go on relaying, and the pair would flap. Its frame is
+    /// news there, and it holds direct off. #5213: a carrier that was `silent` by
+    /// itself is this end's own finding, and costs what its own give-up costs. Once:
+    /// the next follow within 30 minutes holds direct off, silent or not.
+    pub(super) fn book_follow(
+        &self,
+        nid: &ObjectId,
+        was: DirectTier,
+        silent: bool,
+    ) -> &'static str {
+        let mbb = crate::overlay::direct::make_before_break_enabled();
+        let now = Instant::now();
+        let mut own = false;
+        self.shadow(|s| {
+            if silent {
+                own = s.mon.on_silent_follow(nid, was, mbb, now);
+            } else {
+                s.mon.on_peer_relayed_instead(nid, was, mbb, now);
+            }
+        });
+        if own { "own-penalty" } else { "holdoff" }
+    }
+
     /// Start a follow for a peer held on an established carrier: ask a direct
     /// carrier whether the peer is still there, or go straight to the `/derp`
     /// probe for a relay one. The caller has run the follow's gates. Returns
@@ -314,9 +376,13 @@ impl OverlayRuntime {
             // death path took it) a latch is enough, as over a relay carrier:
             // there is nothing left to protect, and that path booked its own
             // evidence.
-            let direct = match by_node.get(&nid) {
-                Some(e) if e.since == f.incumbent => e.is_direct,
-                None => false,
+            let (direct, silent) = match by_node.get(&nid) {
+                // One that answered within [`FOLLOW_STAY_MEMORY`] was not silent.
+                Some(e) if e.since == f.incumbent => (
+                    e.is_direct,
+                    f.believed && carrier_was_silent(wg, e, p.since),
+                ),
+                None => (false, false),
                 Some(_) => {
                     debug!(peer = %nid, "overlay relay: follow ended — the carrier it asked about was replaced");
                     if f.built {
@@ -408,12 +474,11 @@ impl OverlayRuntime {
                         if let Some(r) = relay.as_mut() {
                             r.commit_stamp_derp(nid);
                         }
-                        // #29: suppress the tier the peer left, or make-before-
-                        // break re-promotes it and the pair flaps.
-                        if direct {
-                            let mbb = crate::overlay::direct::make_before_break_enabled();
-                            self.shadow(|s| s.mon.on_peer_relayed_instead(&nid, was, mbb, now));
-                        }
+                        let booked = if direct {
+                            self.book_follow(&nid, was, silent)
+                        } else {
+                            "nothing"
+                        };
                         self.shadow(|s| s.mon.on_installed(&nid, DirectTier::Relay, now));
                         by_node.insert(
                             nid,
@@ -434,7 +499,7 @@ impl OverlayRuntime {
                         crate::evidence::FOLLOW_MOVED.fetch_add(1, Ordering::Relaxed);
                         warn!(
                             peer = %nid, ?was, verdict = "moved", poke_ms, probe_ms,
-                            payload = look.payload,
+                            payload = look.payload, booked,
                             "overlay relay: follow verdict — the peer left the carrier we held it on; the pair is on /derp now (make-before-break)"
                         );
                     }
@@ -486,9 +551,67 @@ mod tests {
         hop: Option<Hop>,
         /// What reached B's TUN.
         b_got: mpsc::Receiver<Vec<u8>>,
-        _a_got: mpsc::Receiver<Vec<u8>>,
+        a_got: mpsc::Receiver<Vec<u8>>,
         /// The control socket: a relay request needs one to be sent on.
         _to_server: mpsc::Receiver<ClientMsg>,
+        far: Far,
+    }
+
+    /// A's own runtime, for the cells in which A gives the carrier up by itself.
+    struct Far {
+        rt: OverlayRuntime,
+        relay: Option<RelayCoordinator>,
+        /// B's node id, as A knows it.
+        nid: ObjectId,
+        peers: HashMap<ObjectId, NetmapPeer>,
+        by_node: HashMap<ObjectId, Installed>,
+        _to_server: mpsc::Receiver<ClientMsg>,
+    }
+
+    impl Far {
+        fn new(kp_a: &WgKeypair, kp_b: &WgKeypair, mux_a: &Arc<DerpMux>) -> Self {
+            let (tx, to_server) = mpsc::channel::<ClientMsg>(64);
+            let (tun, _inj, _del) = MockTun::new();
+            let tf: TunFactory = Box::new(move |_, _, _| Ok(tun.clone() as Arc<dyn TunIo>));
+            let pk_a = kp_a.public.to_bytes();
+            let nid = ObjectId::from_bytes([13, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+            Self {
+                rt: OverlayRuntime::new_relay(kp_a.clone(), tx.clone(), tf, 1280),
+                relay: Some(RelayCoordinator::new(
+                    tx,
+                    pk_a,
+                    true,
+                    vec![],
+                    Some(mux_a.clone()),
+                )),
+                nid,
+                peers: HashMap::from([(nid, test_netmap_peer(nid, IP_B, kp_b))]),
+                by_node: HashMap::new(),
+                _to_server: to_server,
+            }
+        }
+    }
+
+    /// Whose packets the path loses. Both ends send, but in the last row B only
+    /// answers.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Loss {
+        /// Nothing arrives, either way.
+        Both,
+        /// B's packets are lost and A's arrive.
+        FromB,
+        /// A's packets are lost and B's would arrive. But B has nothing to answer,
+        /// so A hears nothing either.
+        FromA,
+    }
+
+    /// The release A runs: how its give-up shows on `/derp`.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Release {
+        /// On its floor in the same sweep (#5213).
+        This,
+        /// Bare until its next walk, which comes this many seconds later.
+        Older(u64),
     }
 
     /// One way over `/derp`: much slower than the loopback LAN, as in the field.
@@ -526,6 +649,10 @@ mod tests {
         one_way: Arc<AtomicU64>,
         /// What A sends arrives, and nothing that B sends does.
         deaf: Arc<AtomicBool>,
+        /// What B sends arrives, and nothing that A sends does.
+        mute: Arc<AtomicBool>,
+        /// Nothing arrives, either way.
+        down: Arc<AtomicBool>,
     }
 
     async fn hop(a: SocketAddr) -> Hop {
@@ -536,9 +663,12 @@ mod tests {
             inits: Arc::default(),
             one_way: Arc::default(),
             deaf: Arc::default(),
+            mute: Arc::default(),
+            down: Arc::default(),
         };
         let (lose, inits) = (h.lose.clone(), h.inits.clone());
         let (one_way, deaf) = (h.one_way.clone(), h.deaf.clone());
+        let (mute, down) = (h.mute.clone(), h.down.clone());
         tokio::spawn(async move {
             let (mut buf, mut b) = ([0u8; 2048], None);
             let pass = |d: &[u8], to: SocketAddr| {
@@ -553,8 +683,11 @@ mod tests {
                 let Ok((n, from)) = sock.recv_from(&mut buf).await else {
                     continue;
                 };
+                if down.load(Ordering::Relaxed) {
+                    continue;
+                }
                 if from == a {
-                    if let Some(b) = b {
+                    if let Some(b) = b.filter(|_| !mute.load(Ordering::Relaxed)) {
                         pass(&buf[..n], b);
                     }
                     continue;
@@ -594,6 +727,7 @@ mod tests {
             let mut rt = OverlayRuntime::new_relay(kp_b.clone(), tx.clone(), tf, 1280);
             rt.follow_mbb = true;
             let relay = RelayCoordinator::new(tx, pk_b, true, vec![], Some(mux_b.clone()));
+            let far = Far::new(&kp_a, &kp_b, &mux_a);
             let (mut a, a_got) = WgDevice::new(kp_a.secret.clone());
             let (mut b, b_got) = WgDevice::new(kp_b.secret.clone());
             let sock_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -623,8 +757,9 @@ mod tests {
                 derp_sent,
                 hop: None,
                 b_got,
-                _a_got: a_got,
+                a_got,
                 _to_server: to_server,
+                far,
             }
         }
 
@@ -890,6 +1025,153 @@ mod tests {
             c
         }
 
+        /// One sweep interval: both ends send, 5 s pass, and both sweeps look.
+        /// `b_too`: B's comes before A gives up. `answers`: B sends one packet for
+        /// each that it got, and none of its own.
+        async fn tick(&mut self, b_too: bool, answers: bool) {
+            for _ in 0..3 {
+                self.a
+                    .send_ip_packet(&synthetic_ipv4(IP_A, IP_B, b"a"))
+                    .await;
+                if answers {
+                    let got = self.b_got.recv();
+                    if !matches!(
+                        tokio::time::timeout(Duration::from_millis(50), got).await,
+                        Ok(Some(_))
+                    ) {
+                        continue;
+                    }
+                }
+                self.b
+                    .send_ip_packet(&synthetic_ipv4(IP_B, IP_A, b"b"))
+                    .await;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            if let Some(e) = self.by_node.get_mut(&self.nid) {
+                e.last_rx_at -= FALLBACK_TICK;
+            }
+            let tun = self.tun.clone();
+            self.far
+                .rt
+                .sweep_carrier_health(
+                    &mut self.a,
+                    &mut self.far.by_node,
+                    &mut self.far.relay,
+                    &tun,
+                    &mut HashMap::new(),
+                    &self.far.peers,
+                    ForcedPoke::No,
+                )
+                .await;
+            if b_too {
+                self.sweep().await;
+            }
+        }
+
+        /// Both ends hold each other on `tier` and send. Then `loss`, and A's own
+        /// health check gives the carrier up at its third bad sweep. B hears of it
+        /// over `/derp` when it has had one bad sweep itself, or, with `b_first`, B
+        /// has had its three before and gave the carrier up too. Which second from
+        /// now is the first in which B may try `tier` again.
+        async fn blip(&mut self, tier: DirectTier, loss: Loss, a: Release, b_first: bool) -> u64 {
+            // Nobody reads the two TUNs here, and a full one stops its device.
+            while self.b_got.try_recv().is_ok() || self.a_got.try_recv().is_ok() {}
+            let hop_of = |p: &Self| {
+                let h = p.hop.as_ref().unwrap();
+                (h.down.clone(), h.deaf.clone(), h.mute.clone())
+            };
+            let answers = loss == Loss::FromA;
+            if self.hop.is_none() {
+                self.hop = Some(hop(self.sock_a.local_addr().unwrap()).await);
+            }
+            let (down, deaf, mute) = hop_of(self);
+            for flag in [&down, &deaf, &mute] {
+                flag.store(false, Ordering::Relaxed);
+            }
+            // As a promoted probe leaves it, on either end.
+            for (rt, nid) in [(&self.rt, &self.nid), (&self.far.rt, &self.far.nid)] {
+                let latched = path::ProbeOutcome::Latched { latency_ms: None };
+                rt.shadow(|s| {
+                    s.mon
+                        .on_probe_result(nid, tier, latched, true, Instant::now())
+                });
+            }
+            self.relay.as_mut().unwrap().forget(&self.nid);
+            self.far.relay.as_mut().unwrap().forget(&self.far.nid);
+            self.cooldown.clear();
+            self.b_holds_a_on_lan(true).await;
+            let b_side = Installed::base(self.pk_a, IP_A, tier, old());
+            self.by_node.insert(self.nid, b_side);
+            let a_side = Installed::base(self.pk_b, IP_B, tier, old());
+            self.far.by_node.insert(self.far.nid, a_side);
+
+            // Data both ways. B's sweep runs later than A's, so what came before the
+            // loss is what its first sweep after it hears.
+            self.tick(true, answers).await;
+            self.a
+                .send_ip_packet(&synthetic_ipv4(IP_A, IP_B, b"last"))
+                .await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            while self.b_got.try_recv().is_ok() {}
+            match loss {
+                Loss::Both => down.store(true, Ordering::Relaxed),
+                Loss::FromB => deaf.store(true, Ordering::Relaxed),
+                Loss::FromA => mute.store(true, Ordering::Relaxed),
+            }
+            let held = self.by_node[&self.nid].since;
+            let floor = match a {
+                Release::This => None,
+                Release::Older(_) => self.far.relay.take(),
+            };
+            self.tick(true, answers).await;
+            self.tick(true, answers).await;
+            assert!(self.far.by_node[&self.far.nid].is_direct, "A: two bad ones");
+            self.tick(b_first, answers).await;
+            if b_first {
+                self.tick(true, answers).await;
+                assert!(self.by_node[&self.nid].since != held, "B gave it up too");
+                return self.back_in(tier);
+            }
+            assert_eq!(self.by_node[&self.nid].since, held, "B still holds it");
+            let on = self.far.by_node.get(&self.far.nid).map(|e| e.relay_kind);
+            match a {
+                Release::This => assert_eq!(on, Some(Some(RelayKind::Derp)), "A's floor"),
+                Release::Older(s) => {
+                    assert!(on.is_none(), "A is bare");
+                    self.far.relay = floor;
+                    if loss == Loss::FromB {
+                        // What A sent last is heard by B's next sweep.
+                        assert!(self.sweep().await);
+                    }
+                    let e = self.by_node.get_mut(&self.nid).unwrap();
+                    e.last_rx_at -= Duration::from_secs(s);
+                    self.a_is_on_derp();
+                }
+            }
+            let (_, moved) = self.follow(true).await;
+            assert!(moved, "{tier:?} {loss:?} {a:?}: B did not follow");
+            assert_eq!(self.kind(), Some(RelayKind::Derp));
+            self.back_in(tier)
+        }
+
+        /// No follow of B's in the last 30 minutes, and no strike.
+        fn long_quiet(&self) {
+            self.rt.shadow(|s| s.mon.on_resume());
+            assert_eq!(self.back_in(DirectTier::Lan), 0);
+        }
+
+        /// The first second from now in which B may try `tier` by itself.
+        fn back_in(&self, tier: DirectTier) -> u64 {
+            let s = self.rt.path_shadow.lock().unwrap();
+            let now = Instant::now();
+            (0..)
+                .find(|s_| {
+                    let at = now + Duration::from_secs(*s_);
+                    s.mon.eligible(&self.nid, tier, at)
+                })
+                .unwrap()
+        }
+
         fn kind(&self) -> Option<RelayKind> {
             self.by_node[&self.nid].relay_kind
         }
@@ -1091,7 +1373,159 @@ mod tests {
         );
         assert_eq!(p.kind(), Some(RelayKind::Derp));
         assert_eq!(p.lan(), (1, false), "a strike and the holdoff");
+        assert_eq!(p.back_in(DirectTier::Lan), 180);
         assert!(p.b.probe_count() == 0 && p.b.peer_count() == 1);
+    }
+
+    /// #5213 — a blip under a pair that sends both ways. A's sweep comes first,
+    /// and its floor reaches B a moment before B's own third bad sweep. B's carrier
+    /// was as silent as A's, so A's word is no news: B books what its own give-up
+    /// books. Where only B can dial, the holdoff is the time the pair stays relayed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_follower_whose_own_carrier_was_silent_books_its_own_penalty() {
+        use DirectTier::*;
+        let mut p = Pair::new().await;
+        for tier in [Lan, Public, Srflx] {
+            let own = p.blip(tier, Loss::Both, Release::This, true).await;
+            assert_eq!(own, 60, "{tier:?}: B gave up first");
+        }
+        for mbb in [true, false] {
+            p.rt.follow_mbb = mbb;
+            for a in [Release::This, Release::Older(0), Release::Older(4)] {
+                for tier in [Lan, Public, Srflx] {
+                    p.long_quiet();
+                    let s = p.blip(tier, Loss::Both, a, false).await;
+                    assert_eq!(s, 60, "{tier:?}, A on {a:?}, ask first: {mbb}");
+                }
+            }
+        }
+    }
+
+    /// #5213 — what makes a carrier silent by itself, condition by condition. The
+    /// peer's packets are on `/derp` in every row, so the pair moves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_carrier_is_silent_only_after_it_had_the_peers_packets() {
+        // Seconds since B heard A at the frame, and the row's own fact.
+        for (quiet_s, but, want) in [
+            (8, "", 60),
+            (6, "", 180),
+            (8, "a packet waits for the next sweep", 180),
+            (8, "it answered within the minute", 180),
+            (8, "it never brought a packet", 180),
+        ] {
+            let mut p = Pair::new().await;
+            p.hop = Some(hop(p.sock_a.local_addr().unwrap()).await);
+            p.b_holds_a_on_lan(true).await;
+            let sent = synthetic_ipv4(IP_A, IP_B, b"used");
+            if but != "it never brought a packet" {
+                p.a.send_ip_packet(&sent).await;
+                p.b_got.recv().await.unwrap();
+            }
+            assert!(p.sweep().await);
+            let e = p.by_node.get_mut(&p.nid).unwrap();
+            e.last_rx_at = Instant::now() - Duration::from_secs(quiet_s);
+            if but == "a packet waits for the next sweep" {
+                p.a.send_ip_packet(&sent).await;
+                p.b_got.recv().await.unwrap();
+            }
+            if but == "it answered within the minute" {
+                p.just_stayed();
+            }
+            let h = p.hop.as_ref().unwrap();
+            h.down.store(true, Ordering::Relaxed);
+            p.a_is_on_derp();
+            let (_, moved) = p.follow(true).await;
+            assert!(moved, "{quiet_s} s, {but}");
+            assert_eq!(p.back_in(DirectTier::Lan), want, "{quiet_s} s, {but}");
+        }
+    }
+
+    /// When B may dial again after each of ten losses in a row, if the first one
+    /// costs its own 60 s, and if it does not.
+    const FROM_60: [u64; 10] = [60, 180, 360, 720, 900, 900, 900, 900, 900, 900];
+    const FROM_180: [u64; 10] = [180, 360, 720, 900, 900, 900, 900, 900, 900, 900];
+
+    /// The same blip ten times. The first costs B its own 60 s. From the second on
+    /// the path is one that goes again and again, and B holds it off for longer
+    /// each time, whatever its own checks found in between.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ten_blips_climb_from_the_second_on() {
+        let mut p = Pair::new().await;
+        for (n, want) in FROM_60.iter().enumerate() {
+            let s = p
+                .blip(DirectTier::Public, Loss::Both, Release::This, false)
+                .await;
+            assert_eq!(s, *want, "blip {}", n + 1);
+        }
+        // An ordinary give-up of B's own between two follows changes nothing.
+        p.long_quiet();
+        for (b_first, want) in [(false, 60), (true, 60), (false, 180)] {
+            let s = p
+                .blip(DirectTier::Public, Loss::Both, Release::This, b_first)
+                .await;
+            assert_eq!(s, want, "B gave up first: {b_first}");
+        }
+    }
+
+    /// #30, #31 — only A's packets are lost, and B only answers. Then B is as silent
+    /// as on a dead path, never convicts its carrier, and is the one that dials. Ten
+    /// losses in a row must not make it dial every minute.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_loss_towards_an_end_that_only_answers_climbs() {
+        for mbb in [true, false] {
+            let mut p = Pair::new().await;
+            p.rt.follow_mbb = mbb;
+            let mut got = [0; 10];
+            for s in &mut got {
+                *s = p
+                    .blip(DirectTier::Public, Loss::FromA, Release::This, false)
+                    .await;
+            }
+            assert_eq!(got, FROM_60, "ask first: {mbb}");
+        }
+    }
+
+    /// #30, #31 — only B's packets are lost: B hears A until A gives up. A's word is
+    /// then all B has, and a path like this one can pass the next handshake and fail
+    /// again. So B holds direct off, and longer each time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_one_way_loss_still_holds_direct_off_and_climbs() {
+        for mbb in [true, false] {
+            let mut p = Pair::new().await;
+            p.rt.follow_mbb = mbb;
+            for (n, want) in FROM_180.iter().enumerate() {
+                let s = p
+                    .blip(DirectTier::Public, Loss::FromB, Release::This, false)
+                    .await;
+                assert_eq!(s, *want, "loss {}, ask first: {mbb}", n + 1);
+            }
+            // An older A is bare before its first frame. B hears nothing for that
+            // long, and takes the carrier for a silent one. Once.
+            p.long_quiet();
+            for want in &FROM_60[..3] {
+                let s = p
+                    .blip(DirectTier::Public, Loss::FromB, Release::Older(8), false)
+                    .await;
+                assert_eq!(s, *want, "an older A, ask first: {mbb}");
+            }
+        }
+    }
+
+    /// A carrier that never finished a handshake told B nothing of A. It is left at
+    /// once, and booked as its own deadline books it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_carrier_that_never_handshook_books_its_own_penalty() {
+        let mut p = Pair::new().await;
+        let nobody = "127.0.0.1:9".parse().unwrap();
+        p.b.add_direct_peer(p.sock_b.clone(), p.pk_a, IP_A, nobody, true)
+            .await;
+        let carrier = Installed::base(p.pk_a, IP_A, DirectTier::Public, Instant::now());
+        p.by_node.insert(p.nid, carrier);
+        // Not a promoted one: those are latched, and have the grace.
+        p.by_node.get_mut(&p.nid).unwrap().since = old();
+        assert!(p.stray_frame().await, "followed on the frame");
+        assert_eq!(p.kind(), Some(RelayKind::Derp));
+        assert_eq!(p.back_in(DirectTier::Public), 60);
     }
 
     /// AC3, idle: with no packet to go by, the unanswered question decides.
@@ -1175,6 +1609,7 @@ mod tests {
         assert!(took < FOLLOW_ASK_LATE, "on its packets, not after {took:?}");
         assert_eq!(p.kind(), Some(RelayKind::Derp));
         assert_eq!(p.lan(), (1, false), "a strike and the holdoff");
+        assert_eq!(p.back_in(DirectTier::Lan), 180);
     }
 
     /// The same minute, and the LAN is really dead, under a peer with nothing
@@ -1191,6 +1626,7 @@ mod tests {
         assert!(took >= at && took < at + Duration::from_secs(2), "{took:?}");
         assert_eq!(p.kind(), Some(RelayKind::Derp));
         assert_eq!(p.lan(), (1, false), "a strike and the holdoff");
+        assert_eq!(p.back_in(DirectTier::Lan), 180);
     }
 
     /// The same minute, on a LAN that works: a peer that restarted a second
@@ -1299,6 +1735,7 @@ mod tests {
         assert!(moved && took < FOLLOW_ASK_LATE, "{took:?}");
         assert_eq!(p.kind(), Some(RelayKind::Derp));
         assert_eq!(p.lan(), (1, false), "a strike and the holdoff");
+        assert_eq!(p.back_in(DirectTier::Lan), 180);
     }
 
     /// An initiation from before the frame says nothing about now: whichever end

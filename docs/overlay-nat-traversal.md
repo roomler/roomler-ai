@@ -621,7 +621,7 @@ slot. The first verdict that holds wins (`follow_tick`):
 | Verdict | When | Then |
 |---|---|---|
 | **stay** | the rekey is answered, or the peer's own initiation came in on the carrier since the frame and was answered; and that is believed (below) | drop the probe, book nothing |
-| **moved** | an IP packet decrypts on the `/derp` probe | promote the probe, book the strike and its holdoff |
+| **moved** | an IP packet decrypts on the `/derp` probe | promote the probe and book the strike, with the holdoff or with the carrier's own 60 s ([below](#what-a-follow-books)) |
 | **moved** | 2 s passed since the first question (`MAJOR_POKE_DEADLINE`) without an answer, and the probe latched | the same |
 | **gone** | 15 s passed (`STAMP_PROBE_DEADLINE`) and nothing above held, or 4 s when the carrier answered and is not believed | drop the probe, book nothing; the carrier's own death path decides |
 
@@ -711,9 +711,64 @@ sequenceDiagram
   strikes (`PathMonitor::on_resume`). Where the peer was before the world moved is
   no evidence of where it is.
 
+#### What a follow books
+
+The holdoff (3, 6, 12, then 15 minutes, #30 and #31) is for a pair whose two ends do not
+agree: this end's carrier still told it of the peer, and the peer relays all the same.
+Where the carrier had gone silent by itself, the peer's frame says only what this end's
+own health check was about to find. The first such follow therefore books what that check
+books, a strike and 60 s (`PathMonitor::on_death`), and no holdoff (#5213). It is
+remembered for 30 minutes (`RELAYED_INSTEAD_MEMORY`): **any further follow in that time
+books the holdoff, silent or not**, and climbs. A path that goes again and again gets
+60 s, then 3, 6, 12 and 15 minutes (`PathMonitor::on_silent_follow`).
+`carrier_was_silent` decides which carrier was silent, for both ways to follow:
+
+| The direct carrier, when the frame came | Silent |
+|---|---|
+| never finished a handshake | yes |
+| had brought the peer's packets, then nothing for more than 7 s, and nothing since | yes |
+| brought something in the last 7 s, or since the frame | no |
+| answered a question in the last 60 s (`FOLLOW_STAY_MEMORY`) | no |
+| latched, and never brought a packet: a path that passes handshakes and nothing else | no |
+
+7 s is one sweep and the 2 s of `MAJOR_POKE_DEADLINE`. What it tells apart depends on whose
+packets are lost:
+
+| Lost | What this end hears until the peer gives up | The first follow books |
+|---|---|---|
+| only this end's packets | the peer, up to its last 5 s sweep: it gives the path up because nothing comes back, and still sends on it | the holdoff |
+| only the peer's packets, and this end only answers | nothing: it is as silent as on a dead path, and this end cannot tell the two apart | 60 s |
+| both ways | nothing, for about 10 s or more: the peer gives up after three silent sweeps | 60 s |
+
+- ⚠️ **Silence is cheap once, not each time.** Take a pair in which only the end that
+  follows can dial, and that end only answers, as in a download. If its path loses the
+  peer's packets for 25 s in every 150 s, 60 s each time would change the pair's carrier
+  about 47 times an hour. With the holdoff from the second follow on it is about 11 times,
+  and about 9 with the holdoff from the first (from a model of the timers, not measured).
+- **Whom it is for:** a pair in which only one end can dial, such as a laptop behind CGNAT
+  and a server with a public address. If the server gave up first, the laptop followed, and
+  the holdoff kept the only end that can dial from dialing. A pair in which both ends can
+  dial never waited for it: a probe is answered in a holdoff too.
+- **With `ROOMLERD_OVERLAY_FOLLOW_MBB=0`** nobody asks the carrier. A path that passes small
+  packets only then reads as a silent one too, and gets the 60 s once before the holdoff.
+  With the question on, it is answered there, and the next follow books the holdoff.
+- **The 60 s are for the tier that was left**, and the holdoff is for every direct tier. After
+  a first silent follow off a public address, srflx may be dialed on the next walk.
+- **A longer outage costs more than 60 s.** This end dials after 60 to 90 s. If the path is
+  still dead then, each dial that fails is a strike on top of the follow's own, and the
+  third strike on srflx (the second on a public address) is 15 minutes. An end that gave up
+  by itself has always paid that. In a holdoff nobody dials, so the same outage cost no
+  strike there.
+- **An older peer** stays bare until its next walk, and its frame comes that much later.
+  After a loss of only this end's packets that delay can pass the 7 s. Then this end takes
+  the carrier for a silent one, once.
+- **Which one it was:** `booked="own-penalty"` or `booked="holdoff"` on the line of the
+  follow. In `roomler why` the holdoff reads `HELD DOWN`, and the 60 s is the tier's own
+  `penalty`.
+
 **Old meets new.** A roll is a mixed fleet, and the end that restarts is the end
-that just updated. The switch, `ROOMLERD_OVERLAY_FOLLOW_MBB=0`, brings the old follow
-back on its own node only, and that node then reads as the old release here:
+that just updated. The switch, `ROOMLERD_OVERLAY_FOLLOW_MBB=0`, brings the follow without
+a question back on its own node only, and that node then reads as the old release here:
 
 | The end that restarts | The silent end | What happens |
 |---|---|---|

@@ -2631,6 +2631,14 @@ impl WgDevice {
         at != 0 && at >= since.saturating_duration_since(wg_epoch()).as_millis() as u64
     }
 
+    /// #5213 — has anything of the peer's come in that the sweep has not looked at
+    /// yet? The counter of [`Self::peer_take_rx_any`], read and left as it is.
+    pub fn peer_heard_since_the_sweep(&self, peer_public: &[u8; 32]) -> bool {
+        self.peers
+            .get(peer_public)
+            .is_some_and(|p| p.stats.rx_any.load(Ordering::Relaxed) > 0)
+    }
+
     /// FR-139 — did `peer_public`'s session accept and answer an initiation of
     /// the peer's at-or-after `since`? Lock-free. `false` for an unknown peer.
     pub fn peer_init_answered(&self, peer_public: &[u8; 32], since: Instant) -> bool {
