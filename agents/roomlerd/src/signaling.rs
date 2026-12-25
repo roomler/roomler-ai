@@ -6854,8 +6854,8 @@ async fn handle_server_msg(
         }
 
         // rc:tunnel.sdp.offer — controller's offer for the WebRTC peer. Build an AgentTunnelPeer,
-        // accept the offer, ship the answer back as `rc:tunnel.sdp.answer`. The peer trickles its
-        // own ICE via the outbound channel and gathers where the loop's sessions do (#4631).
+        // which accepts the offer and ships the answer back as `rc:tunnel.sdp.answer`, its own ICE
+        // behind it, via the outbound channel. It gathers where the loop's sessions do (#4631).
         ServerMsg::TunnelSdpOffer { session_id, sdp } => {
             match crate::tunnel::peer::AgentTunnelPeer::accept_offer(
                 session_id,
@@ -6867,14 +6867,8 @@ async fn handle_server_msg(
             )
             .await
             {
-                Ok((peer, answer_sdp)) => {
+                Ok((peer, _answer)) => {
                     tunnel_peers.insert(session_id, Arc::new(peer));
-                    let _ = outbound_tx
-                        .send(ClientMsg::TunnelSdpAnswer {
-                            session_id,
-                            sdp: answer_sdp,
-                        })
-                        .await;
                     info!(%session_id, "agent tunnel peer constructed; SDP answer sent");
                 }
                 Err(e) => {
