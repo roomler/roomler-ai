@@ -684,6 +684,24 @@ pub(super) fn warn_subnet_conflicts(
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// A test's stand-in for a DNS change that waits: it hears the target, no
+    /// program of the OS runs, and the change never ends.
+    pub(super) static HELD_STEER: mpsc::UnboundedSender<Ipv4Addr>;
+}
+
+/// The exit's DNS change. It runs programs of the OS, and it waits for those of
+/// the start before (#3291), so it can take minutes.
+async fn steer_dns(target: Ipv4Addr, magic_domain: Option<&str>) -> bool {
+    #[cfg(test)]
+    if let Ok(held) = HELD_STEER.try_with(Clone::clone) {
+        let _ = held.send(target);
+        return std::future::pending().await;
+    }
+    dns::steer_default_dns(target, magic_domain).await
+}
+
 impl OverlayRuntime {
     /// Phase 1 — register a peer's approved subnet routes in the crypto-router
     /// (so packets to those CIDRs encapsulate to it) and install the matching OS
@@ -963,7 +981,7 @@ impl OverlayRuntime {
         if dns_steer_allowed(state)
             && let Some(target) = state.dns_target
         {
-            if dns::steer_default_dns(target, state.dns_magic_domain.as_deref()).await {
+            if steer_dns(target, state.dns_magic_domain.as_deref()).await {
                 state.dns_steered = true;
                 info!(exit = %selector, "overlay exit-node: DNS now steers all queries through the exit (no DNS leak)");
             } else {

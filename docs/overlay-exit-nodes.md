@@ -165,6 +165,14 @@ Four layers, each defending against a different way to cut yourself off:
   subscription is unavailable or dies. Kill-switch:
   `ROOMLERD_OVERLAY_ROUTE_EVENTS=0` reverts to the 2 s tick-only guard.
 
+**The adapter is read before the first split-default goes in** (#5255,
+`OverlayRuntime::run`): the task that reads it and the one that sends its packets
+start ahead of the start's first `reconcile_exit_routing`. Behind the routes that
+call waits for the DNS change, which runs programs of the OS and waits for those
+of the start before, on a busy Windows PC for minutes. Through 0.4.260 the
+adapter was read only after it, so with MagicDNS off and an exit reached directly
+a start left the PC without internet for that long.
+
 Teardown is symmetric: a clean exit reverts everything; an unclean exit
 self-heals because the OS default route is *never deleted* (the `/1`s just
 shadow it) and Linux `dev`-scoped routes auto-cull when the TUN disappears. See
