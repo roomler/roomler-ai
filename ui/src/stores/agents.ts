@@ -277,6 +277,11 @@ export interface AgentCapabilities {
    *  capture and input are impossible regardless of grants. It is not
    *  a device with missing permissions — it is not a capture target. */
   permissions?: string[]
+  /** FR-157 — a Mac's word for its screen worker: attached, or not and why.
+   *  Absent from an older agent, from every other platform, and from every
+   *  device while the server's `ROOMLER__RC__GUI_WORKER_READ` is off: say
+   *  nothing then. The devices list reads it through `screenWorkerChip`. */
+  gui_worker?: GuiWorkerBrief
   supports_clipboard: boolean
   supports_file_transfer: boolean
   max_simultaneous_sessions: number
@@ -386,6 +391,18 @@ export interface VideoCell {
   backend: string
   chroma: string[]
   hw: boolean
+}
+
+/** FR-157 — `GuiWorkerBrief` (crates/remote_control/src/models.rs). A CLAIM
+ *  by the device, shown, never enforced on. */
+export interface GuiWorkerBrief {
+  /** `unsupervised` · `attached` · `not-attached`, and only ever added to. */
+  state: string
+  /** With `not-attached`: `no-console-user` · `launchd-owns` · `starting` ·
+   *  `gave-up` · `supervisor-off`, and only ever added to. */
+  reason?: string
+  /** The Mac runs as one row (`macos_one_row`). Absent when it does not. */
+  one_row?: boolean
 }
 
 /** FR-92 P5b — what a device says about its keep busy on each heartbeat. A
@@ -1233,6 +1250,11 @@ export const useAgentStore = defineStore('agents', () => {
     for (const u of updates) {
       const a = agents.value.find((x) => x.id === u.agent_id)
       if (!a) continue
+      // FR-157 — the screen worker's word is of the connection that said it.
+      // One read before this device came back online is not the new one's.
+      if (u.presence === 'online' && !a.is_online && a.capabilities?.gui_worker) {
+        a.capabilities = { ...a.capabilities, gui_worker: undefined }
+      }
       a.presence = u.presence
       a.is_online = u.presence === 'online'
       // FR-55 P4 — the reason rides the offline row it came with.
