@@ -79,6 +79,7 @@
       },
       "noPath": {
         "title": "No network path to this device.",
+        "waiting": "This page tries again by itself.",
         "retry": "Try again"
       },
       "rating": {

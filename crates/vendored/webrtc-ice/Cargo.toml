@@ -94,7 +94,9 @@
 #     and when its stream closed. `None`, the default, changes nothing but
 #     those lines. Cells: the same file, and `relay_report_tests` in
 #     agent_gather.rs.
-#   - this Cargo.toml: the `tcp-turn-conn` path dependency below.
+#   - this Cargo.toml: the `tcp-turn-conn` path dependency below, and the
+#     dev-dependencies rcgen and tokio-rustls, which make the inspected TLS
+#     stream of #2781's cell.
 
 [package]
 edition = "2021"
@@ -221,11 +223,21 @@ version = "2"
 [dev-dependencies.lazy_static]
 version = "1"
 
+[dev-dependencies.rcgen]
+version = "0.13"
+features = ["pem", "ring"]
+default-features = false
+
 [dev-dependencies.regex]
 version = "1.9.5"
 
 [dev-dependencies.sha1]
 version = "0.10"
+
+[dev-dependencies.tokio-rustls]
+version = "0.26"
+features = ["logging", "ring", "tls12"]
+default-features = false
 
 [dev-dependencies.tokio-test]
 version = "0.4"

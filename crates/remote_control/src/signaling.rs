@@ -138,8 +138,9 @@ pub const LIMIT_NO_COMMON_CODEC: &str = "no_common_codec";
 /// `Error`, when no network path can carry the session: the device reached no
 /// relay, no STUN server saw an address of it, no pair's check was answered,
 /// and its policy keeps remote desktop off the mesh, which leaves the policy as
-/// a way out. A new try finds the same network, so a viewer reads it as final
-/// and says why. Honoured and dropped as [`LIMIT_NO_COMMON_CODEC`] is. It says
+/// a way out. It is one attempt's finding, and a short fault reads the same: a
+/// viewer says why and asks again within bounds (docs/remote-control.md
+/// §11.7.1). Honoured and dropped as [`LIMIT_NO_COMMON_CODEC`] is. It says
 /// nothing about the network but that. Wire-stable, do not reword.
 pub const LIMIT_NO_PATH_MESH_OFF: &str = "no_path_mesh_off";
 
@@ -2777,7 +2778,8 @@ pub enum ServerMsg {
         /// send none of the codecs the browser offered, so asking again fails
         /// the same way. #2781 — or `no_path_mesh_off` or `no_path`, likewise
         /// with `Error`: no network path from the device can carry it. Lets a
-        /// viewer say which, and not retry those.
+        /// viewer say which, not retry the first, and ask again within bounds
+        /// for the other two.
         /// Absent otherwise; older readers ignore it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<String>,

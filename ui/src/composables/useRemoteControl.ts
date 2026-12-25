@@ -385,11 +385,11 @@ export type RcDegradedReason =
  * #2251 - one `error` is final: `limit: 'no_common_codec'`, the device finding
  * no codec in common with this browser's offer. Asking again would send the
  * same offer into the same refusal, so it is said, never retried.
- * #2781 - so are the two that say no network path from the device can carry a
- * session (`endedForNoPath`): the next try would find the same network.
+ * #2781 - the two that name no network path (`endedForNoPath`) are asked again
+ * within bounds of their own (`noPathRetryMs`).
  */
 export function isRetryableTerminateReason(reason: unknown, limit?: unknown): boolean {
-  if (limit === 'no_common_codec' || endedForNoPath(reason, limit)) return false
+  if (limit === 'no_common_codec') return false
   return reason === 'agent_disconnect' || reason === 'error'
 }
 
@@ -403,6 +403,32 @@ export function isRetryableTerminateReason(reason: unknown, limit?: unknown): bo
  */
 export function endedForNoPath(reason: unknown, limit: unknown): boolean {
   return reason === 'error' && (limit === 'no_path_mesh_off' || limit === 'no_path')
+}
+
+/** #2781 - how far the second try of a connect stays behind the first verdict
+ *  (`noPathRetryMs`): the relays and the mesh of a device that just woke or
+ *  moved to another network can take that long to come back. */
+export const RC_NO_PATH_RECHECK_MS = 30_000
+
+/**
+ * #2781 - how long to wait before asking a device again that has named no
+ * network path `run` times in a row (1 = the first), or null to stop asking.
+ *
+ * The device asks its relays once an attempt, so each verdict is about one
+ * moment, and a short fault on a good network reads the same as a network that
+ * blocks everything. So:
+ * - a connect that never stood asks once more, `RC_NO_PATH_RECHECK_MS` later,
+ *   and the second verdict ends it: on a network that does block everything
+ *   that is two requests, where the page used to ask every 15 s for good;
+ * - one that once connected had a path, so no verdict ends it. It keeps the
+ *   dead-air ladder's pace, whose first two tries wait for nothing, and comes
+ *   back by itself with the path;
+ * - an external session never asks again: its login opened one session (FR-52).
+ */
+export function noPathRetryMs(run: number, s: { everConnected: boolean; external: boolean }): number | null {
+  if (s.external) return null
+  if (s.everConnected) return deadAirDelayMs(run)
+  return run <= 1 ? RC_NO_PATH_RECHECK_MS : null
 }
 
 /**
@@ -995,14 +1021,15 @@ export function friendlyEndReason(
   if (reason === 'error' && limit === 'no_common_codec') {
     return "This device and this browser have no video format in common: the browser can't decode what the device sends, or the device can't send what the browser decodes. Try Chrome, Edge or Safari, or turn on the OpenH264 plugin in Firefox's add-ons."
   }
-  // #2781 - no network path from the device can carry a session. One sentence,
-  // with the way out the device's own policy leaves; the setting is named as
-  // its page names it (`DeviceAccessPolicyFields.vue`).
+  // #2781 - no network path from the device can carry a session: why, and the
+  // way out the device's own policy leaves. The setting reads as the Devices
+  // page shows it (`RC_OVERLAY_ITEMS`), and the words fit a viewer who may not
+  // change it. "Seems": the device cannot tell a relay that is down.
   if (endedForNoPath(reason, limit)) {
-    const cause = "This device can't reach any relay server from the network it is on"
+    const cause = "This device can't reach a relay server: its network seems to block them."
     return limit === 'no_path_mesh_off'
-      ? `${cause}, so no connection can form: set "Remote desktop over the mesh" to On for it and connect from a computer on the same mesh, or move the device to another network.`
-      : `${cause}, and the mesh did not connect it to this computer either: connect from a computer on the same mesh, or move the device to another network.`
+      ? `${cause} Whoever manages the device can set it to "Mesh: on" under Devices; then connect from a computer on the same mesh. Moving the device to another network works too.`
+      : `${cause} The mesh did not connect it to this computer either. Connect from a computer on the same mesh, or move the device to another network.`
   }
   switch (reason) {
     // FR-138 §2.5 — an admin's end said nothing; so did a resume the server
@@ -5573,6 +5600,18 @@ export function useRemoteControl(
    * reason is in `error`, and the view offers the next try as a button.
    */
   const endedBy = ref<RcEndedBy | null>(null)
+  /** #2781 - how many attempts in a row the device ended for want of a network
+   *  path, while this page goes on asking (`noPathRetryMs`), and what the notice
+   *  says meanwhile. Any other end of an attempt, a connection, this page's own
+   *  socket coming back and the person's own click start the count over. */
+  const noPathRun = ref(0)
+  let noPathNotice: string | null = null
+  const noPathRetrying = computed(() => noPathRun.value > 0)
+  function endNoPathRun() {
+    noPathRun.value = 0
+    if (noPathNotice !== null && notice.value === noPathNotice) notice.value = null
+    noPathNotice = null
+  }
   /** FR-22 - ms from `rc:session.request` to the first painted frame on
    *  the attempt that succeeded. Null until one does. Exposed so the
    *  viewer HUD and the field can read a NUMBER instead of an anecdote:
@@ -5590,6 +5629,10 @@ export function useRemoteControl(
    *  request was never answered", which the attempt counter alone cannot.
    *  Cleared by a fresh user-initiated connect, not by a retry. */
   let sessionEverPainted = false
+  /** #2781 - has ANY attempt in this connect cycle reached `connected`? Then a
+   *  path stood. Not `sessionEverPainted`: a `<video>` session marks no first
+   *  frame, and never sets that one. */
+  let everConnected = false
 
   /** FR-22 - per-attempt connect timing. Null outside an attempt; a
    *  retry replaces it wholesale so the ladder's second attempt cannot
@@ -10170,21 +10213,34 @@ export function useRemoteControl(
       // auto-re-create the session instead of dumping the operator
       // to a dead viewer. Deliberate endings stay terminal. And a session
       // this page already failed keeps its error (`terminateAction`).
+      const noPath = endedForNoPath(msg.reason, msg.limit)
       const action = terminateAction({
         phase: phase.value,
-        retryable: isRetryableTerminateReason(msg.reason, msg.limit),
+        retryable:
+          isRetryableTerminateReason(msg.reason, msg.limit)
+          && (!noPath || noPathRetryMs(noPathRun.value + 1, { everConnected, external: externalMode }) !== null),
         canReplay: !!lastConnectArgs,
       })
       if (action === 'keep-error') return
       if (action === 'reconnect') {
-        console.info('[rc] session ended (', msg.reason, ') — auto-reconnecting')
+        console.info('[rc] session ended (', msg.reason, msg.limit ?? '', ') — auto-reconnecting')
         // Server already ended the session — don't send a redundant
         // terminate for it.
-        scheduleReconnect({ why: 'session_ended', notifyServer: false })
+        scheduleReconnect({
+          why: 'session_ended',
+          notifyServer: false,
+          noPath: noPath ? friendlyEndReason(msg.reason, msg.limit) : null,
+        })
         return
       }
       phase.value = 'closed'
-      if (endedForNoPath(msg.reason, msg.limit)) endedBy.value = 'no_path'
+      if (noPath) {
+        // #2781 - the page asks no more by itself, so nothing is left to replay:
+        // an error still in flight must not start the ladder again.
+        endedBy.value = 'no_path'
+        cancelReconnect()
+        lastConnectArgs = null
+      }
       if (endedByHost(msg.reason)) {
         // FR-27 P10 - the person at the device ended it. Said as such (the
         // view renders `endedBy`), never as an error, and never retried on
@@ -10347,6 +10403,7 @@ export function useRemoteControl(
       reconnectTimer = null
     }
     if (opts?.keepAttempts) return
+    endNoPathRun()
     reconnectAttempt.value = 0
     deadAirStreak.value = 0
     rehomeStreak = 0
@@ -10364,7 +10421,7 @@ export function useRemoteControl(
    * lingering ICE / track listeners don't fire on the dead PC while
    * the timer is pending.
    */
-  function scheduleReconnect(opts: { why: RcRecreateReason; notifyServer?: boolean }) {
+  function scheduleReconnect(opts: { why: RcRecreateReason; notifyServer?: boolean; noPath?: string | null }) {
     // Replace any prior schedule.
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer)
@@ -10429,6 +10486,13 @@ export function useRemoteControl(
     endHold('transport')
     if (!externalMode && sessionId.value && hold.resumable(sessionId.value)) replacesId = sessionId.value
     sessionId.value = null
+    // #2781 - what the device said for want of a path, counted only in a row.
+    // A redial a reload hands back made no attempt, so its wait stands.
+    if (opts.noPath) {
+      noPathRun.value += 1
+      noPathNotice = opts.noPath
+    } else if (opts.why !== 'redial_released') endNoPathRun()
+    const noPathWait = noPathRun.value > 0 ? noPathRetryMs(noPathRun.value, { everConnected, external: externalMode }) : null
     const attemptIdx = reconnectAttempt.value
     // rc.23 — nextReconnectDelayMs always returns a positive delay
     // now; the loop only exits when the operator clicks Disconnect
@@ -10464,7 +10528,7 @@ export function useRemoteControl(
       deadAirStreak.value += 1
     }
     const deadAir = afterCellBan ? 0 : deadAirDelayMs(deadAirStreak.value)
-    const delay = Math.max(nextReconnectDelayMs(attemptIdx), deadAir)
+    const delay = Math.max(nextReconnectDelayMs(attemptIdx), deadAir, noPathWait ?? 0)
     if (deadAir > 0) {
       // This attempt's plan, not one the redial kept: the path has to be working now.
       const planKnown = mediaPlanEpoch > 0
@@ -10479,6 +10543,7 @@ export function useRemoteControl(
       )
       notice.value = deadAirNotice(deadAirStreak.value, delay, planKnown)
     }
+    if (noPathNotice !== null) notice.value = noPathNotice
     reconnectAttempt.value = attemptIdx + 1
     phase.value = 'reconnecting'
     // FR-93 P5j — a computer going to sleep keeps saying so through the redial.
@@ -10523,6 +10588,16 @@ export function useRemoteControl(
     void connect(args.agentId, args.permissions, /* isReconnect */ true).catch(() => {
       scheduleReconnect({ why: 'connect_failed' })
     })
+  }
+
+  /** #2781 - the person asks now, while the ladder waits for its next try. It
+   *  is a start of their own, so the verdicts count from here. */
+  function retryNow() {
+    if (phase.value !== 'reconnecting' || reconnectTimer === null) return
+    clearTimeout(reconnectTimer)
+    reconnectTimer = null
+    endNoPathRun()
+    fireReconnectAttempt()
   }
 
   /**
@@ -10599,6 +10674,7 @@ export function useRemoteControl(
     replacesId = typeof args.replaces === 'string' && /^[0-9a-f]{24}$/.test(args.replaces) ? args.replaces : null
     endedBy.value = null
     sessionEverPainted = true
+    everConnected = true
     reconnectAttempt.value = Math.max(reconnectAttempt.value, 1)
     phase.value = 'reconnecting'
     fireReconnectAttempt()
@@ -10643,6 +10719,9 @@ export function useRemoteControl(
         clearTimeout(reconnectTimer)
         reconnectTimer = null
         console.info('[rc] signalling restored — retrying immediately')
+        // #2781 - this page's network may be another one now: what the device
+        // found about the old pair of them does not count.
+        endNoPathRun()
         fireReconnectAttempt()
       }
     },
@@ -10802,6 +10881,7 @@ export function useRemoteControl(
       // New user-initiated connect - a later retry in THIS cycle must not
       // inherit "the session worked once" from the previous one.
       sessionEverPainted = false
+      everConnected = false
       // Fresh user-initiated connect → reset reconnect state.
       cancelReconnect()
     }
@@ -11142,6 +11222,10 @@ export function useRemoteControl(
       if (state === 'connected') {
         markConnect('pc_connected')
         phase.value = 'connected'
+        // #2781 - a path stands: the verdicts before it are over, and this
+        // cycle is never given up for want of one.
+        everConnected = true
+        endNoPathRun()
         // FR-138 — a resumable session that goes live while this page's socket
         // is down is held from here: its return asks for it back.
         if (ws.status !== 'connected') hold.socketDown()
@@ -14999,6 +15083,10 @@ export function useRemoteControl(
     /** FR-27 P10 - `'host'` when the person at the device ended the last session.
      *  #2781 - `'no_path'` when no network path from the device could carry it. */
     endedBy,
+    /** #2781 - the device named no network path and this page still asks again by
+     *  itself; `retryNow` is the person's own click for it. */
+    noPathRetrying,
+    retryNow,
     sessionId,
     overrideReason,
     remoteStream,

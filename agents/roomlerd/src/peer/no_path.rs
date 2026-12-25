@@ -16,14 +16,20 @@
 //!
 //! [`verdict`] reads them once every TURN URL had its time. On [`Verdict::NoPath`]
 //! the device ends the session as `error` naming [`LIMIT_NO_PATH_MESH_OFF`] or
-//! [`LIMIT_NO_PATH`], which the viewer says in a sentence and does not retry.
-//! The words hold no address and no name of a network. The rest is in the
-//! device's log, in one line a session.
+//! [`LIMIT_NO_PATH`], which the viewer says in words. The words hold no address
+//! and no name of a network. The rest is in the device's log, in one line a
+//! session.
 //!
 //! Anything less than that leaves the session as it was: a relay that stands,
-//! a server that answered with a refusal, an address a STUN server saw, names
-//! that did not resolve. Those can change by the next try, or are not the
-//! network's doing. `docs/remote-control.md` §11.7.1.
+//! a server that answered, an address a STUN server saw, a road this host never
+//! got to ask on. Those can change by the next try, or are not the network's
+//! doing.
+//!
+//! The gather asks each URL once, so a verdict is about one moment: a route
+//! that drops for its eight seconds reads the same as a network that blocks.
+//! The viewer allows for that. It asks again after the first verdict, and a
+//! session that once connected is never given up (`noPathRetryMs`,
+//! `ui/src/composables/useRemoteControl.ts`). `docs/remote-control.md` §11.7.1.
 
 use std::fmt;
 use std::sync::Arc;
@@ -36,7 +42,6 @@ use tracing::warn;
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::ice::agent::relay_report::{RelayReport, RelayStep, RelayTry};
 use webrtc::ice::candidate::{CandidatePairState, CandidateType};
-use webrtc::ice::url::ProtoType;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::stats::StatsReportType;
@@ -47,7 +52,7 @@ use crate::rc_overlay::RcOverlay;
 const EARLIEST: Duration = Duration::from_secs(8);
 /// The viewer gives an attempt up 15 s after `rc:ready` (`RC_SIGNALING_TIMEOUT_MS`),
 /// before this device even has the offer, and must hear of the end first. A TCP
-/// connect a firewall swallows runs for 21 s and more: by now it counts as shut.
+/// connect a firewall swallows runs for 21 s and more: it is not waited for.
 const LATEST: Duration = Duration::from_secs(11);
 const TICK: Duration = Duration::from_millis(500);
 
@@ -76,33 +81,21 @@ enum Verdict {
 fn verdict(f: &Facts) -> Verdict {
     use RelayStep as S;
     let any = |steps: &[RelayStep]| f.relays.iter().any(|r| steps.contains(&r.step));
-    if f.a_pair_works || f.reflexive || any(&[S::Allocated, S::Refused]) {
+    // A road this host never got to ask on is not known to be shut, and may be
+    // the one that works: TURN over TLS on a network that drops UDP for good.
+    if f.a_pair_works || f.reflexive || any(&[S::Allocated, S::Refused, S::NotAsked]) {
         return Verdict::Leave;
     }
-    if f.waited < LATEST {
-        // The mesh's own first handshake may still be on its way.
-        return if f.waited < EARLIEST || f.mesh_allowed || any(&[S::Connecting, S::Asking]) {
-            Verdict::Wait
-        } else {
-            shut(f.relays)
-        };
+    // The mesh's own first handshake may still be on its way.
+    let open = f.mesh_allowed || any(&[S::Connecting, S::Asking]);
+    if f.waited < EARLIEST || (f.waited < LATEST && open) {
+        return Verdict::Wait;
     }
-    // A server asked late may still answer.
-    if any(&[S::Asking]) {
-        return Verdict::Leave;
-    }
-    shut(f.relays)
-}
-
-/// Every road to a relay is shut, on the word of at least one that was tried.
-fn shut(relays: &[RelayTry]) -> Verdict {
-    use RelayStep as S;
-    let tried = relays.iter().any(|r| match r.step {
-        S::NoAnswer | S::Closed | S::Unreachable | S::TlsFailed => true,
-        S::Connecting => r.proto == ProtoType::Tcp,
-        _ => false,
-    });
-    if tried {
+    // Every road is shut, on the word of at least one that was asked: a
+    // connection still in the making may be a name still looked up. A server
+    // asked late may still answer.
+    let shut = any(&[S::NoAnswer, S::Closed, S::Unreachable, S::TlsFailed]);
+    if shut && !any(&[S::Asking]) {
         Verdict::NoPath
     } else {
         Verdict::Leave
@@ -135,6 +128,7 @@ impl fmt::Display for Ends<'_> {
                 RelayStep::TlsFailed => "TLS failed",
                 RelayStep::Refused => "refused",
                 RelayStep::NotAsked => "not asked",
+                RelayStep::Unsupported => "no road for it",
             };
             write!(f, "{}{} {step}", if i == 0 { "" } else { ", " }, r.proto)?;
         }
@@ -249,6 +243,8 @@ async fn seen(pc: &RTCPeerConnection) -> (bool, bool) {
 
 #[cfg(test)]
 mod tests {
+    use webrtc::ice::url::ProtoType;
+
     use super::*;
 
     fn tries(steps: &[(ProtoType, RelayStep)]) -> Vec<RelayTry> {
@@ -331,13 +327,51 @@ mod tests {
             ..at(11, &blocked)
         };
         assert_eq!(verdict(&works), Verdict::Leave);
-        // Names that did not resolve say nothing about the network's relays.
-        let unresolved = tries(&[
-            (ProtoType::Udp, RelayStep::NotAsked),
-            (ProtoType::Tcp, RelayStep::NotAsked),
-        ]);
-        assert_eq!(verdict(&at(11, &unresolved)), Verdict::Leave);
         assert_eq!(verdict(&at(11, &[])), Verdict::Leave);
+    }
+
+    /// A road this host never asked on is one nobody knows about: a name that
+    /// did not resolve, no route at the gather's one start. On a network that
+    /// drops UDP for good, that road may be the one that works.
+    #[test]
+    fn a_road_nobody_asked_on_is_no_proof() {
+        use RelayStep as S;
+        for relays in [
+            tries(&[(ProtoType::Udp, S::NotAsked), (ProtoType::Tcp, S::NotAsked)]),
+            tries(&[
+                (ProtoType::Udp, S::NotAsked),
+                (ProtoType::Tcp, S::Unreachable),
+            ]),
+            tries(&[(ProtoType::Udp, S::NoAnswer), (ProtoType::Tcp, S::NotAsked)]),
+        ] {
+            for secs in [8, 11] {
+                assert_eq!(verdict(&at(secs, &relays)), Verdict::Leave, "{relays:?}");
+            }
+        }
+    }
+
+    /// A TCP connection still in the making at the bound may be a name still
+    /// looked up: a resolver that answers nothing blocks no relay.
+    #[test]
+    fn a_name_still_looked_up_is_no_proof() {
+        let relays = tries(&[
+            (ProtoType::Udp, RelayStep::Connecting),
+            (ProtoType::Tcp, RelayStep::Connecting),
+        ]);
+        assert_eq!(verdict(&at(8, &relays)), Verdict::Wait);
+        assert_eq!(verdict(&at(11, &relays)), Verdict::Leave);
+    }
+
+    /// A URL of a kind this build never asks says nothing either way.
+    #[test]
+    fn a_url_this_build_has_no_road_for_is_left_out() {
+        let mut relays = blocked();
+        relays.push(RelayTry {
+            proto: ProtoType::Tcp,
+            step: RelayStep::Unsupported,
+        });
+        assert_eq!(verdict(&at(11, &relays)), Verdict::NoPath);
+        assert_eq!(verdict(&at(11, &relays[4..])), Verdict::Leave);
     }
 
     #[test]

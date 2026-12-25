@@ -69,6 +69,8 @@ import {
   RC_STALL_PROBE_TICKS,
   RC_STALL_FAIL_TICKS,
   isRetryableTerminateReason,
+  endedForNoPath,
+  noPathRetryMs,
   friendlyEndReason,
   parseConsentAsks,
   awaitingConsentLabel,
@@ -205,6 +207,8 @@ import {
   DEFAULT_RCAS_SHARPNESS,
 } from '@/workers/rc-fsr-render'
 import { codecMimeForShort } from '@/workers/rc-webcodecs-worker'
+import { RC_OVERLAY_ITEMS } from '@/components/admin/devicePolicy'
+import en from '@/locales/en.json'
 import { RC_DECODER_COLOR_SPACE, rcDecoderConfig } from '@/workers/rc-decoder-config'
 import { parseFrameHeader, isKeyframe, shouldDecodeFrame, classifyCrop } from '@/workers/rc-dc-worker'
 import {
@@ -5982,13 +5986,30 @@ describe('S3 resilience: isRetryableTerminateReason', () => {
     expect(isRetryableTerminateReason('agent_disconnect', undefined)).toBe(true)
   })
 
-  it('#2781: never retries an error the device named for want of a network path', () => {
-    // The device's network and its policy are what they were a second ago.
-    expect(isRetryableTerminateReason('error', 'no_path_mesh_off')).toBe(false)
-    expect(isRetryableTerminateReason('error', 'no_path')).toBe(false)
-    // Equality, never a prefix: a word of a newer device is a plain error.
-    expect(isRetryableTerminateReason('error', 'no_path_some_day')).toBe(true)
-    expect(isRetryableTerminateReason('agent_disconnect', 'no_path')).toBe(true)
+  it('#2781: no network path is a reason of its own, matched by equality and with `error` only', () => {
+    expect(endedForNoPath('error', 'no_path_mesh_off')).toBe(true)
+    expect(endedForNoPath('error', 'no_path')).toBe(true)
+    // A word of a newer device is a plain error.
+    expect(endedForNoPath('error', 'no_path_some_day')).toBe(false)
+    expect(endedForNoPath('agent_disconnect', 'no_path')).toBe(false)
+    expect(endedForNoPath('error', undefined)).toBe(false)
+  })
+})
+
+describe('#2781: noPathRetryMs, the page\'s patience with a device that names no path', () => {
+  const waits = (s: { everConnected: boolean; external: boolean }) => [1, 2, 3, 4, 5, 6, 7, 50].map((run) => noPathRetryMs(run, s))
+
+  it('never connected: once more after 30 s, then no more', () => {
+    expect(waits({ everConnected: false, external: false })).toEqual([30_000, ...Array(7).fill(null)])
+  })
+  it('once connected: never the end, at the dead-air ladder\'s pace', () => {
+    expect(waits({ everConnected: true, external: false })).toEqual([
+      0, 0, 30_000, 60_000, 120_000, 300_000, 300_000, 300_000,
+    ])
+  })
+  it('external: never, since its login opened one session', () => {
+    expect(waits({ everConnected: false, external: true })).toEqual(Array(8).fill(null))
+    expect(waits({ everConnected: true, external: true })).toEqual(Array(8).fill(null))
   })
 })
 
@@ -6088,16 +6109,19 @@ describe('FR-27: friendlyEndReason', () => {
     const off = friendlyEndReason('error', 'no_path_mesh_off')!
     const on = friendlyEndReason('error', 'no_path')!
     for (const msg of [off, on]) {
-      expect(msg).toMatch(/can't reach any relay server from the network it is on/)
-      expect(msg).toMatch(/connect from a computer on the same mesh/)
-      // One sentence, with no word of the wire in it.
-      expect(msg).toMatch(/^[^.]+\.$/)
+      expect(msg).toMatch(/^This device can't reach a relay server/)
+      expect(msg).toMatch(/connect from a computer on the same mesh/i)
+      expect(msg).toMatch(/another network/)
+      // Short, and no word of the wire in it.
+      expect(msg.length).toBeLessThan(260)
       expect(msg).not.toMatch(/no_path|TURN|UDP|ICE|DTLS/)
     }
-    // The setting is named as the device's page names it, and only where
-    // changing it is the way out.
-    expect(off).toMatch(/"Remote desktop over the mesh" to On/)
-    expect(on).not.toMatch(/Remote desktop over the mesh/)
+    // The setting is named as the Devices page shows it, only where changing
+    // it is the way out, and so is who can change it.
+    const shown = RC_OVERLAY_ITEMS.find((i) => i.value === 'on')!.title
+    expect(shown).toBe('Mesh: on')
+    expect(off).toContain(`Whoever manages the device can set it to "${shown}" under ${en.nav.devices}`)
+    expect(on).not.toContain('Mesh:')
     // The words explain only the `error` they ride on.
     expect(friendlyEndReason('idle_timeout', 'no_path')).toBeNull()
   })

@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, MutexGuard, PoisonError};
 
-use tcp_turn_conn::TlsSeen;
+use tcp_turn_conn::{own_road_gone, TlsSeen};
 
 use crate::url::ProtoType;
 
@@ -28,15 +28,18 @@ pub enum RelayStep {
     NoAnswer,
     /// The far end closed the TLS stream before it answered.
     Closed,
-    /// The TCP connect was refused, or ran out.
+    /// The far side refused the TCP connect or reset it, or it ran out.
     Unreachable,
     /// The TCP connect stood and the TLS handshake failed.
     TlsFailed,
     /// The server answered, and gave no relay.
     Refused,
-    /// This host asked nobody: a name that did not resolve, a socket that did
-    /// not bind or send, a URL this build has no road for.
+    /// This host did not get to ask, on its own word: a name that did not
+    /// resolve, a socket that did not bind or send, no route out. The gather
+    /// asks once, so one such instant stands for all of it.
     NotAsked,
+    /// This build has no road for such a URL, on any network.
+    Unsupported,
 }
 
 /// One TURN URL of the gather. It names no server.
@@ -121,37 +124,41 @@ impl Drop for RelayAttempt {
     }
 }
 
-/// A TCP connect that failed: did the network stop it, or did this host never
-/// ask? A name that does not resolve has no kind of its own.
+/// A TCP connect that failed: did the far side stop it, or did this host never
+/// get to ask ([`own_road_gone`])? A name that does not resolve has no kind of
+/// its own.
 pub(crate) fn connect_failed(err: &std::io::Error) -> RelayStep {
     use std::io::ErrorKind as K;
     match err.kind() {
-        K::ConnectionRefused
-        | K::ConnectionReset
-        | K::ConnectionAborted
-        | K::TimedOut
-        | K::HostUnreachable
-        | K::NetworkUnreachable
-        | K::PermissionDenied => RelayStep::Unreachable,
+        K::ConnectionRefused | K::ConnectionReset | K::TimedOut => RelayStep::Unreachable,
         _ => RelayStep::NotAsked,
+    }
+}
+
+/// The TLS handshake on a TCP connection that stood failed.
+pub(crate) fn handshake_failed(err: &std::io::Error) -> RelayStep {
+    if own_road_gone(err.kind()) {
+        RelayStep::NotAsked
+    } else {
+        RelayStep::TlsFailed
     }
 }
 
 /// An allocation that failed: what it came to, and the words for the log.
 /// `tls`: what its TLS stream showed, where it had one.
 pub(crate) fn allocation_failed(err: &turn::Error, tls: Option<&TlsSeen>) -> (RelayStep, String) {
-    if tls.is_some_and(|seen| seen.closed_after.is_some()) {
-        return (
+    use turn::Error as E;
+    let closed = tls.is_some_and(|seen| seen.closed_after.is_some());
+    match err {
+        // The close is what ended the tries, or refused the next one.
+        E::ErrAllRetransmissionsFailed | E::Io(_) | E::Util(_) if closed => (
             RelayStep::Closed,
             "no answer, the far end closed the stream".to_owned(),
-        );
-    }
-    match err {
-        turn::Error::ErrAllRetransmissionsFailed => {
-            (RelayStep::NoAnswer, "no answer to any try".to_owned())
-        }
+        ),
+        E::ErrAllRetransmissionsFailed => (RelayStep::NoAnswer, "no answer to any try".to_owned()),
         // This host's own network stack refused the send.
-        turn::Error::Io(_) | turn::Error::Util(_) => (RelayStep::NotAsked, err.to_string()),
+        E::Io(_) | E::Util(_) => (RelayStep::NotAsked, err.to_string()),
+        // The server was heard, whatever its stream did after that.
         _ => (RelayStep::Refused, err.to_string()),
     }
 }
@@ -179,8 +186,37 @@ mod tests {
         assert_eq!(step(&none, Some(seen(Some(12)))), RelayStep::Closed);
         let unsent = turn::Error::Util(util::Error::Other("no route".into()));
         assert_eq!(step(&unsent, None), RelayStep::NotAsked);
+        // A resend on a stream the far end closed: the close is the news.
+        assert_eq!(step(&unsent, Some(seen(Some(12)))), RelayStep::Closed);
         assert_eq!(step(&refused, None), RelayStep::Refused);
         assert_eq!(step(&refused, Some(seen(None))), RelayStep::Refused);
+        // A server that refused and then hung up did answer.
+        assert_eq!(step(&refused, Some(seen(Some(3)))), RelayStep::Refused);
+    }
+
+    /// No route, no address, a connection this host gave up, a packet filter
+    /// of its own: for an instant after a wake, a roam or a VPN move any host
+    /// says so, and it is not the network that spoke.
+    #[test]
+    fn what_this_host_says_of_itself_is_not_the_networks_word() {
+        use std::io::ErrorKind as K;
+        for kind in [
+            K::NetworkUnreachable,
+            K::HostUnreachable,
+            K::NetworkDown,
+            K::AddrNotAvailable,
+            K::ConnectionAborted,
+            K::PermissionDenied,
+        ] {
+            assert_eq!(connect_failed(&kind.into()), RelayStep::NotAsked, "{kind:?}");
+            assert_eq!(handshake_failed(&kind.into()), RelayStep::NotAsked, "{kind:?}");
+        }
+        for kind in [K::ConnectionRefused, K::ConnectionReset, K::TimedOut] {
+            assert_eq!(connect_failed(&kind.into()), RelayStep::Unreachable, "{kind:?}");
+        }
+        for kind in [K::InvalidData, K::ConnectionReset, K::UnexpectedEof] {
+            assert_eq!(handshake_failed(&kind.into()), RelayStep::TlsFailed, "{kind:?}");
+        }
     }
 
     #[test]

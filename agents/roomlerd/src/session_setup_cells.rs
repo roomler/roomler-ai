@@ -918,3 +918,72 @@ fn a_session_no_path_can_carry_ends_by_name() {
         device.stop().await;
     });
 }
+
+/// #2781 — the same silent relay, and a STUN server that sees an address of
+/// the device: UDP goes out, so a pair may form yet, and the session is left to
+/// the viewer.
+#[test]
+fn an_address_a_stun_server_saw_leaves_the_session() {
+    let probe = crate::encode::caps::loop_fixture();
+    let logs = Logged::start();
+    probe.block_on(async {
+        let (device, mut plane) = Device::start().await;
+        let mut conn = plane.next().await;
+        let session = ObjectId::new();
+        asked(&mut conn, session).await;
+
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay = silent.local_addr().unwrap();
+        let stun = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let seen_by = stun.local_addr().unwrap();
+        // Binding requests, answered with a public address by hand: the answer
+        // is a header, the request's id and one XOR-MAPPED-ADDRESS.
+        let answering = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, from)) = stun.recv_from(&mut buf).await {
+                if n < 20 || buf[..2] != [0x00, 0x01] {
+                    continue;
+                }
+                let mut answer = vec![0x01, 0x01, 0x00, 0x0c];
+                answer.extend_from_slice(&buf[4..20]);
+                answer.extend_from_slice(&[0x00, 0x20, 0x00, 0x08, 0x00, 0x01]);
+                answer.extend_from_slice(&(40123u16 ^ 0x2112).to_be_bytes());
+                let ip = u32::from(std::net::Ipv4Addr::new(203, 0, 113, 7)) ^ 0x2112_A442;
+                answer.extend_from_slice(&ip.to_be_bytes());
+                let _ = stun.send_to(&answer, from).await;
+            }
+        });
+
+        let server =
+            |url: String, user: Option<&str>| roomler_ai_remote_control::signaling::IceServer {
+                urls: vec![url],
+                username: user.map(Into::into),
+                credential: user.map(|_| "pass".into()),
+            };
+        let (browser, sdp) = browser_offer().await;
+        let offer = serde_json::to_string(&ServerMsg::SdpOffer {
+            session_id: session,
+            sdp,
+            ice_servers: vec![
+                server(format!("stun:{seen_by}"), None),
+                server(format!("turn:{relay}?transport=udp"), Some("user")),
+            ],
+            extauth_mac: None,
+            peer_auth: None,
+        })
+        .unwrap();
+        conn.send(offer).await;
+        let hex = session.to_hex();
+        // Past the latest moment of a verdict, 11 s.
+        let end = conn
+            .says(&["rc:terminate", hex.as_str()], Duration::from_secs(13))
+            .await;
+        answering.abort();
+        let said = logs.lines_with("no network path");
+        conn.send(terminate_line(session)).await;
+        let _ = browser.close().await;
+        device.stop().await;
+        assert!(end.is_none(), "{end:?} {said:?}");
+        assert!(said.is_empty(), "{said:?}");
+    });
+}

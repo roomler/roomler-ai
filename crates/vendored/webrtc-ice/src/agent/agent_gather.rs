@@ -6,7 +6,7 @@ use util::vnet::net::*;
 use util::Conn;
 use waitgroup::WaitGroup;
 
-use super::relay_report::{allocation_failed, connect_failed, RelayStep};
+use super::relay_report::{allocation_failed, connect_failed, handshake_failed, RelayStep};
 use super::*;
 use crate::candidate::candidate_base::CandidateBaseConfig;
 use crate::candidate::candidate_host::CandidateHostConfig;
@@ -1049,7 +1049,7 @@ impl Agent {
                                 conn as Arc<dyn util::Conn + Send + Sync>
                             }
                             Err(err) => {
-                                attempt.came_to(RelayStep::TlsFailed);
+                                attempt.came_to(handshake_failed(&err));
                                 log::warn!(
                                     "[{}]: TURNS/TCP TLS handshake failed for {}: {}",
                                     agent_internal2.get_name(),
@@ -1064,6 +1064,7 @@ impl Agent {
                         (adapter, "0.0.0.0".to_string(), 0_u16)
                     }
                     _ => {
+                        attempt.came_to(RelayStep::Unsupported);
                         log::warn!(
                             "[{}]: Unable to handle URL in gather_candidates_relay {} \
                              (vendor patch supports only Udp+Turn and Tcp+Turns)",
@@ -1414,6 +1415,165 @@ mod relay_report_tests {
         url.username = "user".to_owned();
         url.password = "pass".to_owned();
         url
+    }
+
+    /// What the report holds once a gather of `urls` is over.
+    async fn gathered(urls: Vec<Url>) -> Vec<RelayTry> {
+        let report = Arc::new(RelayReport::default());
+        let agent = Agent::new(AgentConfig {
+            urls,
+            candidate_types: vec![CandidateType::Relay],
+            network_types: vec![NetworkType::Udp4],
+            multicast_dns_mode: MulticastDnsMode::Disabled,
+            server_socket_bind: ServerSocketBind::Loopback,
+            relay_report: Some(Arc::clone(&report)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        agent.on_candidate(Box::new(move |c| {
+            let _ = tx.send(c.is_some());
+            Box::pin(async {})
+        }));
+        agent.gather_candidates().unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(20), async {
+            while rx.recv().await == Some(true) {}
+        })
+        .await;
+        let tries = report.tries();
+        // A closed agent's sockets are freed; a dropped one's are not.
+        agent.close().await.unwrap();
+        ended.expect("the gather ends");
+        tries
+    }
+
+    /// A relay that stands is reported as one: read as shut, it would end a
+    /// session that is about to connect. Beside it a URL of a kind this gather
+    /// has no road for.
+    #[tokio::test]
+    async fn an_allocation_that_stands_is_reported_as_one() {
+        let conn = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let at = conn.local_addr().unwrap();
+        let server = turn::server::Server::new(turn::server::config::ServerConfig {
+            conn_configs: vec![turn::server::config::ConnConfig {
+                conn,
+                relay_addr_generator: Box::new(
+                    turn::relay::relay_static::RelayAddressGeneratorStatic {
+                        relay_address: at.ip(),
+                        address: at.ip().to_string(),
+                        net: Arc::new(Net::new(None)),
+                    },
+                ),
+            }],
+            realm: "webrtc.rs".to_owned(),
+            auth_handler: Arc::new(super::super::agent_vnet_test::TestAuthHandler::new()),
+            channel_bind_timeout: Duration::from_secs(0),
+            alloc_close_notify: None,
+        })
+        .await
+        .unwrap();
+        let tries = gathered(vec![
+            turn_url(format!("turn:{at}?transport=udp")),
+            turn_url(format!("turn:{at}?transport=tcp")),
+        ])
+        .await;
+        server.close().await.unwrap();
+        let entry = |proto, step| RelayTry { proto, step };
+        assert_eq!(
+            tries,
+            [
+                entry(ProtoType::Udp, RelayStep::Allocated),
+                entry(ProtoType::Tcp, RelayStep::Unsupported),
+            ]
+        );
+    }
+
+    /// Set in the child of the cell below: the URL it gathers.
+    const INSPECTED: &str = "ROOMLER_TEST_INSPECTED_RELAY";
+
+    /// A middlebox that opens TLS up answers for the relay with a certificate
+    /// of its own CA, and closes the stream on the first STUN bytes. The gather
+    /// reports the relay as closed, and one line of its log names that CA and
+    /// the moment of the close.
+    ///
+    /// The gather trusts the machine's roots, read once a process, so it runs
+    /// in a child of this test whose `SSL_CERT_FILE` is the cell's own CA.
+    #[test]
+    fn an_inspected_relay_is_reported_closed_and_its_issuer_logged() {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio_rustls::rustls::ServerConfig;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        if let Ok(url) = std::env::var(INSPECTED) {
+            env_logger::init();
+            let tries = runtime.block_on(gathered(vec![turn_url(url)]));
+            println!("the child read {tries:?}");
+            return;
+        }
+
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca.distinguished_name
+            .push(DnType::CommonName, "Example Inspection CA");
+        let ca = ca.self_signed(&ca_key).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["127.0.0.1".to_owned()])
+            .unwrap()
+            .signed_by(&key, &ca, &ca_key)
+            .unwrap();
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .unwrap();
+        let roots = std::env::temp_dir().join(format!("inspected-ca-{}.pem", std::process::id()));
+        std::fs::write(&roots, ca.pem()).unwrap();
+
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let at = listener.local_addr().unwrap();
+        runtime.spawn(async move {
+            let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut stream = tls.accept(tcp).await.unwrap();
+            let mut first = [0u8; 20];
+            stream.read_exact(&mut first).await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+        let module = module_path!();
+        let cell = format!(
+            "{}::an_inspected_relay_is_reported_closed_and_its_issuer_logged",
+            module.split_once("::").map_or(module, |(_, rest)| rest)
+        );
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([cell.as_str(), "--exact", "--nocapture"])
+            .env(INSPECTED, format!("turns:{at}?transport=tcp"))
+            .env("SSL_CERT_FILE", &roots)
+            .env_remove("SSL_CERT_DIR")
+            .env("RUST_LOG", "warn")
+            .output()
+            .unwrap();
+        std::fs::remove_file(&roots).unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert!(child.status.success(), "{said}");
+        assert!(said.contains("[RelayTry { proto: Tcp, step: Closed }]"), "{said}");
+        let named: Vec<_> = said
+            .lines()
+            .filter(|line| line.contains("CN=Example Inspection CA"))
+            .collect();
+        assert_eq!(named.len(), 1, "{said}");
+        assert!(named[0].contains("ms after the TLS handshake"), "{said}");
     }
 
     /// Three relays: one behind a network that drops what is sent to it, one

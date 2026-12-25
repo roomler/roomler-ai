@@ -124,7 +124,7 @@ type Msg = Record<string, any>
 
 /** One page: its own store, so a second rig in a test never shares a socket
  *  with the first. */
-function makeRig() {
+function makeRig(opts: { external?: boolean } = {}) {
   setActivePinia(createPinia())
   const ws = useWsStore()
   const sent: Msg[] = []
@@ -155,7 +155,7 @@ function makeRig() {
     posts.push(JSON.parse(String(init?.body)))
     return {}
   }) as unknown as typeof fetch
-  const rc = useRemoteControl(ref(null), { userId: () => null })
+  const rc = useRemoteControl(ref(null), { userId: () => null, ...opts })
   return {
     rc,
     ws,
@@ -805,38 +805,200 @@ describe('FR-138 P1c — without resume_secs, the page is today\'s', () => {
 })
 
 describe('#2781 — a device with no network path', () => {
-  /** An attempt that is negotiating: offered and answered, never connected. */
-  async function negotiating(r: Rig, sid = S1) {
-    await r.rc.connect(AGENT, PERMS, false, TENANT)
-    r.deliver({ t: 'rc:session.created', session_id: sid, agent_id: AGENT })
-    r.deliver({ t: 'rc:ready', session_id: sid })
+  const OFF = friendlyEndReason('error', 'no_path_mesh_off')
+  const requests = (r: Rig) => r.sentOf('rc:session.request').length
+  const sid = (n: number) => n.toString(16).padStart(24, '0')
+
+  /** The request in flight, created, offered and answered, never connected. */
+  async function answered(r: Rig) {
+    const session_id = sid(requests(r))
+    r.deliver({ t: 'rc:session.created', session_id, agent_id: AGENT })
+    r.deliver({ t: 'rc:ready', session_id })
     await flush()
-    r.deliver({ t: 'rc:sdp.answer', session_id: sid, sdp: 'v=0\r\n' })
-    await flush(9_000)
+    r.deliver({ t: 'rc:sdp.answer', session_id, sdp: 'v=0\r\n' })
+    await flush()
     expect(r.rc.phase.value).toBe('negotiating')
   }
+  /** The request in flight ends as a device behind a blocked network ends it. */
+  async function noPath(r: Rig, limit = 'no_path_mesh_off') {
+    await answered(r)
+    await flush(8_500)
+    r.deliver({ t: 'rc:terminate', session_id: sid(requests(r)), reason: 'error', limit })
+    await flush()
+  }
+  /** `ms` of a device that gives every request that verdict. */
+  async function blockedFor(r: Rig, ms: number) {
+    const until = Date.now() + ms
+    let seen = requests(r)
+    while (Date.now() < until) {
+      await flush(250)
+      if (requests(r) === seen) continue
+      seen = requests(r)
+      await noPath(r)
+    }
+  }
 
-  it('ends the attempt with the reason and asks no more, until the person does', async () => {
+  it('asks once more after half a minute, says why meanwhile, and ends on the second verdict', async () => {
     const r = makeRig()
-    await negotiating(r)
-    r.deliver({ t: 'rc:terminate', session_id: S1, reason: 'error', limit: 'no_path_mesh_off' })
-    await flush(120_000)
-    expect(r.sentOf('rc:session.request')).toHaveLength(1)
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    await noPath(r)
+    // The person reads why at once, though the page is not done.
+    expect(r.rc.phase.value).toBe('reconnecting')
+    expect(r.rc.notice.value).toBe(OFF)
+    expect(r.rc.noPathRetrying.value).toBe(true)
+    // One short fault must not give both verdicts.
+    await flush(29_000)
+    expect(requests(r)).toBe(1)
+    await flush(2_000)
+    expect(requests(r)).toBe(2)
+    await noPath(r)
     expect(r.rc.phase.value).toBe('closed')
     expect(r.rc.endedBy.value).toBe('no_path')
-    expect(r.rc.error.value).toBe(friendlyEndReason('error', 'no_path_mesh_off'))
+    expect(r.rc.error.value).toBe(OFF)
+    expect(r.rc.notice.value).toBeNull()
+    expect(r.rc.noPathRetrying.value).toBe(false)
+    // An error in flight as it ended does not start it again.
+    r.deliver({ t: 'rc:error', code: 'session_not_found', session_id: sid(2), message: 'gone' })
+    await flush(600_000)
+    expect(requests(r)).toBe(2)
+    expect(r.rc.error.value).toBe(OFF)
     // The person's button: a new request, and the notice goes.
     await r.rc.connect(AGENT, PERMS, false, TENANT)
-    expect(r.sentOf('rc:session.request')).toHaveLength(2)
+    expect(requests(r)).toBe(3)
     expect(r.rc.endedBy.value).toBeNull()
+  })
+
+  it('a road that is back by the second try connects, with no click', async () => {
+    const r = makeRig()
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    await noPath(r, 'no_path')
+    await flush(31_000)
+    await answered(r)
+    r.pc().setState('connected')
+    expect(r.rc.phase.value).toBe('connected')
+    expect(r.rc.notice.value).toBeNull()
+    expect(r.rc.noPathRetrying.value).toBe(false)
+  })
+
+  // The pixels of this session ride the `<video>` element, which marks no
+  // first frame: that it once CONNECTED is what counts.
+  it('never ends a session that once connected: it says why, slows down, and comes back by itself', async () => {
+    const r = makeRig()
+    await live(r)
+    await paint(r, 1_000)
+    // The device's network flips: its control socket drops, and is back 2 s on.
+    r.deliver({ t: 'rc:terminate', session_id: S1, reason: 'agent_disconnect' })
+    await nextRequest(r)
+    await noPath(r)
+    expect(r.rc.phase.value).toBe('reconnecting')
+    expect(r.rc.notice.value).toBe(OFF)
+    // The next try is quick: a short fault is over by then.
+    await flush(2_500)
+    expect(requests(r)).toBe(3)
+    await noPath(r)
+    await blockedFor(r, 600_000)
+    expect(r.rc.phase.value).toBe('reconnecting')
+    expect(r.rc.notice.value).toBe(OFF)
+    // Master asked about 60 times in these ten minutes.
+    expect(requests(r)).toBeGreaterThanOrEqual(6)
+    expect(requests(r)).toBeLessThanOrEqual(8)
+    // The road is back: the next try connects.
+    const before = requests(r)
+    while (requests(r) === before) await flush(1_000)
+    await answered(r)
+    r.pc().setState('connected')
+    expect(r.rc.phase.value).toBe('connected')
+    expect(r.rc.notice.value).toBeNull()
+    r.rc.disconnect()
+  })
+
+  it('counts verdicts in a row only: any other end of an attempt starts over', async () => {
+    const r = makeRig()
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    await noPath(r)
+    await flush(31_000)
+    // The device's own network moves: this attempt ends without a verdict.
+    await answered(r)
+    r.deliver({ t: 'rc:terminate', session_id: sid(2), reason: 'agent_disconnect' })
+    expect(r.rc.noPathRetrying.value).toBe(false)
+    expect(r.rc.notice.value).toBeNull()
+    await nextRequest(r)
+    await noPath(r)
+    expect(r.rc.phase.value).toBe('reconnecting')
+    await flush(31_000)
+    expect(requests(r)).toBe(4)
+    await noPath(r)
+    expect(r.rc.phase.value).toBe('closed')
+  })
+
+  it('this page\'s own network changed: it asks at once, and the count starts over', async () => {
+    const r = makeRig()
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    await noPath(r)
+    r.socket(false)
+    await flush(3_000)
+    r.socket(true)
+    await flush()
+    expect(requests(r)).toBe(2)
+    await noPath(r)
+    expect(r.rc.phase.value).toBe('reconnecting')
+    r.rc.disconnect()
+  })
+
+  it('the person need not wait: Try again asks at once, and the count starts over', async () => {
+    const r = makeRig()
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    await noPath(r)
+    r.rc.retryNow()
+    await flush()
+    expect(requests(r)).toBe(2)
+    expect(r.rc.notice.value).toBeNull()
+    // In flight, a second click asks nothing.
+    r.rc.retryNow()
+    await flush()
+    expect(requests(r)).toBe(2)
+    await noPath(r)
+    expect(r.rc.phase.value).toBe('reconnecting')
+    await flush(31_000)
+    expect(requests(r)).toBe(3)
+    r.rc.disconnect()
+  })
+
+  it('a reload that took the redial and gave it back leaves the wait as it was', async () => {
+    const r = makeRig()
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    await noPath(r)
+    expect(r.rc.reloadSurface.holdRedial()).not.toBeNull()
+    r.rc.reloadSurface.releaseRedial()
+    expect(r.rc.notice.value).toBe(OFF)
+    await flush(29_000)
+    expect(requests(r)).toBe(1)
+    await flush(2_000)
+    expect(requests(r)).toBe(2)
+    await noPath(r)
+    expect(r.rc.phase.value).toBe('closed')
+  })
+
+  it('an external session takes no second try, and reads the reason', async () => {
+    const r = makeRig({ external: true })
+    await r.rc.connectExternal({ connectCode: 'ABCD', attemptId: 'a1', appKey: new Uint8Array(32) })
+    r.deliver({ t: 'rc:session.created', session_id: S1, agent_id: AGENT })
+    r.deliver({ t: 'rc:terminate', session_id: S1, reason: 'error', limit: 'no_path_mesh_off' })
+    await flush(120_000)
+    expect(r.rc.phase.value).toBe('closed')
+    expect(r.rc.endedBy.value).toBe('no_path')
+    expect(r.rc.error.value).toBe(OFF)
   })
 
   it('a server that drops the word leaves a plain error, asked again as before', async () => {
     const r = makeRig()
-    await negotiating(r)
-    r.deliver({ t: 'rc:terminate', session_id: S1, reason: 'error' })
-    await nextRequest(r)
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    await answered(r)
+    r.deliver({ t: 'rc:terminate', session_id: sid(1), reason: 'error' })
+    await flush(1_000)
+    expect(requests(r)).toBe(2)
     expect(r.rc.endedBy.value).toBeNull()
+    expect(r.rc.notice.value).toBeNull()
     r.rc.disconnect()
   })
 })

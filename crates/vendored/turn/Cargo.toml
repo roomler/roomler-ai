@@ -18,7 +18,10 @@
 #   - src/client/mod.rs (#2781): an allocation nobody answered ends with
 #     `ErrAllRetransmissionsFailed` (`answered`), where upstream's read a
 #     NONCE from the empty message of the failed transaction and said
-#     "attribute not found". Cells: src/client/no_answer_test.rs.
+#     "attribute not found". A server that answered once and then fell silent
+#     is told from one nobody hears, and so is a resend this host refused:
+#     src/client/transaction.rs hands on that send's own error. Cells:
+#     src/client/no_answer_test.rs.
 #   - src/read_loops_test.rs, declared in src/lib.rs: the cells of the
 #     three loops and of src/read_past.rs (#4964).
 #   - a peer's channel outlives a failed bind (#4971): src/client/binding.rs

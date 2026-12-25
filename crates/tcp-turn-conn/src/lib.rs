@@ -168,6 +168,23 @@ fn issuer_of(tls: &TlsStream<TcpStream>) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// #2781 — whether an error on a connection is this host's own word: it has no
+/// road out right now, its stack gave the connection up, or a packet filter of
+/// its own refused it. A wake, a roam or a VPN move makes any host say so for an
+/// instant, and then neither the far end nor the network has spoken.
+pub fn own_road_gone(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind as K;
+    matches!(
+        kind,
+        K::NetworkUnreachable
+            | K::HostUnreachable
+            | K::NetworkDown
+            | K::AddrNotAvailable
+            | K::ConnectionAborted
+            | K::PermissionDenied
+    )
+}
+
 struct ReadState {
     half: ReadHalf<TlsStream<TcpStream>>,
     /// Bytes already pulled from TCP but not yet returned as a frame.
@@ -230,7 +247,8 @@ impl TcpTurnConn {
         }
     }
 
-    /// The far end ended the stream, by a close or by a reset.
+    /// The far end ended the stream, by a close or by a reset
+    /// ([`own_road_gone`] is neither).
     fn ended(&self) {
         let _ = self.ended_after.set(self.since.elapsed());
     }
@@ -288,7 +306,9 @@ impl Conn for TcpTurnConn {
             // Append more bytes from the wire.
             let mut chunk = [0u8; 4096];
             let n = state.half.read(&mut chunk).await.map_err(|e| {
-                self.ended();
+                if !own_road_gone(e.kind()) {
+                    self.ended();
+                }
                 Error::Other(format!("tcp-turn read: {e}"))
             })?;
             if n == 0 {
@@ -674,10 +694,29 @@ mod turn_client_tests {
         client.close().await.unwrap();
         server.await.unwrap();
 
-        assert_eq!(err, Some(turn::Error::ErrAllRetransmissionsFailed));
+        // The resend on the closed stream ends it, with that send's error.
+        assert!(matches!(err, Some(turn::Error::Util(_))), "{err:?}");
         assert_eq!(seen.issuer.as_deref(), Some("CN=Example Inspection CA"));
         assert!(seen.closed_after.is_some(), "{seen:?}");
         assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    /// Only the far end's end of a stream counts as one: an error by which
+    /// this host says that its own road went away is not.
+    #[test]
+    fn a_road_of_this_hosts_own_that_goes_away_is_not_the_far_ends_close() {
+        use std::io::ErrorKind as K;
+        for kind in [
+            K::NetworkDown,
+            K::NetworkUnreachable,
+            K::HostUnreachable,
+            K::ConnectionAborted,
+        ] {
+            assert!(own_road_gone(kind), "{kind:?}");
+        }
+        for kind in [K::ConnectionReset, K::UnexpectedEof, K::InvalidData] {
+            assert!(!own_road_gone(kind), "{kind:?}");
+        }
     }
 
     /// A reset of the TCP connection under a listening TURN client ends its

@@ -593,10 +593,13 @@ impl ClientInternal {
         ])?;
 
         log::debug!("client.Allocate call PerformTransaction 2");
-        let tr_res = self
+        // Roomler patch (#2781): the server was heard once, so a silence from
+        // here on is not that of a server nobody reaches.
+        let res = self
             .perform_transaction(&msg, &self.turn_serv_addr.clone(), false)
-            .await?;
-        let res = answered(tr_res)?;
+            .await
+            .and_then(answered)
+            .map_err(|err| Error::Other(format!("{err}, after its first answer")))?;
 
         if res.typ.class == CLASS_ERROR_RESPONSE {
             let mut code = ErrorCodeAttribute::default();
@@ -638,10 +641,12 @@ impl ClientInternal {
 /// Roomler patch (#2781): the message a transaction was answered with. One
 /// nobody answered ends with its error beside an empty message, and upstream's
 /// `allocate` read that message: "attribute not found", for a server that
-/// never said a word.
+/// never said a word. A resend this host refused keeps its own error: that is
+/// this host's word, and not a silent server's.
 fn answered(res: TransactionResult) -> Result<Message> {
     match res.err {
         None => Ok(res.msg),
+        Some(err @ (Error::Util(_) | Error::Io(_))) => Err(err),
         Some(_) => Err(Error::ErrAllRetransmissionsFailed),
     }
 }

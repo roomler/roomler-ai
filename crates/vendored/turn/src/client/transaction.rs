@@ -59,15 +59,13 @@ async fn on_rtx_timeout(
         Err(_) => return false,
     };
 
-    if conn.send_to(&tr_raw, dst).await.is_err() {
+    if let Err(err) = conn.send_to(&tr_raw, dst).await {
         if let Some(tr) = tm.delete(tr_key) {
             if !tr
                 .write_result(TransactionResult {
-                    err: Some(Error::Other(format!(
-                        "{:?} {}",
-                        Error::ErrAllRetransmissionsFailed,
-                        tr_key
-                    ))),
+                    // Roomler patch (#2781): the send's own error, where
+                    // upstream's said that every try went unanswered.
+                    err: Some(err.into()),
                     ..Default::default()
                 })
                 .await

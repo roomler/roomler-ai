@@ -47,9 +47,26 @@ describe('#2781: the ended page of a device with no network path', () => {
     expect(directive(button, 'bind', 'disabled')).toBe('!canConnect')
   })
 
+  it('offers it while the page still tries by itself too, so nobody has to wait for the next try', () => {
+    const waiting = elements(root).filter(
+      (el) => directive(el, 'else-if') === "rc.phase.value === 'reconnecting' && rc.noPathRetrying.value",
+    )
+    expect(waiting).toHaveLength(1)
+    const inside = elements(waiting[0])
+    const click = (id: string) => inside.filter((el) => testid(el) === id).map((el) => directive(el, 'on', 'click'))
+    expect(click('rc-no-path-retry-now')).toEqual(['rc.retryNow()'])
+    expect(click('rc-no-path-cancel')).toEqual(['leave()'])
+    // Ahead of the stage that says "Connection lost … a few seconds".
+    const chain = elements(root).map((el) => directive(el, 'else-if'))
+    expect(chain.indexOf("rc.phase.value === 'reconnecting' && rc.noPathRetrying.value")).toBeLessThan(
+      chain.indexOf("rc.phase.value === 'reconnecting'"),
+    )
+  })
+
   it('has its words', () => {
     expect(en.remote.session.noPath).toEqual({
       title: 'No network path to this device.',
+      waiting: 'This page tries again by itself.',
       retry: 'Try again',
     })
   })
