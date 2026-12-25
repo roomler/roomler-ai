@@ -163,7 +163,9 @@ enum Command {
     /// Preserves `server_url` and `machine_name` from the existing
     /// config, so the operator only needs the new token. Used after
     /// an admin revokes the prior token (the `re-enrollment required`
-    /// attention sentinel surfaces this case).
+    /// attention sentinel surfaces this case). On Windows, where the device
+    /// service runs the machine-wide config, that is the one refreshed, from
+    /// an elevated prompt.
     ReEnroll {
         /// Fresh enrollment JWT from the admin UI.
         #[arg(long)]
@@ -1889,6 +1891,16 @@ async fn daemon_main() -> Result<()> {
             .await
         }
         Command::ReEnroll { token, org } => {
+            // #4763 — with no `--config`, the config the device service runs.
+            #[cfg(target_os = "windows")]
+            let config_path = match &cli.config {
+                Some(_) => config_path.clone(),
+                None => re_enroll_config(
+                    config_path.clone(),
+                    &roomler_node_core::machine_tree::MachineTree::here(),
+                    service_runs_as_system,
+                ),
+            };
             re_enroll_cmd(&config_path, &token, org.as_deref()).await
         }
         Command::AdoptEnrollment { from, take } => {
@@ -3490,16 +3502,80 @@ Either:\n\
         .to_string()
 }
 
+/// #4763 — the config `roomlerd re-enroll` refreshes when no `--config` names
+/// one. `own` is this process's own ([`resolve_config_path`]). An elevated
+/// shell's is its account's, which the device service does not run where it
+/// runs as SYSTEM (`runs_as_system`): there it is the machine config.
+///
+/// The machine config is not chosen where the service does not run it either:
+/// it is not there, or it was not the machine's as found. The signed-in
+/// person's own enrollment runs then (#3387). One this process may not read is
+/// chosen, and its load refuses with the way out before anything is sent.
+/// Choosing repairs nothing and writes nothing.
+#[cfg(target_os = "windows")]
+fn re_enroll_config(
+    own: PathBuf,
+    tree: &roomler_node_core::machine_tree::MachineTree,
+    runs_as_system: impl FnOnce() -> bool,
+) -> PathBuf {
+    use config::MachineConfig;
+    if !runs_as_system() {
+        return own;
+    }
+    let switches = roomler_node_core::machine_tree::Switches::from_env();
+    match config::read_machine_config(tree, switches) {
+        MachineConfig::TheMachines(_) | MachineConfig::Denied(_) | MachineConfig::Failed(_) => {
+            tree.config()
+        }
+        MachineConfig::Absent | MachineConfig::NotTheMachines(_) => own,
+    }
+}
+
+/// #4763 — whether this machine has the device service, with SystemContext on
+/// in the service's own `Environment`. One that cannot be read counts as on, as
+/// for the companion's start (`companion::launch_once`).
+#[cfg(target_os = "windows")]
+fn service_runs_as_system() -> bool {
+    use roomlerd::win_service::{environment, is_installed};
+    is_installed()
+        && environment::read_service_env().map_or(true, |env| {
+            roomlerd::companion::switch_in(Some(&env), "ENABLE_SYSTEM_SWAP", false)
+        })
+}
+
+/// Whether nothing is at `path`. A folder closed to this process does not say,
+/// and that is no "not there": the load then names what is in the way.
+fn no_config_at(path: &std::path::Path) -> bool {
+    says_nothing_is_there(path.try_exists())
+}
+
+/// [`no_config_at`]'s decision, on what `try_exists` answered.
+fn says_nothing_is_there(there: std::io::Result<bool>) -> bool {
+    matches!(there, Ok(false))
+}
+
+/// What `re-enroll` says where `path` holds no config. On a Windows install
+/// with the device service, `enroll` would make a second device: the service
+/// runs the configuration of the person at the screen.
+fn no_config_to_refresh(path: &std::path::Path, install: service::Install) -> String {
+    let what_to_do = match install {
+        service::Install::WindowsService => {
+            "the device service runs the configuration of the person signed in at this device: \
+             run this as that person, or name their config.toml with `--config`. A device that \
+             was never enrolled is set up with `enroll`"
+        }
+        _ => "use `enroll` for first-time setup",
+    };
+    format!("no existing config at {}; {what_to_do}", path.display())
+}
+
 async fn re_enroll_cmd(
     config_path: &PathBuf,
     enrollment_token: &str,
     org: Option<&str>,
 ) -> Result<()> {
-    let no_config = format!(
-        "no existing config at {}; use `enroll` for first-time setup",
-        config_path.display()
-    );
-    anyhow::ensure!(config_path.exists(), no_config.clone());
+    let no_config = || no_config_to_refresh(config_path, service::Install::detect(config_path));
+    anyhow::ensure!(!no_config_at(config_path), no_config());
     // FR-155 P3b — on a Mac, as root on root's file: the one-row lock before
     // the file is read and before the single-use token is spent, held to the
     // verb's end.
@@ -3514,7 +3590,12 @@ async fn re_enroll_cmd(
     // file judged as the machine's is loaded, read through one open.
     let existing = config::load_existing_as_found(config_path)
         .context("loading existing config")?
-        .context(no_config)?;
+        .with_context(no_config)?;
+    // #4763 — a Windows device can hold more than one: say which, before the
+    // token is used.
+    if cfg!(windows) {
+        println!("Refreshing the enrollment in {}", config_path.display());
+    }
     let read = existing.clone();
     // rc.52 BLOCKER-6: preserve the EXISTING machine_id verbatim — do
     // NOT re-derive from `config_path`. `derive_machine_id` hashes the
@@ -10501,5 +10582,116 @@ mod machine_load_tests {
         assert_eq!(file.server_url, "https://a.invalid");
         assert!(!file.orgs[0].enabled, "the change was made");
         println!("{CHECKED}");
+    }
+}
+
+/// #4763 — which config `roomlerd re-enroll` refreshes when it is told none.
+#[cfg(all(test, windows))]
+mod re_enroll_config_tests {
+    use super::*;
+    use roomler_node_core::machine_tree::MachineTree;
+    use roomler_node_core::machine_tree::test_support::{
+        ConfigPresent, config_present, elevated_or_skip, set_own_entries,
+    };
+
+    /// A machine folder below `root`, with no config, and a person's own path.
+    fn folders(root: &std::path::Path) -> (MachineTree, PathBuf) {
+        let tree = MachineTree::under(&root.join("roomler"));
+        std::fs::create_dir_all(tree.folder()).unwrap();
+        (tree, root.join("own.toml"))
+    }
+
+    /// The service runs the machine config, and this process may not read it:
+    /// that is still the one to refresh. The load then refuses, and nothing is
+    /// sent. Refreshing the account's own instead read as a success, for a file
+    /// no service runs.
+    #[test]
+    fn a_machine_config_this_process_may_not_read_is_the_one_to_refresh() {
+        let root = tempfile::tempdir().unwrap();
+        let (tree, own) = folders(root.path());
+        std::fs::write(tree.config(), "").unwrap();
+        // Its content may be read by no one; its name and owner still show.
+        set_own_entries(&tree.config(), "D:(D;;0x1;;;WD)");
+        assert_eq!(
+            re_enroll_config(own.clone(), &tree, || true),
+            tree.config(),
+            "the service runs as SYSTEM"
+        );
+        assert_eq!(
+            re_enroll_config(own.clone(), &tree, || false),
+            own,
+            "no service, or one that runs as the person"
+        );
+    }
+
+    /// With no machine config, or one that was not the machine's, the service
+    /// runs the signed-in person's enrollment (#3387), and that is refreshed.
+    #[test]
+    fn a_machine_config_the_service_does_not_run_is_not_chosen() {
+        let root = tempfile::tempdir().unwrap();
+        let (tree, own) = folders(root.path());
+        assert_eq!(re_enroll_config(own.clone(), &tree, || true), own, "none");
+        std::fs::write(tree.config(), "").unwrap();
+        // Anybody may write it.
+        set_own_entries(&tree.config(), "D:(A;;FA;;;WD)");
+        assert_eq!(re_enroll_config(own.clone(), &tree, || true), own);
+    }
+
+    /// The machine's own, which an elevated shell reads.
+    #[test]
+    fn the_machines_config_is_the_one_an_elevated_shell_refreshes() {
+        if !elevated_or_skip("the machine's own config, refreshed from an elevated shell") {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let tree = config_present(root.path(), ConfigPresent::Sealed);
+        let own = root.path().join("own.toml");
+        assert_eq!(re_enroll_config(own, &tree, || true), tree.config());
+    }
+
+    /// The decision itself, with the read's answer fed in: it needs no rights,
+    /// so it holds in an elevated process too.
+    #[test]
+    fn a_read_that_is_refused_is_not_no_config() {
+        use std::io::{Error, ErrorKind};
+        assert!(says_nothing_is_there(Ok(false)));
+        assert!(!says_nothing_is_there(Ok(true)));
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::Other] {
+            assert!(!says_nothing_is_there(Err(Error::from(kind))), "{kind:?}");
+        }
+    }
+
+    /// A folder closed to this process holds "no config" for nobody: the load
+    /// says what is in the way, where the command said to `enroll`.
+    #[test]
+    fn a_closed_folder_is_not_read_as_no_config() {
+        let root = tempfile::tempdir().unwrap();
+        let (tree, own) = folders(root.path());
+        assert!(no_config_at(&own));
+        assert!(no_config_at(&tree.config()));
+        std::fs::write(tree.config(), "").unwrap();
+        set_own_entries(&tree.config(), "D:(D;;FA;;;WD)");
+        set_own_entries(tree.folder(), "D:(D;;0x1;;;WD)");
+        // An elevated process with the backup right still sees the file, so only
+        // one without it proves the closed folder here.
+        if tree.config().try_exists().is_ok() {
+            eprintln!("SKIPPED the closed folder: this process may look into it");
+        }
+        assert!(!no_config_at(&tree.config()));
+        set_own_entries(tree.folder(), "D:(A;OICI;FA;;;WD)");
+    }
+
+    /// Where the service runs a person's own config, an administrator's other
+    /// account is not told to `enroll`: that would be a second device.
+    #[test]
+    fn with_a_service_no_config_here_says_whose_it_is() {
+        let path = std::path::Path::new("config.toml");
+        let said = no_config_to_refresh(path, service::Install::WindowsService);
+        assert!(said.contains("the person signed in"), "{said}");
+        let said = no_config_to_refresh(path, service::Install::WindowsTask);
+        assert_eq!(
+            said,
+            "no existing config at config.toml; use `enroll` for first-time setup"
+        );
     }
 }
