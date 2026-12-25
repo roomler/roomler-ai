@@ -20,7 +20,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use webrtc::api::APIBuilder;
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::data_channel::RTCDataChannel;
@@ -61,6 +61,29 @@ pub const SCTP_RECV_BUFFER_BYTES: u32 = 8 * 1024 * 1024;
 /// handshakes and every small packet pass, so a forward opens and then hangs.
 /// Each end sizes what it sends itself.
 pub const SCTP_PACKET: u32 = (1_280 - (40 + 8 + 4) - (13 + 8 + 16)) & !3;
+
+/// Why a peer's data path ended ([`TunnelPeer::watch_end`]). The words are the
+/// exit's for the same two events (`agents/roomlerd/src/tunnel/reap.rs`), so
+/// that the two ends' logs read alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerEnd {
+    /// A channel of the pool closed. The pool's channels live and die with the
+    /// SCTP association, so this is also how the association's end is heard,
+    /// with ICE and DTLS still up.
+    DcClosed,
+    /// The peer connection failed: ICE gave the remote up (about 30 s of
+    /// silence), or DTLS failed. Nothing restarts either here.
+    PcFailed,
+}
+
+impl PeerEnd {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PeerEnd::DcClosed => "dc_closed",
+            PeerEnd::PcFailed => "pc_failed",
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum PeerError {
@@ -294,6 +317,45 @@ impl TunnelPeer {
         Ok(())
     }
 
+    /// #5211 — hear the end of this peer's data path: the receiver holds the
+    /// first cause, latched, and stays `None` while the peer serves. Call it
+    /// before the handshake, so no channel opens unwatched. Not for a peer that
+    /// installs its own handlers on the pool, as the exit's does: a channel and
+    /// a peer connection hold one of each.
+    ///
+    /// `Disconnected` is not an end: ICE recovers from it by itself. This
+    /// peer's own `close` is heard too (its channels close), so a caller that
+    /// ends the session itself stops listening first. The handlers hold the
+    /// sender alone, never the peer: a handler that held it would keep it.
+    pub fn watch_end(&self) -> watch::Receiver<Option<PeerEnd>> {
+        fn first(tx: &watch::Sender<Option<PeerEnd>>, end: PeerEnd) {
+            tx.send_if_modified(|heard| {
+                let news = heard.is_none();
+                if news {
+                    *heard = Some(end);
+                }
+                news
+            });
+        }
+        let (tx, rx) = watch::channel(None);
+        let tx = Arc::new(tx);
+        for dc in &self.dc_pool {
+            let tx = Arc::clone(&tx);
+            dc.on_close(Box::new(move || {
+                first(&tx, PeerEnd::DcClosed);
+                Box::pin(async {})
+            }));
+        }
+        self.pc
+            .on_peer_connection_state_change(Box::new(move |state| {
+                if state == RTCPeerConnectionState::Failed {
+                    first(&tx, PeerEnd::PcFailed);
+                }
+                Box::pin(async {})
+            }));
+        rx
+    }
+
     /// Convenience: send a small message on a specific DC. Caller
     /// retains responsibility for backpressure (see `crate::forward`
     /// for the watermark-driven pump that wraps this).
@@ -501,6 +563,60 @@ mod tests {
             .expect("offerer pool error");
         b.expect("answerer pool timeout")
             .expect("answerer pool error");
+    }
+
+    /// #5211 — a remote that falls silent is heard as `pc_failed` when ICE
+    /// gives it up, and not when the pair first reads `disconnected`, which a
+    /// live remote crosses during a blip. ICE's two limits are cut from 5 and
+    /// 25 s to 1 and 3 s.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_remote_is_heard_when_ice_fails_not_before() {
+        let secs = Duration::from_secs;
+        let mut engine = TunnelPeer::setting_engine(Gather::LoopbackOnly).await;
+        engine.set_ice_timeouts(
+            Some(secs(1)),
+            Some(secs(3)),
+            Some(Duration::from_millis(200)),
+        );
+        let client = TunnelPeer::over(engine, vec![]).await.unwrap();
+        let mut ended = client.watch_end();
+        let exit = TunnelPeer::new(vec![]).await.unwrap();
+        for (from, to) in [(&client, &exit), (&exit, &client)] {
+            let to = to.peer_connection();
+            from.on_local_ice_candidate(move |c| {
+                let to = Arc::clone(&to);
+                Box::pin(async move {
+                    if let Some(init) = c.and_then(|c| c.to_json().ok()) {
+                        let _ = to.add_ice_candidate(init).await;
+                    }
+                })
+            });
+        }
+        let offer = client.create_offer().await.unwrap();
+        let answer = exit.accept_offer(&offer.sdp).await.unwrap();
+        client.accept_answer(&answer.sdp).await.unwrap();
+        for peer in [&client, &exit] {
+            tokio::time::timeout(secs(30), peer.wait_pool_open())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(*ended.borrow(), None, "nothing ends while the pair is up");
+
+        // Its sockets go, without a word of DTLS or SCTP before.
+        let silent_from = std::time::Instant::now();
+        let dtls = exit.peer_connection().sctp().transport();
+        dtls.ice_transport().stop().await.unwrap();
+
+        let end = *tokio::time::timeout(secs(20), ended.wait_for(Option::is_some))
+            .await
+            .expect("a silent remote is heard")
+            .expect("the peer holds the sender");
+        let took = silent_from.elapsed();
+        assert_eq!(end, Some(PeerEnd::PcFailed));
+        assert!(took >= secs(2), "not at the first silence: {took:?}");
+        client.close().await;
+        exit.close().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
