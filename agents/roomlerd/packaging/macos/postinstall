@@ -143,8 +143,8 @@ fi
 # gets SIGKILL when its exit timeout runs out, launchd's default: 5 s on macOS
 # 15 (`exit timeout` in `launchctl print`), 20 s in its older manuals (none of
 # our plists sets ExitTimeOut; scripts/macos-postinstall-check.sh fails if one
-# does). At 15 s, such a daemon was still draining when the bootstraps ran
-# out, and stayed unloaded with nobody at the keyboard (#3783). A job that is
+# does). The 15 s of before could end inside a 20 s drain and leave the daemon
+# unloaded: an estimate of #3783's review, never seen on a Mac. A job that is
 # gone ends the wait at once, so the usual update is no slower.
 DRAIN_WAIT_MAX=30
 BOOTSTRAP_ERR=""
@@ -846,12 +846,18 @@ UPDATE_PLIST_TARGET="/Library/LaunchDaemons/com.roomler.update.plist"
 # The helper's job, read once into HELPER_STATE:
 #   running     loaded and running: an update is in flight, and the job is
 #               this script's own ancestor
-#   idle        loaded and not running
+#   idle        loaded, in any other state. None of them is an install in
+#               flight: the job prints `running` for as long as its process
+#               runs this script. Between two starts (`not running`, `spawn
+#               scheduled`) it has no process. `SIGTERMed` is a job launchd is
+#               ending, its process group with it, whatever this script does.
 #   not-loaded  launchctl says there is no such service
 #   unread      `launchctl print` failed otherwise (its answer: HELPER_READ_ERR)
 # Only `idle` lets the script boot the job out (#3783). Where the helper is
 # wanted, `unread` gets the bootstrap alone: it loads a helper that was not
-# loaded and is refused for one that is, so it never ends a running job.
+# loaded and is refused for one that is, so it never ends a running job. After
+# a refusal the job is read once more, since launchd's error does not say
+# whether the job is loaded (#3809).
 # launchctl's whole
 # answer is read first, then matched: piped into `grep -q`, which exits at the
 # match, a launchctl still writing died of SIGPIPE, and under pipefail a
@@ -873,6 +879,16 @@ read_update_helper() {
         ;;
     esac
   fi
+}
+
+# The commands that load the helper, for a warning. `launchctl disable` holds
+# through a restart, and launchd refuses a disabled job; `enable` changes
+# nothing for any other. The script never runs it: disabling is a person's
+# choice. #3809
+say_how_to_load_the_helper() {
+  echo "  At the next boot it loads by itself, unless it was disabled. Until it is loaded, updates are manual."
+  echo "  Load it by hand: sudo launchctl enable system/com.roomler.update"
+  echo "         and then: sudo launchctl bootstrap system $UPDATE_PLIST_TARGET"
 }
 
 # FR-46 — dual-read, and note the SENSE: this is an OPT-OUT. Reading only the
@@ -897,45 +913,54 @@ if [ ! -f /etc/roomler/disable-auto-update ] && [ ! -f /etc/roomler-agent/disabl
     # updater was dead until a manual bootout). A bootout+bootstrap clears
     # the latch AND applies the refreshed plist, so every install ends with a
     # provably-armed updater.
-    read_update_helper
-    case "$HELPER_STATE" in
-      running)
-        echo "roomler update helper is running (this very install) — leaving it; plist applies at its next load"
-        ;;
-      idle)
-        launchctl bootout system/com.roomler.update 2>/dev/null || true
-        if UPDATE_ERR=$(launchctl bootstrap system "$UPDATE_PLIST_TARGET" 2>&1); then
-          echo "roomler update helper re-cycled (refreshed plist live; any failed-init latch cleared)"
-        else
-          echo "WARNING: update helper bootout+bootstrap failed: $UPDATE_ERR"
-          echo "  Re-arm by hand: sudo launchctl bootstrap system $UPDATE_PLIST_TARGET"
-        fi
-        ;;
-      not-loaded)
-        if UPDATE_ERR=$(launchctl bootstrap system "$UPDATE_PLIST_TARGET" 2>&1); then
-          echo "roomler update helper installed (unattended self-update, log: /var/log/roomler/update.log)"
-        else
-          echo "roomler update helper installed, but launchctl bootstrap failed:"
-          echo "  $UPDATE_ERR"
-          echo "  It will load at next boot. Until then updates are manual."
-        fi
-        ;;
-      *)
-        # Unread: it may be running this install, so it is not booted out.
-        # A bootstrap ends nothing that runs. It loads a helper that was not
-        # loaded, since a Mac whose helper is never loaded gets no updates,
-        # and launchd refuses it for a loaded one, which keeps its job.
-        if UPDATE_ERR=$(launchctl bootstrap system "$UPDATE_PLIST_TARGET" 2>&1); then
-          echo "roomler update helper installed (unattended self-update, log: /var/log/roomler/update.log)"
-          echo "  Its state could not be read first ($HELPER_READ_ERR); it was not loaded, and now it is."
-        else
-          echo "WARNING: the update helper's state could not be read, so it is not booted out: $HELPER_READ_ERR"
-          echo "  launchctl bootstrap did not load it either: $UPDATE_ERR"
-          echo "  If it is loaded, it keeps its job, and its refreshed plist applies at its next load."
-          echo "  Read it with: sudo launchctl print system/com.roomler.update"
-        fi
-        ;;
-    esac
+    for helper_try in 1 2; do
+      read_update_helper
+      case "$HELPER_STATE" in
+        running)
+          echo "roomler update helper is running (this very install) — leaving it; plist applies at its next load"
+          ;;
+        idle)
+          # Booted out, it has nothing but this bootstrap to bring it back, so
+          # one that launchd refuses is tried again.
+          launchctl bootout system/com.roomler.update 2>/dev/null || true
+          if bootstrap_with_retries system "$UPDATE_PLIST_TARGET"; then
+            echo "roomler update helper re-cycled (refreshed plist live; any failed-init latch cleared)"
+          else
+            echo "WARNING: update helper bootout+bootstrap failed: $BOOTSTRAP_ERR"
+            say_how_to_load_the_helper
+          fi
+          ;;
+        not-loaded)
+          if UPDATE_ERR=$(launchctl bootstrap system "$UPDATE_PLIST_TARGET" 2>&1); then
+            echo "roomler update helper installed (unattended self-update, log: /var/log/roomler/update.log)"
+          else
+            echo "WARNING: the update helper is NOT loaded: launchctl bootstrap failed: $UPDATE_ERR"
+            say_how_to_load_the_helper
+          fi
+          ;;
+        *)
+          # Unread: it may be running this install, so it is not booted out.
+          # A bootstrap ends nothing that runs. It loads a helper that was not
+          # loaded, since a Mac whose helper is never loaded gets no updates,
+          # and launchd refuses it for a loaded one, which keeps its job.
+          if UPDATE_ERR=$(launchctl bootstrap system "$UPDATE_PLIST_TARGET" 2>&1); then
+            echo "roomler update helper installed (unattended self-update, log: /var/log/roomler/update.log)"
+            echo "  Its state could not be read first ($HELPER_READ_ERR); it was not loaded, and now it is."
+          elif [ "$helper_try" = 1 ]; then
+            sleep 2
+            continue
+          else
+            echo "WARNING: the update helper's state could not be read, so it is not booted out: $HELPER_READ_ERR"
+            echo "  launchctl bootstrap did not load it either: $UPDATE_ERR"
+            echo "  Ask launchd: sudo launchctl print system/com.roomler.update"
+            echo "  If that shows the job, it is loaded, and its refreshed plist applies at its next load."
+            echo "  If it finds no such service, the helper is not loaded."
+            say_how_to_load_the_helper
+          fi
+          ;;
+      esac
+      break
+    done
   fi
 else
   if [ -f "$UPDATE_PLIST_TARGET" ]; then
