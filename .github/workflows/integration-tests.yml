@@ -136,9 +136,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # TEMPORARY (#5238): the shard 6 that left the databases, ten times.
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-      max-parallel: 3
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     timeout-minutes: 45
     # FR-6 wave 22 (#773): a master push publishes this job's cargo cache as a
     # release asset (ci-seed-save), which needs `contents: write`.
@@ -326,8 +324,8 @@ jobs:
           FILTER: ${{ github.event.inputs.filter }}
           THREADS: ${{ github.event.inputs.threads || '2' }}
           REPORT_TIME: ${{ github.event.inputs.report_time || 'false' }}
-          SHARD_INDEX: 5
-          SHARD_TOTAL: 8
+          SHARD_INDEX: ${{ strategy.job-index }}
+          SHARD_TOTAL: ${{ strategy.job-total }}
           # FR-69 P4/P5a — the test binary is a DEBUG build whose frames are
           # enormous, and `peer_relay_mint_tests::every_refusal_is_audited…`
           # builds SEVEN servers in one body. On the harness's default 2 MiB
@@ -395,7 +393,7 @@ jobs:
           for b in "${bins[@]}"; do
             "$b" --list --format terse ${FILTER:+"$FILTER"} | sed -n 's/: test$//p' \
               | awk -v b="$b" '{ print b "\t" $0 }'
-          done | awk -F'\t' -v s="$skip" '$2 != s && $2 !~ /a_server_whose_testapp_is_gone|an_app_whose_forwarder_is_gone|a_test_that_panics_leaves/' | LC_ALL=C sort -t$'\t' -k2,2 -k1,1 > /tmp/suite-listing.tsv
+          done | awk -F'\t' -v s="$skip" '$2 != s' | LC_ALL=C sort -t$'\t' -k2,2 -k1,1 > /tmp/suite-listing.tsv
           # The biggest binary by listed tests; a tie goes to the first path.
           main=$(cut -f1 /tmp/suite-listing.tsv | LC_ALL=C sort | uniq -c \
             | LC_ALL=C sort -k1,1nr -k2,2 | awk 'NR == 1 { print $2 }')
@@ -514,7 +512,7 @@ jobs:
         # running is invisible until it takes the database server down with
         # it — which is precisely how this cost a day.
         #
-        # #5238: it names what is left, from three sources. The server says
+        # #5238: it names what is left, from two sources. The server says
         # which databases and which of their collections hold rows; the
         # ledger (`ROOMLER_TEST_DB_LEDGER`) says which test made each and how
         # its teardown ended. "dropped", and here all the same, is a database
