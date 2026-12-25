@@ -9,7 +9,7 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::util::vnet::chunk::Chunk;
 use webrtc::util::vnet::net::{Net, NetConfig};
@@ -90,22 +90,30 @@ async fn joined(budget: usize) -> (Arc<Mutex<Router>>, [TunnelPeer; 2], Arc<Path
     router.lock().await.start().await.expect("start");
     let peers: [TunnelPeer; 2] = peers.try_into().ok().expect("two peers");
 
-    for (from, to) in [(0, 1), (1, 0)] {
-        let pc = peers[to].peer_connection();
-        peers[from].on_local_ice_candidate(move |c| {
-            let pc = Arc::clone(&pc);
-            Box::pin(async move {
-                if let Some(c) = c
-                    && let Ok(init) = c.to_json()
-                {
-                    let _ = pc.add_ice_candidate(init).await;
-                }
-            })
+    // #5224 — a peer refuses a candidate that comes before its remote
+    // description, and each peer has one only: both go over once both
+    // descriptions are in place.
+    let mut found = Vec::new();
+    for peer in &peers {
+        let (tx, rx) = mpsc::unbounded_channel();
+        peer.on_local_ice_candidate(move |c| {
+            let _ = tx.send(c.map(|c| c.to_json().expect("a candidate as JSON")));
+            Box::pin(async {})
         });
+        found.push(rx);
     }
     let offer = peers[0].create_offer().await.expect("offer");
     let answer = peers[1].accept_offer(&offer.sdp).await.expect("answer");
     peers[0].accept_answer(&answer.sdp).await.expect("answered");
+    for (mut found, to) in found.into_iter().zip([1, 0]) {
+        // A `None` of the peer's own says that it has gathered them all.
+        while let Some(Some(candidate)) = found.recv().await {
+            peers[to]
+                .add_remote_ice_candidate(candidate)
+                .await
+                .expect("a candidate is taken");
+        }
+    }
     for peer in &peers {
         tokio::time::timeout(Duration::from_secs(30), peer.wait_pool_open())
             .await
