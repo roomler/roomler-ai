@@ -1283,24 +1283,44 @@ pub(crate) fn restore_forwarding(identities: &[String]) {
 
 /// FR-97 P0b-2b — the forwarding half of [`super::host_ledger::purge`]:
 /// switch forwarding back off on every adapter (by GUID) the ledger says a
-/// run turned on and never released. No-op off Windows, and for an empty
-/// list.
-pub(crate) fn restore_forwarding_guids(guids: &[String]) {
+/// run turned on and never released. Returns those whose adapter is not there
+/// (#5050): the ledger keeps them, and the holds too, since every router's
+/// record is written from those. No-op off Windows, and for an empty list.
+pub(crate) fn restore_forwarding_guids(guids: &[String]) -> Vec<String> {
     #[cfg(target_os = "windows")]
     {
         if guids.is_empty() {
-            return;
+            return Vec::new();
         }
         let ids: Vec<String> = guids.iter().map(|g| format!("guid:{g}")).collect();
-        warn!(
-            adapters = ?guids,
-            "overlay: a router left IPv4 forwarding on (an exit that skipped its revert) — \
-             switching it back off"
-        );
-        restore_forwarding(&ids);
+        let (here, away) = stop::here_and_gone(&ids, stop::if_index_of);
+        if !here.is_empty() {
+            warn!(
+                interfaces = ?here,
+                "overlay: a router left IPv4 forwarding on (an exit that skipped its revert) — \
+                 switching it back off"
+            );
+            let here: Vec<String> = here.iter().map(|i| format!("if:{i}")).collect();
+            restore_forwarding(&here);
+        }
+        if !away.is_empty() {
+            info!(
+                adapters = ?away,
+                "overlay: an adapter that an earlier run set to forward IPv4 is not there now; the \
+                 ledger keeps it until it is back (#5050)"
+            );
+        }
+        FORWARDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keep_away(away.clone());
+        away
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = guids;
+    {
+        let _ = guids;
+        Vec::new()
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
