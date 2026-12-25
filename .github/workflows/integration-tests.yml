@@ -136,7 +136,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        # TEMPORARY (#5238): shard 6, three times, to name what it leaves.
+        shard: [1, 2, 3]
+      max-parallel: 3
     timeout-minutes: 45
     # FR-6 wave 22 (#773): a master push publishes this job's cargo cache as a
     # release asset (ci-seed-save), which needs `contents: write`.
@@ -321,8 +323,9 @@ jobs:
           FILTER: ${{ github.event.inputs.filter }}
           THREADS: ${{ github.event.inputs.threads || '2' }}
           REPORT_TIME: ${{ github.event.inputs.report_time || 'false' }}
-          SHARD_INDEX: ${{ strategy.job-index }}
-          SHARD_TOTAL: ${{ strategy.job-total }}
+          SHARD_INDEX: 5
+          SHARD_TOTAL: 8
+          ROOMLER_TEST_DB_LEDGER: /tmp/test-dbs.tsv
           # FR-69 P4/P5a — the test binary is a DEBUG build whose frames are
           # enormous, and `peer_relay_mint_tests::every_refusal_is_audited…`
           # builds SEVEN servers in one body. On the harness's default 2 MiB
@@ -488,6 +491,24 @@ jobs:
             echo "::error::this shard was handed $planned tests and reported $((passed + ignored)) (passed + ignored). Tests went missing between the plan and the run."
             exit 1
           fi
+
+      - name: TEMPORARY - the life of each database left (#5238)
+        if: always()
+        run: |
+          set -uo pipefail
+          docker logs roomler-test-mongo > /tmp/mongod.log 2>&1
+          docker exec roomler-test-mongo mongosh --quiet --eval \
+            'db.adminCommand({listDatabases:1,nameOnly:true}).databases.filter(d=>d.name.startsWith("roomler_ai_test")).forEach(d=>{const x=db.getSiblingDB(d.name);print(d.name);x.getCollectionNames().forEach(c=>{print("  "+c+" n="+x[c].countDocuments({})+" "+JSON.stringify(x[c].findOne()).slice(0,700))})})' | tee /tmp/left.txt
+          echo "drops that failed: $(grep -c drop-failed /tmp/test-dbs.tsv)"
+          grep drop-failed /tmp/test-dbs.tsv | head -20
+          for d in $(grep '^roomler' /tmp/left.txt); do
+            echo "=== $d"
+            awk -F'\t' -v d="$d" '$3 == d' /tmp/test-dbs.tsv
+            grep -F "$d" /tmp/mongod.log | grep -E '"msg":"(dropDatabase|createCollection)|"s":"[EFW]"|Slow query' > /tmp/one.txt
+            wc -l < /tmp/one.txt
+            n=$(grep -n -m1 'dropDatabase' /tmp/one.txt | cut -d: -f1)
+            tail -n +"${n:-1}" /tmp/one.txt | head -40 | cut -c1-900
+          done
 
       - name: Assert the harness cleaned up after itself
         # This began as a diagnostic and is now a regression check, because the

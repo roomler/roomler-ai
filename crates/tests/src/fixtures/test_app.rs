@@ -520,8 +520,37 @@ pub(crate) struct DropDatabase {
     name: String,
 }
 
+/// One line per event of a test database's life, appended to the file that
+/// `ROOMLER_TEST_DB_LEDGER` names (#5238): the time in ms, the event, the
+/// database, the test. No variable, no ledger. The CI lane sets it, so a
+/// database left behind can be named together with the test that made it.
+///
+/// The test is the thread's name, which is what libtest gives a test's
+/// thread. A fixture built on another thread reads as that thread's name.
+fn ledger(event: &str, database: &str, test: &str) {
+    use std::io::Write as _;
+    let Some(path) = std::env::var_os("ROOMLER_TEST_DB_LEDGER") else {
+        return;
+    };
+    let at = bson::DateTime::now().timestamp_millis();
+    // One write a line, appended: the lines of two tests never mix.
+    let line = format!("{at}\t{event}\t{database}\t{test}\n");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+fn this_test() -> String {
+    std::thread::current().name().unwrap_or("?").to_string()
+}
+
 impl DropDatabase {
     pub(crate) fn new(uri: &str, name: &str) -> Self {
+        ledger("made", name, &this_test());
         Self {
             uri: uri.to_string(),
             name: name.to_string(),
@@ -555,7 +584,9 @@ impl Drop for DropDatabase {
     fn drop(&mut self) {
         let uri = self.uri.clone();
         let name = self.name.clone();
+        let test = this_test();
         let _ = std::thread::spawn(move || {
+            ledger("drop-begins", &name, &test);
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -576,7 +607,13 @@ impl Drop for DropDatabase {
                 opts.connect_timeout = Some(std::time::Duration::from_secs(3));
                 opts.max_pool_size = Some(1);
                 if let Ok(client) = Client::with_options(opts) {
-                    let _ = client.database(&name).drop().await;
+                    match client.database(&name).drop().await {
+                        Ok(()) => ledger("dropped", &name, &test),
+                        Err(e) => {
+                            let e = e.to_string().replace(['\t', '\n'], " ");
+                            ledger(&format!("drop-failed: {e}"), &name, &test);
+                        }
+                    }
                 }
             });
         })
