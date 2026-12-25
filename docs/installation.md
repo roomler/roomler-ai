@@ -6119,18 +6119,20 @@ daemon is gone, so the usual update is no slower, and gives up after 30 s
 (`DRAIN_WAIT_MAX`, `postinstall:149`). That outlasts launchd's exit timeout,
 after which launchd kills a job that ignores the bootout's SIGTERM: 5 s by
 default on macOS 15, 20 s in launchd's older manuals, and no roomler plist sets
-`ExitTimeOut` (the check below fails if one does). Before #3783's review the wait gave up at 15 s, so a daemon that hung on
-shutdown was still leaving when the bootstraps ran out, and stayed unloaded.
+`ExitTimeOut` (the check below fails if one does). Before #3783's review the wait gave up at 15 s, which could end inside a 20 s
+drain and leave the daemon unloaded. That is the review's estimate: no Mac was seen doing it (#3809).
 
-The update helper's state is read once, by `read_update_helper`
-(`postinstall:708-725`), and only one reading lets the script boot it out:
+The update helper's state is read by `read_update_helper`
+(`postinstall:865-882`), and only one reading lets the script boot it out:
 
 | Reading | launchctl answered | The helper wanted (the default) | Opted out |
 |---|---|---|---|
 | `running` | the job, `state = running`: this install's own ancestor, or a helper that waits for live work (FR-151, below) | left alone; its plist applies at its next load | left loaded after up to 10 s of reads; with its plist gone, it does not load at the next boot |
-| `idle` | the job, not running | bootout, then bootstrap: re-cycled, which also clears a latched failed init | bootout |
-| `not-loaded` | exit 113, or `Could not find service` | bootstrap | nothing to boot out |
-| `unread` | any other failure | bootstrap and no bootout: it loads a helper that was not loaded, and launchd refuses it for one that is, which keeps its job | not booted out, and the log says so |
+| `idle` | the job, in any other state: between two starts it has no process | bootout, then up to five bootstraps 2 s apart, since only a bootstrap brings it back: re-cycled, which also clears a latched failed init | bootout |
+| `not-loaded` | exit 113, or `Could not find service` | bootstrap. If launchd refuses it, the log says that the helper is not loaded, and how to load it | nothing to boot out |
+| `unread` | any other failure | bootstrap and no bootout: it loads a helper that was not loaded, and launchd refuses it for one that is, which keeps its job. After a refusal the state is read once more, 2 s later, and that reading decides by these rows. Unread again and refused again, the log says how to ask launchd and how to load the helper (#3809) | not booted out, and the log says so |
+
+To load it by hand: `sudo launchctl enable system/com.roomler.update`, then `sudo launchctl bootstrap system /Library/LaunchDaemons/com.roomler.update.plist`. The first is for a helper that someone disabled: launchd refuses such a job at the next boot too, and the script leaves it as it was set.
 
 A running helper is the install's own ancestor, and a bootout ends its process
 group, `installer` included. launchctl's whole answer is read first, then
@@ -6142,7 +6144,7 @@ container: a case for each reading, one where launchctl writes its answer in
 pieces, a daemon that hangs on shutdown, and each row of the daemon's table above. CI's
 "macOS post-install roads"
 job runs it under the container's bash and again under bash 3.2, the version
-macOS ships (`--bash 3.2`, `.github/workflows/ci.yml:3331-3332`), and "macOS overlay
+macOS ships (`--bash 3.2`, which fails where another version would run the script; `.github/workflows/ci.yml:3331-3332`), and "macOS overlay
 compile check" parses the script with a Mac's own `/bin/bash` (`bash -n`,
 `:1560-1566`).
 

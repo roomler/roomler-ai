@@ -74,7 +74,7 @@ if [ "${1:-}" != --in-container ]; then
         docker run --rm --network none -v "$bashdir:/out" "bash:$bash_version" sh -c \
             'b=$(command -v bash) && cp "$b" /out/bash && for l in $(ldd "$b" | grep -o "/[^ ]*"); do cp "$l" /out/ || exit; done' ||
             { echo "could not copy bash out of the image bash:$bash_version" >&2; exit 2; }
-        extra=(-v "$bashdir:/opt/postinstall-bash:ro")
+        extra=(-v "$bashdir:/opt/postinstall-bash:ro" -e "WANT_BASH=$bash_version")
     fi
     set +e
     docker run --rm --network none \
@@ -117,7 +117,14 @@ if [ -x /opt/postinstall-bash/bash ]; then
     done
     POSTINSTALL_BASH=/opt/postinstall-bash/bash
 fi
-echo "the script's shell: $POSTINSTALL_BASH, bash $("$POSTINSTALL_BASH" -c 'echo "$BASH_VERSION"')"
+HAS_BASH=$("$POSTINSTALL_BASH" -c 'echo "$BASH_VERSION"') || HAS_BASH="none that starts"
+echo "the script's shell: $POSTINSTALL_BASH, bash $HAS_BASH"
+# With --bash the cases say something of that version alone: no other bash may
+# stand in for it, this image's own least of all.
+case "$HAS_BASH" in
+    "${WANT_BASH:-$HAS_BASH}" | "${WANT_BASH:-}"[!0-9]*) ;;
+    *) echo "bash $WANT_BASH was asked for, and the script would run under bash $HAS_BASH" >&2; exit 1 ;;
+esac
 
 S=/standin
 BIN=$S/bin
@@ -180,6 +187,12 @@ case "$sub" in
             [ "$left" -gt 0 ] || { echo "Unexpected error: 5: Input/output error" >&2; exit 5; }
             echo $((left - 1)) >"$pf"
         fi
+        # print-comes-back/<job> holds how many prints still fail before launchctl answers.
+        pf="$state/print-comes-back/$(basename "$f")"
+        if [ -f "$pf" ] && left=$(cat "$pf") && [ "$left" -gt 0 ]; then
+            echo $((left - 1)) >"$pf"
+            echo "Unexpected error: 5: Input/output error" >&2; exit 5
+        fi
         [ -f "$f" ] || { echo "Could not find service \"${1##*/}\" in domain" >&2; exit 113; }
         if [ -f "$state/in-pieces/$(basename "$f")" ]; then
             # In pieces, as a launchctl whose answer outgrows one buffer writes
@@ -214,6 +227,11 @@ case "$sub" in
         label=$(basename "$2" .plist)
         f=$(job "$1/$label")
         if [ -f "$state/fail-bootstrap-$label" ]; then
+            echo "Bootstrap failed: 5: Input/output error" >&2; exit 5
+        fi
+        # refusals-<label> holds how many bootstraps launchd still refuses.
+        if left=$(cat "$state/refusals-$label" 2>/dev/null) && [ "$left" -gt 0 ]; then
+            echo $((left - 1)) >"$state/refusals-$label"
             echo "Bootstrap failed: 5: Input/output error" >&2; exit 5
         fi
         if [ -f "$state/draining/$(basename "$f")" ]; then
@@ -363,6 +381,8 @@ in_pieces() { mkdir -p "$STATE/in-pieces"; : >"$STATE/in-pieces/$(printf '%s' "$
 lingers() { mkdir -p "$STATE/linger"; echo "$2" >"$STATE/linger/$(printf '%s' "$1" | tr '/' '_')"; }
 # launchctl answers N prints of this job, then fails each one (not with "no such service").
 print_fails_after() { mkdir -p "$STATE/print-fails"; echo "$2" >"$STATE/print-fails/$(printf '%s' "$1" | tr '/' '_')"; }
+# launchctl fails N prints of this job the same way, then answers.
+print_comes_back_after() { mkdir -p "$STATE/print-comes-back"; echo "$2" >"$STATE/print-comes-back/$(printf '%s' "$1" | tr '/' '_')"; }
 marker() { mkdir -p /etc/roomler && touch "/etc/roomler/$1"; }
 enrolled() { mkdir -p /etc/roomler && printf '%s\n' "${1:-}" >/etc/roomler/config.toml; }
 # What an earlier install left: both LaunchDaemons, older than this payload's.
@@ -524,6 +544,29 @@ helper_left_running() {
     loaded_now system/com.roomler.update
     said "roomler update helper is running (this very install) — leaving it"
 }
+# A job that someone disabled is refused, by hand and at the next boot too, until
+# it is enabled. The script leaves it as that person set it.
+says_how_to_load_it() {
+    said "Load it by hand: sudo launchctl enable system/com.roomler.update"
+    said "         and then: sudo $HELPER_IN"
+    said "unless it was disabled"
+    not_called "launchctl enable system/com.roomler.update"
+}
+# launchd would not load it. #3809: the log says that it is not loaded, and the
+# command that loads it.
+helper_is_not_loaded() {
+    not_called "$HELPER_OUT"
+    said "WARNING: the update helper is NOT loaded: launchctl bootstrap failed: Bootstrap failed: 5: Input/output error"
+    says_how_to_load_it
+    not_said "could not be read"
+}
+# No look at it succeeded, and launchd refused it with $1.
+helper_may_not_be_loaded() {
+    said "WARNING: the update helper's state could not be read, so it is not booted out: launchctl print exited 5: Unexpected error: 5: Input/output error"
+    said "launchctl bootstrap did not load it either: $1"
+    said "Ask launchd: sudo launchctl print system/com.roomler.update"
+    says_how_to_load_it
+}
 # Nobody signed in: nothing of the person's half, said in the log.
 persons_half_skipped() {
     said "NO GUI session is logged in"
@@ -620,11 +663,141 @@ run
 rc_is 0
 daemon_reloaded
 not_called "$HELPER_OUT"
-times_called 1 "$HELPER_IN"
+times_called 2 "$HELPER_IN"
 loaded_now system/com.roomler.update
 same_job system/com.roomler.update running
-said "WARNING: the update helper's state could not be read, so it is not booted out: launchctl print exited 5: Unexpected error: 5: Input/output error"
-said "launchctl bootstrap did not load it either: Bootstrap failed: 37: Operation already in progress"
+helper_may_not_be_loaded "Bootstrap failed: 37: Operation already in progress"
+done_case
+
+# #3809: the second look, 2 s after a refused bootstrap, says which case it is.
+start "login window, the helper runs this install and only the first look at it fails: it is left alone, with no warning"
+login_window_two_rows
+loaded system/com.roomler.update running
+print_comes_back_after system/com.roomler.update 1
+run
+rc_is 0
+daemon_reloaded
+not_called "$HELPER_OUT"
+same_job system/com.roomler.update running
+said "roomler update helper is running (this very install) — leaving it"
+not_said "WARNING"
+slept 2
+done_case
+
+start "login window, the helper is idle and only the first look at it fails: it is re-cycled like any idle one"
+login_window_two_rows
+print_comes_back_after system/com.roomler.update 1
+run
+rc_is 0
+daemon_reloaded
+times_called 1 "$HELPER_OUT"
+loaded_now system/com.roomler.update
+is_the_payloads "$LD/com.roomler.update.plist"
+said "roomler update helper re-cycled"
+not_said "WARNING"
+done_case
+
+# After the bootout only a bootstrap puts the helper back, so one that launchd
+# refuses is tried again.
+start "login window, the helper is idle, the first look at it fails and launchd refuses two bootstraps: it is loaded at the end"
+login_window_two_rows
+print_comes_back_after system/com.roomler.update 1
+echo 2 >"$STATE/refusals-com.roomler.update"
+run
+rc_is 0
+daemon_reloaded
+times_called 1 "$HELPER_OUT"
+times_called 3 "$HELPER_IN"
+loaded_now system/com.roomler.update
+said "roomler update helper re-cycled"
+not_said "WARNING"
+done_case
+
+start "login window, helper idle, launchd refuses the bootstrap once: it is loaded at the end"
+login_window_two_rows
+echo 1 >"$STATE/refusals-com.roomler.update"
+run
+rc_is 0
+daemon_reloaded
+times_called 1 "$HELPER_OUT"
+times_called 2 "$HELPER_IN"
+loaded_now system/com.roomler.update
+said "roomler update helper re-cycled"
+not_said "WARNING"
+done_case
+
+start "login window, helper idle, launchd refuses every bootstrap: the tries end, and the log says how to load it"
+login_window_two_rows
+touch "$STATE/fail-bootstrap-com.roomler.update"
+run
+rc_is 0
+daemon_reloaded
+times_called 5 "$HELPER_IN"
+said "WARNING: update helper bootout+bootstrap failed: Bootstrap failed: 5: Input/output error"
+says_how_to_load_it
+slept 8
+done_case
+
+start "login window, the first look at the helper fails, it is not loaded, and launchd refuses it: the log says so, and how to load it"
+login_window_two_rows
+unloaded system/com.roomler.update
+print_comes_back_after system/com.roomler.update 1
+touch "$STATE/fail-bootstrap-com.roomler.update"
+run
+rc_is 0
+daemon_reloaded
+times_called 2 "$HELPER_IN"
+helper_is_not_loaded
+done_case
+
+start "login window, no look at the helper succeeds and launchd refuses it once: the second try loads it"
+login_window_two_rows
+unloaded system/com.roomler.update
+print_fails_after system/com.roomler.update 0
+echo 1 >"$STATE/refusals-com.roomler.update"
+run
+rc_is 0
+daemon_reloaded
+not_called "$HELPER_OUT"
+times_called 2 "$HELPER_IN"
+loaded_now system/com.roomler.update
+said "it was not loaded, and now it is."
+not_said "WARNING"
+done_case
+
+start "login window, no look at the helper succeeds and launchd refuses it twice: the log says how to find out and how to load it"
+login_window_two_rows
+unloaded system/com.roomler.update
+print_fails_after system/com.roomler.update 0
+touch "$STATE/fail-bootstrap-com.roomler.update"
+run
+rc_is 0
+daemon_reloaded
+not_called "$HELPER_OUT"
+times_called 2 "$HELPER_IN"
+helper_may_not_be_loaded "Bootstrap failed: 5: Input/output error"
+done_case
+
+start "login window, helper not loaded, launchd refuses it: the log says so, and how to load it"
+login_window_two_rows
+unloaded system/com.roomler.update
+touch "$STATE/fail-bootstrap-com.roomler.update"
+run
+rc_is 0
+daemon_reloaded
+times_called 1 "$HELPER_IN"
+helper_is_not_loaded
+done_case
+
+# Any state but `running` is a helper that runs no install: between two starts
+# it has no process.
+start "login window, the helper waits for its next start: it is re-cycled like any idle one"
+login_window_two_rows
+loaded system/com.roomler.update "spawn scheduled"
+run
+rc_is 0
+daemon_reloaded
+helper_recycled
 done_case
 
 # A Mac whose helper is never loaded gets no updates.
@@ -995,7 +1168,8 @@ done_case
 # launchd answers the bootout with SIGTERM and kills the job with SIGKILL when
 # its exit timeout runs out (20 s in its older manuals, 5 s on macOS 15). This
 # one leaves the domain 5 s after the longer one. Before #3783's review the wait
-# gave up at 15 s and the bootstraps at 22 s, and the daemon stayed unloaded.
+# gave up at 15 s and the bootstraps at 22 s: here that leaves the daemon
+# unloaded. The review's margin is an estimate, and no Mac was seen doing it.
 start "login window, the daemon hangs on shutdown: it is loaded again once launchd has killed it"
 login_window_two_rows
 lingers system/com.roomler.daemon 25
