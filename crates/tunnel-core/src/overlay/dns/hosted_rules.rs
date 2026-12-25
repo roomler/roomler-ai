@@ -69,9 +69,138 @@ impl Drop for Clean {
     }
 }
 
+fn on_githubs_runner() -> bool {
+    std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+}
+
+/// Set for the process that plays the start before ([`the_start_before`]): the
+/// folder its program leaves its marks in.
+const START_BEFORE: &str = "ROOMLER_TEST_5236_START_BEFORE";
+/// The zone both starts set.
+const NEXT: &str = "next-5223.invalid";
+
+/// #5236 — not a test of its own: the process of the start before, for the cell
+/// below. It clears the zone's rules as a setup does first, with a program that
+/// needs 12 s for it, and is ended while that runs.
+#[tokio::test]
+async fn the_start_before() {
+    let Ok(marks) = std::env::var(START_BEFORE) else {
+        return;
+    };
+    assert!(on_githubs_runner());
+    let script = format!(
+        "$null = New-Item -Path '{marks}\\begun'; Start-Sleep -Seconds 12; \
+         Get-DnsClientNrptRule | Where-Object {{ $_.Namespace -eq '.{NEXT}' }} | \
+         Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue; \
+         $null = New-Item -Path '{marks}\\ended'"
+    );
+    let args = ["powershell", "-NoProfile", "-Command", &script];
+    super::run_cmd(args.map(String::from).into()).await;
+}
+
+async fn within_60s(what: &str, done: impl Fn() -> bool) {
+    let from = Instant::now();
+    while !done() {
+        assert!(from.elapsed() < Duration::from_secs(60), "{what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// #5236 — a worker is killed while its program clears a zone's rules, and the
+/// program ends 12 s later. The next start finds it on its record, and the rule
+/// it sets for the zone stands after that. Returns how many programs were on
+/// record and how many the start waits for, whether the rule stands, and how many
+/// are on record at the end.
+async fn a_slow_change_of_the_start_before() -> (usize, usize, bool, usize) {
+    let marks = std::env::temp_dir().join(format!("roomler-5236-{}", std::process::id()));
+    std::fs::create_dir_all(&marks).expect("a folder for the marks");
+    let there = |mark: &str| marks.join(mark).exists();
+
+    // In order: nothing on record, and a DNS change waits for nothing.
+    let nothing = super::adopt_handed_over_purges();
+    assert_eq!(
+        (nothing, super::EXIT_DNS_PURGES.wait_idle()),
+        (vec![], None)
+    );
+
+    let mut before = std::process::Command::new(std::env::current_exe().expect("this binary"))
+        .args(["--exact", "overlay::dns::hosted_rules::the_start_before"])
+        .env(START_BEFORE, &marks)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the start before");
+    within_60s("the slow program starts", || there("begun")).await;
+    before.kill().expect("its worker is killed");
+    let _ = before.wait();
+    let recorded = super::handoff::live().len();
+
+    let from = Instant::now();
+    let adopted = super::adopt_handed_over_purges().len();
+    let start_went_on = from.elapsed();
+    assert!(start_went_on < Duration::from_secs(2), "{start_went_on:?}");
+    let guard = super::configure_os(Ipv4Addr::LOCALHOST, NEXT, None).await;
+    assert!(guard.active(), "the setup took");
+    say(&format!(
+        "the next start went on after {} us, its zone's rule was set after {} ms, with the \
+         slow program of the start before {}",
+        start_went_on.as_micros(),
+        from.elapsed().as_millis(),
+        if there("ended") { "ended" } else { "running" }
+    ));
+    within_60s("the slow program ends", || there("ended")).await;
+    // Its last line is the mark, and then it ends.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let stands = stored().contains(NEXT);
+    let left = super::handoff::live().len();
+    say(&format!(
+        "a killed start's change: on record {recorded}, waited for {adopted}, the next \
+         start's rule stands: {stands}, on record at the end {left}"
+    ));
+    let _ = std::fs::remove_dir_all(&marks);
+    drop(guard);
+    (recorded, adopted, stands, left)
+}
+
+/// #5236 — two organisations change their zones at the same moment: neither
+/// child takes the other's off the record. Returns how many of eight are on it.
+fn on_record_after_eight_at_the_same_moment() -> usize {
+    let mut children: Vec<_> = (0..8)
+        .map(|_| {
+            std::process::Command::new("ping")
+                .args(["-n", "60", "127.0.0.1"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("ping starts")
+        })
+        .collect();
+    let at_once = std::sync::Barrier::new(children.len());
+    std::thread::scope(|s| {
+        for child in &children {
+            s.spawn(|| {
+                at_once.wait();
+                super::handoff::hand_over(child)
+            });
+        }
+    });
+    let recorded = super::handoff::live().len();
+    for child in &mut children {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    say(&format!(
+        "eight children recorded at once: {recorded} on record"
+    ));
+    assert_eq!(super::handoff::live().len(), 0, "all of them have ended");
+    recorded
+}
+
 #[tokio::test]
 async fn a_rule_of_ours_is_known_and_another_programs_stays() {
-    if std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted") {
+    if !on_githubs_runner() {
         say("skipped: this test changes the host's DNS rules, so only GitHub's own runners run it");
         return;
     }
@@ -139,6 +268,11 @@ async fn a_rule_of_ours_is_known_and_another_programs_stays() {
     say(&format!("a comment that is a number: {left:?}"));
     assert!(matches!(left, Left::Unsure(_)), "{left:?}");
     powershell(&format!("Remove-Item -Path '{ODD}'"));
+
+    let slow_change = a_slow_change_of_the_start_before().await;
+    let at_once = on_record_after_eight_at_the_same_moment();
+    assert_eq!((slow_change, at_once), ((1, 1, true, 0), 8));
+    assert_eq!(stored(), format!("{theirs} .{ZONE}"));
 
     // The daemon stops with a zone set. Its setup clears by namespace, so the
     // rule another program had for it is gone.
