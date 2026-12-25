@@ -37,7 +37,7 @@ use tracing::{debug, info, trace, warn};
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 
-use quinn::{RecvStream, SendStream};
+use quinn::{ReadError, RecvStream, SendStream, WriteError};
 
 use crate::mux;
 
@@ -953,7 +953,10 @@ async fn pump_flow_quic(
                     stats_send.add_session_out(n as u64);
                     if let Err(e) = send.send.write_all(&buf[..n]).await {
                         debug!(flow_id, %e, "quic pump: stream write error");
-                        return CloseReason::IoError;
+                        return match e {
+                            WriteError::ConnectionLost(_) => CloseReason::ServerTerminated,
+                            _ => CloseReason::IoError,
+                        };
                     }
                     // quinn's write_all returns once the bytes are
                     // accepted into the (flow-controlled) send buffer —
@@ -1007,7 +1010,10 @@ async fn pump_flow_quic(
                 Err(e) => {
                     debug!(flow_id, %e, "quic pump: the flow is cut");
                     outbound.abort();
-                    return CloseReason::IoError;
+                    return match e {
+                        ReadError::ConnectionLost(_) => CloseReason::ServerTerminated,
+                        _ => CloseReason::IoError,
+                    };
                 }
             }
         }
@@ -1027,6 +1033,11 @@ async fn pump_flow_quic(
     };
     let reason = match ended {
         Some((CloseReason::Eof, CloseReason::Eof)) => CloseReason::Eof,
+        // The session ended out from under the flow, as [`run_flow`] says it.
+        // The exit closes the connection before its flows hear the stop.
+        Some((CloseReason::ServerTerminated, _) | (_, CloseReason::ServerTerminated)) => {
+            CloseReason::ServerTerminated
+        }
         Some(_) => CloseReason::IoError,
         None => {
             for half in &halves {
@@ -2987,10 +2998,32 @@ pub(crate) mod tests {
         assert!(
             matches!(
                 reasons,
-                (CloseReason::IoError, CloseReason::ServerTerminated)
+                (CloseReason::ServerTerminated, CloseReason::ServerTerminated)
             ),
             "{reasons:?}"
         );
+    }
+
+    /// #5226 — a connection that is gone is the session's end, and the flow says
+    /// so by itself. The exit closes the connection before it stops its flows, so
+    /// a flow can be over before the stop reaches it: here none comes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lost_connection_is_the_sessions_end_for_a_quic_flow() {
+        let (client_conn, exit_conn, _endpoints) = quic_pair().await;
+        let (app, target) = (tcp_pair().await, tcp_pair().await);
+        let mut flow = QuicForward::open((&client_conn, &exit_conn), 1, app, target).await;
+        flow.carries_both_ways().await;
+        exit_conn.close(SESSION_END.0.into(), SESSION_END.1);
+        for (end, flow) in [("exit", flow.exit), ("client", flow.client)] {
+            let reason = tokio::time::timeout(Duration::from_secs(5), flow)
+                .await
+                .expect("the flow ends with its connection")
+                .unwrap();
+            assert!(
+                matches!(reason, CloseReason::ServerTerminated),
+                "the {end}'s flow: {reason:?}"
+            );
+        }
     }
 
     /// #5226 — the limit of the reset: a download whose end had reached the
