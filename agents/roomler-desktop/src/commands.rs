@@ -45,7 +45,7 @@ pub struct StatusReport {
     /// `"scmService"` (Windows' SCM service) · `"scheduledTask"` (a per-user
     /// Scheduled Task, or a Mac's LaunchAgent) · `"systemDaemon"` (#2871: a
     /// Linux `roomlerd.service` or a Mac's `com.roomler.daemon` root daemon)
-    /// · `"none"`.
+    /// · `"none"` · `"unknown"` (#5204: Windows did not say).
     pub service_kind: String,
     pub attention: Option<String>,
     /// S1b — the sentinel's human message + machine reason, so the
@@ -68,10 +68,10 @@ pub struct StatusReport {
 ///
 /// ASYNC so the blocking service-state probe runs OFF the main (UI) thread:
 /// Tauri runs synchronous commands on the main thread, and `status.js` polls
-/// this every 10 s. `probe_service_state()` spawns + waits on the console-mode
-/// agent CLI TWICE, so a synchronous `cmd_status` froze the whole webview for a
-/// couple of seconds every 10 s (field-observed on rc.156). Off-loading it to
-/// the blocking pool keeps the tray responsive.
+/// this every 10 s. `probe_service_state()` waits on the agent CLI on Linux and
+/// macOS, and on Windows' service manager, so a synchronous `cmd_status` froze
+/// the whole webview for a couple of seconds every 10 s (field-observed on
+/// rc.156). Off-loading it to the blocking pool keeps the tray responsive.
 #[tauri::command]
 pub async fn cmd_status() -> StatusReport {
     let mut report = tokio::task::spawn_blocking(status_report)
@@ -838,7 +838,7 @@ pub async fn cmd_re_enroll(token: String) -> Result<StatusReport, String> {
     if trimmed.is_empty() {
         return Err("Enrollment token is empty".to_string());
     }
-    // The flavour probe shells out to the agent CLI — keep it off the async
+    // The flavour probe asks the OS and waits — keep it off the async
     // runtime's worker thread.
     let is_scm = tokio::task::spawn_blocking(|| probe_service_state().0 == "scmService")
         .await
@@ -3171,8 +3171,8 @@ pub fn cmd_request_permission(which: String) -> Result<(), String> {
 }
 
 /// Open the daemon's log directory in the OS file manager. ASYNC because
-/// resolving the directory probes the service flavour (shells out to the
-/// daemon CLI) — that must stay off the UI thread.
+/// resolving the directory probes the service flavour (asks the OS, and
+/// waits for it) — that must stay off the UI thread.
 #[tauri::command]
 pub async fn cmd_open_log_dir() -> Result<(), String> {
     tokio::task::spawn_blocking(open_log_dir_blocking)
@@ -4265,9 +4265,8 @@ fn load_if_there(path: &PathBuf) -> Result<Option<AgentConfig>, String> {
 
 /// A `Command` that never flashes a console window on Windows. The tray is a GUI
 /// app (`windows_subsystem = "windows"`), so a plain `std::process::Command`
-/// spawning the console-mode `roomlerd` pops a console each time — and
-/// `cmd_status` polls the service state every 10 s, so without this the tray
-/// flashes a terminal every 10 s. No-op on non-Windows.
+/// spawning the console-mode `roomlerd` pops a console each time, on the
+/// person's desktop. No-op on non-Windows.
 pub(crate) fn no_window_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new(program);
@@ -4279,10 +4278,19 @@ pub(crate) fn no_window_command(program: impl AsRef<std::ffi::OsStr>) -> Command
     cmd
 }
 
+/// The device service's (kind, running), as [`StatusReport`] has them. #5204 — on
+/// Windows this app asks for itself and starts nothing: each run of `roomlerd` has our
+/// files open, every 10 s, where an update needs them alone.
+#[cfg(windows)]
+fn probe_service_state() -> (String, bool) {
+    crate::service_state::here()
+}
+
 /// Probe service state via the agent's own `service status` CLI.
-/// Returns (kind, running). `kind` is "scheduledTask" on perUser and
-/// "scmService" on perMachine; "systemDaemon" for a Linux or macOS root
-/// daemon (#2871). "none" when nothing is registered.
+/// Returns (kind, running). `kind` is "scheduledTask" for a Mac's LaunchAgent and
+/// "systemDaemon" for a Linux or macOS root daemon (#2871). "none" when nothing is
+/// registered.
+#[cfg(not(windows))]
 fn probe_service_state() -> (String, bool) {
     let Ok(exe) = agent_exe_path() else {
         return ("none".to_string(), false);
@@ -4309,6 +4317,7 @@ fn probe_service_state() -> (String, bool) {
 
 /// What `roomlerd service status --as-service` answered: its
 /// `Roomler: <InstalledStatus:?>` line.
+#[cfg(any(not(windows), test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScmAnswer {
     Running,
@@ -4325,6 +4334,7 @@ enum ScmAnswer {
 /// host looked like a running per-user task: a SystemContext install (its
 /// config under %PROGRAMDATA%) read the per-user config and showed "Not
 /// enrolled", and the Welcome offered a perMachine host userspace mode.
+#[cfg(any(not(windows), test))]
 fn answer_line(stdout: &str, prefix: &str) -> Option<String> {
     stdout.lines().rev().find_map(|line| {
         let lower = line.trim().to_ascii_lowercase();
@@ -4334,6 +4344,7 @@ fn answer_line(stdout: &str, prefix: &str) -> Option<String> {
     })
 }
 
+#[cfg(any(not(windows), test))]
 fn scm_answer(stdout: &str) -> Option<ScmAnswer> {
     // `println!("{}: {:?}", NEW_SERVICE_NAME, status)` — "Roomler: Running".
     let state = answer_line(stdout, "roomler:")?;
@@ -4354,6 +4365,7 @@ fn scm_answer(stdout: &str) -> Option<ScmAnswer> {
 /// had booted out (P2d) showed **"Service: not installed"** on the Overview
 /// while its root daemon ran and served the mesh (measured on 0.4.169), and
 /// every Linux system install read the same.
+#[cfg(any(not(windows), test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SystemAnswer {
     Running,
@@ -4364,6 +4376,7 @@ enum SystemAnswer {
     NotInstalled,
 }
 
+#[cfg(any(not(windows), test))]
 fn system_answer(stdout: &str) -> Option<SystemAnswer> {
     let rest = answer_line(stdout, "com.roomler.daemon:")
         .or_else(|| answer_line(stdout, "roomlerd.service:"))?;
@@ -4384,6 +4397,7 @@ fn system_answer(stdout: &str) -> Option<SystemAnswer> {
 /// `service status` prints `Auto-start: installed | not installed | unknown`
 /// (`AutostartStatus`'s Display) — it never says "running". Whether the
 /// task's daemon runs is not in its answer, so it is not claimed.
+#[cfg(any(not(windows), test))]
 fn classify_service_state(task: Option<&str>, scm: Option<&str>) -> (String, bool) {
     // One `--as-service` answer, read for both shapes: `Roomler:` is Windows'
     // SCM service, the unit line is a Unix root daemon (#2871). A host prints

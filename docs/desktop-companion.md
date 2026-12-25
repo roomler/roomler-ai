@@ -74,7 +74,7 @@ while the prompt window asks a question:
 
 | Poller | Where | Interval | Connections per tick |
 |---|---|---|---|
-| service status | `src/front/app.js:192` | 10 s | 0 (reads config, `stat`s the service's own (§3.2), runs `roomlerd service status`) |
+| service status | `src/front/app.js:192` | 10 s | 0 (reads config, `stat`s the service's own (§3.2), and asks for the service's state: on Linux and macOS it runs `roomlerd service status`, on Windows it asks the service manager itself and starts nothing, §5) |
 | device view (`Status` + `Peers`) | `src/front/app.js:194` → `cmd_device_view`, `src/commands.rs:619` | 2 s | 1 |
 | Routes (`RouteList` + `Flows`) | `src/front/tunnels.js:550` → `cmd_tunnels_view`, `src/commands.rs:3308` | 2 s, visible only | 1 |
 | consent (in-window) | `src/front/consent.js:200` | 1.5 s | 1 |
@@ -470,6 +470,14 @@ compile.
   `service_kind = "systemDaemon"`, rendered "System daemon (root) · running". It only ever
   read Windows' `Roomler:` line before, so a supervised Mac, whose LaunchAgent FR-43 P2d
   boots out, said "not installed" while its root daemon served the mesh.
+- **The Service line on Windows (#5204).** From 0.4.260 on `probe_service_state` starts nothing
+  there. It asks the service manager, and where the service does not run Task Scheduler, in the
+  app's own process (`agents/roomler-desktop/src/service_state.rs`), by the same rule as
+  `roomlerd service status`. Before, each poll ran `roomlerd` once or twice, and an update had
+  to find its moment between two such runs
+  ([installation.md](installation.md#the-service-stops-before-windows-installer-looks-5196)).
+  Where Windows does not answer, the line says "not known" (`service_kind = "unknown"`) and no
+  longer "not installed"; everything else treats it as no background service, as before.
 - A daemon that predates the grouping sends entries without `group`; the page falls back to
   the flat list.
 - Every new agent knob is registered here (the standing rule): the `config.rs` field, the

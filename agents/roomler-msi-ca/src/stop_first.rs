@@ -36,9 +36,10 @@ pub const PASSED: Duration = Duration::from_millis(1500);
 pub const ROUND: Duration = Duration::from_secs(11);
 /// How often the desktop app of a signed-in person runs `roomlerd service status`
 /// (`pollStatus`, `front/app.js`), from the tray too: a run of our program that is the
-/// app's own, whoever started the app, 19 ms to 0.5 s long. So the next one is known, and
+/// app's own, whoever started the app, 12 ms to 0.5 s long. So the next one is known, and
 /// the stop goes between two. While the service is away it keeps that clock, with a second
-/// run right behind each (`probe_service_state`).
+/// run right behind each. Since #5204 the app asks for itself and starts nothing: this is
+/// for an older one, which runs on through the update that brings the newer.
 pub const APP_ROUND: Duration = Duration::from_secs(10);
 /// How long an app is watched whose runs do not show. In one round it was missed; after
 /// two it asks nothing.
@@ -47,6 +48,10 @@ const APP_ASKS_NOTHING: Duration = Duration::from_secs(22);
 pub const CLEAR_FOR: Duration = Duration::from_secs(4);
 /// How late such a run can be.
 const LATE: Duration = Duration::from_secs(1);
+/// How soon the second run comes behind the first while the service is away: 16 ms at
+/// most on a test machine, up to 0.8 s reckoned for a very busy PC. At the stop the
+/// app's next run is 4 s off or more, so this matters only after a slow one.
+const SECOND_RUN: Duration = Duration::from_secs(1);
 /// How long another program may keep a file of ours open, or open one after another,
 /// before the action leaves the service running.
 pub const LET_GO_BOUND: Duration = Duration::from_secs(5);
@@ -96,7 +101,8 @@ pub trait Machine {
     fn log(&self, line: &str);
     /// The program of ours that started this install's `msiexec`, while it runs.
     fn launcher(&self) -> Option<u32>;
-    /// Whether the desktop app runs, in anybody's session.
+    /// Whether a desktop app that runs our program for the service's state runs, in
+    /// anybody's session.
     fn app_runs(&self) -> bool;
     /// The pid of the service's host, where the service runs, may be stopped by
     /// this install and could be started again. Otherwise the reason.
@@ -109,7 +115,7 @@ pub trait Machine {
     /// Let this time pass, and see what the desktop app runs meanwhile.
     fn watch(&self, how_long: Duration);
     /// The desktop app's runs of a program of ours since the last answer. One lives for
-    /// as little as 19 ms, so it can be over by now.
+    /// as little as 12 ms, so it can be over by now.
     fn runs(&self) -> Vec<User>;
     /// Every process that has a file of ours open, and [`runs`](Self::runs) too.
     fn users(&self, host: u32) -> Result<Vec<User>, String>;
@@ -195,6 +201,13 @@ impl Visits {
         let soon = now.saturating_sub(LATE)..now + ahead;
         let mut polls = self.stays.iter().filter(|stay| stay.app);
         polls.any(|stay| soon.contains(&(stay.since + APP_ROUND)))
+    }
+
+    /// Whether a run of the app's was there so shortly before that the second one behind it
+    /// can still come: the service is away.
+    fn second_due(&self, now: Duration) -> bool {
+        let last = self.stays.last();
+        last.is_some_and(|stay| stay.app && now - stay.last < SECOND_RUN)
     }
 }
 
@@ -324,8 +337,12 @@ fn stop(m: &impl Machine) -> Result<String, String> {
         let gone = *host_gone.get_or_insert(now);
         if users.is_empty() {
             others_since = None;
-            // The stop took so long that the app's next run is due at the looks.
-            if !visits.due(now, LOOKS) || now - gone >= LOOKS + LATE {
+            // The stop took so long that the app's next run is due at the looks, or its
+            // second one is.
+            let waited = now - gone;
+            let first = visits.due(now, LOOKS) && waited < LOOKS + LATE;
+            let second = visits.second_due(now) && waited < LOOKS + LATE + SECOND_RUN;
+            if !first && !second {
                 return Ok(format!(
                     "the service is stopped, {:.1} s after it was asked to, its processes were gone {:.1} s later, and nobody has a file of ours open ({:.1} s waited before for the program that started this install, {:.1} s in all; at our files meanwhile: {seen})",
                     (stopped - began).as_secs_f32(),
@@ -414,8 +431,10 @@ mod tests {
         polls: bool,
         looked_at: Duration,
         app: bool,
-        /// How long the second run is that follows a poll while the service is away.
+        /// How long the second run is that follows a poll while the service is away, and how
+        /// long after it.
         second: Duration,
+        gap: Duration,
         asked_to_stop: Cell<Option<Duration>>,
         /// How long a question takes. It sees one moment, its first; the lists go on.
         question: Duration,
@@ -458,6 +477,7 @@ mod tests {
                 looked_at: Duration::from_millis(40),
                 app: false,
                 second: Duration::ZERO,
+                gap: Duration::ZERO,
                 asked_to_stop: Cell::new(None),
                 question: Duration::ZERO,
                 blind: Duration::ZERO,
@@ -499,9 +519,10 @@ mod tests {
             }
             // The poll asks for the service as it ends.
             let away = self.asked_to_stop.get().is_some_and(|stop| ends >= stop);
+            let second = ends + self.gap;
             match at {
                 _ if at < ends => Some(2 * round),
-                _ if away && at < ends + self.second => Some(2 * round + 1),
+                _ if away && (second..second + self.second).contains(&at) => Some(2 * round + 1),
                 _ => None,
             }
         }
@@ -926,7 +947,7 @@ mod tests {
                     assert_eq!(m.acts(), ["stop"], "{case}");
                     no_visit_at_the_looks(&m, &case);
                     let gone = m.stopped_at.get().unwrap() + m.host_lingers;
-                    let bound = LOOKS + LATE.max(ms(long + second)) + ms(500);
+                    let bound = LOOKS + LATE.max(ms(long + second)) + SECOND_RUN + ms(500);
                     assert!(m.now() <= gone + bound, "{case}: {:?}", m.now());
                 }
             }
@@ -974,6 +995,45 @@ mod tests {
         let gone = m.stopped_at.get().unwrap() + m.host_lingers;
         assert!(m.now() >= gone + LOOKS + LATE, "{:?}", m.now());
         assert!(m.now() < gone + LOOKS + LATE + S(1), "{:?}", m.now());
+    }
+
+    /// Between the app's two runs nobody is at our files. On a very busy PC that can be
+    /// longer than a question, and there the app's clock is late too.
+    #[test]
+    fn the_second_run_of_the_app_is_waited_for() {
+        let ms = Duration::from_millis;
+        for gap in [0, 16, 150, 400, 800] {
+            for first in (0..10_000).step_by(90) {
+                for (every, takes, lingers) in [
+                    (10_000, 7000, 300),
+                    (10_600, 5000, 300),
+                    (10_600, 7000, 300),
+                    (10_900, 11_000, 300),
+                    (10_600, 700, 9000),
+                ] {
+                    let m = Script {
+                        visitor: Some((ms(every), ms(65), ms(first))),
+                        polls: true,
+                        app: true,
+                        second: ms(170),
+                        gap: ms(gap),
+                        question: ms(100),
+                        stop_takes: ms(takes),
+                        host_lingers: ms(lingers),
+                        ..Script::default()
+                    };
+                    stop_first(&m);
+                    let case = format!(
+                        "{gap} ms between, every {every} from {first} ms, the stop {takes} and {lingers} ms: {}",
+                        m.said()
+                    );
+                    assert_eq!(m.acts(), ["stop"], "{case}");
+                    no_visit_at_the_looks(&m, &case);
+                    let gone = m.stopped_at.get().unwrap() + m.host_lingers;
+                    assert!(m.now() <= gone + S(5), "{case}: {:?}", m.now());
+                }
+            }
+        }
     }
 
     /// The app polls from the tray too, so one that is not seen in a round was missed.
@@ -1128,6 +1188,23 @@ mod tests {
         start_again(&m);
         assert_eq!(m.acts(), ["stop", "start"]);
         assert_eq!(m.state(), Ok(State::Running));
+    }
+
+    /// STOPPED, and its process stays: the device is not kept offline for it.
+    #[test]
+    fn a_host_that_never_goes_has_the_service_started_again() {
+        let m = Script {
+            host_lingers: S(3600),
+            ..Script::default()
+        };
+        stop_first(&m);
+        assert_eq!(m.acts(), ["stop", "start"]);
+        assert_eq!(m.state(), Ok(State::Running));
+        assert!(!m.remembered.get(), "the end has nothing to bring back");
+        assert!(m.said().contains("roomlerd.exe (10, "), "{}", m.said());
+        let bound = QUIET + STOP_BOUND + CAME_BOUND;
+        assert!(m.now() >= bound, "{:?}", m.now());
+        assert!(m.now() < bound + S(1), "{:?}", m.now());
     }
 
     #[test]

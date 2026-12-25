@@ -13,8 +13,8 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FileProcessIdsUsingFileInformation, NtQueryInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GetLastError, HANDLE, HMODULE,
-    INVALID_HANDLE_VALUE, STATUS_INFO_LENGTH_MISMATCH,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GetLastError,
+    HANDLE, HMODULE, INVALID_HANDLE_VALUE, STATUS_INFO_LENGTH_MISMATCH,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -36,8 +36,8 @@ use windows_sys::Win32::System::Services::{
     SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, StartServiceW,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    GetCurrentProcessId, OpenEventW, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SYNCHRONIZATION_SYNCHRONIZE,
 };
 
 use crate::stop_first::{Machine, State, User};
@@ -49,7 +49,7 @@ const APP: &str = "roomler-desktop.exe";
 const QUESTION_BOUND: Duration = Duration::from_secs(5);
 /// Between two lists of the processes. A list takes 2 ms over 130 of them, 6 over 430
 /// and 40 to 65 over 1,600, where the PC has nothing else to do, and the desktop app's
-/// shortest runs stand in the lists for 28 ms.
+/// shortest run lived for 12 ms.
 const GLANCE: Duration = Duration::from_millis(1);
 
 fn wide(s: &str) -> Vec<u16> {
@@ -367,6 +367,28 @@ fn is_app(process: &Process) -> bool {
     process.name.eq_ignore_ascii_case(APP)
 }
 
+/// Whether the desktop app `pid` asks for the service's state itself (#5204), so that no
+/// run of ours comes from it: it has an event of this name from its start on
+/// (`say_that_it_asks_itself`, `agents/roomler-desktop/src/service_state.rs`). One that
+/// may not be opened is there too.
+fn asks_itself(pid: u32) -> bool {
+    let name = wide(&format!("Global\\RoomlerDesktopAsksItself-{pid}"));
+    // SAFETY: a null-terminated name that outlives the call, and a handle its guard closes.
+    unsafe {
+        let event = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr());
+        if event.is_null() {
+            return last_error() == ERROR_ACCESS_DENIED;
+        }
+        drop(Owned(event));
+        true
+    }
+}
+
+/// Whether one of the desktop apps in `all` runs our program for the service's state.
+fn an_app_starts_ours(all: &HashMap<u32, Process>, asks_itself: impl Fn(u32) -> bool) -> bool {
+    all.iter().any(|(pid, p)| is_app(p) && !asks_itself(*pid))
+}
+
 fn same_path(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
@@ -532,7 +554,8 @@ impl Machine for Live<'_> {
     }
 
     fn app_runs(&self) -> bool {
-        self.list().is_ok_and(|all| all.values().any(is_app))
+        self.list()
+            .is_ok_and(|all| an_app_starts_ours(&all, asks_itself))
     }
 
     fn stoppable(&self) -> Result<u32, String> {
@@ -566,9 +589,13 @@ impl Machine for Live<'_> {
 
     fn watch(&self, how_long: Duration) {
         let until = self.now() + how_long;
-        while self.now() < until {
+        // One at least, whatever this thread waited for in between.
+        loop {
             let _ = self.list();
             std::thread::sleep(GLANCE);
+            if self.now() >= until {
+                break;
+            }
         }
     }
 
@@ -956,6 +983,67 @@ mod tests {
         }
         soon(&[text(&app), text(&run), text(&other)], &[]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An app that starts nothing of ours says so by an event with its pid in its name.
+    #[test]
+    fn an_app_that_asks_for_the_state_itself_is_told_by_its_event() {
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        // No process has a pid of this height.
+        let pid = 0x7100_0000 + std::process::id();
+        assert!(!asks_itself(pid));
+        let app = include_str!("../../roomler-desktop/src/service_state.rs");
+        let name = "Global\\RoomlerDesktopAsksItself-";
+        assert!(app.contains(&format!("\"{}{{}}\"", name.replace('\\', "\\\\"))));
+        let name = wide(&format!("{name}{pid}"));
+        // SAFETY: a null-terminated name that outlives the call; the guard closes it.
+        let event = Owned(unsafe { CreateEventW(ptr::null(), 1, 0, name.as_ptr()) });
+        assert!(!event.0.is_null());
+        assert!(asks_itself(pid));
+        assert!(!asks_itself(pid + 1), "each app speaks for itself");
+        drop(event);
+        assert!(!asks_itself(pid), "it is gone with the app");
+
+        let named = |name: &str| Process {
+            parent: 0,
+            name: name.to_string(),
+        };
+        let mut all = HashMap::from([(1, named("roomlerd.exe")), (2, named(APP))]);
+        assert!(an_app_starts_ours(&all, |_| false), "an older one");
+        assert!(!an_app_starts_ours(&all, |pid| pid == 2), "one of these");
+        all.insert(3, named("Roomler-Desktop.exe"));
+        assert!(an_app_starts_ours(&all, |pid| pid == 2), "one of each");
+    }
+
+    /// One this install may not open is there too: another person's app.
+    #[test]
+    fn an_event_that_may_not_be_opened_is_there() {
+        use windows_sys::Win32::Security::{
+            ACL, ACL_REVISION, InitializeAcl, InitializeSecurityDescriptor, SECURITY_ATTRIBUTES,
+            SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl,
+        };
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let pid = 0x7200_0000 + std::process::id();
+        let name = wide(&format!("Global\\RoomlerDesktopAsksItself-{pid}"));
+        // SAFETY: structs of this frame, each of its own size; a list without an entry
+        // gives nobody a right.
+        let event = unsafe {
+            let mut nobody: ACL = std::mem::zeroed();
+            let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
+            let to = (&raw mut sd).cast();
+            let size = size_of::<ACL>() as u32;
+            assert_ne!(InitializeAcl(&mut nobody, size, ACL_REVISION), 0);
+            assert_ne!(InitializeSecurityDescriptor(to, 1), 0);
+            assert_ne!(SetSecurityDescriptorDacl(to, 1, &nobody, 0), 0);
+            let with = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: to,
+                bInheritHandle: 0,
+            };
+            Owned(CreateEventW(&with, 1, 0, name.as_ptr()))
+        };
+        assert!(!event.0.is_null());
+        assert!(asks_itself(pid));
     }
 
     #[test]

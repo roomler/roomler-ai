@@ -398,7 +398,7 @@ pub fn repair_session_wants_at_start() {
 /// `service status --as-service`, `None` for everything else (any other
 /// spelling takes the normal path, full startup included).
 ///
-/// The companion runs both every 10 s (`probe_service_state`). They ask the
+/// The companion runs both every 10 s, on Windows up to 0.4.259 (#5204). They ask the
 /// SERVICE MANAGER one question, so the daemon answers them before any of its
 /// own startup — DPI and timer requests, the companion scan, the legacy-tree
 /// migration, the persistent log file — which is read here, ahead of clap and
@@ -569,7 +569,7 @@ pub mod system {
     /// The `service status --as-service` answer on Linux and macOS.
     ///
     /// ⚠️ It names its own unit and never reads `Roomler: …`: the companion
-    /// polls this command every 10 s on every OS and reads a `Roomler:` line
+    /// polls this command every 10 s there, and reads a `Roomler:` line
     /// as WINDOWS' SCM service (`scm_answer` in roomler-desktop). A Unix host
     /// answering in that shape would be shown as one. Pinned by a test.
     pub fn status_line(os: Os, loaded: &str, enabled: &str) -> String {
@@ -2913,7 +2913,7 @@ mod tests {
         );
     }
 
-    /// The companion polls `service status --as-service` on every OS and
+    /// The companion polls `service status --as-service` there and
     /// reads a `Roomler:` line as WINDOWS' SCM service (`scm_answer` in
     /// roomler-desktop). A Unix answer must never take that shape.
     #[test]

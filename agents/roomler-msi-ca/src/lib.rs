@@ -167,7 +167,7 @@
 //!   asks first who has our files open, once more when the service is down, and starts
 //!   it again at once where somebody came ([`stop_first`]).
 //! - It picks its moment: it watches for 3 s first, and a program that opens a file of
-//!   ours again and again leaves the service running. The desktop app's own runs of
+//!   ours again and again leaves the service running. An older desktop app's own runs of
 //!   `roomlerd` come every 10 s: the stop goes between two ([`stop_first::APP_ROUND`]).
 //!   They are over before the next question, so they are read from the list of the
 //!   processes, taken one after another.

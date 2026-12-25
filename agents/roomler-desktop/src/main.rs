@@ -224,9 +224,9 @@ fn main() {
             }
         })
         .setup(move |app| {
-            // Install the tray icon + menu. The main window starts
-            // hidden (visible:false in tauri.conf.json); operator
-            // opens it from the tray menu.
+            #[cfg(windows)] // #5204 — first: this process stays as the app.
+            service_state::say_that_it_asks_itself();
+            // The tray icon + menu; the main window starts hidden (tauri.conf.json).
             tray::install(app.handle())?;
             // #4419 — before the main window is first shown: on a Mac its
             // full-screen behaviour is set, never left to AppKit's guess.
@@ -546,6 +546,10 @@ impl SessionWatch {
 fn wants_banner(live: &[roomler_localapi::RcSessionInfo]) -> bool {
     live.iter().any(|s| !s.asking)
 }
+
+// #5204 — here and not above: the docs point at lines of this file.
+#[cfg(any(windows, test))]
+mod service_state;
 
 #[cfg(test)]
 mod tests {
