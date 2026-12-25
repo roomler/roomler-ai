@@ -1850,12 +1850,14 @@ jobs:
             }
           }
 
-          # #5216 — an upgrade by hand. Somebody of the runner's can have roomlerd.exe open
-          # for the moment in which the old product's removal deletes it, and msiexec then
-          # exits 3010 on a device that is in order. That one passes, with a notice; every
-          # other exit but 0 fails. All seven builds hold the same roomlerd.exe, so "the new
+          # #5216 — an upgrade by hand. roomlerd.exe can be open for the moment in which the
+          # old product's removal deletes it, by somebody of the runner's or by a step of
+          # ours that has just ended, and msiexec then exits 3010 on a device that is in
+          # order. One of those a run passes, with a notice; a second one, and every other
+          # exit but 0, fails. All seven builds hold the same roomlerd.exe, so "the new
           # file" is this build's own bytes, at the path the service's process runs from.
           . ./scripts/installer-smoke/chance-3010.ps1
+          $byChance = [System.Collections.Generic.List[string]]::new()
           function Invoke-Upgrade([int]$n, [string]$props) {
             $log = Join-Path $logDir "pm-$n.log"
             try { Invoke-Msi '/i' (Join-Path $out "pm-$n.msi") $log $props -NoAnnotation }
@@ -1866,9 +1868,9 @@ jobs:
                   (Get-Service Roomler).WaitForStatus('Running', [TimeSpan]::FromSeconds(60))
                   $own = (Get-FileHash -LiteralPath "$env:ProgramFiles\Roomler\roomlerd.exe").Hash -eq (Get-FileHash -LiteralPath 'target\release\roomlerd.exe').Hash
                   Get-ChanceFaults -Label "pm-$n" -Exit 3010 -Log @(Get-Content -LiteralPath $log) -While removed -Pending @(Get-Pending) `
-                    -Registered @(Get-Registered) -Version "0.0.$n.1" -NewFile ($own -and (Get-ServiceFile "pm-$n") -eq 'roomlerd.exe')
+                    -Registered @(Get-Registered) -Version "0.0.$n.1" -NewFile ($own -and (Get-ServiceFile "pm-$n") -eq 'roomlerd.exe') -Before @($byChance)
                 } catch { $_.Exception.Message })
-                if (-not $faults) { return }
+                if (-not $faults) { $byChance.Add("pm-$n"); return }
                 $why += "; not by chance (#5216): $($faults -join '; ')"
               }
               Write-Host "::error title=installer run failed::$why"

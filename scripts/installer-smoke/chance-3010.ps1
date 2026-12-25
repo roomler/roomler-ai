@@ -1,6 +1,10 @@
-# #5216 - an upgrade that ends 3010 by chance: none of our processes had a file of ours
-# open, and somebody else had roomlerd.exe open for just the moment it was removed or
+# #5216 - an upgrade that ends 3010 by chance: as the service had stopped, nobody had a
+# file of ours open, and then roomlerd.exe was open for just the moment it was removed or
 # replaced. The device is in order then, and only the exit code asks for a restart.
+# Who had it open is not known: somebody else, or a step of ours that had just ended. The
+# old product's removal runs roomlerd.exe itself (`service uninstall`) right before it
+# deletes it: about 5 ms after that step's last line in the run that showed this. A step
+# of ours that outlives its action would do it again, so one such end a run passes (-Before).
 # Dot-source it; it does nothing by itself. chance-3010-test.ps1 holds the rule.
 
 # Every pending operation of the next boot that names a file in the install folder.
@@ -25,6 +29,7 @@ function Get-Registered {
 #             the boot, and our later step dropped that delete;
 #   replaced  Windows Installer moved the old roomlerd.exe aside and put the new one there.
 # -Meant names the files whose delete at the boot is wanted, as after an exit of 0.
+# -Before names the upgrades of this run that ended so already.
 function Get-ChanceFaults {
   param(
     [Parameter(Mandatory)][string]$Label,
@@ -35,15 +40,19 @@ function Get-ChanceFaults {
     [AllowEmptyCollection()][string[]]$Meant = @(),
     [AllowEmptyCollection()][string[]]$Registered = @(),
     [Parameter(Mandatory)][string]$Version,
-    [Parameter(Mandatory)][bool]$NewFile
+    [Parameter(Mandatory)][bool]$NewFile,
+    [AllowEmptyCollection()][string[]]$Before = @()
   )
   $ours = '\\Roomler\\roomlerd\.exe'
   $faults = @()
   if ($Exit -ne 3010) { $faults += "msiexec exited $Exit" }
   $nobody = 'the service is stopped.*nobody has a file of ours open'
   if ($While -eq 'replaced') { $nobody = "($nobody|no file of ours is in use)" }
-  $stop = @($Log -match "roomler_msi_ca: stop: $nobody")
-  if ($stop.Count -ne 1) { $faults += "the log does not say once that nobody has a file of ours open, but $($stop.Count) times" }
+  $stop = @($Log -match 'roomler_msi_ca: stop:')
+  if ($stop.Count -ne 1 -or $stop[0] -notmatch "stop: $nobody") { $faults += "the log does not say once, and nothing else, that nobody has a file of ours open: $($stop -join ' | ')" }
+  $more = @($Log -match 'Info 1902\..*\\Roomler\\|RESTART MANAGER: .*a reboot will be necessary')
+  if ($more) { $faults += "the log asks for a restart for more than roomlerd.exe held for a moment: $($more -join ' | ')" }
+  if ($Before) { $faults += "more than one upgrade of this run ended so, $($Before -join ', ') before this one: that is no chance, look for a step of ours that has not ended as the old roomlerd.exe goes" }
   if ($While -eq 'removed') {
     $why = @($Log -match 'Info 1903\.|held in use')
     if (-not $why -or @($why -notmatch "Info 1903\..*Deleting file .*$ours\. ")) { $faults += "the removal of the old roomlerd.exe is not the one thing the log gives a restart for: $($why -join ' | ')" }
@@ -60,7 +69,7 @@ function Get-ChanceFaults {
   if ($Registered.Count -ne 1 -or $Registered[0] -ne $Version) { $faults += "registered: $($Registered -join ', '), want $Version alone" }
   if (-not $NewFile) { $faults += 'the service does not run the new roomlerd.exe' }
   if (-not $faults) {
-    Write-Host "::notice title=#5216, 3010 by chance::${Label}: msiexec exited 3010 and not 0, because somebody had the old roomlerd.exe open as it was $While. The device is in order: the service runs the new file, and nothing of ours waits for the boot$(if ($Meant) { ' but what an exit of 0 leaves too' })"
+    Write-Host "::notice title=#5216 3010 by chance::${Label}: msiexec exited 3010 and not 0, because the old roomlerd.exe was open as it was $While, by somebody or by a step of ours that had just ended. The device is in order: the service runs the new file, and nothing of ours waits for the boot$(if ($Meant) { ' but what an exit of 0 leaves too' })"
     @($stop) + $why + $drop | ForEach-Object { Write-Host "${Label}: $_" }
   }
   $faults

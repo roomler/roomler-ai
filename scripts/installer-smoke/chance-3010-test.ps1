@@ -11,8 +11,11 @@ $bad = 0; $ran = 0
 function Test-Case([string]$name, [hashtable]$with, [string]$want) {
   $script:ran++
   $faults = @(Get-ChanceFaults -Label $name @with 6>&1)
-  $notice = @($faults | Where-Object { "$_" -like '::notice *' }).Count
+  $said = @($faults | Where-Object { "$_" -like '::notice *' })
+  $notice = $said.Count
   $faults = @($faults | Where-Object { $_ -is [string] })
+  # A title is cut at a comma, and then the notices cannot be counted by it.
+  if ($notice -and $said -notmatch '^::notice title=#5216 3010 by chance::') { $faults += "the notice has another title: $said" }
   # A red case has the one fault it was made for, so no other condition covers for it.
   $ok = if ($want) { $faults.Count -eq 1 -and $faults[0] -match $want -and $notice -eq 0 } else { $faults.Count -eq 0 -and $notice -eq 1 }
   Write-Host "$(if ($ok) { 'ok  ' } else { 'FAIL' }) ${name}: $(if ($faults) { $faults -join ' || ' } else { "accepted, with $notice notice" })"
@@ -24,10 +27,18 @@ $log = [string[]]@(Get-Content -LiteralPath "$PSScriptRoot/testdata/chance-3010-
 $case = @{ Exit = 3010; Log = $log; While = 'removed'; Pending = @(); Registered = @('0.0.5.1'); Version = '0.0.5.1'; NewFile = $true }
 $file = '*1\??\C:\Program Files\Roomler\roomlerd.exe'
 $copy = '*1\??\C:\Program Files\Roomler\TBM6BDF.tmp'
+# Lines that neither run logged: our action's and Windows Installer's own words.
+$open = 'roomler_msi_ca: stop: with the service stopped, a file of ours is open: tool.exe (4711, parent gone); the service runs again after 0.4 s. The service''s own step stops it later, as before'
+$rename = 'Info 1902.Scheduling reboot operation: Renaming file C:\Program Files\Roomler\TBM6BDF.tmp to C:\Program Files\Roomler\roomlerd.exe. Must reboot to complete operation.'
+$manager = 'MSI (s) (44:98) [00:30:04:750]: RESTART MANAGER: Did detect that a critical application holds file[s] in use, so a reboot will be necessary.'
 Test-Case 'removed, as it was' $case ''
 Test-Case 'removed, somebody had a file of ours open' (Edit-Case $case @{ Log = $log -replace 'and nobody has a file of ours open', 'and a file of ours is still open' }) 'nobody has a file of ours open'
 Test-Case 'removed, no word on who had our files open' (Edit-Case $case @{ Log = $log -notmatch 'roomler_msi_ca: stop:' }) 'nobody has a file of ours open'
 Test-Case 'removed, the service was never stopped' (Edit-Case $case @{ Log = $log -replace 'stop: the service is stopped.*', 'stop: no file of ours is in use' }) 'nobody has a file of ours open'
+Test-Case 'removed, a second look found a file of ours open' (Edit-Case $case @{ Log = $log + $open }) 'nobody has a file of ours open'
+Test-Case 'removed, a rename of our file is left to the boot' (Edit-Case $case @{ Log = $log + $rename }) 'asks for a restart for more'
+Test-Case 'removed, Restart Manager asks for a restart' (Edit-Case $case @{ Log = $log + $manager }) 'asks for a restart for more'
+Test-Case 'removed, for the second time in this run' (Edit-Case $case @{ Before = @('pm-3') }) 'more than one upgrade of this run'
 Test-Case 'removed, the delete was not dropped' (Edit-Case $case @{ Log = $log -notmatch 'spare: dropped' }) 'did not drop the delete'
 Test-Case 'removed, the delete of another file was dropped' (Edit-Case $case @{ Log = $log -replace '(spare: dropped .*\\)roomlerd\.exe', '$1roomler.exe' }) 'did not drop the delete'
 Test-Case 'removed, a delete waits for the boot' (Edit-Case $case @{ Pending = @("$file -> (delete)") }) 'waiting for the boot'
@@ -47,6 +58,9 @@ $case = @{ Exit = 3010; Log = $log; While = 'replaced'; Pending = @("$copy -> (d
 Test-Case 'replaced, as it was' $case ''
 Test-Case 'replaced, no file of ours was in use' (Edit-Case $case @{ Log = @('roomler_msi_ca: stop: no file of ours is in use') + $recorded }) ''
 Test-Case 'replaced, no word on who had our files open' (Edit-Case $case @{ Log = $recorded }) 'nobody has a file of ours open'
+Test-Case 'replaced, a second look found a file of ours open' (Edit-Case $case @{ Log = $log + $open }) 'nobody has a file of ours open'
+Test-Case 'replaced, a rename of our file is left to the boot' (Edit-Case $case @{ Log = $log + $rename }) 'asks for a restart for more'
+Test-Case 'replaced, Restart Manager asks for a restart' (Edit-Case $case @{ Log = $log + $manager }) 'asks for a restart for more'
 Test-Case 'replaced, held before and not as it was replaced' (Edit-Case $case @{ Log = $log -notmatch 'held in use\.  Close' }) 'held as it was replaced'
 Test-Case 'replaced, Windows Installer replaced nothing in use' (Edit-Case $case @{ Log = $log -notmatch 'ReplacedInUseFiles' }) 'held as it was replaced'
 Test-Case 'replaced, one more delete waits for the boot' (Edit-Case $case @{ Pending = @("$copy -> (delete)", "$file -> (delete)") }) 'waiting for the boot'

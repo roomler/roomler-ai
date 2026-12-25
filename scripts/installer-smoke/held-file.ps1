@@ -171,11 +171,11 @@ try {
   if (-not $r.Started) { Add-Wrong "held-4-let-go: the update was not finished; roomlerd.exe is open now by: $(Get-OpenBy)" }
   if (-not $r.NewFile) { Add-Wrong 'held-4-let-go: the old roomlerd.exe is still at the path' }
   if (-not $r.NewProcess -or (Get-ServiceFile 'held-4-let-go') -ne 'roomlerd.exe') { Add-Wrong 'held-4-let-go: the service does not run the file at the path' }
-  # Where somebody of the runner's has the old file open at the moment it is replaced,
-  # Windows Installer moves it aside, puts the new one there and ends 3010 for that alone.
-  # A device can have that. It passes only where our own action found nobody at our files,
-  # so it was none of ours, with the new file in place, and with nothing more in the install
-  # folder waiting for the boot than after an exit of 0, the delete of the held update's copy.
+  # Where the old file is open at the moment it is replaced, Windows Installer moves it
+  # aside, puts the new one there and ends 3010 for that alone. A device can have that. It
+  # passes only where our own action found nobody at our files before, with the new file in
+  # place, and with nothing more in the install folder waiting for the boot than after an
+  # exit of 0, the delete of the held update's copy.
   # The rule is the per-User job's too (chance-3010.ps1, #5216).
   if ($r.Started -and $r.Record.installer_exit_code -ne 0) {
     $faults = @(Get-ChanceFaults -Label 'held-4-let-go' -Exit $r.Record.installer_exit_code -Log @(Get-Content -LiteralPath (Join-Path $logDir 'held-4-let-go.log') -ErrorAction SilentlyContinue) `
