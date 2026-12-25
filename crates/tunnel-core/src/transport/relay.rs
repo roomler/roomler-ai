@@ -147,6 +147,8 @@ pub struct RelayUdpSocket {
     recv_rx: Mutex<mpsc::UnboundedReceiver<(Vec<u8>, SocketAddr)>>,
     /// W6 — inbound counters, shared with the fill task.
     rx_stats: Arc<RelayRxStats>,
+    /// #2819 — see [`asking_sizes`](Self::asking_sizes).
+    asks_sizes: bool,
     send_task: tokio::task::JoinHandle<()>,
     recv_task: tokio::task::JoinHandle<()>,
 }
@@ -211,9 +213,20 @@ impl RelayUdpSocket {
             send_tx,
             recv_rx: Mutex::new(recv_rx),
             rx_stats,
+            asks_sizes: false,
             send_task,
             recv_task,
         })
+    }
+
+    /// #2819 — quinn may ask this path which sizes it carries. By default it does
+    /// not (`may_fragment`), and a connection it has lowered stays low for good.
+    /// Nothing sets or clears DF here (Linux sets it by default, on a packet that
+    /// fits the path MTU it knows): a probe that arrives in fragments has arrived,
+    /// and that is the question.
+    pub fn asking_sizes(mut self, on: bool) -> Self {
+        self.asks_sizes = on;
+        self
     }
 
     /// W6 — the inbound counters (shared handle; live-updated by the fill
@@ -292,6 +305,10 @@ impl AsyncUdpSocket for RelayUdpSocket {
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.local_addr)
+    }
+
+    fn may_fragment(&self) -> bool {
+        !self.asks_sizes
     }
 
     fn max_transmit_segments(&self) -> usize {

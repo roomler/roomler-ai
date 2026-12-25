@@ -40,8 +40,8 @@ use tunnel_core::overlay::tun::TunIo;
 
 use crate::config::AgentConfig;
 
-/// Overlay MTU. 1280 (the IPv6 minimum) is safe under WireGuard + coturn
-/// overhead on any path.
+/// Overlay MTU: 1280, the IPv6 minimum. A full packet is 1340 to 1382 B on the wire,
+/// by carrier, so an uplink below that carries it in fragments or not at all (#2819).
 const OVERLAY_MTU: u16 = 1280;
 
 /// rc.307 (B) — everything a spawned runtime's behavior was derived from.

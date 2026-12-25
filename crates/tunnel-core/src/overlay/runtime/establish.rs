@@ -529,7 +529,7 @@ impl OverlayRuntime {
                 e.since.elapsed(),
                 handshake_done,
                 v.bad_sweeps,
-            );
+            ) || wg.peer_too_small(&e.pubkey, now);
             // rc.276 diagnostics — mirror the latch for the peers debug view.
             e.hs_done = handshake_done;
             // Unresponsive-peer backoff — a relay carrier that completed its
@@ -907,6 +907,15 @@ impl OverlayRuntime {
                 {
                     crate::overlay::dialer::note_dialer_conviction(nid);
                 }
+                // #2819: a pair that keeps to `/derp` because its path is too small
+                // for TURN, and that gets no answer there (the peer is not there, or
+                // a full packet does not pass), may ask for a relay again: that
+                // still passes its small packets.
+                if reason == DeathReason::HandshakeDeadline
+                    && e.relay_kind == Some(crate::overlay::relay_link::RelayKind::Derp)
+                {
+                    coord.clear_too_small(&nid);
+                }
                 coord.set_udp_dialer_ok(crate::overlay::dialer::udp_dialer_ok());
                 coord.set_relay_band_udp(
                     crate::overlay::netcheck::current_fresh().and_then(|v| v.relay_band_udp),
@@ -1123,6 +1132,61 @@ impl OverlayRuntime {
         removed
     }
 
+    /// #2819: a pair whose path is too small for its QUIC-over-TURN carrier
+    /// (`Carrier::too_small`) moves to `/derp`, through the probe that moves a pair on
+    /// the server's stamp ([`Self::maybe_probe_stamp_to_derp`]). Every
+    /// fallback tick, behind the health sweep.
+    ///
+    /// The carrier is not given up first: it still carries small packets, and it is
+    /// all the pair has if the peer does not answer over `/derp`. Nor is a relay asked
+    /// for: it would lie on the same path.
+    async fn move_too_small_to_derp(
+        &self,
+        wg: &mut WgDevice,
+        by_node: &HashMap<ObjectId, Installed>,
+        relay: &mut Option<RelayCoordinator>,
+        current_peers: &HashMap<ObjectId, NetmapPeer>,
+        upgrade_probes: &mut HashMap<ObjectId, UpgradeProbe>,
+    ) {
+        let now = Instant::now();
+        let on_turn = by_node
+            .iter()
+            .filter(|(_, e)| e.relay_kind == Some(crate::overlay::relay_link::RelayKind::Turn));
+        for (nid, e) in on_turn {
+            let Some(coord) = relay.as_mut() else {
+                return;
+            };
+            if !wg.peer_too_small(&e.pubkey, now) {
+                // A new carrier says nothing about the path yet.
+                if wg.peer_got_its_room_back(&e.pubkey) {
+                    coord.clear_too_small(nid);
+                }
+                continue;
+            }
+            let Some(cfg) = current_peers.get(nid).and_then(peer_config_from_netmap) else {
+                continue;
+            };
+            if coord.note_too_small(*nid, now) {
+                warn!(
+                    peer = %nid, peer_has_derp = cfg.supports_derp,
+                    "overlay: the path under this pair's QUIC-over-TURN carrier takes no full packet any more: for {} s it lost each one sent to ask, while small ones pass — trying /derp; the carrier stays until the peer answers there",
+                    crate::overlay::wg::QUIC_NO_ROOM_DEADLINE.as_secs()
+                );
+            }
+            self.maybe_probe_stamp_to_derp(
+                *nid,
+                &cfg,
+                &e.pubkey,
+                wg,
+                by_node,
+                relay,
+                upgrade_probes,
+                now,
+            )
+            .await;
+        }
+    }
+
     /// #2820 — probe `/derp` for a peer on an installed **TURN** carrier once
     /// the server stamps its pair DERP; [`Self::sweep_upgrade_probes`] moves
     /// the pair only when the probe handshakes. FR-115 P4c-1 re-stamps an
@@ -1202,9 +1266,17 @@ impl OverlayRuntime {
                 follow: None,
             },
         );
+        let why = if relay
+            .as_ref()
+            .is_some_and(|r| r.too_small_for_turn(&node_id))
+        {
+            "the path is too small for this pair's TURN carrier"
+        } else {
+            "the server now stamps this pair DERP (an org past its relay allowance leaves unmetered TURN)"
+        };
         info!(
             peer = %node_id,
-            "overlay relay: the server now stamps this pair DERP (an org past its relay allowance leaves unmetered TURN) — probing /derp; the live TURN carrier moves only if the peer answers there"
+            "overlay relay: {why} — probing /derp; the live TURN carrier moves only if the peer answers there"
         );
         true
     }
@@ -2256,8 +2328,9 @@ impl OverlayRuntime {
     /// relay, retag `by_node` as direct, clear the tier's strikes) the moment its
     /// handshake latches; or, past the tier's [`DirectTier::handshake_deadline`],
     /// DROP it (keep the relay, book a tier failure — CC1, like the health
-    /// sweep's fallback). The active carrier never stalls either way. No-op when
-    /// no probes are in flight.
+    /// sweep's fallback). The active carrier never stalls either way. The tick first
+    /// starts one for a pair whose path is too small (#2819). No-op when no probes
+    /// are in flight.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn sweep_upgrade_probes(
         &self,
@@ -2270,6 +2343,10 @@ impl OverlayRuntime {
         relay_bq: &mut RelayBuildQueue,
         cause: SweepCause,
     ) {
+        if cause == SweepCause::Tick {
+            self.move_too_small_to_derp(wg, by_node, relay, current_peers, upgrade_probes)
+                .await;
+        }
         if upgrade_probes.is_empty() {
             return;
         }
@@ -2335,7 +2412,7 @@ impl OverlayRuntime {
                     warn!(
                         peer = %nid, saw_inbound,
                         backoff_s = crate::overlay::relay_link::STAMP_PROBE_BACKOFF.as_secs(),
-                        "overlay relay: the peer did not answer over /derp — the pair stays on its live TURN carrier (the peer's /derp is down or never opened)"
+                        "overlay relay: the peer did not answer over /derp — the pair stays on its live TURN carrier (the peer's /derp is down or never opened, or the way there takes no full packet either)"
                     );
                     settled.push(*nid);
                 }
@@ -3228,6 +3305,9 @@ impl OverlayRuntime {
         // 6. Every direct-tier measurement was made through sockets that no
         //    longer exist — reset that evidence (relay evidence survives).
         self.shadow(|s| s.mon.on_local_rebuild());
+        if let Some(r) = relay.as_mut() {
+            r.forget_too_small();
+        }
         Some(stun_rx)
     }
 

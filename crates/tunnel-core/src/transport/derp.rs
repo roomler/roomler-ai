@@ -275,6 +275,18 @@ impl DerpConn {
     pub fn synth_peer(&self) -> SocketAddr {
         self.synth_peer
     }
+
+    /// #2819 — send a frame of `len` bytes ahead of all else. `/derp` is one TCP stream
+    /// to the relay and one on to the peer, so what comes behind this frame arrives only
+    /// if the frame did: an answer is the proof that one of its size passes. It has the
+    /// head of a WireGuard cookie reply, which is 64 B long and never this: the peer
+    /// drops it like the one byte that opens every relay carrier, and a relay holds it
+    /// back as little as a handshake.
+    pub fn open_with(&self, len: usize) {
+        let mut frame = [&self.peer_pubkey[..], &[3]].concat();
+        frame.resize(32 + len, 0);
+        let _ = self.ws_out.try_send((Instant::now(), frame));
+    }
 }
 
 #[async_trait]
@@ -746,6 +758,26 @@ mod tests {
 
     fn pk(b: u8) -> DerpPubKey {
         [b; 32]
+    }
+
+    /// #2819: the frame that opens a carrier under test is the overlay's own. No relay
+    /// holds it back as it does bulk, so an answer behind it proves both legs. And one
+    /// that a carrier left in the queue when it went is known for what it is (FR-139 P2).
+    #[tokio::test]
+    async fn the_frame_that_opens_a_carrier_is_the_overlays_own() {
+        let (mux, mut out) = DerpMux::new([1; 32]);
+        let conn = mux.conn_for([2; 32]);
+        conn.open_with(1312);
+        let (_, frame) = out.try_recv().expect("sent");
+        assert_eq!(frame.len(), 32 + 1312);
+        assert_eq!(frame[..32], [2; 32]);
+        let payload = &frame[32..];
+        assert!(!roomler_ai_remote_control::derp_frame::frame_is_bulk(
+            payload
+        ));
+        assert!(!mux.superseded(&frame));
+        drop(conn);
+        assert!(mux.superseded(&frame));
     }
 
     /// #32 — a route must not outlive the conn that consumes it. Once the last

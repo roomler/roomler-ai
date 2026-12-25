@@ -194,6 +194,15 @@ fn quic_transport_config() -> Arc<quinn::TransportConfig> {
     Arc::new(t)
 }
 
+/// #2819: a full overlay packet as WireGuard: MTU 1280 and 32.
+pub(crate) const OVERLAY_FULL_WG: u16 = 1312;
+
+/// #2819: the smallest UDP payload at which quinn has room for a full overlay packet.
+/// quinn counts 38 B on top of it: flags 1, connection id 8, packet number 4, tag 16,
+/// and 9 for the frame's head. On the wire a packet has 29 to 32 of them (a shorter
+/// packet number, a head of 3), so a path has to be 6 B wider than its longest one.
+const OVERLAY_FULL_UDP: u16 = OVERLAY_FULL_WG + 38;
+
 /// Transport config for the overlay's WG-over-QUIC **datagram** carrier —
 /// distinct from the stream-tunnel [`quic_transport_config`]. Same 8 s
 /// keepalive / 30 s idle (keeps the coturn permission fresh + the connection
@@ -201,11 +210,21 @@ fn quic_transport_config() -> Arc<quinn::TransportConfig> {
 /// packet (≈1312 B ciphertext) fits ONE QUIC datagram: quinn's usable datagram
 /// ≈ `current_mtu − 38`, and the default `initial_mtu` of 1200 yields only
 /// ~1162 B — too small. 1400 → ~1362 B usable (≥1312 with ~50 B margin, since
-/// the exact overhead varies with connection-ID length); PLPMTUD may climb
+/// the exact overhead varies with connection-ID length); it never climbs
 /// higher. Wire frame stays ≈1432 B (1400 + coturn ChannelData 4 + UDP/IP 28)
 /// < 1500 on both relay legs → no fragmentation. Stream windows are irrelevant
 /// (this carrier only sends datagrams) so they're left default; datagrams
 /// themselves are on by quinn default (`datagram_receive_buffer_size = Some(..)`).
+///
+/// #2819: quinn lowers a connection to 1200 (~1162 B usable) when it counts more
+/// than three bursts that lost only large packets. A narrow path does that, and so
+/// does a healthy one that loses a few. So the connection asks the path, at once and
+/// then every 2 s: one probe of [`OVERLAY_FULL_UDP`], three tries, which any QUIC
+/// peer acknowledges. Answered, a full packet fits again. A connection that was
+/// never lowered asks nothing. ⚠️ quinn has no timer for "every 2 s": it asks when its
+/// driver runs, which `Carrier::send` sees to while a full packet waits. It takes a
+/// socket that lets it
+/// ([`RelayUdpSocket::asking_sizes`](crate::transport::relay::RelayUdpSocket::asking_sizes)).
 fn overlay_datagram_transport_config() -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
     t.keep_alive_interval(Some(Duration::from_secs(8)));
@@ -215,6 +234,13 @@ fn overlay_datagram_transport_config() -> Arc<quinn::TransportConfig> {
     // ≥ 1312 (WG over MTU 1280) + ~38 (quinn 1-RTT + datagram-frame overhead),
     // with margin; wire frame ≈1432 B < 1500 so it won't fragment over coturn.
     t.initial_mtu(1400);
+    let mut ask = quinn::MtuDiscoveryConfig::default();
+    ask.upper_bound(OVERLAY_FULL_UDP)
+        // From the floor straight to the size that is needed, nothing between.
+        .minimum_change(OVERLAY_FULL_UDP - 1200)
+        .black_hole_cooldown(Duration::ZERO)
+        .interval(Duration::from_secs(2));
+    t.mtu_discovery_config(Some(ask));
     // Absorb a short burst of WG packets before the congestion controller drains
     // them (datagrams stay lossy under it — this only bounds the send queue).
     t.datagram_send_buffer_size(256 * 1024);

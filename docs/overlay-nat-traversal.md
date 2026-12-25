@@ -934,6 +934,64 @@ retransmit.
 The same applies to every make-before-break upgrade: a relay → direct probe was
 also promoted on the tick, and now promotes at its latch.
 
+### A path too small for a full packet (#2819)
+
+A full overlay packet is 1,280 B, 1,312 B as WireGuard. Over QUIC-over-TURN it is about
+1,382 B on the wire (1,344 B on the raw relay, 1,340 B direct). An uplink of 1,280 B that
+loses fragments carries none of these and every small packet, so a pair there connected,
+answered pings, read healthy, and moved 0 B of TCP.
+
+quinn notices. More than three bursts of loss in which only large packets went make it
+lower the connection to 1,200 B, and from then on it refuses a full packet
+(`TooLarge`). ⚠️ **That is no verdict on the path.** The same happens on a healthy path
+that loses a few packets, because a lost packet with a longer acknowledgement in it is
+"larger" than each one that arrived since. And a lowered connection stayed low for good:
+`RelayUdpSocket` told quinn not to ask the path for sizes. So a pair on a good path could
+lose its bulk traffic after a few minutes, too.
+
+| Step | What happens | Where |
+|---|---|---|
+| Ask | A lowered connection asks for the room back at once, then every 2 s while full packets wait for it (else with its keep-alive, every 8 s): one probe of 1,350 B, three tries. Any QUIC peer acknowledges it, whatever its release. It is the smallest size at which quinn has room for a full packet, and 6 B more than the longest one needs. A connection that was not lowered asks nothing | `overlay_datagram_transport_config` (`crates/tunnel-core/src/transport/quic.rs`), `RelayUdpSocket::asking_sizes` |
+| Heal | The probe arrives: full packets pass again, on the same carrier. Bad luck costs about a round trip, and a narrow moment is over with the first question after it | quinn |
+| Judge | No room for 10 s on end (`QUIC_NO_ROOM_DEADLINE`) with no recovery in between, and at least three probes lost in that time: the path is too small. quinn calls a probe lost only when a packet sent after it was acknowledged, so an outage is not taken for a small path. One WARN names the pair, and its row reads `stalled` | `Carrier::too_small` (`crates/tunnel-core/src/overlay/wg.rs`) |
+| Move | The probe of the section above asks the peer over `/derp`, behind a frame as long as a full packet. TURN keeps the small packets until the peer answers there, and stays if it does not | `move_too_small_to_derp` (`crates/tunnel-core/src/overlay/runtime/establish.rs`), `DerpConn::open_with` (`crates/tunnel-core/src/transport/derp.rs`) |
+| Stay | For 30 minutes (`TOO_SMALL_HOLD`) a new establishment of the pair takes `/derp` and asks for no relay, while `/derp` is up and the peer has not left a probe there unanswered in the last 10 minutes (`STAMP_PROBE_BACKOFF`). Else a relay is asked for in the same sweep: one that passes small packets is better than none. The pair asks over `/derp` again once it is back, or the 10 minutes are over. Forgotten when nobody answers on a new `/derp` carrier, on a rebuild of the direct plane (another network), and when a TURN carrier got its room back; a new TURN carrier says nothing about the path | `RelayCoordinator::note_too_small`, `keeps_to_derp` (`crates/tunnel-core/src/overlay/relay_link.rs`) |
+
+⚠️ **A handshake over `/derp` does not prove that a full packet passes there.** `/derp` is
+a TCP connection, which cuts its frames to the path where it learns the size: from the
+interface, from a router that clamps the MSS, or from an ICMP answer. On a narrow hop that
+says nothing, a long segment is lost each time it is sent again, and all behind it waits,
+small packets and the node's other pairs too, until the relay ends the socket after 90 s. A
+handshake fits there every time. Run with a real TCP over such a hop, three connections in
+a row took the handshake and none of the full packets, and each time the pair would have
+come back. So the first frame of each `/derp` carrier the pair is to rest on is as long as
+a full packet (not that of the floor beside a relay it has asked for). It is one TCP stream
+to the relay and one on to the peer: the handshake arrives behind that frame or not at all.
+The frame has the head of a WireGuard cookie reply and the wrong length: the peer needs
+nothing new to drop it, like the byte that opens every relay carrier, and no relay holds it
+back as it does bulk. On such a path the question itself holds up the node's `/derp` for
+those 90 s, once in 10 minutes for a pair.
+
+How well the two are told apart, measured with quinn's own code in virtual time: an hour
+each of bulk and of light traffic over a path of 60 ms, with 0.1 to 20 % of all packets
+lost, evenly or in spells of 200 ms. The verdict never fell, though quinn lowered the
+connection up to 521 times in the hour, and it was without room for at most 2.6 % of the
+time. On a path that stays small it fell 14 to 17 s after the path narrowed.
+
+⚠️ What this does not cover:
+- **Each end judges what it sends.** An older peer whose own way out is small still sends
+  into it for as long as its connection lives.
+- **The raw relay and the direct carriers.** They have no acknowledgement of their own, so
+  nothing notices there. No carrier socket sets or clears DF. An uplink whose own MTU is
+  small sends all of them in fragments, and where fragments pass they arrive. A narrow hop
+  further on is another matter: Linux sets DF on a UDP packet that fits the path MTU it
+  knows, so a hop that says nothing loses it even if it would let fragments pass.
+- **The way back.** As after every move of the section above, the pair rests on `/derp` until
+  it is established anew. That may be TURN once the 30 minutes are over. Their end alone
+  takes no carrier that works, whether the pair moved to it or was rebuilt on it.
+
+`ROOMLERD_OVERLAY_QUIC_TOO_SMALL=0` turns all of it off, for the carriers built after it.
+
 ## Worker co-location — one pick, everywhere (invariant I6)
 
 Any two ends that must meet on a coturn worker MUST select that worker with

@@ -1400,6 +1400,20 @@ pub fn quic_async_enabled() -> bool {
     crate::env::flag("OVERLAY_QUIC_ASYNC", true)
 }
 
+/// #2819: a QUIC-over-TURN carrier that has lost its room for a full packet asks
+/// the path for it again, and the pair moves to `/derp` when the path does not have
+/// it (`ROOMLERD_OVERLAY_QUIC_TOO_SMALL`, default ON). `=0` ⇒ it takes small packets
+/// only for as long as its connection lives, as before. Read when a carrier is
+/// built. It is about what this node sends.
+pub fn quic_too_small_enabled() -> bool {
+    on_unless_switched_off("OVERLAY_QUIC_TOO_SMALL")
+}
+
+/// #2819: a test that builds a QUIC carrier whose path narrows, or that sets the
+/// switch above, holds this: the environment is the whole process's.
+#[cfg(test)]
+pub(crate) static QUIC_TOO_SMALL_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Auth-first type-1 routing on a MULTI-ORG carrier plane
 /// (`ROOMLERD_OVERLAY_INIT_AUTH_FIRST`; default **ON**): with more than one
 /// engine attached, an inbound handshake initiation is routed by
