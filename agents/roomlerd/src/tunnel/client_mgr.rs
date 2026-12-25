@@ -4293,6 +4293,8 @@ mod tests {
         }
     }
 
+    type ExitPeers = Vec<(ObjectId, Arc<TunnelPeer>)>;
+
     /// #5211 — the server and the exit of a hub's webrtc-dc-v1 sessions, in one
     /// task: it answers each open with a loopback peer that echoes every frame,
     /// relays the handshake, accepts each forward on channel 0, and closes the
@@ -4302,16 +4304,18 @@ mod tests {
         /// Opens seen, which is sessions begun.
         opens: Arc<AtomicU64>,
         /// The sessions held, oldest first.
-        peers: Arc<Mutex<Vec<(ObjectId, Arc<TunnelPeer>)>>>,
+        peers: Arc<Mutex<ExitPeers>>,
         _task: tokio::task::JoinHandle<()>,
     }
 
     impl EchoExit {
-        fn serve(hub: &TunnelClientHub, mut socket: Socket) -> Self {
+        fn serve(hub: &TunnelClientHub, socket: Socket) -> Self {
             let opens = Arc::new(AtomicU64::new(0));
-            let peers = Arc::new(Mutex::new(Vec::<(ObjectId, Arc<TunnelPeer>)>::new()));
+            let peers = Arc::new(Mutex::new(ExitPeers::new()));
             let (hub, opens2, peers2) = (hub.clone(), opens.clone(), peers.clone());
             let task = tokio::spawn(async move {
+                // The whole of it: its guard is what keeps the socket up.
+                let mut socket = socket;
                 let held = |sid: ObjectId| {
                     let peers = peers2.lock().unwrap();
                     peers.iter().find(|p| p.0 == sid).map(|p| p.1.clone())
