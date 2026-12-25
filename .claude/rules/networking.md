@@ -56,7 +56,7 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 
 - **An admin approval writes `is_exit_node` and adds `/0` to `approved_routes`.** The route list is the data-plane signal, not the flag alone.
 - **Core invariant = never self-wedge**: pin `/32`/`/128` carrier + control exemptions first, then install the split-default, else WITHHOLD.
-- ⚠️ **What must be undone on a stop starts with the stop, never in a `Drop` the runtime runs** (#5050): the runtime is let go within 3 s and the service host ends the worker at 8 s, so a Windows router's revert behind the DNS reverts never came.
+- ⚠️ **What must be undone on a stop starts with the stop, never in a `Drop` the runtime runs** (#5050): the runtime is let go within 3 s and the service host ends the worker at 8 s, so a Windows router's revert behind the DNS reverts never came. The stop's PowerShell outlives a worker that is ended, so it clears the ledger itself, and it gives way to the next start by the RUN in the record: the names in the two records are the same.
   - A new step a Windows router takes on the host enters `STOP` (`overlay/nat/stop.rs`) and is in the host ledger BEFORE it changes anything. One recorded after reads as the administrator's own setting to the next start, and stays on for good.
   - ⚠️ Its script outlives the daemon, so it looks for the daemon before each change, and a read-back that fails is never "nothing left": the ledger keeps the entry.
 - ⚠️ **A DNS rule of ours on Windows is known by its comment, never by its namespace** (#5223, `overlay/dns/ours.rs`, `docs/overlay-exit-nodes.md`): another program's rule can be for the same one.
