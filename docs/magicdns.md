@@ -223,7 +223,7 @@ Since #1363 the probe is one task that the ladder and the status share
 hosts rung is switched on it keeps the ladder's cadence: one lookup a minute.
 It never runs on the runtime loop, because a host whose DNS drops queries
 rather than refusing them holds `getaddrinfo` for the whole 5 s timeout. The
-ladder reads the latest reading on each tick (`hosts.rs:254`) and counts any
+ladder reads the latest reading on each tick (`hosts.rs:354`) and counts any
 answer as the DNS rung, as before. The status is stricter: it says `active` only
 when the answer is this node's own address.
 
