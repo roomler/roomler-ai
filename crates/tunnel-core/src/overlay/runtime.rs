@@ -58,6 +58,7 @@ use roomler_ai_remote_control::signaling::{ClientMsg, IceServer, NetmapPeer, Ove
 // [`OverlayRuntime`]/[`Installed`] and its `use super::*` inherits this import
 // block unchanged — a pure move, no behavior change.
 mod establish;
+mod follow;
 mod inbound;
 mod route_guard;
 
@@ -146,7 +147,7 @@ impl PathShadow {
             mode,
             demote,
             upward,
-            mon: path::PathMonitor::default(),
+            mon: path::PathMonitor::new(crate::overlay::direct::follow_mbb_enabled()),
             stats: path::ShadowStats::default(),
             last_div_log: HashMap::new(),
             last_demote_log: HashMap::new(),
@@ -385,6 +386,12 @@ struct Installed {
     /// Window anchor for [`Self::reinit_recent`]; reset every
     /// `REINIT_WINDOW`.
     reinit_window_from: Instant,
+    /// FR-139 — when a follow last read `stay` on THIS carrier
+    /// (`follow::FOLLOW_STAY_MEMORY`).
+    follow_stayed: Option<Instant>,
+    /// FR-139 — a `/derp` frame of the peer's came while a direct probe had the
+    /// slot a follow needs (`start_owed_follows`).
+    follow_owed: bool,
     /// The `Rpf(NoRoute)` subset of [`Self::rx_denied`] — sources NO installed
     /// peer owns, whose replies this node cannot route back (the multi-org
     /// wrong-source signature). Snapshotted beside it.
@@ -489,6 +496,8 @@ impl Installed {
             rx_denied_noroute: 0,
             reinit_recent: 0,
             reinit_window_from: now,
+            follow_stayed: None,
+            follow_owed: false,
             tier,
         }
     }
@@ -600,13 +609,6 @@ fn warn_if_slow(stage: &'static str, t0: Instant) {
         );
     }
 }
-
-/// P1 (S6) test hook — when non-zero, the Netmap arm sleeps this long at its
-/// top (async — the arm is genuinely busy on the loop for the duration).
-/// Lets `control_stall_does_not_delay_outbound` prove a fat control arm can
-/// no longer delay outbound packets. Zero (inert) outside tests.
-#[cfg(test)]
-static TEST_NETMAP_STALL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// rc.211 — a finished OFF-LOOP QUIC-over-TURN carrier build (see
 /// [`RelayBuildQueue`]). `quic: None` = the QUIC handshake failed/timed out →
@@ -1349,6 +1351,17 @@ pub struct OverlayRuntime {
     /// only to word a carrier's rx-stale line, direct or relay.
     /// ⚠️ Log only: no verdict and no carrier action reads it.
     tick_late_ms: std::sync::atomic::AtomicU64,
+    /// FR-139 — the demote-follow asks before it moves
+    /// ([`follow_mbb_enabled`](crate::overlay::direct::follow_mbb_enabled), read
+    /// once at construction).
+    follow_mbb: bool,
+    /// P1 (S6) test hook — when non-zero, the Netmap arm sleeps this long at its
+    /// top (async — the arm is genuinely busy on the loop for the duration).
+    /// Lets `control_stall_does_not_delay_outbound` prove a fat control arm can
+    /// no longer delay outbound packets. Per runtime: a static one stalled the
+    /// netmaps of whatever test ran beside it.
+    #[cfg(test)]
+    test_netmap_stall_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Opens the node's `/derp` WS (the agent owns `server_url` + the token +
@@ -1567,6 +1580,9 @@ impl OverlayRuntime {
             disco_rounds: std::sync::atomic::AtomicU64::new(0),
             disco_paths: std::sync::Mutex::new(Vec::new()),
             tick_late_ms: std::sync::atomic::AtomicU64::new(0),
+            follow_mbb: crate::overlay::direct::follow_mbb_enabled(),
+            #[cfg(test)]
+            test_netmap_stall_ms: Arc::default(),
         }
     }
 
@@ -1604,6 +1620,9 @@ impl OverlayRuntime {
             disco_rounds: std::sync::atomic::AtomicU64::new(0),
             disco_paths: std::sync::Mutex::new(Vec::new()),
             tick_late_ms: std::sync::atomic::AtomicU64::new(0),
+            follow_mbb: crate::overlay::direct::follow_mbb_enabled(),
+            #[cfg(test)]
+            test_netmap_stall_ms: Arc::default(),
         }
     }
 
@@ -2961,6 +2980,10 @@ impl OverlayRuntime {
         > = None;
         let mut pending_revert: Option<tokio::task::JoinHandle<()>> = None;
 
+        // FR-139 — the clock the follows in flight are judged on.
+        let mut follow_look = tokio::time::interval(follow::FOLLOW_LOOK_EVERY);
+        follow_look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
         // Phase 2 — steady state. Control plane ONLY (P1): the data plane
         // runs reader → pump → carriers / demux → inbound writer, entirely
         // off-loop.
@@ -3084,7 +3107,8 @@ impl OverlayRuntime {
                         crate::transport::derp::MuxEvent::Unrouted(pk) => {
                             let installed = self.demote_follow(
                                 pk, &mut wg, &mut by_node, &mut relay, &tun,
-                                &current_peers, &mut relay_bq, &mut derp_follow_cooldown,
+                                &current_peers, &mut upgrade_probes, &mut relay_bq,
+                                &mut derp_follow_cooldown,
                             ).await;
                             if installed {
                                 // Same tail as any other carrier flip: the relay
@@ -3118,6 +3142,23 @@ impl OverlayRuntime {
                         }
                     }
                     warn_if_slow("arm:derp_mux_event", t_arm);
+                },
+                // FR-139 — a follow in flight: read its carrier's answer and its
+                // probe's, and act on the verdict. Idle while there is none.
+                _ = follow_look.tick(), if follow::follows_due(&upgrade_probes, &by_node) => {
+                    let t_arm = Instant::now();
+                    let owed = self.start_owed_follows(
+                        &mut wg, &mut by_node, &mut relay, &tun, &current_peers,
+                        &mut upgrade_probes, &mut relay_bq, &mut derp_follow_cooldown,
+                    ).await;
+                    if self.drive_follows(
+                        &mut wg, &mut by_node, &mut relay, &tun, &current_peers,
+                        &mut upgrade_probes, &mut relay_bq,
+                    ).await || owed {
+                        self.reconcile_exit_routing(&mut wg, &tun, &by_node, &current_peers, &mut exit_state).await;
+                        self.publish_view(&self_ip, &by_node, &current_peers, &upgrade_probes, exit_node_status(self.exit_node.as_deref(), &exit_state), &wg);
+                    }
+                    warn_if_slow("arm:follow_look", t_arm);
                 },
                 // rc.218 — commit a finished OFF-LOOP relay ALLOCATE (the
                 // spawned DNS + TURN allocate — see `RelayAllocQueue`). Success
@@ -3480,7 +3521,7 @@ impl OverlayRuntime {
                     // when the feature is off / no probes are in flight.
                     let t0 = Instant::now();
                     self.sweep_upgrade_probes(
-                        &mut wg, &mut by_node, &mut relay, &tun,
+                        &mut wg, &mut by_node, &mut relay, &tun, &current_peers,
                         &mut upgrade_probes, &mut relay_bq, SweepCause::Tick,
                     ).await;
                     warn_if_slow("sweep_upgrade_probes", t0);
@@ -3547,8 +3588,14 @@ impl OverlayRuntime {
                 _ = probe_wake.notified() => {
                     let t_arm = Instant::now();
                     let in_flight = upgrade_probes.len();
+                    // FR-139 — the latch may be a follow's: over a relay
+                    // carrier that is its proof.
+                    self.drive_follows(
+                        &mut wg, &mut by_node, &mut relay, &tun, &current_peers,
+                        &mut upgrade_probes, &mut relay_bq,
+                    ).await;
                     self.sweep_upgrade_probes(
-                        &mut wg, &mut by_node, &mut relay, &tun,
+                        &mut wg, &mut by_node, &mut relay, &tun, &current_peers,
                         &mut upgrade_probes, &mut relay_bq, SweepCause::Latch,
                     ).await;
                     // A wake whose probe the tick already settled sweeps
@@ -4197,7 +4244,7 @@ impl OverlayRuntime {
                         crate::overlay_footprint::note_v4_nets(&org_blocks(&new_network));
                         #[cfg(test)]
                         {
-                            let stall = TEST_NETMAP_STALL_MS.load(std::sync::atomic::Ordering::Relaxed);
+                            let stall = self.test_netmap_stall_ms.load(std::sync::atomic::Ordering::Relaxed);
                             if stall > 0 {
                                 tokio::time::sleep(Duration::from_millis(stall)).await;
                             }
@@ -4830,7 +4877,7 @@ mod tests {
     /// rc.211 — a fresh off-loop build queue for tests. The receiver is
     /// dropped: these tests exercise direct/LAN paths that never spawn a
     /// QUIC build, and a send into a closed channel is simply ignored.
-    fn test_relay_bq() -> RelayBuildQueue {
+    pub(super) fn test_relay_bq() -> RelayBuildQueue {
         let (tx, _rx) = mpsc::channel(4);
         RelayBuildQueue {
             in_flight: HashMap::new(),
@@ -5543,7 +5590,11 @@ mod tests {
     /// reachable, with no endpoints (the follow resolves by pubkey, not by
     /// candidate). Shared so the two tests cannot drift apart on the fields
     /// that gate the path under test.
-    fn test_netmap_peer(nid: ObjectId, overlay_ip: Ipv4Addr, kp: &WgKeypair) -> NetmapPeer {
+    pub(super) fn test_netmap_peer(
+        nid: ObjectId,
+        overlay_ip: Ipv4Addr,
+        kp: &WgKeypair,
+    ) -> NetmapPeer {
         NetmapPeer {
             node_id: nid,
             overlay_ip: overlay_ip.to_string(),
@@ -5601,7 +5652,8 @@ mod tests {
             let m = tun_mock.clone();
             Box::new(move |_, _, _| Ok(m.clone() as Arc<dyn TunIo>))
         };
-        let rt = OverlayRuntime::new_relay(kp.clone(), out_tx.clone(), tf, 1280);
+        let mut rt = OverlayRuntime::new_relay(kp.clone(), out_tx.clone(), tf, 1280);
+        rt.follow_mbb = false; // FR-139: the follow as it is with the switch off
         let mux = DerpMux::new(kp.public.to_bytes()).0;
         let mut relay = Some(RelayCoordinator::new(
             out_tx,
@@ -5643,6 +5695,7 @@ mod tests {
                 &mut relay,
                 &tun,
                 &current_peers,
+                &mut HashMap::new(),
                 &mut bq,
                 &mut cooldown,
             )
@@ -5677,6 +5730,7 @@ mod tests {
                 &mut relay,
                 &tun,
                 &current_peers,
+                &mut HashMap::new(),
                 &mut bq,
                 &mut cooldown,
             )
@@ -5705,7 +5759,8 @@ mod tests {
             let m = tun_mock.clone();
             Box::new(move |_, _, _| Ok(m.clone() as Arc<dyn TunIo>))
         };
-        let rt = OverlayRuntime::new_relay(kp.clone(), out_tx.clone(), tf, 1280);
+        let mut rt = OverlayRuntime::new_relay(kp.clone(), out_tx.clone(), tf, 1280);
+        rt.follow_mbb = false; // FR-139: the follow as it is with the switch off
 
         // A coordinator with a LIVE /derp mux — the follow builds over it.
         let mux = DerpMux::new(kp.public.to_bytes()).0;
@@ -5786,6 +5841,7 @@ mod tests {
                 &mut relay,
                 &tun,
                 &current_peers,
+                &mut HashMap::new(),
                 &mut bq,
                 &mut cooldown,
             )
@@ -5803,6 +5859,7 @@ mod tests {
                 &mut relay,
                 &tun,
                 &current_peers,
+                &mut HashMap::new(),
                 &mut bq,
                 &mut cooldown,
             )
@@ -5840,6 +5897,7 @@ mod tests {
                 &mut relay,
                 &tun,
                 &current_peers,
+                &mut HashMap::new(),
                 &mut bq,
                 &mut cooldown,
             )
@@ -5857,6 +5915,7 @@ mod tests {
                 &mut relay,
                 &tun,
                 &current_peers,
+                &mut HashMap::new(),
                 &mut bq,
                 &mut cooldown,
             )
@@ -6819,6 +6878,7 @@ mod tests {
                 since: probe_since,
                 initiated: true,
                 local: None,
+                follow: None,
             },
         );
         (rt, wg, tun_mock, by_node, upgrade_probes, nid, pk)
@@ -6855,6 +6915,7 @@ mod tests {
             &mut by_node,
             &mut relay,
             &tun,
+            &HashMap::new(),
             &mut upgrade_probes,
             &mut test_relay_bq(),
             SweepCause::Tick,
@@ -6880,6 +6941,46 @@ mod tests {
             0,
             "success clears the tier's strikes"
         );
+    }
+
+    /// A subnet router whose relay carrier the health sweep convicts while a
+    /// probe is out. The conviction takes its subnet routes along, so the
+    /// promotion has to bring them back: a direct upgrade's, and the `/derp`
+    /// stamp probe's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_probe_that_outlives_its_carrier_keeps_the_subnets() {
+        for tier in [DirectTier::Srflx, DirectTier::Relay] {
+            let (rt, mut wg, tun, mut by_node, mut upgrade_probes, nid, pk) =
+                mbb_fixture(tier, Instant::now()).await;
+            let ip = by_node[&nid].overlay_ip;
+            let mut np = test_netmap_peer(nid, ip, &WgKeypair::generate());
+            np.routes = vec!["192.168.7.0/24".into()];
+            let cidr = crate::overlay::router::Cidr::parse("192.168.7.0/24").unwrap();
+            let conn = DerpMux::new([7; 32]).0.conn_for(pk);
+            let dst = conn.synth_peer();
+            wg.add_peer(pk, ip, Carrier::relay(Arc::new(conn), dst), false);
+            rt.install_subnets(&mut wg, &tun, nid, pk, &[cidr]).await;
+            assert_eq!(wg.peer_subnets(&pk), [cidr]);
+
+            // What `sweep_carrier_health` does with a dead carrier.
+            by_node.remove(&nid);
+            wg.remove_peer(&pk).await;
+            wg.test_latch_probe_handshake_done(&pk);
+            rt.sweep_upgrade_probes(
+                &mut wg,
+                &mut by_node,
+                &mut None,
+                &tun,
+                &HashMap::from([(nid, np)]),
+                &mut upgrade_probes,
+                &mut test_relay_bq(),
+                SweepCause::Tick,
+            )
+            .await;
+            assert_eq!(by_node[&nid].tier, tier, "promoted");
+            assert_eq!(wg.test_route(&ip), Some(pk), "its /32");
+            assert_eq!(wg.peer_subnets(&pk), [cidr], "its subnets, on {tier:?}");
+        }
     }
 
     /// P3 PR-B — the probe's REAL latch latency is measured from the PROBE
@@ -6940,6 +7041,7 @@ mod tests {
             &mut by_node,
             &mut relay,
             &tun,
+            &HashMap::new(),
             &mut upgrade_probes,
             &mut test_relay_bq(),
             SweepCause::Tick,
@@ -6977,6 +7079,7 @@ mod tests {
             &mut by_node,
             &mut relay,
             &tun,
+            &HashMap::new(),
             &mut upgrade_probes,
             &mut test_relay_bq(),
             SweepCause::Tick,
@@ -8070,6 +8173,7 @@ mod tests {
             since: now,
             initiated: true,
             local: None,
+            follow: None,
         };
         probes.insert(r, dummy_probe());
         probes.insert(d, dummy_probe());
@@ -8142,12 +8246,12 @@ mod tests {
         assert!(view.peers[2].debug.is_none() && view.peers[3].debug.is_none());
     }
 
-    struct MockTun {
+    pub(super) struct MockTun {
         inject: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
         delivered: mpsc::UnboundedSender<Vec<u8>>,
     }
     impl MockTun {
-        fn new() -> (
+        pub(super) fn new() -> (
             Arc<Self>,
             mpsc::UnboundedSender<Vec<u8>>,
             mpsc::UnboundedReceiver<Vec<u8>>,
@@ -8194,7 +8298,7 @@ mod tests {
         }
     }
 
-    fn synthetic_ipv4(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
+    pub(super) fn synthetic_ipv4(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
         let total = 20 + payload.len();
         let mut p = vec![0u8; total];
         p[0] = 0x45;
@@ -8734,7 +8838,7 @@ mod tests {
     }
 
     /// P1 (S6) — the permanent RE-COUPLING TRIPWIRE. A fat control arm (a
-    /// 2 s Netmap handler, via [`TEST_NETMAP_STALL_MS`]) must not delay
+    /// 2 s Netmap handler, via `test_netmap_stall_ms`) must not delay
     /// outbound packets: the data plane runs on the dedicated pump, off the
     /// select! loop. Pre-P1 this fails by construction — the outbound arm
     /// shared the loop, so every packet injected during the stall queued for
@@ -8788,6 +8892,7 @@ mod tests {
             tf_b,
             1280,
         );
+        let stall_a = rt_a.test_netmap_stall_ms.clone();
         tokio::spawn(rt_a.run(evt_a_rx, vec![]));
         tokio::spawn(rt_b.run(evt_b_rx, vec![]));
         assert!(matches!(
@@ -8840,7 +8945,7 @@ mod tests {
 
         // Arm the 2 s stall and hand A a DUPLICATE netmap (same peer ⇒ the
         // already-installed carrier is kept — the arm just sits busy).
-        TEST_NETMAP_STALL_MS.store(2000, std::sync::atomic::Ordering::Relaxed);
+        stall_a.store(2000, std::sync::atomic::Ordering::Relaxed);
         evt_a
             .send(OverlayEvent::Netmap {
                 self_ip: "100.64.0.1".into(),
@@ -8869,7 +8974,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let arrivals = collector.await.unwrap();
-        TEST_NETMAP_STALL_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+        stall_a.store(0, std::sync::atomic::Ordering::Relaxed);
 
         assert!(
             arrivals.len() >= 35,

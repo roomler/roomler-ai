@@ -1159,6 +1159,23 @@ impl RelayCoordinator {
         self.try_build_derp(&node_id)
     }
 
+    /// FR-139 — the `/derp` carrier a follow PROBES
+    /// (`OverlayRuntime::drive_follows`): the one
+    /// [`follow_peer_to_derp`](Self::follow_peer_to_derp) installs, for a peer
+    /// that holds no relay slot, so building it commits nothing. A peer in
+    /// mid-coordination gets none: the follow is there to protect an installed
+    /// carrier, and must not take the slot of a build in flight.
+    pub fn follow_probe_to_derp(
+        &mut self,
+        node_id: ObjectId,
+        peer: PeerConfig,
+    ) -> Option<ReadyLink> {
+        if self.is_tracking(&node_id) {
+            return None;
+        }
+        self.follow_peer_to_derp(node_id, peer)
+    }
+
     /// #2820 — the SERVER now stamps this pair DERP, but the pair still rides
     /// the TURN carrier it was built on.
     ///

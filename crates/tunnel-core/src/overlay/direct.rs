@@ -728,7 +728,23 @@ pub(crate) static MBB_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 /// byte. Covers BOTH the outbound upgrade AND the inbound-accept path
 /// (`handle_direct_inbound`) since rc.209.
 pub fn make_before_break_enabled() -> bool {
-    match crate::env::node_env("OVERLAY_MBB") {
+    on_unless_switched_off("OVERLAY_MBB")
+}
+
+/// FR-139 P1 — the demote-follow, make-before-break
+/// (`ROOMLERD_OVERLAY_FOLLOW_MBB`, default ON; `runtime/follow.rs`): a `/derp`
+/// frame from a peer held on another carrier is a question to that carrier
+/// before it is a move, and a resume clears the relayed-instead holdoff. `=0`
+/// ⇒ the follow installs DERP at once and the holdoff outlives a resume, as
+/// before FR-139. It acts on this node only.
+pub fn follow_mbb_enabled() -> bool {
+    on_unless_switched_off("OVERLAY_FOLLOW_MBB")
+}
+
+/// A default-ON node switch: only an explicit `0`/`false`/`no`/`off` turns it
+/// off.
+fn on_unless_switched_off(suffix: &str) -> bool {
+    match crate::env::node_env(suffix) {
         Some(v) => {
             let t = v.trim();
             // Explicit kill-switch only; everything else keeps the default ON.
