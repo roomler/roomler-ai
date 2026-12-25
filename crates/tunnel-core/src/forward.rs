@@ -688,6 +688,7 @@ pub async fn run_flow(
     .await;
 
     let (read_half, write_half) = tcp.into_split();
+    let local = UntilEnd::new(write_half, flow_id);
 
     // rc.66/rc.78 instrumentation: per-flow byte counters with a
     // periodic logger that prints {tcp_read, dc_send, dc_recv,
@@ -728,7 +729,7 @@ pub async fn run_flow(
     let stats_for_recv = Arc::clone(&stats);
     let cut = cancel.clone();
     let mut dc_to_tcp = tokio::spawn(async move {
-        pump_dc_to_tcp_until_cut(write_half, &mut from_dc, flow_id, stats_for_recv, cut).await
+        pump_dc_to_tcp_until_cut(local, &mut from_dc, flow_id, stats_for_recv, cut).await
     });
 
     // #2129 — race the two pumps against the session's cancellation. The
@@ -748,7 +749,7 @@ pub async fn run_flow(
         _ = cancel.cancelled() => (CloseReason::ServerTerminated, CloseReason::ServerTerminated),
     };
     // Cancelled → stop this half now; finished → a no-op. The other hears the
-    // same cancel itself: aborted, it would end its half with a FIN.
+    // same cancel itself.
     tcp_to_dc.abort();
 
     // Log the final tallies before the logger task is aborted, so
@@ -898,6 +899,13 @@ enum BeforeFirstByte {
 }
 
 /// The two halves of [`run_flow_quic`] and [`run_flow_quic_until`].
+///
+/// A read error of the QUIC stream is a cut, whatever it says (the connection
+/// closed or was lost, the far end reset the stream): quinn hands out what
+/// arrived before it, the end included, so an error means that the end did not
+/// arrive. The local socket then closes with a reset ([`UntilEnd`]), and the
+/// other half stops with it: the socket closes only when both are gone, and a
+/// program that only waits for more would wait for ever.
 async fn pump_flow_quic(
     tcp: TcpStream,
     mut send: SendStream,
@@ -912,7 +920,8 @@ async fn pump_flow_quic(
     let _gauge = stats.session.clone().map(FlowGauge::new);
     // FR-156 P1: listed in the process's flows for as long as this runs.
     let _listed = flows().list(Arc::clone(&stats.moved_at));
-    let (mut read_half, mut write_half) = tcp.into_split();
+    let (mut read_half, write_half) = tcp.into_split();
+    let mut local = UntilEnd::new(write_half, flow_id);
     let logger_handle = spawn_flow_logger(flow_id, Arc::clone(&stats));
 
     // TCP → QUIC send.
@@ -963,6 +972,7 @@ async fn pump_flow_quic(
 
     // QUIC recv → TCP write.
     let stats_recv = Arc::clone(&stats);
+    let outbound = tcp_to_quic.abort_handle();
     let quic_to_tcp = tokio::spawn(async move {
         let mut buf = vec![0u8; CHUNK_BYTES];
         loop {
@@ -972,7 +982,7 @@ async fn pump_flow_quic(
                         .dc_recv_bytes
                         .fetch_add(n as u64, Ordering::Relaxed);
                     stats_recv.moved();
-                    if let Err(e) = write_half.write_all(&buf[..n]).await {
+                    if let Err(e) = local.write_all(&buf[..n]).await {
                         debug!(flow_id, %e, "quic pump: TCP write error");
                         return CloseReason::IoError;
                     }
@@ -984,13 +994,14 @@ async fn pump_flow_quic(
                 Ok(None) => {
                     // Peer finished the stream (FIN) — shut the local
                     // write half so downstream sees EOF.
-                    if let Err(e) = write_half.shutdown().await {
+                    if let Err(e) = local.finish().await {
                         debug!(flow_id, %e, "quic pump: TCP shutdown after EOF failed");
                     }
                     return CloseReason::Eof;
                 }
                 Err(e) => {
-                    debug!(flow_id, %e, "quic pump: stream read error");
+                    debug!(flow_id, %e, "quic pump: the flow is cut");
+                    outbound.abort();
                     return CloseReason::IoError;
                 }
             }
@@ -1356,14 +1367,10 @@ async fn pump_tcp_to_dc(
     }
 }
 
-/// [`pump_dc_to_tcp`], cut by `cancel` (#5211). A stream cut before its end was
-/// written must not look complete: whoever reads the local socket until the end
-/// (a download without a length, an upload into a file) would take what came so
-/// far for the whole. So the socket closes with a reset, and what it had not
-/// delivered goes with it. A stream whose end was written before the cut is
-/// whole, and its socket closes as ever.
+/// [`pump_dc_to_tcp`], cut by `cancel` (#5211): the local socket then closes
+/// with a reset, as [`UntilEnd`] has it.
 async fn pump_dc_to_tcp_until_cut(
-    mut write_half: tokio::net::tcp::OwnedWriteHalf,
+    mut local: UntilEnd,
     from_dc: &mut mpsc::Receiver<Bytes>,
     flow_id: u32,
     stats: Arc<FlowStats>,
@@ -1372,20 +1379,13 @@ async fn pump_dc_to_tcp_until_cut(
     tokio::select! {
         // The cut first: a mailbox that never runs dry must not hold it off.
         biased;
-        () = cancel.cancelled() => {}
-        ended = pump_dc_to_tcp(&mut write_half, from_dc, flow_id, stats) => return ended,
+        () = cancel.cancelled() => CloseReason::ServerTerminated,
+        ended = pump_dc_to_tcp(&mut local, from_dc, flow_id, stats) => ended,
     }
-    let tcp: &TcpStream = write_half.as_ref();
-    if let Err(e) = tcp.set_zero_linger() {
-        debug!(flow_id, %e, "tunnel pump: no reset for a cut flow, its socket just closes");
-    }
-    // Dropped, tokio's write half sends a FIN, the very end this must not be.
-    write_half.forget();
-    CloseReason::ServerTerminated
 }
 
 async fn pump_dc_to_tcp(
-    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
+    local: &mut UntilEnd,
     from_dc: &mut mpsc::Receiver<Bytes>,
     flow_id: u32,
     stats: Arc<FlowStats>,
@@ -1398,7 +1398,7 @@ async fn pump_dc_to_tcp(
                 // half-close marker). Shutdown the local TCP write
                 // half so downstream sees FIN. Failure to shutdown
                 // (e.g. peer already RST'd) is non-fatal.
-                if let Err(e) = write_half.shutdown().await {
+                if let Err(e) = local.finish().await {
                     debug!(flow_id, %e, "tunnel pump TCP shutdown after EOF failed");
                 }
                 return CloseReason::Eof;
@@ -1412,7 +1412,7 @@ async fn pump_dc_to_tcp(
             .mailbox_depth
             .store(from_dc.len() as u64, Ordering::Relaxed);
         let chunk_len = chunk.len();
-        if let Err(e) = write_half.write_all(&chunk).await {
+        if let Err(e) = local.write_all(&chunk).await {
             debug!(flow_id, %e, "tunnel pump TCP write error");
             return CloseReason::IoError;
         }
@@ -1459,6 +1459,59 @@ pub async fn run_flow_quic_stoppable(
         BeforeFirstByte::Finish,
     )
     .await
+}
+
+/// The write half of a flow's local socket, which closes with a reset until the
+/// end of the stream into it was written ([`Self::finish`]) (#5211, #5226).
+///
+/// Whoever reads that socket until the end (a download without a length, an
+/// upload into a file) takes a normal end for the whole, so a flow that is cut
+/// must not close with one. The reset is the socket's own from the start
+/// (linger 0), and the end takes it off: a flow is also cut where no code of
+/// ours runs any more, by a runtime that is let go, a stop that runs out of its
+/// budget, a process that is killed, and there the kernel closes the socket.
+///
+/// The price of a reset is what the program had not read yet. A stream whose
+/// end was written is whole, and its socket closes as ever, with every byte.
+struct UntilEnd(Option<tokio::net::tcp::OwnedWriteHalf>);
+
+impl UntilEnd {
+    fn new(half: tokio::net::tcp::OwnedWriteHalf, flow_id: u32) -> Self {
+        let tcp: &TcpStream = half.as_ref();
+        if let Err(e) = tcp.set_zero_linger() {
+            debug!(flow_id, %e, "tunnel pump: a cut of this flow will not be a reset");
+        }
+        Self(Some(half))
+    }
+
+    async fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        match &mut self.0 {
+            Some(half) => half.write_all(bytes).await,
+            None => Err(std::io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+
+    /// The stream's end arrived: write it, and close as ever from here on.
+    async fn finish(&mut self) -> std::io::Result<()> {
+        let Some(mut half) = self.0.take() else {
+            return Ok(());
+        };
+        // Before the shutdown: with both directions shut, macOS takes no
+        // socket option any more, and the close would throw the tail away.
+        let tcp: &TcpStream = half.as_ref();
+        let lingers = socket2::SockRef::from(tcp).set_linger(None);
+        half.shutdown().await.and(lingers)
+    }
+}
+
+impl Drop for UntilEnd {
+    fn drop(&mut self) {
+        if let Some(half) = self.0.take() {
+            // Dropped as it is, tokio's half sends a FIN, the very end this
+            // must not be.
+            half.forget();
+        }
+    }
 }
 
 #[cfg(test)]
