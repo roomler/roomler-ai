@@ -223,7 +223,7 @@ Since #1363 the probe is one task that the ladder and the status share
 hosts rung is switched on it keeps the ladder's cadence: one lookup a minute.
 It never runs on the runtime loop, because a host whose DNS drops queries
 rather than refusing them holds `getaddrinfo` for the whole 5 s timeout. The
-ladder reads the latest reading on each tick (`hosts.rs:354`) and counts any
+ladder reads the latest reading on each tick (`hosts.rs:466`) and counts any
 answer as the DNS rung, as before. The status is stricter: it says `active` only
 when the answer is this node's own address.
 
@@ -237,8 +237,10 @@ before its tombstone.
 | guard | why |
 |---|---|
 | a **delimited block** | every foreign line (a VPN's, an operator's) is preserved byte for byte |
-| an **unterminated block is discarded** | a process killed mid-write must not have its half-block adopted as live entries |
-| cleared on teardown, on climb-back, **and at construction** | the boot reconciler: what a dead process left is removed and re-derived, never trusted |
+| **one block for each organisation**, named by its domain in the line below BEGIN | each organisation on the device has a ladder of its own, and they share the file: one that starts, stops or climbs back leaves the others' names in it (#5247) |
+| BEGIN and END the same in every version | after a rollback, the older daemon finds every organisation's block by these two lines and clears it |
+| an **unterminated block is discarded**, up to the next BEGIN of ours | a process killed mid-write must not have its half-block adopted as live entries |
+| cleared on teardown, on climb-back, **and at construction**; with it goes any block that no ladder of this process keeps | the boot reconciler: what a dead process left is removed and re-derived, never trusted, also where its organisation has left the device |
 | **FQDNs only** | a bare `mars` would shadow a real corporate host of that name |
 | temp + rename, falling back to a direct write | refusing to write when an AV holds a handle would silently disable the fallback on exactly the hosts it exists for |
 

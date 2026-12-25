@@ -12,8 +12,9 @@
 //! (RA=0, which our resolver never emits — `dns.rs` always sets RA=1).
 //!
 //! The hosts file is not on the DNS path at all, which is exactly why it
-//! survives that. This module owns a **delimited block** in it, so the file's
-//! other lines — a corporate VPN's, an operator's — are preserved byte for byte.
+//! survives that. This module owns a **delimited block** in it, one for each
+//! organisation (#5247), so the file's other lines — a corporate VPN's, an
+//! operator's — are preserved byte for byte.
 //!
 //! ⚠️ **FQDNs only, never bare labels.** Writing `mars` into a corporate
 //! machine's hosts file would shadow a real internal host; only
@@ -30,9 +31,15 @@
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// Markers delimiting the block this module owns. Anything between them is
+/// Markers delimiting a block this module owns. Anything between them is
 /// ours to rewrite; anything outside is never touched.
+///
+/// ⚠️ Both stay as they are, byte for byte: every earlier version looks for them
+/// as whole lines. After a rollback it finds the blocks of all organisations by
+/// them and clears them; a BEGIN it does not know would leave the entries in the
+/// file, and an END it does not know would cost the lines below the block.
 const BEGIN: &str = "# BEGIN roomler magicdns (managed — edits here are overwritten)";
 const END: &str = "# END roomler magicdns";
 
@@ -42,8 +49,14 @@ const END: &str = "# END roomler magicdns";
 const BEGIN_HEAD: &str = "# BEGIN roomler magicdns (managed ";
 const BEGIN_TAIL: &str = " edits here are overwritten)";
 
+/// Right below [`BEGIN`]: which organisation's block it is, by the domain of its
+/// names (#5247). A block without this line is an earlier version's.
+const ORGANISATION: &str = "# organisation: ";
+
 /// Inside the block, where the file's last line had no line end: the one
-/// before [`BEGIN`] is ours too, and goes with the block.
+/// before [`BEGIN`] is ours too, and goes with the block. A block right below
+/// another of ours says it as well when that one does: whichever of them is the
+/// last to go gives the line back as it was.
 const NO_LAST_LINE_END: &str = "# the line above this block had no line end";
 
 const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
@@ -64,9 +77,10 @@ pub fn hosts_path() -> PathBuf {
     }
 }
 
-/// Render the managed block for `entries` (already sorted by the caller).
-fn render(entries: &[Entry], nl: &str, no_last_line_end: bool) -> String {
-    let mut out = format!("{BEGIN}{nl}");
+/// Render the managed block of the organisation with this `domain` for
+/// `entries` (already sorted by the caller).
+fn render(domain: &str, entries: &[Entry], nl: &str, no_last_line_end: bool) -> String {
+    let mut out = format!("{BEGIN}{nl}{ORGANISATION}{domain}{nl}");
     if no_last_line_end {
         out.push_str(&format!("{NO_LAST_LINE_END}{nl}"));
     }
@@ -80,93 +94,175 @@ fn render(entries: &[Entry], nl: &str, no_last_line_end: bool) -> String {
     out
 }
 
-/// A hosts file taken apart: the bytes around our block, and what the block
-/// said of itself.
+/// A part of a hosts file: a block of ours, or the lines of others between two.
 #[derive(Default)]
-struct Parts {
-    before: Vec<u8>,
-    after: Vec<u8>,
-    /// The line end of our BEGIN line; `None` where there is no block.
-    block_nl: Option<&'static str>,
-    /// The block carries [`NO_LAST_LINE_END`].
+struct Piece {
+    bytes: Vec<u8>,
+    ours: Option<Block>,
+}
+
+/// What a block says of itself.
+#[derive(Default)]
+struct Block {
+    /// The domain in its [`ORGANISATION`] line. `None` for a block of an earlier
+    /// version, and for an END with no BEGIN.
+    domain: Option<Vec<u8>>,
+    /// The line end of its BEGIN line.
+    nl: Option<&'static str>,
+    /// It carries [`NO_LAST_LINE_END`].
     no_last_line_end: bool,
 }
 
-/// Take our block out of `original`. Every other line is copied as it is, its
-/// own line end included. An unterminated block (a previous process killed
-/// mid-write) is dropped to the end, which is the safe reading: a half-written
-/// block must never be left behind as live entries. An END with no BEGIN is
-/// ours as well, and only that line goes.
-fn take_apart(original: &[u8]) -> Parts {
-    let mut parts = Parts::default();
+/// Take `original` apart, every line as it is, its own line end included.
+///
+/// An unterminated block (a previous process killed mid-write) goes on to the
+/// next BEGIN of ours, or to the end of the file. That is the safe reading: a
+/// half-written block must never be left behind as live entries, and the block
+/// below it may be another organisation's. An END with no BEGIN is ours as well,
+/// and only that line.
+fn take_apart(original: &[u8]) -> Vec<Piece> {
+    let mut pieces: Vec<Piece> = Vec::new();
     // The mark is no part of the first line, which may be ours.
     let text = match original.strip_prefix(UTF8_BOM) {
         Some(text) => {
-            parts.before.extend_from_slice(UTF8_BOM);
+            pieces.push(Piece {
+                bytes: UTF8_BOM.to_vec(),
+                ours: None,
+            });
             text
         }
         None => original,
     };
-    let (mut inside, mut blocks) = (false, 0);
+    let (mut inside, mut below_begin) = (false, false);
     for line in text.split_inclusive(|b| *b == b'\n') {
         let words = line.trim_ascii();
-        if words.starts_with(BEGIN_HEAD.as_bytes()) && words.ends_with(BEGIN_TAIL.as_bytes()) {
-            inside = true;
-            blocks += 1;
-            if blocks == 1 {
-                parts.block_nl = ["\r\n", "\n"]
+        let begins =
+            words.starts_with(BEGIN_HEAD.as_bytes()) && words.ends_with(BEGIN_TAIL.as_bytes());
+        let ends = words == END.as_bytes();
+        let ours = begins || ends || inside;
+        // Lines of others go on in one piece; one of ours starts at its BEGIN.
+        let goes_on = !ours || (inside && !begins);
+        let mut piece = pieces
+            .pop_if(|last| goes_on && last.ours.is_some() == ours)
+            .unwrap_or_else(|| Piece {
+                bytes: Vec::new(),
+                ours: ours.then(Block::default),
+            });
+        piece.bytes.extend_from_slice(line);
+        if let Some(block) = &mut piece.ours {
+            if begins {
+                block.nl = ["\r\n", "\n"]
                     .into_iter()
                     .find(|nl| line.ends_with(nl.as_bytes()));
+            } else if below_begin && words.starts_with(ORGANISATION.as_bytes()) {
+                block.domain = Some(words[ORGANISATION.len()..].to_vec());
+            } else if words == NO_LAST_LINE_END.as_bytes() {
+                block.no_last_line_end = true;
             }
-        } else if words == END.as_bytes() {
-            inside = false;
-        } else if inside {
-            parts.no_last_line_end |= blocks == 1 && words == NO_LAST_LINE_END.as_bytes();
-        } else if blocks == 0 {
-            parts.before.extend_from_slice(line);
-        } else {
-            parts.after.extend_from_slice(line);
         }
+        pieces.push(piece);
+        inside = ours && !ends;
+        below_begin = begins;
     }
-    parts
+    pieces
 }
 
-/// The file `original` becomes with `entries` as its managed block; an empty
-/// slice removes the block. Every byte outside the block stays as it is: other
-/// code pages, mixed line ends, a missing last line end. The block is brought
-/// up to date where it stands, and a new one goes to the end.
+/// Take the block at `at` out of `pieces`. With nothing below it, the last line
+/// of others right above it is given back without the line end we put there. With
+/// a line below the line end stays, to keep the two apart; with a block of ours
+/// above, that one still needs it.
+fn take_out(pieces: &mut Vec<Piece>, at: usize) {
+    let gone = pieces.remove(at).ours.unwrap_or_default();
+    if gone.no_last_line_end
+        && at == pieces.len()
+        && let Some(nl) = gone.nl
+        && let Some(above) = pieces.last_mut().filter(|p| p.ours.is_none())
+        && above.bytes.ends_with(nl.as_bytes())
+    {
+        above.bytes.truncate(above.bytes.len() - nl.len());
+    }
+}
+
+/// The file `original` becomes with `entries` as the managed block of the
+/// organisation with this `domain`; an empty slice removes that block. Every
+/// byte outside our blocks stays as it is: other code pages, mixed line ends, a
+/// missing last line end. The block is brought up to date where it stands, and a
+/// new one goes to the end.
+///
+/// #5247 — another organisation's block stays as it is while that one `lives`: it
+/// has a ladder in this process. Any other block of ours goes too. It is an
+/// earlier version's, or a dead run's, and nobody else would come for it: that
+/// organisation may be gone from this device.
 ///
 /// An error for a file our entries would spoil.
-fn with_block(original: &[u8], entries: &[Entry]) -> io::Result<Vec<u8>> {
+fn with_block(
+    original: &[u8],
+    domain: &str,
+    lives: impl Fn(&[u8]) -> bool,
+    entries: &[Entry],
+) -> io::Result<Vec<u8>> {
     refuse_utf16(original)?;
-    let Parts {
-        before: mut next,
-        after,
-        block_nl,
-        mut no_last_line_end,
-    } = take_apart(original);
+    let mut pieces = take_apart(original);
 
-    // A new block takes the file's own line ends rather than the platform's: a
-    // Windows hosts file is CRLF, but an operator's editor may have left LF.
-    let nl = block_nl.unwrap_or(if original.windows(2).any(|w| w == b"\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    });
+    let (mut mine, mut at) = (None, 0);
+    while let Some(piece) = pieces.get(at) {
+        let stays = match piece.ours.as_ref().map(|block| block.domain.as_deref()) {
+            None => true,
+            Some(None) => false,
+            Some(Some(d)) if d == domain.as_bytes() => {
+                let first = mine.is_none() && !entries.is_empty();
+                if first {
+                    mine = Some(at);
+                }
+                first
+            }
+            Some(Some(d)) => lives(d),
+        };
+        if stays {
+            at += 1;
+        } else {
+            take_out(&mut pieces, at);
+        }
+    }
 
     if !entries.is_empty() {
-        if !(next.is_empty() || next == UTF8_BOM || next.ends_with(b"\n")) {
-            next.extend_from_slice(nl.as_bytes());
-            no_last_line_end = true;
-        }
-        next.extend_from_slice(render(entries, nl, no_last_line_end).as_bytes());
-    } else if no_last_line_end && after.is_empty() && next.ends_with(nl.as_bytes()) {
-        // Give the last line back without the line end we put there. With a
-        // line below the block it stays, to keep the two apart.
-        next.truncate(next.len() - nl.len());
+        // A new block takes the file's own line ends rather than the platform's: a
+        // Windows hosts file is CRLF, but an operator's editor may have left LF.
+        let file_nl = if original.windows(2).any(|w| w == b"\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let at = mine.unwrap_or_else(|| {
+            let mut block = Block::default();
+            if let Some(above) = pieces.last_mut() {
+                let open = above.bytes != UTF8_BOM && !above.bytes.ends_with(b"\n");
+                match &above.ours {
+                    Some(ours) => {
+                        block.nl = ours.nl;
+                        block.no_last_line_end = ours.no_last_line_end;
+                    }
+                    None => block.no_last_line_end = open,
+                }
+                if open {
+                    let nl = block.nl.unwrap_or(file_nl);
+                    above.bytes.extend_from_slice(nl.as_bytes());
+                }
+            }
+            pieces.push(Piece {
+                bytes: Vec::new(),
+                ours: Some(block),
+            });
+            pieces.len() - 1
+        });
+        let piece = &mut pieces[at];
+        let (nl, no_last_line_end) = match &piece.ours {
+            Some(block) => (block.nl.unwrap_or(file_nl), block.no_last_line_end),
+            None => (file_nl, false),
+        };
+        piece.bytes = render(domain, entries, nl, no_last_line_end).into_bytes();
     }
-    next.extend_from_slice(&after);
-    Ok(next)
+    Ok(pieces.into_iter().flat_map(|p| p.bytes).collect())
 }
 
 /// Our entries are ASCII. In a file whose byte-order mark says UTF-16 they would
@@ -189,8 +285,20 @@ fn refuse_utf16(original: &[u8]) -> io::Result<()> {
     ))
 }
 
-/// Bring the managed block of the hosts file at `path` in step with `entries`;
-/// an empty slice removes it.
+/// The ladders of this process, each by its hosts file and its `domain`.
+///
+/// #5247 — each organisation has a runtime of its own, so two ladders use one
+/// file at the same time. A pass holds this lock from its read to its write:
+/// without it, the slower one puts the file back as it was before the other's.
+/// The list tells a pass which blocks are somebody's ([`with_block`]).
+static LADDERS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+fn ladders() -> MutexGuard<'static, Vec<(PathBuf, String)>> {
+    LADDERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Bring the managed block of the organisation with this `domain`, in the hosts
+/// file at `path`, in step with `entries`; an empty slice removes it.
 ///
 /// Returns `Ok(true)` when the file was actually rewritten — the caller uses
 /// that to keep a periodic reconcile from touching a system file every tick.
@@ -198,14 +306,16 @@ fn refuse_utf16(original: &[u8]) -> io::Result<()> {
 /// ⚠️ Only a file that is not there counts as empty (it is always present on
 /// Windows, and effectively always on Unix). Any other read that fails writes
 /// nothing: taken as empty, the file came back without its other lines (#5242).
-fn write_block(path: &Path, entries: &[Entry]) -> io::Result<bool> {
+fn write_block(path: &Path, domain: &str, entries: &[Entry]) -> io::Result<bool> {
+    let ladders = ladders();
+    let lives = |d: &[u8]| ladders.iter().any(|(p, l)| p == path && l.as_bytes() == d);
     let because = |what: &str, e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
     let original = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(because("it could not be read, so nothing was written", e)),
     };
-    let next = with_block(&original, entries)?;
+    let next = with_block(&original, domain, lives, entries)?;
     if next == original {
         return Ok(false);
     }
@@ -316,13 +426,15 @@ impl Ladder {
     /// left by a previous process describes a netmap we have not verified, and
     /// overlay addresses are recycled, so it is removed and re-derived rather
     /// than trusted. Where that fails, each tick tries it again, the switch off
-    /// included.
+    /// included. The block of an organisation with a ladder of its own in this
+    /// process is that one's, and stays (#5247).
     pub fn new(magic_domain: String, enabled: bool) -> Self {
         Self::at(hosts_path(), magic_domain, enabled)
     }
 
     /// [`Self::new`] for the hosts file at `path` (tests).
     fn at(path: PathBuf, magic_domain: String, enabled: bool) -> Self {
+        ladders().push((path.clone(), magic_domain.clone()));
         let mut ladder = Self {
             path,
             enabled,
@@ -394,6 +506,7 @@ impl Ladder {
         entries.sort();
         if self.pass(&entries) {
             tracing::info!(
+                domain = %self.magic_domain,
                 count = entries.len(),
                 "magicdns hosts: wrote the managed block"
             );
@@ -404,7 +517,11 @@ impl Ladder {
     fn clear(&mut self, why: &str) {
         self.wanted = false;
         if self.ours != Ours::Gone && self.pass(&[]) {
-            tracing::info!(%why, "magicdns hosts: removed the managed block");
+            tracing::info!(
+                domain = %self.magic_domain,
+                %why,
+                "magicdns hosts: removed the managed block"
+            );
         }
     }
 
@@ -414,7 +531,7 @@ impl Ladder {
     /// A pass runs on every tick while the block is wanted, or its clear is
     /// owed, so a reason it fails for is said once until a pass works again.
     fn pass(&mut self, entries: &[Entry]) -> bool {
-        match write_block(&self.path, entries) {
+        match write_block(&self.path, &self.magic_domain, entries) {
             Ok(rewritten) => {
                 self.ours = if entries.is_empty() {
                     Ours::Gone
@@ -451,9 +568,37 @@ impl Ladder {
     }
 }
 
+/// A block this ladder could not clear is a dead run's from here on, and the
+/// next pass of another one takes it out.
+impl Drop for Ladder {
+    fn drop(&mut self) {
+        let mut all = ladders();
+        let mine =
+            |(path, domain): &(PathBuf, String)| *path == self.path && *domain == self.magic_domain;
+        if let Some(at) = all.iter().position(mine) {
+            all.swap_remove(at);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The organisation of the cells with one, in the shape the code takes now.
+    const MINE: &str = "myorg.example";
+
+    fn render(entries: &[Entry], nl: &str, no_last_line_end: bool) -> String {
+        super::render(MINE, entries, nl, no_last_line_end)
+    }
+
+    fn with_block(original: &[u8], entries: &[Entry]) -> io::Result<Vec<u8>> {
+        super::with_block(original, MINE, |_| true, entries)
+    }
+
+    fn write_block(path: &Path, entries: &[Entry]) -> io::Result<bool> {
+        super::write_block(path, MINE, entries)
+    }
 
     fn e(name: &str, v4: [u8; 4]) -> Entry {
         (name.into(), Ipv4Addr::from(v4), None)
@@ -982,5 +1127,343 @@ mod tests {
         l.tick(&unanswered(1), &names(&[]), false);
         assert!(!l.is_active(), "no names, no block");
         assert_eq!(s.get(), b"::1 localhost\n");
+    }
+
+    /// A block as every version before #5247 wrote it, with no organisation.
+    fn earlier(entry: &str) -> String {
+        format!("{BEGIN}\n2001:db8::9 {entry}\n{END}\n")
+    }
+
+    fn count(bytes: &[u8], text: &str) -> usize {
+        let at = bytes.windows(text.len());
+        at.filter(|w| *w == text.as_bytes()).count()
+    }
+
+    /// A ladder of the organisation with this domain, on the hosts rung with
+    /// one device, and the map of its names.
+    fn on_the_rung(s: &Scratch, domain: &str) -> (Ladder, super::super::dns::NameMap) {
+        let names = names(&[("alpha", [100, 64, 0, 14])]);
+        let mut l = Ladder::at(s.hosts(), domain.into(), true);
+        l.tick(&unanswered(1), &names, false);
+        (l, names)
+    }
+
+    /// #5247 — each organisation keeps a block of its own: a tick of the one
+    /// leaves the other's names in the file, and once both are there no tick
+    /// writes anything. Each says of itself what the file holds.
+    #[test]
+    fn two_organisations_keep_a_block_each() {
+        let s = Scratch::with(b"::1 localhost\n");
+        let (mut a, a_names) = on_the_rung(&s, "one.example");
+        let (mut b, b_names) = on_the_rung(&s, "two.example");
+        let both = s.get();
+        assert!(has(&both, " alpha.one.example\n"));
+        assert!(has(&both, " alpha.two.example\n"));
+        assert_eq!(count(&both, BEGIN), 2);
+        assert!(both.starts_with(b"::1 localhost\n"));
+
+        for _ in 0..3 {
+            a.tick(&unanswered(1), &a_names, false);
+            assert_eq!(s.get(), both, "nothing to do for the first");
+            b.tick(&unanswered(1), &b_names, false);
+            assert_eq!(s.get(), both, "nothing to do for the second");
+            assert!(a.is_active() && b.is_active());
+        }
+
+        // An update of the one's names is in its own block.
+        let more = names(&[("alpha", [100, 64, 0, 14]), ("beta", [100, 64, 0, 15])]);
+        a.tick(&unanswered(1), &more, false);
+        assert!(has(&s.get(), " beta.one.example\n"));
+        assert!(has(&s.get(), " alpha.two.example\n"));
+        a.tick(&unanswered(1), &a_names, false);
+        assert_eq!(s.get(), both);
+    }
+
+    /// #5247 — an organisation that starts, stops or climbs back to DNS takes
+    /// its own block out and nothing of the other's.
+    #[test]
+    fn an_organisation_that_starts_stops_or_climbs_back_leaves_the_others_block() {
+        let s = Scratch::with(b"::1 localhost");
+        let (mut a, _) = on_the_rung(&s, "one.example");
+        let alone = s.get();
+
+        // It starts: the clear of its construction.
+        let mut b = Ladder::at(s.hosts(), "two.example".into(), true);
+        assert_eq!(s.get(), alone, "the start of the second");
+        let b_names = names(&[("alpha", [100, 64, 0, 14])]);
+        b.tick(&unanswered(1), &b_names, false);
+        assert_ne!(s.get(), alone);
+
+        b.tick(&answered(2), &b_names, false);
+        assert_eq!(s.get(), alone, "the climb back of the second");
+
+        b.tick(&unanswered(3), &b_names, false);
+        b.shutdown();
+        assert_eq!(s.get(), alone, "the stop of the second");
+
+        // With the switch off as well.
+        drop(Ladder::at(s.hosts(), "two.example".into(), false));
+        assert_eq!(s.get(), alone, "a start with the switch off");
+
+        a.shutdown();
+        assert_eq!(s.get(), b"::1 localhost");
+    }
+
+    /// A domain that is the start or the end of another one is another one.
+    #[test]
+    fn a_domain_inside_another_is_not_taken_for_it() {
+        let domains = ["org.example", "myorg.example", "org.example.net", "org"];
+        for leaves in domains {
+            let s = Scratch::with(b"::1 localhost\n");
+            let mut all: Vec<_> = domains.map(|d| on_the_rung(&s, d)).into();
+            for d in domains {
+                assert_eq!(count(&s.get(), &format!(" alpha.{d}\n")), 1, "{d}");
+            }
+            for (l, _) in &mut all {
+                if l.magic_domain == leaves {
+                    l.shutdown();
+                }
+            }
+            for d in domains {
+                let there = usize::from(d != leaves);
+                assert_eq!(
+                    count(&s.get(), &format!(" alpha.{d}\n")),
+                    there,
+                    "{leaves} left, {d}"
+                );
+            }
+        }
+    }
+
+    /// A block of an earlier version names no organisation. Whichever ladder
+    /// comes first takes it out, and no block that names one is taken for it.
+    #[test]
+    fn an_earlier_versions_block_is_cleared_by_whichever_ladder_comes_first() {
+        let s = Scratch::with(format!("::1 localhost\n{}", earlier("old.one.example")).as_bytes());
+        drop(Ladder::at(s.hosts(), "two.example".into(), false));
+        assert_eq!(s.get(), b"::1 localhost\n");
+
+        // Below a living organisation's block, and above it.
+        let (_a, _) = on_the_rung(&s, "one.example");
+        let alone = s.get();
+        let old = earlier("old.one.example");
+        for file in [
+            [alone.as_slice(), old.as_bytes()].concat(),
+            [old.as_bytes(), alone.as_slice()].concat(),
+        ] {
+            s.put(&file);
+            drop(Ladder::at(s.hosts(), "two.example".into(), false));
+            assert_eq!(s.get(), alone);
+        }
+    }
+
+    /// A run that was killed leaves its blocks, and an organisation may have
+    /// left the device since. The first ladder of the next run takes out every
+    /// block that no ladder of this process keeps, as it always did.
+    #[test]
+    fn a_dead_runs_block_goes_whichever_organisation_it_was_of() {
+        let s = Scratch::with(b"::1 localhost");
+        for d in ["one.example", "gone.example"] {
+            drop(on_the_rung(&s, d));
+        }
+        let (_a, _) = on_the_rung(&s, "one.example");
+        assert!(has(&s.get(), " alpha.one.example\n"));
+        assert!(!has(&s.get(), "gone.example"), "nobody else comes for it");
+
+        // One that could not clear its own at its stop is gone as well.
+        let (mut b, _) = on_the_rung(&s, "two.example");
+        let both = s.get();
+        s.unreadable();
+        b.shutdown();
+        drop(b);
+        s.readable_again(&both);
+        drop(Ladder::at(s.hosts(), "three.example".into(), false));
+        assert!(!has(&s.get(), "two.example"));
+        assert!(has(&s.get(), " alpha.one.example\n"));
+    }
+
+    /// A block without its END ends at the next BEGIN of ours at the latest:
+    /// what is below that is another organisation's.
+    #[test]
+    fn a_block_without_its_end_does_not_take_the_next_one_with_it() {
+        let s = Scratch::with(b"::1 localhost\n");
+        let (mut a, a_names) = on_the_rung(&s, "one.example");
+        let (mut b, _) = on_the_rung(&s, "two.example");
+        let both = String::from_utf8(s.get()).unwrap();
+        // The first END is the first organisation's.
+        s.put(both.replacen(&format!("{END}\n"), "", 1).as_bytes());
+
+        a.tick(&unanswered(1), &a_names, false);
+        assert_eq!(s.get(), both.as_bytes(), "the first has its END again");
+
+        s.put(both.replacen(&format!("{END}\n"), "", 1).as_bytes());
+        a.shutdown();
+        assert!(!has(&s.get(), "one.example"));
+        assert!(has(&s.get(), " alpha.two.example\n"));
+        b.shutdown();
+        assert_eq!(s.get(), b"::1 localhost\n");
+    }
+
+    /// A line that someone puts between two blocks, or below them, stays, and
+    /// what is around it as well.
+    #[test]
+    fn a_line_between_two_blocks_stays() {
+        for (line, left) in [
+            (
+                &b"2001:db8::5 fileserver\n"[..],
+                &b"::1 localhost\n2001:db8::5 fileserver\n"[..],
+            ),
+            (
+                b"2001:db8::5 fileserver",
+                b"::1 localhost\n2001:db8::5 fileserver",
+            ),
+        ] {
+            for first_goes_first in [true, false] {
+                let s = Scratch::with(b"::1 localhost");
+                let (mut a, _) = on_the_rung(&s, "one.example");
+                s.put(&[&s.get(), line].concat());
+                let (mut b, _) = on_the_rung(&s, "two.example");
+                assert!(has(&s.get(), " alpha.one.example\n"));
+                assert!(has(&s.get(), "\n2001:db8::5 fileserver\n"));
+                if first_goes_first {
+                    a.shutdown();
+                    b.shutdown();
+                } else {
+                    b.shutdown();
+                    a.shutdown();
+                }
+                assert_eq!(
+                    s.get().escape_ascii().to_string(),
+                    left.escape_ascii().to_string()
+                );
+            }
+        }
+    }
+
+    /// Three organisations come, change and go in every order, up to six steps
+    /// long. At each step the file starts with every byte it had, holds one
+    /// block for each that is there and none for another, and is the file it
+    /// was once all are gone, whichever is the last.
+    #[test]
+    fn every_order_of_coming_and_going_keeps_every_byte() {
+        const DOMAINS: [&str; 3] = ["one.example", "two.example", "three.example"];
+
+        fn pass(file: &[u8], org: usize, version: u8) -> Vec<u8> {
+            let entries = match version {
+                0 => Vec::new(),
+                v => vec![e(&format!("v{v}.{}", DOMAINS[org]), [100, 64, 0, 14])],
+            };
+            super::with_block(file, DOMAINS[org], |_| true, &entries).unwrap()
+        }
+
+        fn walk(original: &[u8], file: &[u8], there: [u8; 3], left: u32) {
+            let shown = |b: &[u8]| b.escape_ascii().to_string();
+            assert!(file.starts_with(original), "{there:?}: {}", shown(file));
+            for (org, version) in there.iter().enumerate() {
+                assert_eq!(
+                    count(file, &format!(".{}", DOMAINS[org])),
+                    usize::from(*version != 0),
+                    "{there:?}: {}",
+                    shown(file)
+                );
+                assert_eq!(pass(file, org, *version), file, "in step: {there:?}");
+            }
+            for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2]] {
+                let end = order.iter().fold(file.to_vec(), |f, org| pass(&f, *org, 0));
+                assert_eq!(shown(&end), shown(original), "{there:?}, then {order:?}");
+            }
+            if left == 0 {
+                return;
+            }
+            for org in 0..3 {
+                // Not there: it comes. There: it changes once, then it goes.
+                let version = (there[org] + 1) % 3;
+                let mut next = there;
+                next[org] = version;
+                walk(original, &pass(file, org, version), next, left - 1);
+            }
+        }
+
+        for original in [
+            &b""[..],
+            b"\n",
+            b"::1 localhost\n",
+            b"::1 localhost",
+            b"::1 localhost\r\n",
+            b"::1 localhost\r\n2001:db8::5 fileserver",
+            b"::1 localhost\r",
+            b"::1 localhost\r\n2001:db8::5 fileserver\n\n",
+            b"\xef\xbb\xbf",
+            b"\xef\xbb\xbf# B\xfcro",
+        ] {
+            walk(original, original, [0; 3], 6);
+        }
+    }
+
+    /// The two lines every earlier version looks for, whole, are around every
+    /// organisation's block: after a rollback it clears them all.
+    #[test]
+    fn an_earlier_version_clears_the_block_of_every_organisation() {
+        // `strip_block` as agent 0.4.259 has it.
+        fn strip_block(content: &str) -> String {
+            let mut out: Vec<&str> = Vec::new();
+            let mut inside = false;
+            for line in content.lines() {
+                let t = line.trim();
+                if t == "# BEGIN roomler magicdns (managed — edits here are overwritten)" {
+                    inside = true;
+                    continue;
+                }
+                if t == "# END roomler magicdns" {
+                    inside = false;
+                    continue;
+                }
+                if !inside {
+                    out.push(line);
+                }
+            }
+            out.join("\n")
+        }
+
+        let s = Scratch::with(b"::1 localhost");
+        let (_a, _) = on_the_rung(&s, "one.example");
+        let (_b, _) = on_the_rung(&s, "two.example");
+        let file = [&s.get(), &b"2001:db8::5 fileserver\n"[..]].concat();
+        assert_eq!(
+            strip_block(std::str::from_utf8(&file).unwrap()),
+            "::1 localhost\n2001:db8::5 fileserver"
+        );
+    }
+
+    /// Two runtimes of one process write the file at the same moment, over and
+    /// over: neither puts it back as it was before the other's write.
+    #[test]
+    fn two_ladders_at_once_lose_nothing_of_each_other() {
+        let original = b"# B\xfcro\n2001:db8::5 fileserver";
+        let s = Scratch::with(original);
+        let turn = std::sync::Barrier::new(2);
+        let run = |domain: &str| {
+            let names = names(&[("alpha", [100, 64, 0, 14])]);
+            let mut l = Ladder::at(s.hosts(), domain.into(), true);
+            let mut lost = 0;
+            for n in 0..50 {
+                turn.wait();
+                l.tick(&unanswered(2 * n + 1), &names, false);
+                turn.wait();
+                let there = count(&s.get(), &format!(" alpha.{domain}\n"));
+                lost += usize::from(there != 1 || !l.is_active());
+                turn.wait();
+                l.tick(&answered(2 * n + 2), &names, false);
+                turn.wait();
+                lost += count(&s.get(), &format!(" alpha.{domain}\n"));
+            }
+            lost
+        };
+        let lost = std::thread::scope(|t| {
+            let other = t.spawn(|| run("one.example"));
+            (run("two.example"), other.join().unwrap())
+        });
+        assert_eq!(lost, (0, 0));
+        assert_eq!(s.get(), original);
     }
 }
