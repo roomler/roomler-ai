@@ -2329,7 +2329,8 @@ impl OverlayRuntime {
 
         // Inbound writer: decrypted packets → TUN. Independent of the
         // device, so it's a plain spawned task.
-        let inbound = tokio::spawn(write_inbound(tun.clone(), tun_rx));
+        let inbound =
+            crate::driver::AbortOnDrop::new(tokio::spawn(write_inbound(tun.clone(), tun_rx)));
 
         // node_id → installed carrier (pubkey/IP/kind/install-time).
         let mut by_node: HashMap<ObjectId, Installed> = HashMap::new();
@@ -2865,19 +2866,6 @@ impl OverlayRuntime {
             socks5_port: self.netstack_socks,
             ..Default::default()
         };
-        self.reconcile_exit_routing(&mut wg, &tun, &by_node, &current_peers, &mut exit_state)
-            .await;
-
-        // Unification P1 — first LocalAPI view, so `roomler status` right after
-        // join isn't empty until the first sweep (carries the exit-node status).
-        self.publish_view(
-            &self_ip,
-            &by_node,
-            &current_peers,
-            &upgrade_probes,
-            exit_node_status(self.exit_node.as_deref(), &exit_state),
-            &wg,
-        );
 
         // Phase C (D8) — re-upgrade tick counter (see `REUPGRADE_EVERY_N_TICKS`).
         let mut reupgrade_ticks: u32 = 0;
@@ -2913,7 +2901,7 @@ impl OverlayRuntime {
         // no blocking-pool waiters) and shares the structure harmlessly.
         let (tun_pkt_tx, tun_pkt_rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_QUEUE_PKTS);
         let reader_tun = tun.clone();
-        let tun_reader = tokio::spawn(async move {
+        let tun_reader = crate::driver::AbortOnDrop::new(tokio::spawn(async move {
             loop {
                 match reader_tun.read_packet().await {
                     Ok(pkt) => {
@@ -2945,7 +2933,7 @@ impl OverlayRuntime {
                     }
                 }
             }
-        });
+        }));
 
         // P1 (S6) — the dedicated OUTBOUND PUMP: TUN packets → encapsulate →
         // carrier, in its own task via the shared [`WgSender`], so NO control
@@ -2961,7 +2949,7 @@ impl OverlayRuntime {
         // #2952 — the device lives for this whole run (never rebuilt), so one
         // handle to its probe-latch wake serves the loop below.
         let probe_wake = wg.probe_latch_wake();
-        let mut outbound_pump = tokio::spawn(async move {
+        let mut outbound_pump = crate::driver::AbortOnDrop::new(tokio::spawn(async move {
             let mut rx = tun_pkt_rx;
             while let Some(pkt) = rx.recv().await {
                 let t0 = Instant::now();
@@ -2971,7 +2959,25 @@ impl OverlayRuntime {
                 warn_if_slow("pump:send_ip_packet", t0);
             }
             debug!("overlay: TUN reader ended; outbound pump exiting");
-        });
+        }));
+
+        // ⚠️ #5255 — behind the reader and the pump, and behind the first install.
+        // This puts the default route into the adapter and then waits for a DNS
+        // change, minutes on a busy PC: until the adapter is read, everything the
+        // PC sends to the internet is lost in it.
+        self.reconcile_exit_routing(&mut wg, &tun, &by_node, &current_peers, &mut exit_state)
+            .await;
+
+        // Unification P1 — first LocalAPI view, so `roomler status` right after
+        // join isn't empty until the first sweep (carries the exit-node status).
+        self.publish_view(
+            &self_ip,
+            &by_node,
+            &current_peers,
+            &upgrade_probes,
+            exit_node_status(self.exit_node.as_deref(), &exit_state),
+            &wg,
+        );
 
         // #3562 — a setup that failed is retried, with a backoff, only while
         // the offer is withdrawn: a 5 s clock asks the tracker whether a retry
@@ -3062,7 +3068,7 @@ impl OverlayRuntime {
                 }
                 // P1 (S6) — the pump ending is the session-fatal signal the
                 // TUN-reader `None` used to be.
-                _ = &mut outbound_pump => {
+                _ = &mut *outbound_pump => {
                     debug!("overlay: outbound pump ended; runtime exiting");
                     break;
                 },
@@ -9912,6 +9918,73 @@ mod tests {
             .await
             .expect("runtime must exit once the outbound pump dies")
             .unwrap();
+    }
+
+    /// #5255 — with an exit node the start puts the default route into the adapter,
+    /// and then waits for its first DNS change, which can take minutes on a busy PC.
+    /// Nobody read the adapter until then, so the PC had no internet. The adapter is
+    /// read, and its packets reach the exit, however long that change takes. And a
+    /// start that is given up in that time leaves no reader behind: the next one has
+    /// the same adapter, and two readers would share its packets.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_internet_passes_while_the_starts_dns_change_waits() {
+        let (a, b) = (WgKeypair::generate(), WgKeypair::generate());
+        let sock_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sock_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let (addr_a, addr_b) = (sock_a.local_addr().unwrap(), sock_b.local_addr().unwrap());
+        let (mut exit, mut at_the_exit) = WgDevice::new(b.secret.clone());
+        let back = Carrier::direct(sock_b, addr_a);
+        exit.add_peer(a.public.to_bytes(), IP_A, back, false);
+
+        let (out, mut out_rx) = mpsc::channel::<ClientMsg>(16);
+        let (evt, evt_rx) = mpsc::channel::<OverlayEvent>(16);
+        let (tun, from_the_pc, _to_the_pc) = MockTun::new();
+        let left_behind = Arc::downgrade(&tun);
+        let tf: TunFactory = Box::new(move |_, _, _| Ok(tun.clone() as Arc<dyn TunIo>));
+        let links = Arc::new(LoopbackLinks {
+            sock: sock_a,
+            dst: addr_b,
+        });
+        let rt = OverlayRuntime::new(a, out, links, tf, 1280)
+            .with_exit_node(Some("exit".into()), vec![]);
+        let (asked, mut dns_change) = mpsc::unbounded_channel();
+        let start = tokio::spawn(route_guard::HELD_STEER.scope(asked, rt.run(evt_rx, vec![])));
+        let _ = out_rx.recv().await;
+        let exit_peer = NetmapPeer {
+            name: "exit".into(),
+            routes: vec!["0.0.0.0/0".into()],
+            ..peer(&b, "100.64.0.2")
+        };
+        evt.send(OverlayEvent::Netmap {
+            self_ip: "100.64.0.1".into(),
+            network: net(),
+            peers: vec![exit_peer],
+        })
+        .await
+        .unwrap();
+        let bound = Duration::from_secs(10);
+        let waits = tokio::time::timeout(bound, dns_change.recv()).await;
+        assert!(waits.is_ok_and(|w| w.is_some()), "the start's DNS change");
+
+        let packet = synthetic_ipv4(IP_A, Ipv4Addr::new(203, 0, 113, 9), b"to the internet");
+        let passes = tokio::time::timeout(bound, async {
+            loop {
+                from_the_pc.send(packet.clone()).expect("the adapter");
+                let got = tokio::time::timeout(Duration::from_millis(200), at_the_exit.recv());
+                if got.await.is_ok_and(|p| p.as_ref() == Some(&packet)) {
+                    return;
+                }
+            }
+        });
+        assert!(passes.await.is_ok(), "nobody reads the adapter");
+
+        start.abort();
+        let _ = start.await;
+        let t0 = Instant::now();
+        while left_behind.strong_count() > 0 {
+            assert!(t0.elapsed() < bound, "somebody still has the adapter");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// #5253 — a packet the device does not take is one lost packet, not the
