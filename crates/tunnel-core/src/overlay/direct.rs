@@ -741,6 +741,15 @@ pub fn follow_mbb_enabled() -> bool {
     on_unless_switched_off("OVERLAY_FOLLOW_MBB")
 }
 
+/// #3618 — a direct path that passes handshakes and loses data is dialled less and less
+/// also where the peer sent no `/derp` frame (`ROOMLERD_OVERLAY_DATA_PROOF`, default ON;
+/// `follow::only_handshakes_pass`), and a Major net change voids what was asked before it.
+/// `=0` ⇒ 60 s each time, as before. With `ROOMLERD_OVERLAY_FOLLOW_MBB=0` this end asks
+/// nothing either. It acts on this node only.
+pub fn data_proof_enabled() -> bool {
+    on_unless_switched_off("OVERLAY_DATA_PROOF")
+}
+
 /// FR-139 P2 — a restarted node sends no stray `/derp` frame
 /// (`ROOMLERD_OVERLAY_DERP_QUIET`, default ON): the `/derp` writer drops a
 /// carrier frame that was queued before its socket registered, for a carrier a
@@ -2954,5 +2963,27 @@ mod tests {
         assert!(srflx_punch_worth_trying(Some("symmetric"), None));
         assert!(srflx_punch_worth_trying(None, Some("symmetric")));
         assert!(srflx_punch_worth_trying(None, None));
+    }
+
+    /// #3618 — the switch goes by the name in the docs. This test binary once more, because
+    /// the environment is one for all the cells of a process.
+    #[test]
+    fn the_data_proof_switch_has_the_name_in_the_docs() {
+        const VALUE: &str = "DATA_PROOF_CELL_EXPECTS";
+        if let Ok(on) = std::env::var(VALUE) {
+            assert_eq!(data_proof_enabled(), on == "on");
+            return;
+        }
+        for (value, on) in [("0", "off"), ("1", "on")] {
+            let name = "overlay::direct::tests::the_data_proof_switch_has_the_name_in_the_docs";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(VALUE, on)
+                .env("ROOMLERD_OVERLAY_DATA_PROOF", value)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        }
     }
 }

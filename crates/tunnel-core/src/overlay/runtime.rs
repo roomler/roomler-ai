@@ -393,6 +393,9 @@ struct Installed {
     /// whose answer is believed, and the packets it had brought by then
     /// (`follow::stay_was_wrong`).
     follow_asked: Option<(Instant, u64)>,
+    /// #3618 — when the sweep asked whether THIS carrier, which never brought a data
+    /// packet, passes handshakes (`follow::only_handshakes_pass`).
+    data_asked: Option<Instant>,
     /// FR-139 — a `/derp` frame of the peer's came while a direct probe had the
     /// slot a follow needs (`start_owed_follows`).
     follow_owed: bool,
@@ -502,6 +505,7 @@ impl Installed {
             reinit_window_from: now,
             follow_stayed: None,
             follow_asked: None,
+            data_asked: None,
             follow_owed: false,
             tier,
         }
@@ -1364,6 +1368,10 @@ pub struct OverlayRuntime {
     /// ([`follow_mbb_enabled`](crate::overlay::direct::follow_mbb_enabled), read
     /// once at construction).
     follow_mbb: bool,
+    /// #3618 — the sweep asks before it gives a carrier up that never brought data
+    /// ([`data_proof_enabled`](crate::overlay::direct::data_proof_enabled), read once
+    /// at construction).
+    data_proof: bool,
     /// P1 (S6) test hook — when non-zero, the Netmap arm sleeps this long at its
     /// top (async — the arm is genuinely busy on the loop for the duration).
     /// Lets `control_stall_does_not_delay_outbound` prove a fat control arm can
@@ -1591,6 +1599,7 @@ impl OverlayRuntime {
             disco_paths: std::sync::Mutex::new(Vec::new()),
             tick_late_ms: std::sync::atomic::AtomicU64::new(0),
             follow_mbb: crate::overlay::direct::follow_mbb_enabled(),
+            data_proof: crate::overlay::direct::data_proof_enabled(),
             #[cfg(test)]
             test_netmap_stall_ms: Arc::default(),
         }
@@ -1632,6 +1641,7 @@ impl OverlayRuntime {
             disco_paths: std::sync::Mutex::new(Vec::new()),
             tick_late_ms: std::sync::atomic::AtomicU64::new(0),
             follow_mbb: crate::overlay::direct::follow_mbb_enabled(),
+            data_proof: crate::overlay::direct::data_proof_enabled(),
             #[cfg(test)]
             test_netmap_stall_ms: Arc::default(),
         }
@@ -1647,6 +1657,22 @@ impl OverlayRuntime {
     fn shadow<R>(&self, f: impl FnOnce(&mut PathShadow) -> R) -> Option<R> {
         let mut s = self.path_shadow.lock().unwrap_or_else(|p| p.into_inner());
         Some(f(&mut s))
+    }
+
+    /// rc.225, P3 PR-A — `p` advertises other direct endpoints than before
+    /// ([`direct_endpoints_changed`]): a clean slate in the monitor (penalties, strikes
+    /// AND quality — F1). A tier held for lost data (#3618) stays held, unless one of the
+    /// addresses is new, and the line names the tiers whose hold that ended.
+    fn forget_path_evidence(&self, p: &NetmapPeer) {
+        let (lan, srflx) = (&p.lan_endpoints, &p.srflx_endpoints);
+        let ended = self.shadow(|s| {
+            s.mon
+                .on_endpoint_change(&p.node_id, lan, srflx, Instant::now())
+        });
+        debug!(
+            peer = %p.node_id, holds_ended = ?ended.unwrap_or_default(),
+            "overlay: peer's direct endpoints changed — cleared its path-monitor evidence"
+        );
     }
 
     /// Phase 1 — set the subnet routes this node advertises as a router.
@@ -1977,6 +2003,8 @@ impl OverlayRuntime {
                                 penalty: t.penalty,
                                 score: t.score,
                                 fails: t.fails,
+                                lost_data_s: t.lost_data_s,
+                                lost_data_strikes: t.lost_data_strikes,
                             })
                             .collect(),
                         relayed_instead_s: e.relayed_instead_s,
@@ -2065,9 +2093,11 @@ impl OverlayRuntime {
             // ends advertise this.
             supports_server_relay_strategy: crate::overlay::direct::server_relay_strategy_enabled(),
             supports_derp_floor: crate::overlay::direct::derp_floor_enabled(),
-            // Data-probe — this build's engine answers the overlay-native
-            // echo inline (wired in `process_inbound`), so advertise it.
-            supports_overlay_echo: true,
+            // The overlay-native echo has had no responder since #425 took the
+            // in-tunnel data-probe out. rc.346 and rc.347 still send it to a peer that
+            // claims one, and give a carrier up when no answer comes; without the claim
+            // they send an ICMP echo, which the OS answers. Nothing else reads this.
+            supports_overlay_echo: false,
             // FR-19 P4b — advertised only with `overlay_org_relay` on: the
             // server pushes `relay_session` frames only to a node that says it
             // can act on them, and a session on a build that cannot is a black
@@ -4137,7 +4167,7 @@ impl OverlayRuntime {
                             // Our view of the old sockets goes too — holding
                             // it would keep the ports alive past the ack.
                             direct_ctx = None;
-                            self.shadow(|s| s.mon.on_local_rebuild());
+                            self.shadow(|s| s.mon.on_local_rebuild(Instant::now()));
                             let _ = ack.send(()).await;
                             warn_if_slow("arm:plane_teardown", t_arm);
                         }
@@ -4273,10 +4303,7 @@ impl OverlayRuntime {
                             if let Some(old) = old_peers.get(&p.node_id)
                                 && direct_endpoints_changed(old, p)
                             {
-                                // P3 PR-A — same clean slate in the monitor
-                                // (penalties, strikes AND quality — F1).
-                                self.shadow(|s| s.mon.on_endpoint_change(&p.node_id));
-                                debug!(peer = %p.node_id, "overlay: peer's direct endpoints changed — cleared its path-monitor evidence");
+                                self.forget_path_evidence(p);
                             }
                         }
                         // The full netmap is AUTHORITATIVE: anything we still
@@ -4356,10 +4383,7 @@ impl OverlayRuntime {
                             if let Some(old) = current_peers.insert(p.node_id, p.clone())
                                 && direct_endpoints_changed(&old, p)
                             {
-                                // P3 PR-A — same clean slate in the monitor
-                                // (penalties, strikes AND quality — F1).
-                                self.shadow(|s| s.mon.on_endpoint_change(&p.node_id));
-                                debug!(peer = %p.node_id, "overlay: peer's direct endpoints changed — cleared its path-monitor evidence");
+                                self.forget_path_evidence(p);
                             }
                         }
                         // P4 — a delta can change a peer's grant without any

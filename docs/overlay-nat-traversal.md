@@ -592,7 +592,9 @@ cascade's guarantees while replacing its reactive counters:
   peer is not reachable over /derp"** — its WS is down, or (pre-#27) it never
   followed us here — which is a different investigation entirely.
 - **Resets.** An endpoint change (roam) clears penalties, strikes, and `Q` —
-  new endpoints make old evidence stale. Forced-DERP remains a **server
+  new endpoints make old evidence stale. It leaves the holdoff of a follow alone, and a
+  tier's own hold for lost data goes only by a new address
+  ([below](#what-ends-a-tiers-hold-early)). Forced-DERP remains a **server
   override**: the monitor annotates the pinned window and never selects
   against it, because only the server can flip both ends of a pair
   atomically.
@@ -750,11 +752,10 @@ packets are lost:
   answered, and it brought no packet since. A carrier that never brought one gets the
   holdoff. One that had brought some before the question counts as silent: 60 s once, then
   the holdoff.
-- **What still costs a plain 60 s**, as before FR-139: a round without a frame after the 15 s
-  promote grace. The give-up comes at 18 to 23 s, so a peer that sends only its 15 s ping
-  gives a frame in that window in roughly one round of three, and the wait climbs only in
-  those. A path that loses only what the peer sends gives none: the peer hears this end
-  there, comes onto the path too, and sends no data over `/derp`.
+- **And a give-up without a frame is remembered too**, because this end asks by itself
+  ([below](#a-path-that-passes-handshakes-and-loses-data)): 60 s the first time, then a hold
+  on the tier that lost the data, and on no other. It is no word of the peer's, so it is not
+  in the holdoff of a follow, and neither climbs on the other's ladder.
 - ⚠️ **Silence is cheap once, not each time.** Take a pair in which only the end that
   follows can dial, and that end only answers, as in a download. If its path loses the
   peer's packets for 25 s in every 150 s, 60 s each time would change the pair's carrier
@@ -779,7 +780,150 @@ packets are lost:
   the carrier for a silent one, once.
 - **Which one it was:** `booked="own-penalty"` or `booked="holdoff"` on the line of the
   follow, or of the give-up (`direct carrier didn't establish`). In `roomler why` the holdoff reads `HELD DOWN`, and the 60 s is the tier's own
-  `penalty`.
+  `penalty`. A give-up that this end found by itself has words of its own
+  ([below](#what-to-read-when-a-tier-is-held)).
+
+#### A path that passes handshakes and loses data
+
+Each handshake on such a path succeeds, so the pair goes direct, goes dark, gives the path
+up and dials it again. A frame of the peer's says so only when it comes after the 15 s
+promote grace and before the give-up at 18 to 23 s. A peer that sends nothing but its 15 s
+ping manages that in roughly one round of three. A peer that hears this end comes onto the
+path too and sends none, and one that left `/derp` for TURN sends none either. Such rounds
+cost a plain 60 s each, about 20 s dark in every 80, for as long as the path stayed so.
+
+So this end asks by itself (`only_handshakes_pass`, #3618). A direct carrier that never
+brought a data packet gets a forced rekey at its second one-way sweep. If the third gives it
+up and the question was answered, the give-up is remembered for its tier
+(`PathMonitor::on_own_give_up`): 60 s the first time, then that tier is held for 3, 6, 12
+and 15 minutes. Half an hour without such a give-up starts anew, and so do a resume from
+sleep and a Major net change on this host. A question that nothing answered books nothing more: 60 s, as ever.
+
+**The hold is for the tier that lost the data, and for no other.** Where LAN loses it and
+srflx is good, the pair uses srflx. A holdoff that a frame of the peer's books is for every
+direct tier, as before. Where LAN and srflx both lose data, each climbs by itself, and the
+pair is dialled twice as often as with one.
+
+"Data packet" takes in the empty ones, because WireGuard answers by itself, below the peer's
+firewall, its ACL and its OS, and in every release:
+
+| WireGuard sends | When | It says |
+|---|---|---|
+| an empty packet | every 25 s, whatever else is sent. Not while a handshake of its own waits for the answer | the peer's data arrives here |
+| an empty packet | about 10 s after the peer sent last, if data of ours came in after that | data arrives both ways |
+| what it sends, on the old session | until a data packet of ours arrives on the session that we asked for | ours does not arrive there yet |
+
+Each has an exception. A packet that comes in the 250 ms timer tick of the peer's last own one
+is never answered, if none follows it: on a LAN the first one after a handshake is such a packet.
+And after eight questions in a row that no data confirmed, the peer changes over without
+proof, so the last row proves nothing after a run of questions.
+
+A peer that is on a path that works has therefore sent one before the second sweep, 13 s
+after the dial at the earliest. A peer that comes late costs what it cost before.
+
+| What a direct path loses | What happens | What it costs |
+|---|---|---|
+| the data of both ends, or of the end that dials | this end gives it up 18 to 23 s after the dial | a frame past the grace: the holdoff at once. None: 60 s, then this tier's own hold, 3 to 15 min |
+| the data of the end that does not dial | the same, and there never is a frame | 60 s, then this tier's own hold |
+| the data, but only after some came through at each dial | given up after three sweeps, and never asked: the carrier did bring data | 60 s each time, as before |
+| the data of one end, on a pair that was direct already | ⚠️ nobody gives it up. The peer's own ping arrives every 15 s and starts the count again, and the peer sends too little to count | nothing, and both ends are dark for as long as it lasts: 180 of 180 s in the lab |
+| only long packets | ⚠️ small ones pass and a transfer hangs. Only QUIC-over-TURN notices (#2819) | nothing |
+| nothing. Only this end has something to say, and the peer's firewall drops the answer to its ping | given up after three sweeps, on a path that works | 60 s each time, with an exception (below) |
+
+- **18 to 23 s holds if this end sends in each sweep.** An end with nothing but its 15 s
+  ping is never counted: no question, no give-up. In the first row a frame of the peer's
+  moves such a pair, in the second nothing does.
+- ⚠️ **The last row can be remembered after all.** The peer's 10 s start anew when something
+  of ours reaches it. If a net change on this host makes it ask within 10 s before the second
+  sweep, or if the peer's one empty packet is lost, this end asks and is answered. The second
+  such give-up within 30 minutes holds the tier.
+
+- ⚠️ **An empty packet does not end the one-way count**, though that would save the pair of
+  the last row. A pair that loses long packets, with the same firewall, looks the same from
+  here: the empty packet answers this end's own ping, which is short. In a model of the
+  timers the count frees that pair within 15 s in 400 of 400 runs. If an empty packet
+  counted as an answer it would in 27 of 400, and the rest stay as they are for as long as
+  the path does.
+- **The daemon's ping and WireGuard have the same 15 s.** WireGuard asks for a handshake when
+  it sent data and heard nothing for 15 s, so on a quiet pair now and then a ping sets one
+  off, with a WARN and no harm. A ping every 13 s would end that, and would also take away
+  most of the chance in which the third row ends by itself: 30 of 400 runs in 15 minutes,
+  where 15 s gives 111.
+- **A Major net change voids the question**, this end's own and the one a frame asked. An
+  answer from before it says nothing of the path that is there now.
+- `ROOMLERD_OVERLAY_DATA_PROOF=0` turns this section off on its own node: 60 s each time, no
+  tier is held, and a question outlives a Major change. With
+  `ROOMLERD_OVERLAY_FOLLOW_MBB=0` this end asks nothing either.
+
+##### What ends a tier's hold early
+
+A peer that moves to another network has another path, and it should not wait out a hold that
+the old one earned. But the peer's list of addresses changes far more often than the peer
+moves: a control socket that reconnects takes the public address back and advertises it
+again, and a NAT gives it another port. A hold that ended with each such change would be no
+hold. So this is the rule (`LostData`, `path.rs`):
+
+| What happens | The hold |
+|---|---|
+| the peer advertises, for this tier, an IP address that no give-up of this chain went to. A chain is the give-ups with at most 30 minutes between one and the next | ends at once |
+| another port, the same address again, an address less, an empty list, a change on the other tier only | stays |
+| the peer moved while it was dialled | the give-up looks at the list once, and does not hold a new address |
+| this end's own sockets are rebuilt | ends, once a chain |
+| this host resumes from sleep, or has a Major net change | everything of it is forgotten |
+| a handshake of the peer's own comes in on the tier | stays, and it is answered |
+
+The strikes stay when a hold ends early, so a new address that is no better gets the next
+longer one.
+
+⚠️ **The price: four tries.** Four give-ups of a chain may have a new address behind them.
+After that the holds run their time, whatever the peer advertises, so a peer that gets a new
+address every few minutes on paths that all lose data is dialled as seldom as one that stays.
+If such a peer then moves to a good network, it waits for what is left of the hold, 15 minutes
+at most. An address that the peer shows between two dials and takes back before the next one
+counts too. One whose path brought data does not.
+
+⚠️ **Two peers behind one public address use the relay while LAN is held.** They do not dial
+each other's public address as long as their LAN passes handshakes, because a router that
+loops such a packet back is the exception (`srflx_hairpin_pointless`). A LAN that passes
+handshakes and loses data looks alive to that rule.
+
+What it comes to, in a model: the real `PathMonitor` asked at its own times, on paths that
+pass every handshake at once, with one peer, no loss and no NAT. It is not a measurement. Each
+cell is the mean and then the worst of the runs, first with the switch off, then on
+(`an_hour_on_paths_that_lose_data` and
+`a_peer_that_moves_to_a_good_path_is_dialled_as_soon_as_ever`, `path.rs`).
+
+| An hour | Dials, off | on | Seconds dark, off | on |
+|---|---|---|---|---|
+| srflx loses data | 40, 40 | 7, 7 | 800, 800 | 140, 140 |
+| the same, and the peer's control socket reconnects every 90 s | 40, 41 | 7, 7 | 810, 820 | 140, 140 |
+| the same, and the peer has another port every 20 s | 90, 91 | 7, 7 | 1801, 1805 | 140, 140 |
+| LAN loses data and srflx is good | 61, 61 | 14, 14 | 620, 620 | 140, 140 |
+| LAN and srflx lose data | 80, 80 | 14, 14 | 1600, 1600 | 280, 280 |
+
+| The peer moves to where srflx is good. Seconds until this end is on it | Off | On |
+|---|---|---|
+| its control socket reconnected every 90 s before | 22, 90 | 10, 10 |
+| every 5 minutes | 39, 95 | 15, 95 |
+| at any moment of the first hour | 27, 95 | 12, 95 |
+| it goes there and back, 6 minutes each | 47, 95 | 11, 95 |
+
+Where LAN is dark and srflx good, the pair is on the relay for 80 s of the hour, and for 310 s
+with the switch off. The 95 s are a move in the middle of a dial: this end gives that dial up,
+waits the plain 60 s and dials on the next walk.
+
+##### What to read when a tier is held
+
+| Where | Words |
+|---|---|
+| the line of the give-up, `direct carrier didn't establish` | `booked="remembered"`: 60 s, and the chain has begun, or the peer has a new address. `booked="tier-hold"`: the tier is held, for the seconds in `tier_hold_s` |
+| `roomler why <peer>` | `HELD OFF` with the tier, the seconds and the strike. `HELD DOWN` is the holdoff of a follow, for every direct tier |
+| `roomler peers --json`, a tier in `why` | `blocked_by: loses-data`, `lost_data_s` and `lost_data_strikes` |
+
+`HELD OFF` says something about the path, never that the peer relays: look for a firewall or a
+VPN at either end that passes small packets of one kind and drops the rest. An older
+`roomler` with a newer daemon prints `loses-data` as the tier's reason and not the line. A
+newer one with an older daemon prints neither.
 
 **Old meets new.** A roll is a mixed fleet, and the end that restarts is the end
 that just updated. The switch, `ROOMLERD_OVERLAY_FOLLOW_MBB=0`, brings the follow without

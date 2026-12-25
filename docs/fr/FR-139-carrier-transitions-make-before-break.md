@@ -545,9 +545,14 @@ flight and at a probe's latch. Twelve points differ from §3.3 and §3.4, or are
   off for 3 minutes and doubled that. Now that give-up books what the follow would have, if the frame asked about
   this carrier in the last 60 s, the carrier answered, and it brought no packet since. It never books more than the
   follow of before this FR, which moved on that very frame. A restart is not touched: the peer's packets come again,
-  and nothing gives the carrier up. Left as it was before this FR: a round without a frame after the grace costs a
-  plain 60 s. A peer that sends only its 15 s ping gives one in roughly one round of three. Where only the
-  peer's data is lost there is none, because the peer comes onto the path and sends no data over `/derp`.
+  and nothing gives the carrier up. A round without a frame after the grace still cost a plain 60 s each time. A
+  peer that sends only its 15 s ping gives one in roughly one round of three. Where only the peer's data is lost
+  there is none, because the peer comes onto the path and sends no data over `/derp`.
+- **So this end asks by itself before it gives up** (`only_handshakes_pass`,
+  `ROOMLERD_OVERLAY_DATA_PROOF`), on a direct carrier that never brought a data packet, not even one of
+  WireGuard's empty ones. An answer, and no data by the next sweep, books 60 s the first time and then a hold on
+  that tier, and on no other. A new address of the peer's opens it early. A Major net change voids both questions.
+  [What it covers and what stays dark](../overlay-nat-traversal.md#a-path-that-passes-handshakes-and-loses-data).
 - **An older peer that restarts twice within 60 s** gets one initiation over `/derp` from that second follow,
   at once, so inside its promote grace of 15 s, where it ignores it. The follow ends 4 s after the frame when
   the carrier answers (`FOLLOW_PACKETS_WITHIN`), before boringtun repeats the initiation at 5 s. Without that
