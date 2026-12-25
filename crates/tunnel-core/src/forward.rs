@@ -726,18 +726,19 @@ pub async fn run_flow(
 
     // Spawn DC → TCP.
     let stats_for_recv = Arc::clone(&stats);
+    let cut = cancel.clone();
     let mut dc_to_tcp = tokio::spawn(async move {
-        pump_dc_to_tcp(write_half, &mut from_dc, flow_id, stats_for_recv).await
+        pump_dc_to_tcp_until_cut(write_half, &mut from_dc, flow_id, stats_for_recv, cut).await
     });
 
     // #2129 — race the two pumps against the session's cancellation. The
     // pumps end themselves on EOF / error; cancellation is the path for a
     // session that ends while this flow is live, where neither pump can end
     // on its own (one waits on a mailbox its own DC pins, the other on an
-    // idle `read`). On cancel, abort both — dropping each pump's TcpStream
-    // half closes the local socket in BOTH directions, so the app/target
-    // sees EOF or RST with no CLOSE-WAIT left behind — and return, releasing
-    // this flow's DC reference.
+    // idle `read`). On cancel, both stop: each drops its half of the local
+    // socket, which closes it with no CLOSE-WAIT left behind, by a reset
+    // where the stream into it was cut (#5211). Then return, releasing this
+    // flow's DC reference.
     let (r1, r2) = tokio::select! {
         pair = async {
             let r1 = (&mut tcp_to_dc).await.unwrap_or(CloseReason::IoError);
@@ -746,9 +747,9 @@ pub async fn run_flow(
         } => pair,
         _ = cancel.cancelled() => (CloseReason::ServerTerminated, CloseReason::ServerTerminated),
     };
-    // Cancelled → stop both halves now; finished → both are already no-ops.
+    // Cancelled → stop this half now; finished → a no-op. The other hears the
+    // same cancel itself: aborted, it would end its half with a FIN.
     tcp_to_dc.abort();
-    dc_to_tcp.abort();
 
     // Log the final tallies before the logger task is aborted, so
     // the operator gets a one-shot summary of the flow's lifetime
@@ -765,8 +766,13 @@ pub async fn run_flow(
     );
     logger_handle.abort();
 
-    if matches!(r1, CloseReason::ServerTerminated) {
-        // #2129 — the session ended out from under a live flow.
+    if [&r1, &r2]
+        .iter()
+        .any(|r| matches!(r, CloseReason::ServerTerminated))
+    {
+        // #2129 — the session ended out from under a live flow. Either half may
+        // say it: with the other already at its end, the cut one can finish the
+        // pair before the cancel's own arm is polled.
         CloseReason::ServerTerminated
     } else if matches!(r1, CloseReason::Eof) && matches!(r2, CloseReason::Eof) {
         CloseReason::Eof
@@ -1350,8 +1356,36 @@ async fn pump_tcp_to_dc(
     }
 }
 
-async fn pump_dc_to_tcp(
+/// [`pump_dc_to_tcp`], cut by `cancel` (#5211). A stream cut before its end was
+/// written must not look complete: whoever reads the local socket until the end
+/// (a download without a length, an upload into a file) would take what came so
+/// far for the whole. So the socket closes with a reset, and what it had not
+/// delivered goes with it. A stream whose end was written before the cut is
+/// whole, and its socket closes as ever.
+async fn pump_dc_to_tcp_until_cut(
     mut write_half: tokio::net::tcp::OwnedWriteHalf,
+    from_dc: &mut mpsc::Receiver<Bytes>,
+    flow_id: u32,
+    stats: Arc<FlowStats>,
+    cancel: FlowCancel,
+) -> CloseReason {
+    tokio::select! {
+        // The cut first: a mailbox that never runs dry must not hold it off.
+        biased;
+        () = cancel.cancelled() => {}
+        ended = pump_dc_to_tcp(&mut write_half, from_dc, flow_id, stats) => return ended,
+    }
+    let tcp: &TcpStream = write_half.as_ref();
+    if let Err(e) = tcp.set_zero_linger() {
+        debug!(flow_id, %e, "tunnel pump: no reset for a cut flow, its socket just closes");
+    }
+    // Dropped, tokio's write half sends a FIN, the very end this must not be.
+    write_half.forget();
+    CloseReason::ServerTerminated
+}
+
+async fn pump_dc_to_tcp(
+    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
     from_dc: &mut mpsc::Receiver<Bytes>,
     flow_id: u32,
     stats: Arc<FlowStats>,
@@ -1688,14 +1722,14 @@ pub(crate) mod tests {
         client_cancel.cancel();
         exit_cancel.cancel();
 
-        let (c_reason, e_reason, app_eof, tgt_eof) =
+        let (c_reason, e_reason, app_cut, tgt_cut) =
             tokio::time::timeout(Duration::from_secs(2), async {
                 let c = (&mut client_flow).await.unwrap();
                 let e = (&mut exit_flow).await.unwrap();
                 let mut b = [0u8; 1];
-                let app_eof = matches!(app.read(&mut b).await, Ok(0) | Err(_));
-                let tgt_eof = matches!(target.read(&mut b).await, Ok(0) | Err(_));
-                (c, e, app_eof, tgt_eof)
+                let app_cut = app.read(&mut b).await.is_err();
+                let tgt_cut = target.read(&mut b).await.is_err();
+                (c, e, app_cut, tgt_cut)
             })
             .await
             .expect("both flows must end within 2 s of cancellation");
@@ -1709,12 +1743,12 @@ pub(crate) mod tests {
             "exit flow reports the session teardown, got {e_reason:?}"
         );
         assert!(
-            app_eof,
-            "the app must see EOF/RST on the client's local socket"
+            app_cut,
+            "the app must see a reset on the client's local socket (#5211)"
         );
         assert!(
-            tgt_eof,
-            "the target must see EOF/RST on the exit's dst socket"
+            tgt_cut,
+            "the target must see a reset on the exit's dst socket (#5211)"
         );
     }
 
@@ -2528,8 +2562,8 @@ pub(crate) mod tests {
             .await
             .expect("the target hears the end within 2 s");
         assert!(
-            matches!(target_closed, Ok(0) | Err(_)),
-            "the target's socket is closed, got {target_closed:?}"
+            target_closed.is_err(),
+            "the target's socket is closed as cut (#5211), got {target_closed:?}"
         );
         let app_closed = tokio::time::timeout(Duration::from_secs(2), apps[0].read(&mut b))
             .await
@@ -2619,6 +2653,51 @@ pub(crate) mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("the {who} hears the end within 2 s"));
             assert!(end.is_err(), "the {who} takes the cut for the end: {end:?}");
+        }
+        offerer.close().await;
+        answerer.close().await;
+    }
+
+    /// #5211 — an app that had closed its own half (its request is out, it only
+    /// reads) hears the cut the same way, and the flow still says its session
+    /// ended, whichever of its two halves stops first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cut_download_of_a_half_closed_app_is_the_sessions_end() {
+        let (offerer, answerer) = open_dc_pair().await;
+        let demux = FlowDemux::install(offerer.dc(0).unwrap(), None).await;
+        for flow_id in 1..=40 {
+            let (from_dc, stats) = demux.register(flow_id).await;
+            let cancel = FlowCanceller::new();
+            let (mut app, client_tcp) = tcp_pair().await;
+            let half_closed = Arc::new(Notify::new());
+            let heard = Arc::clone(&half_closed);
+            let flow = tokio::spawn(run_flow(
+                client_tcp,
+                offerer.dc(0).unwrap(),
+                flow_id,
+                from_dc,
+                Arc::new(move |_fid: u32| heard.notify_one()),
+                stats,
+                cancel.handle(),
+            ));
+            app.shutdown().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), half_closed.notified())
+                .await
+                .expect("the flow reads the app's end");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+
+            cancel.cancel();
+            let mut rest = Vec::new();
+            let (reason, end) = tokio::time::timeout(Duration::from_secs(2), async {
+                (flow.await.unwrap(), app.read_to_end(&mut rest).await)
+            })
+            .await
+            .expect("the flow and its app hear the end within 2 s");
+            assert!(end.is_err(), "flow {flow_id}: cut, not ended: {end:?}");
+            assert!(
+                matches!(reason, CloseReason::ServerTerminated),
+                "flow {flow_id} reports its session's end, got {reason:?}"
+            );
         }
         offerer.close().await;
         answerer.close().await;

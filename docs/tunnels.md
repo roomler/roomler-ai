@@ -1282,8 +1282,8 @@ bound — and must be reported as `pc_failed` no earlier than 20 s in),
 ### ⚠️ The client hears its data channels end, and dials again (#5211)
 
 The exit's reap covers a client that is gone. The reverse was open: on `webrtc-dc-v1` the
-**client** listened to its control channel alone. An SCTP association can end at one end while
-ICE and DTLS stay up, and it says nothing to the other end when it does (no ABORT, no
+**client** listened to its control channel alone. An SCTP association can end on an error at one
+end while ICE and DTLS stay up, and it says nothing to the other end when it does (no ABORT, no
 SHUTDOWN). The exit then sees a live client and goes on accepting each forward request over the
 control plane, so no request times out and the P7 backstop never trips. The forward hung for
 good: new connections were accepted, `roomler flows` showed the flow up, and no log line said
@@ -1295,14 +1295,16 @@ names, and `Carrier::dead` (`crates/tunnel-core/src/driver.rs`) resolves on the 
 
 | What ends | The client hears | The exit hears |
 |---|---|---|
-| the client's association alone | `dc_closed`, in milliseconds | nothing; the client's terminate tells it |
-| the exit's association alone | the terminate that follows the exit's reap | `dc_closed`, in milliseconds |
+| a control socket drops, the client's or the exit's (every server roll) | `dc_closed`: the exit closes its peer, and that sends a DTLS `close_notify`. The next dial waits for the next control socket | the server's terminate, or the loss of its own socket |
+| the client's association alone, on an error | `dc_closed`, in milliseconds | nothing; the client's terminate tells it |
+| the exit's association alone, on an error | what the exit's reap sends: `dc_closed` by its `close_notify`, or the terminate | `dc_closed`, in milliseconds |
 | ICE or DTLS fails | `pc_failed` (ICE: after ~30 s of silence) | `pc_failed` |
 | the client ends the session itself (`roomler kill`, a drained carrier) | nobody listens any more: the carrier is gone | `dc_closed`, or the terminate first |
 
 From there it is the path of every other lost carrier. The client logs `data channels ended` with
-the session and the signal, and sends `rc:tunnel.terminate { io_error }`. The listener holds new
-connections, and dropping the carrier ends its live flows (#2129) and closes the peer. The
+the session and the signal, and sends `rc:tunnel.terminate { io_error }`. The daemon's listener
+holds new connections (the standalone `roomler forward` closes its port until it has dialled
+again), and dropping the carrier ends its live flows (#2129) and closes the peer. The
 flow's one supervisor opens the next session after its usual backoff (1 s, doubling to 30 s, back
 to 1 s after a session that ran 30 s). When both ends notice, the carrier is dead once, so there
 is one new session. A killed flow has no supervisor, so it opens none.
@@ -1310,10 +1312,15 @@ is one new session. A killed flow has no supervisor, so it opens none.
 ⚠️ `Disconnected` is not a signal here either: ICE recovers from it by itself.
 
 Connections that were live are cut, and the app connects again to the same port: a TCP stream
-cannot move to a new session. A remote-desktop session shares the SCTP crate and not this path.
+cannot move to a new session. **What the app sees is a reset, not an end of stream**, so a
+download cut half-way does not pass for a whole one; the target behind the exit sees the same.
+Only a stream whose end had already been written to the app closes as ever, with every byte of
+it (the section on #2129, below). A remote-desktop session shares the SCTP crate and not this
+path.
 
-Locked by `driver::tests::a_dc_carrier_is_dead_when_its_association_ends` (only the client's
-association ends; both ends' ICE and DTLS stay connected),
+Locked by `driver::tests::a_dc_carrier_is_dead_when_its_association_ends` (the client's half:
+nothing comes over the control plane, and its peer connection still reads `connected`),
+`transport::webrtc_dc::tests::a_silent_remote_is_heard_when_ice_fails_not_before` (`pc_failed`),
 `driver::tests::dropping_a_dc_carrier_ends_its_udp_association`, and
 `tunnel::client_mgr::tests::a_forward_whose_data_path_ended_dials_again_once_and_a_killed_one_never`
 (the daemon's flow against an echoing exit).
@@ -1492,15 +1499,24 @@ getting no EOF.
 promptly.** A session-scoped cancellation —
 [`FlowCanceller`](../crates/tunnel-core/src/forward.rs) `forward.rs:530` →
 [`FlowCancel`] `forward.rs:559` — is handed to every `run_flow`, which `select`s
-it against its two pumps. When it fires both pumps are aborted: dropping each
-pump's `TcpStream` half closes the local socket in **both** directions (the app
-or the dst sees EOF/RST, no CLOSE-WAIT), and `run_flow` returns, releasing this
+it against its two pumps. When it fires both pumps stop: each drops its half of the
+`TcpStream`, which closes the local socket in **both** directions (no CLOSE-WAIT), and
+`run_flow` returns, releasing this
 flow's DC reference so the peer's sockets are freed once the peer is closed. The
 flow's `rc:tunnel.tcp.closed` reason is **`ServerTerminated`** — the session was
 torn down, which is neither a clean `Eof` nor a socket `IoError`. A flow's handle can
 also carry the flow's own end (`FlowCancel::with_end`, FR-163), which stops that flow
 alone the same way while its session goes on
 ([below](#a-live-flow-ends-when-the-forward-gate-does-not-admit-it-fr-163)).
+
+⚠️ **A cut stream ends in a reset, never in an end of stream (#5211).** tokio's write half
+sends a FIN when it is dropped, so an app that reads until the end (a download without a
+length) took a cut transfer for a whole one, and so did a target taking an upload. The
+DC → TCP half hears the cancel itself, sets the socket's linger to zero and drops its half
+without the FIN. A stream whose end had been written before the cancel closes as ever:
+nothing already sent is lost. This is `run_flow` only: a flow on `quic-v1` or
+`quic-derp-v1` (`pump_flow_quic`) still ends its local socket with a FIN, and so does the
+other end of a flow that was ended alone (FR-163), which hears of it by the half-close marker.
 
 ⚠️ **A mailbox close alone is not enough.** The demux's in-band
 `HALF_CLOSE_MAGIC` path ends only `pump_dc_to_tcp`; `pump_tcp_to_dc` stays parked
@@ -1526,11 +1542,14 @@ never cuts an established connection.
 
 Locked by lib tests, each shown red with a one-line `// NC2129-*` negative
 control: `forward::tests::a_live_flow_ends_on_both_ends_when_its_session_is_cancelled`
-(a real two-peer DC flow, both ends idle, cancelled → both see EOF within 2 s),
+(a real two-peer DC flow, both ends idle, cancelled → both see a reset within 2 s),
 `driver::tests::dropping_a_dc_carrier_ends_its_live_connection` (the client
 carrier drop), and `tunnel::peer::tests::closing_the_peer_ends_its_live_flows`
 with its exclusion control `a_kept_peer_keeps_its_live_flows`
-(`agents/roomlerd/src/tunnel/peer.rs`).
+(`agents/roomlerd/src/tunnel/peer.rs`). The reset is held by
+`forward::tests::a_cut_flow_ends_in_an_error_not_in_an_end_of_stream` and
+`a_cut_download_of_a_half_closed_app_is_the_sessions_end`, its limit by
+`a_stream_that_had_ended_stays_whole_when_its_session_is_cancelled`.
 
 ### A session the server ends itself closes its QUIC connection at the exit (#4542)
 

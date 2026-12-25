@@ -664,7 +664,8 @@ impl Carrier {
                                 );
                                 // #5211 — it ends with the carrier, as a TCP
                                 // connection does: dropped, it closes the
-                                // app's control connection and its flows.
+                                // app's control connection. A flow of it goes
+                                // when its idle timer does.
                                 tokio::select! {
                                     ended = associate => {
                                         if let Err(e) = ended {
@@ -3865,17 +3866,20 @@ mod tests {
         drop(_client_peer);
     }
 
-    /// #5211 — the client's own SCTP association ends under a live connection
-    /// while ICE and DTLS stay up and the exit hears nothing: no message on the
-    /// control plane, no terminate. The carrier must read dead at once and tell
-    /// the server, and its drop must end the connection and close the peer.
+    /// #5211 — the client's own SCTP association ends under a live connection,
+    /// and nothing is said on the control plane. `stop` closes the client's
+    /// DTLS with it, so the exit hears a `close_notify` here, which the field's
+    /// fault does not send. The client's half is what this holds: its peer
+    /// connection goes on reading `connected`, so only its channels can tell.
+    /// The carrier must read dead at once and tell the server, and its drop
+    /// must end the connection and close the peer.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_dc_carrier_is_dead_when_its_association_ends() {
         use tokio::io::AsyncReadExt;
         use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 
         let session_id = ObjectId::new();
-        let (carrier, mut ctl, client_peer, exit_peer) = dc_carrier_for_test(session_id).await;
+        let (carrier, mut ctl, client_peer, _exit_peer) = dc_carrier_for_test(session_id).await;
         let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut app = tokio::net::TcpStream::connect(local.local_addr().unwrap())
             .await
@@ -3907,8 +3911,8 @@ mod tests {
             .await
             .expect("the carrier reads dead once its association ended");
         assert!(
-            client_peer.is_connected() && exit_peer.is_connected(),
-            "ICE and DTLS outlived the association at both ends"
+            client_peer.is_connected(),
+            "the peer connection's state does not tell"
         );
         loop {
             match next_client_msg(&mut ctl.sink_rx, "TunnelTerminate").await {
