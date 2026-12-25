@@ -32,7 +32,7 @@ says `active` only on that answer
 The org's MagicDNS domain and its upstream resolvers are the org's settings
 (`…/magic-dns`, the web app's **Network → MagicDNS** page), and every overlay node of
 the org applies them: its resolver answers for the domain and forwards every other
-name upstream, and under an exit node the host's whole DNS goes there (`dns.rs:716`).
+name upstream, and under an exit node the host's whole DNS goes there (`dns.rs:752`).
 
 | Route | Who | Why |
 |---|---|---|
@@ -339,9 +339,9 @@ measured 2 s after it (kicks that come together cost one lookup):
 
 | Kick | Where |
 |---|---|
-| the steer is written late, once the resolver binds | `runtime.rs:3262` |
-| the resolver gets its socket back | `runtime.rs:3281` |
-| the network materially moves (a VPN connects, the default route changes). netstate publishes at most two such changes per 120 s, and one while a VPN's route war flaps the default route, so the war never drives it | `runtime.rs:3661` |
+| the steer is written late, once the resolver binds | `runtime.rs:3268` |
+| the resolver gets its socket back | `runtime.rs:3287` |
+| the network materially moves (a VPN connects, the default route changes). netstate publishes at most two such changes per 120 s, and one while a VPN's route war flaps the default route, so the war never drives it | `runtime.rs:3667` |
 | the host slept: the wall clock ran more than 30 s past the monotonic one, which stops in a suspend on Linux and macOS | `dns_probe.rs:104` |
 
 Each reading says when the next one comes (`next_at_ms`), so a client reads a

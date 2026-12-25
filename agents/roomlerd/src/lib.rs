@@ -418,7 +418,10 @@ fn purge_at_exit(dns_wait: Option<std::time::Duration>, say_look: bool) -> bool 
     #[cfg(feature = "overlay-l3")]
     {
         // #5223 — an exit that skipped the run loop's stop says it here.
-        tunnel_core::overlay::dns::note_stopping();
+        let late = tunnel_core::overlay::dns::note_stopping();
+        if dns_wait.is_none() || say_look {
+            say_late_dns_changes(&late);
+        }
         // Multi-org v2 — the purges are per-adapter now; this exit path
         // heals the LEGACY/PRIMARY adapter (per-org adapters are Phase
         // 2c, whose reconciler will walk the configured set).
@@ -451,6 +454,19 @@ fn purge_at_exit(dns_wait: Option<std::time::Duration>, say_look: bool) -> bool 
     {
         let _ = (dns_wait, say_look);
         true
+    }
+}
+
+/// #5236 — the DNS changes that still run as the daemon stops, by the pids of their
+/// programs. Never on a watchdog's way out, which may wait on no log line.
+#[cfg(feature = "overlay-l3")]
+fn say_late_dns_changes(pids: &[u32]) {
+    if !pids.is_empty() {
+        tracing::info!(
+            ?pids,
+            "exit: a DNS change still runs; a purge of its own waits for it and removes what it \
+             leaves (#5236)"
+        );
     }
 }
 
@@ -633,11 +649,12 @@ pub fn purge_exit_routes_unless_owned(daemon_running: bool) -> bool {
 ///
 /// #5223 — and no DNS change starts on Windows any more: the exit's purge removes
 /// what there is (`tunnel_core::overlay::dns::note_stopping`). Only a build whose
-/// exit has that purge says so. The exit's clock starts here too.
+/// exit has that purge says so. The exit's clock starts here too. One that still runs
+/// gets a purge of its own behind it (#5236).
 pub fn note_stopping() {
     runtime_exit::begin();
     #[cfg(feature = "overlay-l3")]
-    tunnel_core::overlay::dns::note_stopping();
+    say_late_dns_changes(&tunnel_core::overlay::dns::note_stopping());
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     {
         tunnel_core::overlay::netstate::note_stopping();
