@@ -49,6 +49,8 @@
 //! subcommand (with `--dry-run`) so it can be validated against a real
 //! pile-up before being made automatic.
 
+use std::cmp::Ordering;
+
 use anyhow::Result;
 
 use crate::install_detect::{Flavour, InstalledProduct};
@@ -70,6 +72,15 @@ pub(crate) fn parse_msi_version(v: &str) -> MsiVersion {
         it.next().unwrap_or(0),
         it.next().unwrap_or(0),
     )
+}
+
+/// [`parse_msi_version`] of a version Windows Installer could have recorded: one
+/// to four numbers of at most 65535, a missing one being 0. `None` for any other
+/// text, which the sweep must not take for an old version.
+fn readable_msi_version(v: &str) -> Option<MsiVersion> {
+    let part = |p: &str| p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok();
+    let mut parts = v.trim().split('.');
+    (parts.clone().count() <= 4 && parts.all(part)).then(|| parse_msi_version(v))
 }
 
 /// Map the running agent's Cargo semver to the MSI version tuple the
@@ -129,28 +140,80 @@ fn parse_rc_number(pre: &str) -> Option<u64> {
 ///
 /// Self-protection is structural: the running version compares *equal*
 /// to its own installed product, and `<` is strict, so it's never in
-/// the result. Newer products (`>`) and version-less products are also
-/// excluded.
+/// the result. Newer products (`>`) and products without a readable
+/// version are also excluded.
 pub fn plan_obsolete_uninstalls(
     own_semver: &str,
     own_flavour: Flavour,
     products: &[InstalledProduct],
 ) -> Vec<InstalledProduct> {
-    let own = own_msi_version(own_semver);
     products
         .iter()
-        .filter(|p| p.flavour == own_flavour)
-        .filter(|p| match &p.version {
-            Some(v) => parse_msi_version(v) < own,
-            None => false,
-        })
+        .filter(|p| verdict(own_semver, own_flavour, p) == Verdict::Older)
         .cloned()
         .collect()
+}
+
+/// What the sweep makes of one product. Only an `Older` one is uninstalled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    OtherFlavour,
+    NoReadableVersion,
+    Older,
+    Same,
+    Newer,
+}
+
+fn verdict(own_semver: &str, own_flavour: Flavour, product: &InstalledProduct) -> Verdict {
+    if product.flavour != own_flavour {
+        return Verdict::OtherFlavour;
+    }
+    let Some(version) = product.version.as_deref().and_then(readable_msi_version) else {
+        return Verdict::NoReadableVersion;
+    };
+    match version.cmp(&own_msi_version(own_semver)) {
+        Ordering::Less => Verdict::Older,
+        Ordering::Equal => Verdict::Same,
+        Ordering::Greater => Verdict::Newer,
+    }
+}
+
+/// The dry run's line for one product: whose it is, its version, its
+/// ProductCode, and what the sweep would do to it.
+fn dry_run_line(own_semver: &str, own_flavour: Flavour, product: &InstalledProduct) -> String {
+    let words = |flavour| match flavour {
+        Flavour::PerUser => "per-user",
+        Flavour::PerMachine => "per-machine",
+    };
+    let fate = match verdict(own_semver, own_flavour, product) {
+        Verdict::OtherFlavour => {
+            format!("kept (this sweep is for {} products)", words(own_flavour))
+        }
+        Verdict::NoReadableVersion => {
+            "kept (without a readable version it is never removed)".to_string()
+        }
+        Verdict::Older => format!("would be removed (older than this roomlerd, {own_semver})"),
+        Verdict::Same => "kept (the same version as this roomlerd)".to_string(),
+        Verdict::Newer => format!("kept (newer than this roomlerd, {own_semver})"),
+    };
+    let version = match product.version.as_deref() {
+        None => "version unknown".to_string(),
+        Some(v) if readable_msi_version(v).is_none() => format!("version {v:?}"),
+        Some(v) => v.to_string(),
+    };
+    format!(
+        "{} {version} {}: {fate}",
+        words(product.flavour),
+        product.product_code,
+    )
 }
 
 /// Tally of what the sweep did (or would do, under `--dry-run`).
 #[derive(Debug, Default)]
 pub struct SweepReport {
+    /// Under `--dry-run`: a line for each product found, with its version and
+    /// what the sweep would do to it.
+    pub found: Vec<String>,
     pub removed: Vec<String>,
     pub skipped: Vec<String>,
     pub errors: Vec<String>,
@@ -172,6 +235,54 @@ impl SweepReport {
                 .join(", "),
         )
     }
+
+    /// What the command prints: the products found, then the summary.
+    pub fn text(&self) -> String {
+        let mut lines = self.found.clone();
+        lines.push(self.summary());
+        lines.join("\n")
+    }
+}
+
+/// The sweep over `products`; `uninstall` removes one by its ProductCode. A
+/// function of its own, so that the tests read its report on any platform.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn sweep(
+    dry_run: bool,
+    own_semver: &str,
+    own_flavour: Flavour,
+    products: &[InstalledProduct],
+    mut uninstall: impl FnMut(&str) -> Result<()>,
+) -> SweepReport {
+    let mut report = SweepReport::default();
+    if dry_run {
+        report.found = products
+            .iter()
+            .map(|p| dry_run_line(own_semver, own_flavour, p))
+            .collect();
+    }
+    let obsolete = plan_obsolete_uninstalls(own_semver, own_flavour, products);
+
+    if obsolete.is_empty() {
+        report.skipped.push(format!(
+            "no obsolete {own_flavour:?} products older than {own_semver} (found {} installed)",
+            products.len()
+        ));
+        return report;
+    }
+
+    for p in obsolete {
+        let label = format!("{} {}", p.product_code, p.version.as_deref().unwrap_or("?"));
+        if dry_run {
+            report.removed.push(format!("[dry-run] msiexec /x {label}"));
+        } else {
+            match uninstall(&p.product_code) {
+                Ok(()) => report.removed.push(label),
+                Err(e) => report.errors.push(format!("{label}: {e}")),
+            }
+        }
+    }
+    report
 }
 
 /// Run the obsolete-version sweep. When `dry_run` is true, reports what
@@ -179,8 +290,6 @@ impl SweepReport {
 /// are a no-op (no MSI). Best-effort: a single `msiexec /x` failure is
 /// recorded as an error but doesn't abort the rest.
 pub fn run_sweep(dry_run: bool, flavour_override: Option<Flavour>) -> Result<SweepReport> {
-    let mut report = SweepReport::default();
-
     #[cfg(target_os = "windows")]
     {
         let own_flavour = match flavour_override {
@@ -190,40 +299,23 @@ pub fn run_sweep(dry_run: bool, flavour_override: Option<Flavour>) -> Result<Swe
                 crate::updater::WindowsInstallFlavour::PerMachine => Flavour::PerMachine,
             },
         };
-        let own_semver = env!("CARGO_PKG_VERSION");
-        let products = crate::install_detect::enumerate_installed_products();
-        let obsolete = plan_obsolete_uninstalls(own_semver, own_flavour, &products);
-
-        if obsolete.is_empty() {
-            report.skipped.push(format!(
-                "no obsolete {own_flavour:?} products older than {own_semver} (found {} installed)",
-                products.len()
-            ));
-            return Ok(report);
-        }
-
-        for p in obsolete {
-            let label = format!("{} {}", p.product_code, p.version.as_deref().unwrap_or("?"));
-            if dry_run {
-                report.removed.push(format!("[dry-run] msiexec /x {label}"));
-            } else {
-                match uninstall_product(&p.product_code) {
-                    Ok(()) => report.removed.push(label),
-                    Err(e) => report.errors.push(format!("{label}: {e}")),
-                }
-            }
-        }
+        Ok(sweep(
+            dry_run,
+            env!("CARGO_PKG_VERSION"),
+            own_flavour,
+            &crate::install_detect::enumerate_installed_products(),
+            uninstall_product,
+        ))
     }
 
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (dry_run, flavour_override);
-        report
-            .skipped
-            .push("non-Windows host — no MSI version sweep".to_string());
+        Ok(SweepReport {
+            skipped: vec!["non-Windows host — no MSI version sweep".to_string()],
+            ..SweepReport::default()
+        })
     }
-
-    Ok(report)
 }
 
 /// `msiexec /x {ProductCode} /qn /norestart`. perMachine products need
@@ -421,5 +513,117 @@ mod tests {
     fn empty_inventory_plans_nothing() {
         let plan = plan_obsolete_uninstalls("0.3.0-rc.99", Flavour::PerMachine, &[]);
         assert!(plan.is_empty());
+    }
+
+    /// The dry run's own output, line by line.
+    fn dry_run(own_flavour: Flavour, products: &[InstalledProduct]) -> Vec<String> {
+        let report = sweep(true, "0.4.259", own_flavour, products, |code| {
+            panic!("a dry run uninstalled {code}")
+        });
+        report.text().lines().map(str::to_string).collect()
+    }
+
+    /// Field read of 2026-12-25 (#3331): beside one healthy per-user install the
+    /// dry run printed a count and named no product.
+    #[test]
+    fn a_dry_run_names_a_healthy_install_with_its_version() {
+        let products = [prod(Flavour::PerUser, "0.4.259", "{SELF}")];
+        assert_eq!(
+            dry_run(Flavour::PerUser, &products),
+            [
+                "per-user 0.4.259 {SELF}: kept (the same version as this roomlerd)",
+                "sweep-old-versions: removed 0 skipped 1 errors 0 \
+                 (no obsolete PerUser products older than 0.4.259 (found 1 installed))",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_dry_run_says_of_each_product_what_would_happen_to_it() {
+        let nameless = InstalledProduct {
+            version: None,
+            ..prod(Flavour::PerMachine, "", "{NO-VER}")
+        };
+        let products = [
+            prod(Flavour::PerUser, "0.4.200", "{USER}"),
+            prod(Flavour::PerMachine, "0.4.258", "{OLD}"),
+            nameless,
+            prod(Flavour::PerMachine, "0.4.259", "{SELF}"),
+            prod(Flavour::PerMachine, "0.4.260", "{NEW}"),
+        ];
+        assert_eq!(
+            dry_run(Flavour::PerMachine, &products),
+            [
+                "per-user 0.4.200 {USER}: kept (this sweep is for per-machine products)",
+                "per-machine 0.4.258 {OLD}: would be removed (older than this roomlerd, 0.4.259)",
+                "per-machine version unknown {NO-VER}: kept (without a readable version it is never removed)",
+                "per-machine 0.4.259 {SELF}: kept (the same version as this roomlerd)",
+                "per-machine 0.4.260 {NEW}: kept (newer than this roomlerd, 0.4.259)",
+                "sweep-old-versions: removed 1 skipped 0 errors 0 ([dry-run] msiexec /x {OLD} 0.4.258)",
+            ]
+        );
+    }
+
+    /// A part that is no number once counted as 0, which ranked the product
+    /// below every release and removed it.
+    #[test]
+    fn a_version_that_is_not_readable_keeps_its_product_and_the_dry_run_says_so() {
+        for version in [
+            "0.4.x",
+            "",
+            "0.4.",
+            "0.4.-1",
+            "0.4.+1",
+            "0.4.258-rc.1",
+            "0.4.65536",
+            "0.4.258.0.1",
+            "0.3.99999999999999999999",
+        ] {
+            let products = [prod(Flavour::PerUser, version, "{ODD}")];
+            let lines = dry_run(Flavour::PerUser, &products);
+            let odd = format!(
+                "per-user version {version:?} {{ODD}}: \
+                 kept (without a readable version it is never removed)"
+            );
+            assert_eq!(lines[0], odd);
+            let plan = plan_obsolete_uninstalls("0.4.259", Flavour::PerUser, &products);
+            assert!(plan.is_empty(), "{version:?} is planned");
+        }
+        // Up to four numbers, a missing one counting as 0, as before.
+        for version in ["0.4.258", " 0.4.258 ", "0.4.258.7", "0.4", "0", "0.3.65535"] {
+            let products = [prod(Flavour::PerUser, version, "{OLD}")];
+            let plan = plan_obsolete_uninstalls("0.4.259", Flavour::PerUser, &products);
+            assert_eq!(plan.len(), 1, "{version:?} is kept");
+        }
+    }
+
+    #[test]
+    fn a_dry_run_with_nothing_installed_is_its_summary_alone() {
+        assert_eq!(
+            dry_run(Flavour::PerUser, &[]),
+            ["sweep-old-versions: removed 0 skipped 1 errors 0 \
+              (no obsolete PerUser products older than 0.4.259 (found 0 installed))"]
+        );
+    }
+
+    /// A product whose cached package is gone answers 1612 (#3296).
+    #[test]
+    fn a_product_that_does_not_go_is_an_error_and_the_next_one_is_still_removed() {
+        let products = [
+            prod(Flavour::PerUser, "0.4.257", "{STALE}"),
+            prod(Flavour::PerUser, "0.4.258", "{OLD}"),
+            prod(Flavour::PerUser, "0.4.259", "{SELF}"),
+        ];
+        let report = sweep(false, "0.4.259", Flavour::PerUser, &products, |code| {
+            anyhow::ensure!(code != "{STALE}", "msiexec /x exited Some(1612)");
+            Ok(())
+        });
+        assert_eq!(
+            report.errors,
+            ["{STALE} 0.4.257: msiexec /x exited Some(1612)"]
+        );
+        assert_eq!(report.removed, ["{OLD} 0.4.258"]);
+        // Its output is the one line it always was.
+        assert_eq!(report.text(), report.summary());
     }
 }

@@ -115,6 +115,11 @@ try {
   if ($r.Exit -ne 0 -or -not (Get-Version $one.Sid)) { throw "user-3-install: the script exited $($r.Exit), so the cells after it prove nothing" }
   if ($r.Text -notmatch 'uninstall later with: msiexec /x \{[0-9A-F-]{36}\}') { Add-Wrong 'user-3-install: the script does not name the product it has just installed' }
 
+  # 3b. A healthy install is named by the dry run, with its version (#3331).
+  $has = @(Get-Version $one.Sid)[0]
+  $r = Invoke-As $one 'user-3-look' "& '$share\roomlerd.exe' sweep-old-versions --dry-run --flavour peruser; exit `$LASTEXITCODE"
+  if ($r.Text -notmatch "(?m)^per-user $([regex]::Escape($has)) \{[0-9A-F-]{36}\}: (kept|would be removed) ") { Add-Wrong "user-3-look: the dry run does not name the installed per-user $has" }
+
   # 4. Another account's look finds nothing of its own, and leaves this one alone.
   $r = Invoke-As $two 'user-4-another' $uninstall
   if ($r.Text -notmatch "no Roomler MSI registered for the account $($two.Name) or machine-wide") { Add-Wrong 'user-4-another: an account with no install is not told so, by its name' }

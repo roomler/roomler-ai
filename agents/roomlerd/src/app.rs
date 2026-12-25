@@ -778,7 +778,7 @@ enum Command {
     /// Start with `--dry-run` to see exactly what would be removed.
     #[command(name = "sweep-old-versions")]
     SweepOldVersions {
-        /// Print what WOULD be uninstalled without removing anything.
+        /// List each installed product and what WOULD happen to it; remove nothing.
         #[arg(long)]
         dry_run: bool,
         /// Override flavour autodetection (`perUser` | `perMachine`).
@@ -2510,8 +2510,8 @@ fn cleanup_legacy_install_cmd(target_flavour: &str, dry_run: bool) -> Result<()>
 // docs/fr/FR-21
 /// Uninstall roomler-agent MSI versions older than the running one
 /// (see [`roomlerd::version_sweep`] for why they pile up). Prints
-/// a one-line summary; exits 0 even on partial failure (best-effort,
-/// like `cleanup-legacy-install`). Use `--dry-run` to preview.
+/// a one-line summary; exits 0 even on partial failure (best-effort, like
+/// `cleanup-legacy-install`). `--dry-run` lists every product found first.
 fn sweep_old_versions_cmd(dry_run: bool, flavour: Option<&str>) -> Result<()> {
     let flavour_override = match flavour {
         Some(s) => match roomlerd::install_detect::Flavour::parse(s) {
@@ -2527,7 +2527,7 @@ fn sweep_old_versions_cmd(dry_run: bool, flavour: Option<&str>) -> Result<()> {
         None => None,
     };
     let report = roomlerd::version_sweep::run_sweep(dry_run, flavour_override)?;
-    println!("{}", report.summary());
+    println!("{}", report.text());
     if !report.errors.is_empty() {
         for e in &report.errors {
             tracing::warn!(error = %e, "sweep-old-versions: partial failure");
