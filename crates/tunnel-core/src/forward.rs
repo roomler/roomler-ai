@@ -908,7 +908,7 @@ enum BeforeFirstByte {
 /// program that only waits for more would wait for ever.
 async fn pump_flow_quic(
     tcp: TcpStream,
-    mut send: SendStream,
+    send: SendStream,
     mut recv: RecvStream,
     flow_id: u32,
     stats: Arc<FlowStats>,
@@ -922,6 +922,14 @@ async fn pump_flow_quic(
     let _listed = flows().list(Arc::clone(&stats.moved_at));
     let (mut read_half, write_half) = tcp.into_split();
     let mut local = UntilEnd::new(write_half, flow_id);
+    // The exit's stream carries no preamble, so a reset is safe there at once.
+    let may_reset = matches!(before_first_byte, BeforeFirstByte::Reset);
+    let may_reset = Arc::new(AtomicBool::new(may_reset));
+    let mut send = SendUntilEnd {
+        send,
+        may_reset: Arc::clone(&may_reset),
+        ended: false,
+    };
     let logger_handle = spawn_flow_logger(flow_id, Arc::clone(&stats));
 
     // TCP → QUIC send.
@@ -933,7 +941,7 @@ async fn pump_flow_quic(
             match read_half.read(&mut buf).await {
                 Ok(0) => {
                     // Local read half EOF → clean FIN on the QUIC stream.
-                    let _ = send.finish();
+                    send.finish();
                     return CloseReason::Eof;
                 }
                 Ok(n) => {
@@ -943,7 +951,7 @@ async fn pump_flow_quic(
                         .fetch_add(n as u64, Ordering::Relaxed);
                     stats_send.moved();
                     stats_send.add_session_out(n as u64);
-                    if let Err(e) = send.write_all(&buf[..n]).await {
+                    if let Err(e) = send.send.write_all(&buf[..n]).await {
                         debug!(flow_id, %e, "quic pump: stream write error");
                         return CloseReason::IoError;
                     }
@@ -957,12 +965,8 @@ async fn pump_flow_quic(
                 Err(e) => {
                     debug!(flow_id, %e, "quic pump: TCP read error");
                     match before_first_byte {
-                        BeforeFirstByte::Finish if !first_byte_read => {
-                            let _ = send.finish();
-                        }
-                        _ => {
-                            let _ = send.reset(0u32.into());
-                        }
+                        BeforeFirstByte::Finish if !first_byte_read => send.finish(),
+                        _ => send.reset(),
                     }
                     return CloseReason::IoError;
                 }
@@ -978,6 +982,7 @@ async fn pump_flow_quic(
         loop {
             match recv.read(&mut buf).await {
                 Ok(Some(n)) => {
+                    may_reset.store(true, Ordering::Relaxed);
                     stats_recv
                         .dc_recv_bytes
                         .fetch_add(n as u64, Ordering::Relaxed);
@@ -1510,6 +1515,41 @@ impl Drop for UntilEnd {
             // Dropped as it is, tokio's half sends a FIN, the very end this
             // must not be.
             half.forget();
+        }
+    }
+}
+
+/// The QUIC stream a flow's local side goes out on. quinn finishes a stream that
+/// is dropped, and the far end takes that for the whole, so a stream dropped
+/// before its end was sent (a flow ended alone, FR-163) is reset (#5226).
+struct SendUntilEnd {
+    send: SendStream,
+    /// Whether a reset can harm nothing at the far end. It discards what the far
+    /// end has not read, and an exit from before #4501 ends the whole session
+    /// over a stream that fails before its `flow_id` preamble. A byte of the
+    /// exit's answer is the proof that the preamble was read: an exit of any
+    /// release reads it before the stream reaches whoever writes the answer. A
+    /// byte sent is no proof. Until then a dropped stream is finished, as before.
+    may_reset: Arc<AtomicBool>,
+    ended: bool,
+}
+
+impl SendUntilEnd {
+    fn finish(&mut self) {
+        self.ended = true;
+        let _ = self.send.finish();
+    }
+
+    fn reset(&mut self) {
+        self.ended = true;
+        let _ = self.send.reset(0u32.into());
+    }
+}
+
+impl Drop for SendUntilEnd {
+    fn drop(&mut self) {
+        if !self.ended && self.may_reset.load(Ordering::Relaxed) {
+            self.reset();
         }
     }
 }
