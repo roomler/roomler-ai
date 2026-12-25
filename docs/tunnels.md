@@ -1530,14 +1530,11 @@ also carry the flow's own end (`FlowCancel::with_end`, FR-163), which stops that
 alone the same way while its session goes on
 ([below](#a-live-flow-ends-when-the-forward-gate-does-not-admit-it-fr-163)).
 
-⚠️ **A cut stream ends in a reset, never in an end of stream (#5211).** tokio's write half
-sends a FIN when it is dropped, so an app that reads until the end (a download without a
-length) took a cut transfer for a whole one, and so did a target taking an upload. The
-DC → TCP half hears the cancel itself, sets the socket's linger to zero and drops its half
-without the FIN. A stream whose end had been written before the cancel closes as ever:
-nothing already sent is lost. This is `run_flow` only: a flow on `quic-v1` or
-`quic-derp-v1` (`pump_flow_quic`) still ends its local socket with a FIN, and so does the
-other end of a flow that was ended alone (FR-163), which hears of it by the half-close marker.
+⚠️ **A flow cut at this end closes its local socket with a reset, on either carrier (#5211,
+#5226).** tokio's write half sends a FIN when it is dropped, so an app that reads until the
+end took a cut transfer for a whole one, and so did a target taking an upload. A cut that
+comes from the flow's other end is not a reset in every case:
+[What the end of a flow looks like to the program](#what-the-end-of-a-flow-looks-like-to-the-program-5211-5226).
 
 ⚠️ **A mailbox close alone is not enough.** The demux's in-band
 `HALF_CLOSE_MAGIC` path ends only `pump_dc_to_tcp`; `pump_tcp_to_dc` stays parked
@@ -1571,6 +1568,73 @@ with its exclusion control `a_kept_peer_keeps_its_live_flows`
 `forward::tests::a_cut_flow_ends_in_an_error_not_in_an_end_of_stream` and
 `a_cut_download_of_a_half_closed_app_is_the_sessions_end`, its limit by
 `a_stream_that_had_ended_stays_whole_when_its_session_is_cancelled`.
+
+### What the end of a flow looks like to the program (#5211, #5226)
+
+A program that reads until the end of the stream (a download without a length, `cat` over a
+pipe, a database dump; at the target, an upload into a file) takes a normal end for the whole.
+So a flow writes a normal end once it has come to the far program's own end, and closes the
+socket with a reset where it was cut before that. The ⚠️ cells still read as a whole stream:
+
+| What ends the flow | `webrtc-dc-v1` | `quic-v1` (the default), `quic-derp-v1` |
+|---|---|---|
+| the far program ends its stream | end of stream, behind every byte | the same |
+| the session ends or its connection is lost: a server roll, the loss of the exit's control socket, a stop at the other end | reset | reset; ⚠️ in a brief race end of stream at the target, where the client's daemon stops during an upload that has no answer yet (below) |
+| the daemon at this end stops, updates or is killed | reset | reset |
+| this one flow is ended at this end (FR-163) | reset | reset |
+| this one flow is ended at its other end alone (FR-163) | ⚠️ end of stream: the in-band end marker is the one word a data channel has | reset; ⚠️ end of stream where the client ended it before the exit had answered a byte, which for an upload into a file is the whole upload |
+| the far program resets its connection | ⚠️ end of stream, by the same marker | reset; ⚠️ end of stream with no byte at the target, where the app resets before it has sent one |
+| the forward is refused, or its session ends before it opened | ⚠️ end of stream with no byte; a SOCKS5 client is told of a refusal first | the same |
+
+- **The socket resets from the flow's start, and the end takes that off** (`UntilEnd`,
+  `crates/tunnel-core/src/forward.rs`: linger 0, then none just before the end is written).
+  A cut is not always something a task hears: a runtime that is let go polls none of its tasks
+  again, a stop that runs out of its budget cuts their drops off too
+  (`agents/roomlerd/src/runtime_exit.rs`, #2718), and a killed process runs nothing. There the
+  kernel closes the socket.
+- **On QUIC every read error is a cut** (`pump_flow_quic`): quinn hands out what had arrived,
+  the end included, before it says that the connection is gone. The flow's other half stops with
+  it, or a program that only waits for more would wait for ever.
+- **Each direction is cut for itself, and what counts is the end written to the local socket.**
+  An upload whose end had been written to the target's socket stays whole at the target, while
+  the app, whose answer was still to come, gets the reset. An end that has only come as far as
+  the exit is not enough: the session's stop ends the exit's flow at once, so an upload that
+  still waits there behind a slow target gets the reset, although every byte had arrived on that
+  host. On QUIC the client's flow is not stopped with its session: it writes out what had
+  arrived, the end included.
+- ⚠️ **The price: a reset throws away what the program had not read yet**, also the tail of an
+  answer that was complete on a connection that stays open. The daemon cannot tell that one from
+  a cut one. It is loud, and a retry heals it. A stream whose end was written keeps every byte,
+  with the kernel's own exception: a flow that goes while its program is still sending closes on
+  unread bytes, and that is a reset.
+- **Each end decides for its own program.** An end on a release without this writes a normal end
+  there, whatever the other end runs, and a flow it ends alone (FR-163) reaches the other end as
+  a finished stream.
+- ⚠️ **A client's QUIC stream that is dropped is reset only once the exit has answered a byte**
+  (`SendUntilEnd`); until then it is finished. A reset discards what the exit has not read, and
+  an exit from before #4501 ends the whole session over a stream that fails before its `flow_id`
+  preamble. An answer proves that the preamble was read; bytes sent do not. This is not only the
+  start of a flow: an upload whose target answers at its end or never (`nc -N` into a file) is in
+  this state for its whole length, and one that the client ends alone then (FR-163) reads as whole
+  at the target. A stop of the client's daemon during such an upload can do the same: while its
+  tasks are being dropped the connection may still send the stream's end. That race is brief, and
+  it was read in tokio and quinn, not reproduced; without it the exit loses the connection and
+  resets. The exit's stream carries no preamble, so the exit always resets.
+- **An app whose own connection fails resets the client's stream at once after its first byte**,
+  answered or not. Before its first byte the stream is finished (#4501), also when the answer is
+  already flowing: the target reads a normal end with no byte. Nothing is cut short there, but the
+  target does not hear of the reset.
+
+Locked by `forward::tests` (`crates/tunnel-core/src/forward.rs`):
+`a_cut_quic_flow_ends_in_an_error_not_in_an_end_of_stream`,
+`a_quic_stream_that_had_ended_stays_whole_when_its_session_is_cut`,
+`an_upload_that_had_ended_stays_whole_and_its_open_answer_is_cut`,
+`a_reset_at_one_end_of_a_quic_flow_is_a_reset_at_the_other`,
+`a_flow_let_go_with_its_runtime_is_cut_on_either_carrier`,
+`a_flow_whose_process_is_killed_is_cut`,
+`a_quic_flow_ended_alone_is_cut_at_its_other_end_too` and
+`a_quic_flow_ended_before_its_answer_keeps_its_preamble`; the data channels' own are named in the
+section above.
 
 ### A session the server ends itself closes its QUIC connection at the exit (#4542)
 
@@ -2864,7 +2928,7 @@ and its session and the session's other flows go on.
 | The device is the flow's | What it does |
 |---|---|
 | exit, on webrtc-dc-v1 | stops the flow's pumps, closes its socket to the destination, sends the flow's in-band end marker so the other end of the flow closes too (`send_half_close`, `crates/tunnel-core/src/forward.rs:1398`), and reports the close, `rc:tunnel.tcp.closed` or `rc:tunnel.udp.closed` with `server_terminated` (`handle_forward_request`, `handle_udp_forward_request`, `agents/roomlerd/src/tunnel/acceptor.rs:164`, `:454`) |
-| exit, on quic-v1 | stops the flow's pumps and drops its stream, whose send half then finishes and whose receive half stops, closes its socket to the destination, and reports the close the same way (`handle_forward_request_quic`, `handle_udp_forward_request_quic`, `acceptor.rs:303`, `:576`) |
+| exit, on quic-v1 | stops the flow's pumps and drops its stream, whose send half is then reset (a UDP flow's finishes) and whose receive half stops, closes its socket to the destination, and reports the close the same way (`handle_forward_request_quic`, `handle_udp_forward_request_quic`, `acceptor.rs:303`, `:576`) |
 | origin: `forward --daemon`, a declared route, a supervised SOCKS5 listener | ends the local connection or UDP flow, closes the exit's end on the data path as the exit closes the origin's, and reports the close (`crates/tunnel-core/src/driver.rs:1341`, `:2381`; UDP, `crates/tunnel-core/src/udp.rs:280`, `:368`) |
 
 An end that comes before the exit has dialed means no dial: each of the four handlers

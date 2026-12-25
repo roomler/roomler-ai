@@ -119,8 +119,8 @@ impl SessionLink {
 
     /// End the session: close the connection with [`SESSION_END_CODE`], then
     /// stop every flow. The close goes first: a flow stopped while the
-    /// connection is open drops its send stream, which finishes it, and the
-    /// client could read that clean end before the close. Returns whether a
+    /// connection is open drops its send stream, and the client could read
+    /// that stream's end before the close. Returns whether a
     /// connection was there to close. Idempotent.
     pub fn end(&self) -> bool {
         let conn = self.conn();
