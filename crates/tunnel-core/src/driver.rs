@@ -1195,15 +1195,24 @@ async fn establish_webrtc(
     let ended = peer.watch_end();
 
     // Trickle ICE upstream.
+    // #5224 — a candidate waits until the offer has gone: ahead of it, it finds
+    // no peer at the exit and is dropped there. They come here one at a time, so
+    // the wait keeps their order. An establish that ends without an offer drops
+    // the sender, and the candidates with it.
+    let (offer_sent, offer_gone) = watch::channel(false);
     {
         let outbound = sink.clone();
         peer.on_local_ice_candidate(move |c| {
             let outbound = outbound.clone();
+            let mut offer_gone = offer_gone.clone();
             Box::pin(async move {
                 let Some(c) = c else {
                     debug!("ICE gathering complete (local)");
                     return;
                 };
+                if offer_gone.wait_for(|gone| *gone).await.is_err() {
+                    return;
+                }
                 let init = match c.to_json() {
                     Ok(i) => i,
                     Err(e) => {
@@ -1238,6 +1247,7 @@ async fn establish_webrtc(
     })
     .await
     .context("send TunnelSdpOffer")?;
+    offer_sent.send_replace(true);
 
     // Spawn the WS dispatcher. It handles every inbound ServerMsg
     // from this point on (SdpAnswer, Ice, TcpForwardAccept/Reject,
@@ -2605,6 +2615,85 @@ mod tests {
                 .send(msg)
                 .map_err(|e| anyhow::anyhow!("mock sink closed: {e}"))
         }
+    }
+
+    /// #5224 — a control plane that takes a while over the offer, and then takes
+    /// it or, with `refuses`, does not. It answers nothing.
+    struct SlowOffer {
+        tx: mpsc::UnboundedSender<ClientMsg>,
+        refuses: bool,
+    }
+
+    #[async_trait]
+    impl TunnelSignalingSink for SlowOffer {
+        async fn send(&self, msg: ClientMsg) -> anyhow::Result<()> {
+            if matches!(msg, ClientMsg::TunnelSdpOffer { .. }) {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                anyhow::ensure!(!self.refuses, "the offer does not go");
+            }
+            self.tx.send(msg).context("the test listens")
+        }
+    }
+
+    struct SilentSource;
+
+    #[async_trait]
+    impl TunnelSignalingSource for SilentSource {
+        async fn recv(&mut self) -> Option<ServerMsg> {
+            std::future::pending().await
+        }
+    }
+
+    /// What a client puts on the control plane as it builds its data channels
+    /// over a [`SlowOffer`], for two seconds, and whether it is still at it.
+    async fn what_a_client_sends(refuses: bool) -> (Vec<&'static str>, bool) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TunnelSignalingSink> = Arc::new(SlowOffer { tx, refuses });
+        let session_id = ObjectId::new();
+        let mut client = tokio::spawn(establish_webrtc(
+            Box::new(SilentSource),
+            sink.clone(),
+            session_id,
+            vec![],
+            Target::Static {
+                host: "127.0.0.1".into(),
+                port: 1,
+            },
+            Arc::new(SessionThroughput::default()),
+            TerminateOnDrop::new(sink, session_id),
+            Gather::LoopbackOnly,
+        ));
+        let ended = tokio::time::timeout(Duration::from_secs(2), &mut client).await;
+        client.abort();
+        let mut sent = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            sent.push(match msg {
+                ClientMsg::TunnelSdpOffer { .. } => "offer",
+                ClientMsg::TunnelIce { .. } => "candidate",
+                ClientMsg::TunnelTerminate { .. } => "terminate",
+                other => panic!("not of a handshake: {other:?}"),
+            });
+        }
+        (sent, ended.is_err())
+    }
+
+    /// #5224 — the exit has a peer for a session once it has the offer, and
+    /// drops a candidate that comes ahead of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clients_candidates_go_after_its_offer() {
+        let (sent, waits) = what_a_client_sends(false).await;
+        assert!(waits, "the client waits for its answer");
+        assert_eq!(sent.first(), Some(&"offer"), "{sent:?}");
+        assert!(sent.contains(&"candidate"), "{sent:?}");
+    }
+
+    /// #5224 — the wait ends with the attempt: no candidate of a session whose
+    /// offer never went comes out later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_whose_offer_does_not_go_sends_no_candidate() {
+        let (sent, waits) = what_a_client_sends(true).await;
+        assert!(!waits, "the attempt ends");
+        assert!(!sent.contains(&"candidate"), "{sent:?}");
     }
 
     /// #1754 — a live [`TerminateOnDrop`] that is simply dropped sends exactly

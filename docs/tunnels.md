@@ -201,6 +201,27 @@ Two force-multipliers:
 Feature negotiation is version-gated (`agent_supports_quic` / `…_overlay`), so
 mixed-version fleets degrade to the transports both ends speak.
 
+### An end's ICE candidates go behind its offer or its answer (#5224)
+
+A peer can take a candidate only once it knows the other side: the exit has a peer for a session from the
+offer on, and the client refuses a candidate until the answer is set (`ErrNoRemoteDescription`). Each end
+finds its own candidates while its offer or answer is still on the way out, so each holds them until that has
+gone, on the one ordered queue both take:
+
+| End | Holds its candidates until | Where |
+|---|---|---|
+| the client | `rc:tunnel.sdp.offer` is queued | `establish_webrtc` (`crates/tunnel-core/src/driver.rs`) |
+| the exit | `rc:tunnel.sdp.answer` is queued | `AgentTunnelPeer::accept_offer` (`agents/roomlerd/src/tunnel/peer.rs`) |
+
+- **The order in which they were found stays**, and one found later goes straight out.
+- **The hold ends with the attempt.** With no offer or answer the candidates are dropped with the peer that
+  found them, so none comes out under a later session.
+- **Before**, a candidate could go ahead. The exit dropped it at debug (`tunnel ICE for unknown session`), the
+  client with the warning `add_remote_ice_candidate failed`. Losing one side's usually healed, because the
+  other side's checks show the pair. Losing both left nothing to try: the channels did not open for 30 s, and
+  the session ended. A client that still logs that warning has an exit older than this, or a session that is
+  closing.
+
 ### A `webrtc-dc-v1` flow is held on every channel before its request leaves (#4822)
 
 On `webrtc-dc-v1` each flow rides one DataChannel of the session's pool, and each
