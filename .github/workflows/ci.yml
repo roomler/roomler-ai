@@ -2444,11 +2444,17 @@ jobs:
       # FR-145 P3b-2: the gate on writes by path in the machine folder
       # (`machine_folder_gate`, D8). It reads sources, needs no elevation and
       # runs in the Linux unit lane too; here it reads a Windows checkout.
+      # Our program never waits for another program that has a file open:
+      # `no_wait::tests`, `machine_tree::in_use_tests` and
+      # `config::in_use_tests`. They are Windows' alone, so no Linux lane has
+      # them, and some of the machine tree's take this lane's elevated token.
+      # `test-every-filter.sh` fails the step for a filter that matches no test,
+      # which `cargo test` itself passes over.
       # ⚠️ No `: ` in a plain YAML value (`machine_tree:: x` is a mapping, and
       # the whole workflow file fails to load), and no ` #` in a name.
       - name: "The machine tree is repaired and checked, the anchor key's check, and the machine folder by handle (#3073, #3609, #3737, FR-145)"
         if: ${{ !cancelled() && matrix.part == 3 }}
-        run: cargo test -p roomler-node-core --lib -- machine_tree::tests machine_key::tests config::tests::a_save_never_writes_into_a_file_it_did_not_make config::tests::machine_merge_base config::tests::machine_copy config::tests::machine_load crash_recorder::tests machine_tree::held::tests logging::held_logs::tests machine::tests::a_windows_machine_ notify::tests::in_the_machine_folder machine_folder_gate --nocapture
+        run: bash scripts/test-every-filter.sh cargo test -p roomler-node-core --lib -- machine_tree::tests machine_key::tests config::tests::a_save_never_writes_into_a_file_it_did_not_make config::tests::machine_merge_base config::tests::machine_copy config::tests::machine_load crash_recorder::tests machine_tree::held::tests logging::held_logs::tests machine::tests::a_windows_machine_ notify::tests::in_the_machine_folder machine_folder_gate no_wait::tests machine_tree::in_use_tests config::in_use_tests --nocapture
       # Runs even when the unit step failed (since FR-166 it runs in another part): the two prove different halves (the child's integrity, the daemon's impersonation), and one red must not hide the other's evidence.
       - name: The identity rule — the recorder launched as the person, end to end
         if: ${{ !cancelled() && matrix.part == 3 }}
@@ -3744,6 +3750,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Prove the planner partitions every planted suite and its checks catch every planted fault
         run: node scripts/test-shard-plan.cjs --selftest
+      # The other script that says which tests a lane runs. The step that uses it
+      # is windows-recorder's, which a change to the script alone starts too: only
+      # a docs-only pull request skips that job.
+      - name: Prove a test step fails for a filter that matches no test
+        if: ${{ !cancelled() }}
+        run: bash scripts/test-every-filter.sh --selftest
 
   windows-agent-extras:
     # FR-166 (#4928): windows-agent-sessions' steps other than its suite,
