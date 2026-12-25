@@ -24,6 +24,10 @@
 //!   mode (FR-109 P2b) is the one exception: it carries movement, never a
 //!   position, through a second, relative-only pointer made on its first
 //!   frame (`open_rel_device`).
+//! - ⚠️ **The kernel drops an axis value that repeats**, so a report that only
+//!   repeats the tablet's last place moves nothing, wherever the pointer has
+//!   gone since. `UinputInjector::move_abs` sees to it that a place asked for
+//!   is always told (#5241).
 //! - **HID usage → Linux keycode is an explicit table.** It cannot be
 //!   arithmetic: HID orders letters alphabetically (`0x04` = A) while Linux
 //!   keycodes follow the physical QWERTY row order (`KEY_Q` = 16, `KEY_A` = 30).
@@ -45,7 +49,7 @@ use std::time::Duration;
 use tracing::{info, warn};
 
 use super::hid_evdev::{KEYMAP, hid_to_evdev};
-use super::{InputInjector, InputMsg, WheelMode, button_code};
+use super::{Button, InputInjector, InputMsg, WheelMode, button_code};
 
 const UINPUT_PATH: &str = "/dev/uinput";
 
@@ -239,6 +243,10 @@ pub struct UinputInjector {
     /// where the pointer is: relative motion, and the person's own mouse, move
     /// that on.
     at: Option<(i32, i32)>,
+    /// #5241 — the buttons this device holds down, a bit each from `BTN_LEFT`
+    /// up. The kernel's own state, whoever pressed: while it is not zero, a
+    /// place that repeats moves nothing.
+    buttons_down: u8,
     /// FR-93 P4c — the shift keys a viewer holds down through `Key` (left,
     /// right), so KeyText neither presses shift again nor lets go of the
     /// viewer's own.
@@ -468,6 +476,7 @@ impl UinputInjector {
             auto_system: false,
             passes: Passes::All,
             at: None,
+            buttons_down: 0,
             shift_held: [false; 2],
             altgr_held: false,
         })
@@ -490,6 +499,7 @@ impl UinputInjector {
             auto_system: false,
             passes: Passes::All,
             at: None,
+            buttons_down: 0,
             shift_held: [false; 2],
             altgr_held: false,
         }
@@ -514,9 +524,53 @@ impl UinputInjector {
         self.emit(EV_SYN, SYN_REPORT, 0)
     }
 
+    /// Put the pointer at a place on the wire, `0..1`.
+    ///
+    /// #5241 — the kernel drops an axis value that repeats, and the pointer may
+    /// have left the tablet's last place since: relative motion moves it, and
+    /// so does the person's own mouse, which nothing here sees. A click there
+    /// would land where the pointer is. So a place that repeats goes out one
+    /// step beside itself, on both axes, which the kernel hands on.
+    ///
+    /// One step is 1/32767 of the screen, less than a pixel. ⚠️ Not a step
+    /// aside and back, as a wake's ([`Self::stir`]): every click repeats the
+    /// place of the move before it, so each would take the pointer 15 pixels
+    /// off what it hovers, and between the two presses of a double click.
+    ///
+    /// With a button held a repeat stays one: nothing moves in a drag that
+    /// stands still, or between a press and its release.
     fn move_abs(&mut self, x: f32, y: f32) -> Result<()> {
-        let (x, y) = on_the_tablet(x, y);
+        let place = on_the_tablet(x, y);
+        let (x, y) = match self.stands_at(place) {
+            false => place,
+            true if self.buttons_down != 0 => self.axes(),
+            true => beside(self.axes()),
+        };
         self.put(x, y)
+    }
+
+    /// The tablet's axes as the kernel holds them: a new device's stand at 0.
+    fn axes(&self) -> (i32, i32) {
+        self.at.unwrap_or((0, 0))
+    }
+
+    /// Whether the tablet is at `place` already, or the step beside it that
+    /// stood in for it.
+    fn stands_at(&self, place: (i32, i32)) -> bool {
+        let axes = self.axes();
+        axes == place || axes == beside(place)
+    }
+
+    /// A button's edge.
+    fn button(&mut self, btn: Button, down: bool) -> Result<()> {
+        let code = button_code(btn);
+        let bit = 1 << (code - BTN_LEFT);
+        if down {
+            self.buttons_down |= bit;
+        } else {
+            self.buttons_down &= !bit;
+        }
+        self.emit(EV_KEY, code, i32::from(down))
     }
 
     fn put(&mut self, x: i32, y: i32) -> Result<()> {
@@ -562,6 +616,13 @@ impl Drop for UinputInjector {
 fn on_the_tablet(x: f32, y: f32) -> (i32, i32) {
     let clamp = |v: f32| (v.clamp(0.0, 1.0) * ABS_MAX as f32).round() as i32;
     (clamp(x), clamp(y))
+}
+
+/// #5241 — the place that stands in for `place` where it repeats: each axis on
+/// the other value of its pair, so it stays on the tablet, and the one beside
+/// it is `place` again.
+fn beside((x, y): (i32, i32)) -> (i32, i32) {
+    (x ^ 1, y ^ 1)
 }
 
 /// Write one event to a uinput device.
@@ -652,9 +713,10 @@ impl InputInjector for UinputInjector {
         let event = match self.may_inject() {
             Passes::All => event,
             Passes::Wake => match only_wakes(event) {
-                // To where the tablet already is, a move the kernel drops.
+                // To where the tablet already is, a plain move is one step at
+                // most (#5241), and #3696 saw displays wake on more.
                 Wakes::By(InputMsg::MouseMove { x, y, .. })
-                    if self.at == Some(on_the_tablet(x, y)) =>
+                    if self.stands_at(on_the_tablet(x, y)) =>
                 {
                     return self.stir();
                 }
@@ -679,20 +741,20 @@ impl InputInjector for UinputInjector {
                 // syncs its move separately can land at the old position if the
                 // compositor samples between the two.
                 self.move_abs(x, y)?;
-                self.emit(EV_KEY, button_code(btn), i32::from(down))?;
+                self.button(btn, down)?;
                 self.sync()
             }
             // #1945 — the arbiter's release-all: no EV_ABS, so the button
             // lets go where the pointer is. With one, a viewer that vanished
             // mid-drag threw the cursor to (0,0), GNOME's hot corner.
             InputMsg::MouseRelease { btn } => {
-                self.emit(EV_KEY, button_code(btn), 0)?;
+                self.button(btn, false)?;
                 self.sync()
             }
             // FR-109 — relative mode's press: no EV_ABS, so it lands where the
             // pointer is, the twin of the release above.
             InputMsg::MousePress { btn } => {
-                self.emit(EV_KEY, button_code(btn), 1)?;
+                self.button(btn, true)?;
                 self.sync()
             }
             // FR-109 P2b — the tablet is absolute by design (the module docs),
@@ -870,8 +932,9 @@ impl InputInjector for UinputInjector {
     /// FR-92 P9 — keep busy's move: the same absolute report a controller's
     /// move makes, so it enters through libinput like a person's tablet and
     /// resets the compositor's idle clock. ⚠️ The kernel drops an `EV_ABS`
-    /// that repeats the axis's current value, so a "move" to where the
-    /// device already is resets nothing — keep busy never sends one twice.
+    /// that repeats the axis's current value, so a "move" to where the device
+    /// already is goes out as one step (#5241) — keep busy never sends one
+    /// twice.
     /// #3696 — it wakes no display for a capture that waits: that is a
     /// controller's to ask for.
     fn move_norm(&mut self, x: f64, y: f64) -> Result<()> {
@@ -912,6 +975,19 @@ pub(crate) mod on_paper {
             crate::input::keylayout::Layout::Us,
         ));
         (inj.for_auto_system(), Paper { file, read: 0 })
+    }
+
+    /// One that lets everything through, as a `uinput` set by hand does, with
+    /// its relative pointer made: what the tablet and what that one received.
+    pub(crate) fn with_both() -> (UinputInjector, Paper, Paper) {
+        let paper = || Paper {
+            file: tempfile::tempfile().expect("a temp file"),
+            read: 0,
+        };
+        let (tablet, rel) = (paper(), paper());
+        let clone = |p: &Paper| p.file.try_clone().expect("clone the fd");
+        let inj = UinputInjector::over(clone(&tablet)).with_rel(clone(&rel));
+        (inj, tablet, rel)
     }
 
     impl Paper {
@@ -978,8 +1054,6 @@ mod tests {
 
     // The HID→evdev table tests moved to `super::super::hid_evdev` with the
     // table itself.
-
-    use crate::input::Button;
 
     /// Inject one event into an injector over a plain file and decode what
     /// it wrote, as `(type, code, value)`.
@@ -1468,6 +1542,253 @@ mod tests {
             paper.new_events(),
             [at(ABS_MAX - WAKE_STEP, ABS_MAX), at(ABS_MAX, ABS_MAX)].concat()
         );
+    }
+
+    /// #5241 — the desktop's end of the injector: where the pointer is after
+    /// what the kernel hands on of both devices. The kernel drops an axis value
+    /// that repeats, and a report with nothing left in it.
+    struct Desk {
+        inj: UinputInjector,
+        tablet: on_paper::Paper,
+        rel: on_paper::Paper,
+        /// The tablet's axes, as the kernel holds them.
+        axes: [i32; 2],
+        /// The pointer, in the tablet's steps. Anything may move it: the
+        /// injector cannot read it back.
+        pointer: [i32; 2],
+    }
+
+    /// One report, as the desktop hears it: whether it moved the pointer, and
+    /// each button's edge with where the pointer was at that moment.
+    #[derive(Debug, Default, PartialEq)]
+    struct Report {
+        moved: bool,
+        buttons: Vec<(u16, i32, [i32; 2])>,
+    }
+
+    impl Desk {
+        fn new() -> Self {
+            let (inj, tablet, rel) = on_paper::with_both();
+            Self {
+                inj,
+                tablet,
+                rel,
+                axes: [0, 0],
+                pointer: [9000, 9000],
+            }
+        }
+
+        /// What the desktop hears of `msg`.
+        fn hears(&mut self, msg: InputMsg) -> Vec<Report> {
+            self.inj.inject(msg).expect("inject");
+            let mut heard = Vec::new();
+            let mut report = Report::default();
+            for (ty, code, value) in self.tablet.new_events() {
+                match ty {
+                    EV_ABS if self.axes[usize::from(code)] != value => {
+                        self.axes[usize::from(code)] = value;
+                        report.moved = true;
+                    }
+                    EV_KEY => {
+                        // libinput holds the place of both axes and hands on
+                        // the motion of a report ahead of its buttons.
+                        if report.moved {
+                            self.pointer = self.axes;
+                        }
+                        report.buttons.push((code, value, self.pointer));
+                    }
+                    EV_SYN => {
+                        if report.moved {
+                            self.pointer = self.axes;
+                        }
+                        if report != Report::default() {
+                            heard.push(std::mem::take(&mut report));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for (ty, code, value) in self.rel.new_events() {
+                if ty == EV_REL {
+                    let to = &mut self.pointer[usize::from(code)];
+                    *to = (*to + value).clamp(0, ABS_MAX);
+                }
+            }
+            heard
+        }
+
+        /// The pointer is at `place`, give or take one step of the tablet:
+        /// less than a pixel of any screen narrower than 32767.
+        fn is_at(&self, place: (f32, f32)) -> bool {
+            near(self.pointer, place)
+        }
+    }
+
+    fn near(at: [i32; 2], place: (f32, f32)) -> bool {
+        let (x, y) = on_the_tablet(place.0, place.1);
+        (at[0] - x).abs() <= 1 && (at[1] - y).abs() <= 1
+    }
+
+    fn move_to((x, y): (f32, f32)) -> InputMsg {
+        InputMsg::MouseMove { x, y, mon: 0 }
+    }
+
+    fn button(btn: Button, down: bool, (x, y): (f32, f32)) -> InputMsg {
+        InputMsg::MouseButton {
+            btn,
+            down,
+            x,
+            y,
+            mon: 0,
+        }
+    }
+
+    /// #5241 — the frames of the field: relative mode took the pointer to the
+    /// corner, then two moves and a press at the place the tablet was last put
+    /// to. The kernel dropped all three positions, and the press fell into the
+    /// corner.
+    #[test]
+    fn a_click_at_the_tablets_last_place_lands_there_after_relative_motion() {
+        const FIELD: (f32, f32) = (0.65, 0.5);
+        let mut desk = Desk::new();
+        desk.hears(move_to(FIELD));
+        assert!(desk.is_at(FIELD), "{:?}", desk.pointer);
+        desk.hears(InputMsg::MouseRel {
+            dx: -ABS_MAX,
+            dy: -ABS_MAX,
+        });
+        assert_eq!(desk.pointer, [0, 0], "relative mode moved it");
+        // Already the first move shows: what is under it reacts to a hover.
+        desk.hears(move_to(FIELD));
+        assert!(desk.is_at(FIELD), "the hover: {:?}", desk.pointer);
+        desk.hears(move_to(FIELD));
+        let heard = desk.hears(button(Button::Left, true, FIELD));
+        let [report] = &heard[..] else {
+            panic!("one report: {heard:?}");
+        };
+        let [(BTN_LEFT, 1, at)] = report.buttons[..] else {
+            panic!("one press: {heard:?}");
+        };
+        assert!(near(at, FIELD), "the press: {at:?}");
+    }
+
+    /// #5241 — nothing tells the injector of the person's own mouse, so no
+    /// press counts on the pointer having stayed: not the first after a move,
+    /// not the second at one place, and not the first of a new tablet, whose
+    /// axes stand at (0, 0).
+    #[test]
+    fn a_press_lands_where_it_points_wherever_the_person_took_the_pointer() {
+        const ELSEWHERE: [i32; 2] = [20_000, 3_000];
+        for place in [(0.0, 0.0), (0.25, 0.75), (1.0, 1.0)] {
+            let mut desk = Desk::new();
+            let mut lands = |when: &str| {
+                desk.pointer = ELSEWHERE;
+                let heard = desk.hears(button(Button::Left, true, place));
+                let at = heard.iter().flat_map(|r| &r.buttons).map(|b| b.2).next();
+                assert!(at.is_some_and(|at| near(at, place)), "{when}: {heard:?}");
+                desk.hears(button(Button::Left, false, place));
+                desk.hears(move_to(place));
+            };
+            lands("the first");
+            lands("after a move");
+            lands("once more");
+        }
+    }
+
+    /// #5241 — what the page sends for a double click on what the pointer
+    /// already hovers. Each press is one report, and the pointer stays within a
+    /// step of the place from the hover to the last release: a toolkit that
+    /// takes more than a few pixels between two presses for two clicks (Qt), or
+    /// an entry that closes as the pointer leaves it, sees one still pointer.
+    /// Between a press and its release nothing moves at all.
+    #[test]
+    fn a_double_click_at_one_place_stays_one() {
+        const ENTRY: (f32, f32) = (0.3, 0.3);
+        let mut desk = Desk::new();
+        desk.hears(move_to(ENTRY));
+        for _ in 0..2 {
+            let heard = desk.hears(button(Button::Left, true, ENTRY));
+            assert_eq!(heard.len(), 1, "{heard:?}");
+            assert!(near(heard[0].buttons[0].2, ENTRY), "{heard:?}");
+            let down_at = desk.pointer;
+            let up = Report {
+                moved: false,
+                buttons: vec![(BTN_LEFT, 0, down_at)],
+            };
+            assert_eq!(desk.hears(button(Button::Left, false, ENTRY)), [up]);
+        }
+    }
+
+    /// #5241 — with a button held, by a press of either kind, a place that
+    /// repeats moves nothing: a drag shows every move. One that differs goes
+    /// out as it was asked for, and a second button goes down where the drag is.
+    #[test]
+    fn a_place_that_repeats_moves_nothing_in_a_drag() {
+        const FROM: (f32, f32) = (0.2, 0.2);
+        const TO: (f32, f32) = (0.6, 0.4);
+        let to = <[i32; 2]>::from(on_the_tablet(TO.0, TO.1));
+        let presses = [
+            button(Button::Left, true, FROM),
+            InputMsg::MousePress { btn: Button::Left },
+        ];
+        for press in presses {
+            let mut desk = Desk::new();
+            desk.hears(move_to(FROM));
+            desk.hears(press);
+            assert!(desk.is_at(FROM), "{:?}", desk.pointer);
+            assert_eq!(desk.hears(move_to(FROM)), []);
+            assert_eq!(desk.hears(move_to(TO)).len(), 1);
+            assert_eq!(desk.pointer, to);
+            assert_eq!(desk.hears(move_to(TO)), []);
+            let still = |btn, down| {
+                vec![Report {
+                    moved: false,
+                    buttons: vec![(btn, down, to)],
+                }]
+            };
+            let right = button(Button::Right, true, TO);
+            assert_eq!(desk.hears(right), still(BTN_RIGHT, 1));
+            let left = button(Button::Left, false, TO);
+            assert_eq!(desk.hears(left), still(BTN_LEFT, 0));
+            assert_eq!(desk.hears(move_to(TO)), []);
+            let right = InputMsg::MouseRelease { btn: Button::Right };
+            assert_eq!(desk.hears(right), still(BTN_RIGHT, 0));
+            // Nothing held: the next one is told again.
+            desk.pointer = [0, 0];
+            desk.hears(move_to(TO));
+            assert!(desk.is_at(TO), "{:?}", desk.pointer);
+        }
+    }
+
+    /// #5241 with #3696 — a click repeated at one place leaves the tablet at
+    /// most a step beside it, and a wake asked for there still goes by way of
+    /// its step aside.
+    #[cfg(feature = "drm-capture")]
+    #[test]
+    fn a_wake_at_the_place_of_the_last_clicks_still_steps_aside() {
+        use crate::capture::seat_guard::{Seat, WakingMark};
+        const PLACE: (f32, f32) = (0.4, 0.4);
+        let seat = Seat::unlocked("5241-wake");
+        let (mut inj, mut paper) = on_paper::automatic();
+        for clicks in 1..4 {
+            seat.is_viewed(true);
+            for down in [true, false].repeat(clicks) {
+                inj.inject(button(Button::Left, down, PLACE))
+                    .expect("inject");
+            }
+            assert!(on_paper::presses_or_scrolls(&paper.new_events()));
+            seat.is_viewed(false);
+            let _mark = WakingMark::new("5241-wake", Default::default());
+            inj.inject(move_to(PLACE)).expect("inject");
+            let xs: Vec<i32> = paper
+                .new_events()
+                .iter()
+                .filter(|e| (e.0, e.1) == (EV_ABS, ABS_X))
+                .map(|e| e.2)
+                .collect();
+            assert_eq!(xs.len(), 2, "after {clicks}: {xs:?}");
+            assert_eq!((xs[0] - xs[1]).abs(), WAKE_STEP, "after {clicks}: {xs:?}");
+        }
     }
 
     /// The control: an unshifted character is still one report.
