@@ -368,7 +368,8 @@ describe('#5219 — a click while the host shows no cursor always reaches it', (
     await v.wait(20)
     v.hide()
     v.key('keyup', { key: 'a', code: 'KeyA' })
-    await v.wait(5_000)
+    // Not 4 s: this rig answers no request, and the viewer then asks anew.
+    await v.wait(2_000)
     v.sent()
     v.pointer('pointerdown', 20, 50)
     v.pointer('pointerup', 20, 50)
