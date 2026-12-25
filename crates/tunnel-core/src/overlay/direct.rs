@@ -2964,4 +2964,26 @@ mod tests {
         assert!(srflx_punch_worth_trying(None, Some("symmetric")));
         assert!(srflx_punch_worth_trying(None, None));
     }
+
+    /// #3618 — the switch goes by the name in the docs. This test binary once more, because
+    /// the environment is one for all the cells of a process.
+    #[test]
+    fn the_data_proof_switch_has_the_name_in_the_docs() {
+        const VALUE: &str = "DATA_PROOF_CELL_EXPECTS";
+        if let Ok(on) = std::env::var(VALUE) {
+            assert_eq!(data_proof_enabled(), on == "on");
+            return;
+        }
+        for (value, on) in [("0", "off"), ("1", "on")] {
+            let name = "overlay::direct::tests::the_data_proof_switch_has_the_name_in_the_docs";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(VALUE, on)
+                .env("ROOMLERD_OVERLAY_DATA_PROOF", value)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        }
+    }
 }

@@ -1216,7 +1216,8 @@ pub struct TierWhy {
     pub eligible: bool,
     /// When not eligible, which gate refused: `peer-relays-instead` |
     /// `lan-captured` (FR-33 — this host's route to the peer's LAN prefix
-    /// leaves via another adapter, a VPN split-prefix capture) | `penalty`.
+    /// leaves via another adapter, a VPN split-prefix capture) | `loses-data`
+    /// (#3618 — see [`Self::lost_data_s`]) | `penalty`.
     /// Resolved in the same order the selector tests them, so it cannot
     /// contradict `eligible`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1239,6 +1240,16 @@ pub struct TierWhy {
     /// Consecutive failures booked against this tier.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub fails: u32,
+    /// #3618 — seconds left on the hold of THIS tier, if it is open: the device gave
+    /// the path up more than once because it passed handshakes and lost data. The other
+    /// tiers are tried as ever, and no word of the peer's is in it. `None` too from a
+    /// daemon that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_data_s: Option<u64>,
+    /// The rung of that hold's ladder. Kept for 30 minutes after the last such give-up,
+    /// open or not.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub lost_data_strikes: u32,
 }
 
 /// rc.276 — per-carrier forensic fields (see [`PeerInfo::debug`]). Built for
@@ -8031,6 +8042,37 @@ mod tests {
         assert_eq!(round, unavailable);
     }
 
+    /// #3618 — the hold for lost data is additive in both directions: a row of an older
+    /// daemon has none, a row without one is the row an older daemon sends, and an older
+    /// reader takes a row that has one.
+    #[test]
+    fn tier_why_lost_data_wire_compat() {
+        let old =
+            r#"{"tier":"lan","eligible":true,"base":400.0,"q":0.0,"penalty":0.0,"score":400.0}"#;
+        let t: TierWhy = serde_json::from_str(old).unwrap();
+        assert_eq!((t.lost_data_s, t.lost_data_strikes), (None, 0));
+        assert_eq!(serde_json::to_string(&t).unwrap(), old);
+        let held = TierWhy {
+            eligible: false,
+            blocked_by: Some("loses-data".into()),
+            lost_data_s: Some(174),
+            lost_data_strikes: 2,
+            ..t
+        };
+        let wire = serde_json::to_string(&held).unwrap();
+        assert_eq!(serde_json::from_str::<TierWhy>(&wire).unwrap(), held);
+        #[derive(serde::Deserialize)]
+        struct OldRow {
+            tier: String,
+            blocked_by: Option<String>,
+        }
+        let r: OldRow = serde_json::from_str(&wire).expect("an older reader takes it");
+        assert_eq!(
+            (r.tier.as_str(), r.blocked_by.as_deref()),
+            ("lan", Some("loses-data"))
+        );
+    }
+
     /// F/A — `why` and `probes` are wire-compatible in BOTH directions, which
     /// is the property a mixed fleet actually depends on: an old daemon sends
     /// neither field (a current CLI must read that as "unknown", not as "no
@@ -8059,6 +8101,8 @@ mod tests {
                 penalty: 0.0,
                 score: 400.0,
                 fails: 0,
+                lost_data_s: None,
+                lost_data_strikes: 0,
             }],
             relayed_instead_s: Some(174),
             relayed_instead_strikes: 3,

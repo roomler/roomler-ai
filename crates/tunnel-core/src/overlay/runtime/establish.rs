@@ -135,7 +135,8 @@ impl DirectCtx {
 /// relay-advert bucket — it churns on every re-allocation and says nothing
 /// about direct reachability). A `true` here resets the peer's monitor state
 /// (`PathMonitor::on_endpoint_change` — penalties, strikes AND quality): new
-/// ports/addresses = new dial conditions, so the old evidence is stale. Pure.
+/// ports/addresses = new dial conditions, so the old evidence is stale. All but a
+/// tier's hold for lost data, which only a new address ends (#3618). Pure.
 pub(super) fn direct_endpoints_changed(old: &NetmapPeer, new: &NetmapPeer) -> bool {
     old.lan_endpoints != new.lan_endpoints || old.srflx_endpoints != new.srflx_endpoints
 }
@@ -693,12 +694,13 @@ impl OverlayRuntime {
             // itself re-selects).
             // #3618 — but a one-way direct carrier whose `stay` this proves wrong
             // books what the follow would have, or no try at it costs more than
-            // the one before. Without a frame, this end's own question says the same.
+            // the one before. Without a frame, this end's own question says that the
+            // path loses data, and the tier has a memory of its own for that.
             let one_way = tier.is_direct() && reason == DeathReason::OneWay;
             let booked = if one_way && let Some(used) = super::follow::stay_was_wrong(wg, &e, now) {
                 self.book_follow(&nid, tier, used)
             } else if one_way && super::follow::only_handshakes_pass(wg, &e) {
-                self.book_follow(&nid, tier, true)
+                self.book_lost_data(&nid, &e, current_peers.get(&nid), now)
             } else {
                 self.shadow(|s| s.mon.on_death(&nid, tier, reason, mbb, now));
                 "own-penalty"
@@ -799,6 +801,7 @@ impl OverlayRuntime {
                 } else {
                     warn!(
                         peer = %nid, tier = tier_name, booked,
+                        tier_hold_s = self.tier_hold_s(&nid, tier, now),
                         "overlay: direct carrier didn't establish (firewall / VPN / AP-isolation / unpunchable NAT?) — falling back to relay"
                     );
                 }
@@ -3334,7 +3337,7 @@ impl OverlayRuntime {
         }
         // 6. Every direct-tier measurement was made through sockets that no
         //    longer exist — reset that evidence (relay evidence survives).
-        self.shadow(|s| s.mon.on_local_rebuild());
+        self.shadow(|s| s.mon.on_local_rebuild(Instant::now()));
         if let Some(r) = relay.as_mut() {
             r.forget_too_small();
         }

@@ -550,8 +550,8 @@ flight and at a probe's latch. Twelve points differ from §3.3 and §3.4, or are
   there is none, because the peer comes onto the path and sends no data over `/derp`.
 - **So this end asks by itself before it gives up** (`only_handshakes_pass`,
   `ROOMLERD_OVERLAY_DATA_PROOF`), on a direct carrier that never brought a data packet, not even one of
-  WireGuard's empty ones. An answer, and no data by the next sweep, books what the follow off a silent carrier
-  books: 60 s, then the holdoff. A Major net change voids both questions.
+  WireGuard's empty ones. An answer, and no data by the next sweep, books 60 s the first time and then a hold on
+  that tier, and on no other. A new address of the peer's opens it early. A Major net change voids both questions.
   [What it covers and what stays dark](../overlay-nat-traversal.md#a-path-that-passes-handshakes-and-loses-data).
 - **An older peer that restarts twice within 60 s** gets one initiation over `/derp` from that second follow,
   at once, so inside its promote grace of 15 s, where it ignores it. The follow ends 4 s after the frame when

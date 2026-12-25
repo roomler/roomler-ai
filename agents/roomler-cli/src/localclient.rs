@@ -801,6 +801,11 @@ fn print_why(p: &PeerInfo) {
             w.relayed_instead_strikes
         );
     }
+    for t in &w.tiers {
+        if let Some(line) = held_tier_line(t) {
+            println!("{line}");
+        }
+    }
     if let Some(s) = w.forced_derp_s {
         // Deliberately spelled out. The pin selects which RELAY FLAVOUR this
         // pair uses; it does NOT hold the pair off a direct tier —
@@ -838,6 +843,19 @@ fn print_why(p: &PeerInfo) {
     {
         println!("  No hold-down is active: every tier is eligible.");
     }
+}
+
+/// #3618 — a tier that this device holds off because its path lost data. Unlike the
+/// `HELD DOWN` of a follow, it is about one tier, and nobody relayed instead: the device
+/// asked, the path passed the handshake, and no data came.
+fn held_tier_line(t: &TierWhy) -> Option<String> {
+    let s = t.lost_data_s?;
+    Some(format!(
+        "  HELD OFF  {} for {s}s more: its path passed handshakes and lost data, more than\n\
+         \x20           once in 30 minutes (strike {}). Only this tier is held.\n\
+         \x20           Look at a firewall or a VPN on the path, at either end.",
+        t.tier, t.lost_data_strikes
+    ))
 }
 
 /// One row of the `why` TIER table. #2089 — a tier with no dialable
@@ -4056,7 +4074,31 @@ mod tests {
             penalty: 0.0,
             score: 330.0,
             fails: 0,
+            lost_data_s: None,
+            lost_data_strikes: 0,
         }
+    }
+
+    /// #3618 — the hold names its tier, and does not say that the peer relayed.
+    #[test]
+    fn a_tier_held_for_lost_data_is_named_and_the_peer_is_not_blamed() {
+        let mut t = tier_row("lan", false, Some(true));
+        assert_eq!(held_tier_line(&t), None, "a penalty is no hold");
+        (t.lost_data_s, t.lost_data_strikes) = (Some(174), 2);
+        t.blocked_by = Some("loses-data".into());
+        let line = held_tier_line(&t).unwrap();
+        for must in [
+            "HELD OFF  lan for 174s",
+            "lost data",
+            "strike 2",
+            "Only this tier",
+        ] {
+            assert!(line.contains(must), "{must:?}: {line}");
+        }
+        for never in ["relay", "derp", "PEER"] {
+            assert!(!line.contains(never), "{never:?}: {line}");
+        }
+        assert!(why_tier_row(&t).ends_with("   loses-data"));
     }
 
     /// #2089 — the row that misled on 2026-10-11: `public` behind NAT is

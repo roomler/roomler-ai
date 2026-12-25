@@ -75,6 +75,7 @@
 //! two sets equal until PR-E deletes the legacy side.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use bson::oid::ObjectId;
@@ -197,6 +198,10 @@ pub(crate) const RELAYED_INSTEAD_HOLDOFF: Duration = Duration::from_secs(3 * 60)
 /// Deliberately longer than the capped holdoff, or an escalated pair would
 /// forget between its own retries and never climb past the first rung.
 pub(crate) const RELAYED_INSTEAD_MEMORY: Duration = Duration::from_secs(30 * 60);
+/// #3618 — so many give-ups of a chain may have a new address of the peer's behind them
+/// ([`LostData`]). From then on nothing the peer advertises ends the tier's hold early,
+/// or a peer that gets another address again and again is dialled as if there were none.
+pub(crate) const NEW_ADDRESS_TRIES: u32 = 4;
 /// Strike thresholds ≡ legacy `DIRECT_MAX_FAILURES` / `SRFLX_MAX_FAILURES`.
 /// The LAN tier under make-before-break never escalates (P8 — fixed 60 s
 /// spacing on both ends guarantees bilateral punch alignment; see
@@ -332,6 +337,92 @@ impl Penalty {
     }
 }
 
+/// #3618 — a tier that this end gave up because its path passed handshakes and lost
+/// data ([`PathMonitor::on_own_give_up`]), and the hold that this books: on this tier
+/// and no other. Give-ups less than [`RELAYED_INSTEAD_MEMORY`] apart are one chain, and
+/// the hold climbs along it as the one of #31 does. That one is a peer's word about
+/// where it is, and closes every direct tier. This one is about one path.
+#[derive(Default)]
+struct LostData {
+    /// The last give-up.
+    at: Option<Instant>,
+    /// Those of the chain, less the first, which costs no more than its penalty.
+    strikes: u32,
+    until: Option<Instant>,
+    /// The peer's addresses that the chain gave up on, without their ports. The same
+    /// path is behind each of them: a control socket that reconnects withdraws them and
+    /// advertises them again, and a NAT moves the port.
+    given_up: Vec<IpAddr>,
+    /// How many give-ups had a new address behind them, at most [`NEW_ADDRESS_TRIES`].
+    tries: u32,
+    /// A new address ended the hold early, and the tier has brought nothing since. The
+    /// next give-up counts as that address's own, wherever the dial went: an address
+    /// that comes and goes between two dials is never among `given_up`.
+    early: bool,
+    /// A rebuild of this end's own sockets ended the hold early, once a chain.
+    rebuilt: bool,
+}
+
+impl LostData {
+    fn in_a_chain(&self, now: Instant) -> bool {
+        self.at
+            .is_some_and(|at| now.saturating_duration_since(at) <= RELAYED_INSTEAD_MEMORY)
+    }
+
+    /// What is left of the hold.
+    fn left(&self, now: Instant) -> Option<Duration> {
+        let until = self.until.filter(|u| *u > now)?;
+        Some(until.saturating_duration_since(now))
+    }
+
+    /// One more give-up, of the path to `dialled`. `offered`: what the peer advertises
+    /// for the tier by now, which is another list if it moved while it was dialled, and
+    /// none while its control socket is away.
+    fn give_up(&mut self, dialled: Option<IpAddr>, offered: &[IpAddr], now: Instant) {
+        if self.in_a_chain(now) {
+            self.strikes += 1;
+            let hold = RELAYED_INSTEAD_HOLDOFF * 2u32.saturating_pow(self.strikes - 1);
+            self.until = Some(now + hold.min(H_ESCALATED));
+        } else {
+            *self = Self::default();
+        }
+        self.at = Some(now);
+        if self.tries < NEW_ADDRESS_TRIES {
+            // A list that holds the dialled address is the one it was taken from.
+            let gone = dialled.filter(|ip| !offered.contains(ip));
+            let known = self.given_up.len();
+            for ip in gone.as_ref().map_or(offered, std::slice::from_ref) {
+                if !self.given_up.contains(ip) {
+                    self.given_up.push(*ip);
+                }
+            }
+            self.tries += u32::from(self.early || self.given_up.len() > known);
+        }
+        self.early = false;
+        self.on_addresses(offered, now);
+    }
+
+    /// The peer advertises `offered` for the tier. One address that the chain did not
+    /// give up on ends the hold, and nothing else of the peer's does. The strikes and
+    /// the time stay. Returns whether it ended one.
+    fn on_addresses(&mut self, offered: &[IpAddr], now: Instant) -> bool {
+        let ends = self.left(now).is_some()
+            && self.tries < NEW_ADDRESS_TRIES
+            && offered.iter().any(|ip| !self.given_up.contains(ip));
+        if ends {
+            self.until = None;
+            self.early = true;
+        }
+        ends
+    }
+}
+
+/// The addresses of a list of `ip:port`.
+fn addresses(endpoints: &[String]) -> Vec<IpAddr> {
+    let ip = |e: &String| Some(e.parse::<SocketAddr>().ok()?.ip());
+    endpoints.iter().filter_map(ip).collect()
+}
+
 /// Per-(peer, direct-tier) state: quality, active suppression, strike count.
 #[derive(Default)]
 struct TierState {
@@ -343,6 +434,8 @@ struct TierState {
     /// observed; cleared the moment the deficit breaks. The demotion
     /// fires only after [`DEMOTE_HOLD`] sustained.
     below_since: Option<Instant>,
+    /// #3618 — this end's own give-ups of a path that lost data.
+    lost: LostData,
 }
 
 /// Per-peer monitor state.
@@ -686,6 +779,28 @@ impl PathMonitor {
         !again
     }
 
+    /// #3618 — this end gave the carrier on `tier` up, and found by itself that its path
+    /// passes handshakes and loses data. Books [`on_death`](Self::on_death), and the
+    /// second time within [`RELAYED_INSTEAD_MEMORY`] a hold on this tier ([`LostData`]).
+    /// `dialled`: where the carrier went. `offered`: what the peer advertises for the
+    /// tier now. Neither reads nor writes what a follow books: no word of the peer's is
+    /// in this.
+    pub(crate) fn on_own_give_up(
+        &mut self,
+        peer: &ObjectId,
+        tier: DirectTier,
+        dialled: Option<SocketAddr>,
+        offered: &[String],
+        mbb: bool,
+        now: Instant,
+    ) {
+        self.on_death(peer, tier, DeathReason::OneWay, mbb, now);
+        if let (Some(p), Some(idx)) = (self.peers.get_mut(peer), tier_idx(tier)) {
+            let dialled = dialled.map(|d| d.ip());
+            p.tiers[idx].lost.give_up(dialled, &addresses(offered), now);
+        }
+    }
+
     /// The sweep advanced the peer's keepalive-inclusive last-heard marker.
     pub(crate) fn on_heard(&mut self, peer: &ObjectId, tier: DirectTier) {
         let p = self.peers.entry(*peer).or_default();
@@ -723,6 +838,8 @@ impl PathMonitor {
     pub(crate) fn on_healthy_rx(&mut self, peer: &ObjectId, tier: DirectTier) {
         if let (Some(p), Some(idx)) = (self.peers.get_mut(peer), tier_idx(tier)) {
             p.tiers[idx].fails = 0;
+            // #3618 — the address that ended the hold early was a good one.
+            p.tiers[idx].lost.early = false;
         }
     }
 
@@ -799,14 +916,34 @@ impl PathMonitor {
     /// stale evidence. Clears penalties, strikes AND quality (F1 — new
     /// endpoints get a fresh Q, completing the rc.225 semantics) for the
     /// direct tiers. Relay-Q is untouched (relay reachability didn't change).
-    pub(crate) fn on_endpoint_change(&mut self, peer: &ObjectId) {
-        if let Some(p) = self.peers.get_mut(peer) {
-            for t in &mut p.tiers {
-                t.penalty = None;
-                t.fails = 0;
-                t.q = Ewma::default();
+    ///
+    /// #3618 — `lan` and `srflx` are what it advertises now. A tier's hold for lost data
+    /// goes only by a new address ([`LostData`]). Returns the tiers whose hold it ended.
+    pub(crate) fn on_endpoint_change(
+        &mut self,
+        peer: &ObjectId,
+        lan: &[String],
+        srflx: &[String],
+        now: Instant,
+    ) -> Vec<&'static str> {
+        let Some(p) = self.peers.get_mut(peer) else {
+            return Vec::new();
+        };
+        let mut ended = Vec::new();
+        for (tier, t) in DIRECT_TIERS.iter().zip(&mut p.tiers) {
+            t.penalty = None;
+            t.fails = 0;
+            t.q = Ewma::default();
+            let offered = if *tier == DirectTier::Srflx {
+                srflx
+            } else {
+                lan
+            };
+            if t.lost.on_addresses(&addresses(offered), now) {
+                ended.push(tier_label(*tier));
             }
         }
+        ended
     }
 
     /// R2 — OUR direct plane was rebuilt (roam / interface change): every
@@ -818,12 +955,19 @@ impl PathMonitor {
     /// rebuild — that evidence is still good) and `last_lan_attempt` is
     /// KEPT (so `LAN_PROBE_SPACING` still paces the post-rebuild re-probe
     /// herd instead of amplifying it).
-    pub(crate) fn on_local_rebuild(&mut self) {
+    ///
+    /// #3618 — a hold for lost data goes too, once a chain: a host whose addresses come
+    /// and go would dial the same path again each time.
+    pub(crate) fn on_local_rebuild(&mut self, now: Instant) {
         for p in self.peers.values_mut() {
             for t in &mut p.tiers {
                 t.penalty = None;
                 t.fails = 0;
                 t.q = Ewma::default();
+                if t.lost.left(now).is_some() && !t.lost.rebuilt {
+                    t.lost.until = None;
+                    t.lost.rebuilt = true;
+                }
             }
         }
     }
@@ -954,11 +1098,27 @@ impl PathMonitor {
         if tier == DirectTier::Lan && p.lan_captured {
             return false;
         }
+        // #3618 — this end gave the tier up more than once, for data that its path
+        // lost. The penalty below is over after a minute, and the next handshake passes.
+        if p.tiers[idx].lost.left(now).is_some() {
+            return false;
+        }
         let penalty = p.tiers[idx]
             .penalty
             .map(|pen| pen.value(now))
             .unwrap_or(0.0);
         base(tier) - penalty >= B_RELAY - ELIGIBILITY_EPS
+    }
+
+    /// #3618 — seconds left on `tier`'s hold for lost data, if it is open.
+    pub(crate) fn lost_data_s(
+        &self,
+        peer: &ObjectId,
+        tier: DirectTier,
+        now: Instant,
+    ) -> Option<u64> {
+        let lost = &self.peers.get(peer)?.tiers[tier_idx(tier)?].lost;
+        lost.left(now).map(|d| d.as_secs())
     }
 
     /// Ranking-plane score `S = B + Q − P` — meaningful ONLY among eligible
@@ -1016,6 +1176,8 @@ impl PathMonitor {
                     .map(|pen| pen.value(now))
                     .unwrap_or(0.0);
                 let eligible = self.eligible(peer, tier, now);
+                let lost = tier_idx(tier).and_then(|i| p.map(|p| &p.tiers[i].lost));
+                let lost_data_s = self.lost_data_s(peer, tier, now);
                 // The reason is resolved in the SAME order `eligible` tests,
                 // so the text can never disagree with the verdict it explains.
                 let blocked_by = if eligible {
@@ -1024,6 +1186,8 @@ impl PathMonitor {
                     Some(BlockedBy::PeerRelaysInstead)
                 } else if tier == DirectTier::Lan && p.is_some_and(|p| p.lan_captured) {
                     Some(BlockedBy::LanCaptured)
+                } else if lost_data_s.is_some() {
+                    Some(BlockedBy::LosesData)
                 } else {
                     Some(BlockedBy::Penalty)
                 };
@@ -1041,6 +1205,8 @@ impl PathMonitor {
                     fails: tier_idx(tier)
                         .and_then(|i| p.map(|p| p.tiers[i].fails))
                         .unwrap_or(0),
+                    lost_data_s,
+                    lost_data_strikes: lost.filter(|l| l.in_a_chain(now)).map_or(0, |l| l.strikes),
                 }
             })
             .collect();
@@ -1415,6 +1581,9 @@ pub(crate) enum BlockedBy {
     /// this host, not the path: `roomler status` names the capturing
     /// adapter, and the fix lives in the VPN profile.
     LanCaptured,
+    /// #3618 — this end gave this tier up more than once: the path passed handshakes
+    /// and lost data. About this path alone, and not a word of the peer's.
+    LosesData,
     /// The tier's own penalty has pushed `base − penalty` below the relay
     /// floor: this path misbehaved recently and is decaying back.
     Penalty,
@@ -1425,6 +1594,7 @@ impl BlockedBy {
         match self {
             BlockedBy::PeerRelaysInstead => "peer-relays-instead",
             BlockedBy::LanCaptured => "lan-captured",
+            BlockedBy::LosesData => "loses-data",
             BlockedBy::Penalty => "penalty",
         }
     }
@@ -1447,6 +1617,10 @@ pub(crate) struct TierExplain {
     pub(crate) penalty: f64,
     pub(crate) score: f64,
     pub(crate) fails: u32,
+    /// #3618 — seconds left on this tier's hold for lost data, if it is open.
+    pub(crate) lost_data_s: Option<u64>,
+    /// Its strikes, while the chain lasts, open or not.
+    pub(crate) lost_data_strikes: u32,
 }
 
 /// A readable account of one peer's path decision — see
@@ -1979,7 +2153,7 @@ mod tests {
         assert!(relay_q_before > 0.0, "precondition: relay q credited");
         assert!(!m.eligible(&a, DirectTier::Lan, t0 + Duration::from_secs(1)));
 
-        m.on_local_rebuild();
+        m.on_local_rebuild(t0);
 
         let p = m.peers.get(&a).unwrap();
         assert!(
@@ -2976,7 +3150,7 @@ mod tests {
         );
         let t = t0 + Duration::from_secs(120);
         assert!(!m.eligible(&a, DirectTier::Public, t), "sticky deny active");
-        m.on_endpoint_change(&a);
+        m.on_endpoint_change(&a, &[], &[], t);
         assert!(
             m.eligible(&a, DirectTier::Public, t),
             "reset restores eligibility"
@@ -3217,5 +3391,653 @@ mod tests {
         // Strikes cleared: the NEXT failure books the ordinary window again.
         m.on_death(&a, DirectTier::Public, DeathReason::RxStale, true, t);
         assert!(m.eligible(&a, DirectTier::Public, t + Duration::from_secs(61)));
+    }
+
+    // ---- #3618: this end's own give-ups of a path that loses data --------------------
+
+    fn list(e: &[&str]) -> Vec<String> {
+        e.iter().map(|e| e.to_string()).collect()
+    }
+
+    /// One give-up of `tier`, whose carrier went to `to`, while the peer advertises `now_`
+    /// for it. The seconds that the tier is held for lost data then.
+    fn gives_up(m: &mut PathMonitor, t: DirectTier, to: &str, now_: &[&str], at: Instant) -> u64 {
+        let to = Some(to.parse().unwrap());
+        m.on_own_give_up(&oid(1), t, to, &list(now_), true, at);
+        m.lost_data_s(&oid(1), t, at).unwrap_or(0)
+    }
+
+    /// The first costs the tier its 60 s. From the second on the tier is held, and longer
+    /// each time. The two other tiers are free all along. A handshake that latches, or one
+    /// of the peer's own, is what this path does pass, and changes nothing. Half an hour
+    /// without a give-up does, and a resume.
+    #[test]
+    fn a_tier_that_loses_data_is_held_and_no_other() {
+        let (p, t0) = (oid(1), Instant::now());
+        for tier in DIRECT_TIERS {
+            let at = |s: u64| t0 + Duration::from_secs(s);
+            let mut m = PathMonitor::new(true);
+            let give_up =
+                |m: &mut PathMonitor, s| gives_up(m, tier, "10.0.0.1:1", &["10.0.0.1:1"], at(s));
+            assert_eq!(give_up(&mut m, 0), 0, "{tier:?}: no hold");
+            assert!(!m.eligible(&p, tier, at(59)) && m.eligible(&p, tier, at(61)));
+            m.on_healthy_rx(&p, tier); // the penalty's own strikes go, as with a latch
+            let mut s = 100;
+            for want in [180, 360, 720, 900, 900] {
+                assert_eq!(give_up(&mut m, s), want, "{tier:?}");
+                m.on_probe_started(&p, tier, at(s + 70));
+                let latched = ProbeOutcome::Latched { latency_ms: None };
+                m.on_probe_result(&p, tier, latched, true, at(s + 71));
+                m.on_installed(&p, tier, at(s + 71));
+                m.on_healthy_rx(&p, tier);
+                let answer = m.inbound_init(&p, tier, Incumbent::Relay, true, at(s + 72));
+                assert_eq!(
+                    answer,
+                    Some(PathAction::Probe(tier)),
+                    "answered all the same"
+                );
+                assert!(
+                    !m.eligible(&p, tier, at(s + want - 1)),
+                    "{tier:?}: {want} s"
+                );
+                assert!(m.eligible(&p, tier, at(s + want)), "{tier:?}: {want} s");
+                for other in DIRECT_TIERS.iter().filter(|o| **o != tier) {
+                    assert!(m.eligible(&p, *other, at(s)), "{tier:?} holds {other:?}");
+                }
+                s += want + 20;
+            }
+            // Half an hour is counted from the last one, and is a chain's end.
+            let last = s - 920;
+            assert_eq!(give_up(&mut m, last + 1800), 900, "{tier:?}: 30 min");
+            assert_eq!(give_up(&mut m, last + 3601), 0, "{tier:?}: more than 30");
+            assert_eq!(give_up(&mut m, last + 3700), 180, "{tier:?}: a new chain");
+            m.on_resume();
+            assert!(m.eligible(&p, tier, at(last + 3701)), "{tier:?}: a resume");
+            assert_eq!(give_up(&mut m, last + 3702), 0, "{tier:?}: a new chain");
+        }
+    }
+
+    /// What this end finds and what a follow says are two memories. Neither climbs on the
+    /// other's ladder, and a change of the peer's addresses leaves the follow's alone.
+    #[test]
+    fn a_give_up_of_our_own_and_a_follow_do_not_count_for_each_other() {
+        let (p, t0) = (oid(1), Instant::now());
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let lan = DirectTier::Lan;
+        let mut m = PathMonitor::new(true);
+        let give_up =
+            |m: &mut PathMonitor, s| gives_up(m, lan, "10.0.0.1:1", &["10.0.0.1:1"], at(s));
+        let follow = |m: &PathMonitor| {
+            let x = &m.peers[&p];
+            (
+                x.relayed_instead_until,
+                x.relayed_instead_strikes,
+                x.relayed_instead_at,
+            )
+        };
+        give_up(&mut m, 0);
+        assert_eq!(give_up(&mut m, 100), 180);
+        assert_eq!(follow(&m), (None, 0, None), "no word of the peer's");
+        assert!(
+            m.on_silent_follow(&p, lan, true, at(300)),
+            "the first follow"
+        );
+        assert_eq!(follow(&m), (None, 0, Some(at(300))));
+        assert_eq!(give_up(&mut m, 400), 360, "the second hold, not the third");
+        m.on_peer_relayed_instead(&p, lan, true, at(500));
+        let held = (Some(at(680)), 1, Some(at(500)));
+        assert_eq!(follow(&m), held);
+        for ip in ["10.0.0.2:1", "10.0.0.3:1"] {
+            m.on_endpoint_change(&p, &list(&[ip]), &list(&[ip]), at(510));
+            m.on_local_rebuild(at(510));
+        }
+        assert_eq!(follow(&m), held, "as before #3618");
+        assert_eq!(
+            m.lost_data_s(&p, lan, at(510)),
+            None,
+            "its own hold is over"
+        );
+        assert!(DIRECT_TIERS.iter().all(|t| !m.eligible(&p, *t, at(679))));
+    }
+
+    /// Only an address that the chain did not give up on ends a hold early. The strikes and
+    /// the time stay, so the next hold is the longer one.
+    #[test]
+    fn only_a_new_address_ends_a_hold_early() {
+        let (p, t0) = (oid(1), Instant::now());
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        for tier in DIRECT_TIERS {
+            // The list of the other tier has news in it each time.
+            let changes = |m: &mut PathMonitor, to: &[&str], s: u64| {
+                let news = format!("172.16.{}.{}:1", s / 250, s % 250);
+                let (own, other) = (list(to), list(&[&news]));
+                let (lan, srflx) = match tier {
+                    DirectTier::Srflx => (&other, &own),
+                    _ => (&own, &other),
+                };
+                m.on_endpoint_change(&p, lan, srflx, at(s))
+            };
+            let mut m = PathMonitor::new(true);
+            let two = ["10.0.0.1:1", "10.0.0.2:1"];
+            gives_up(&mut m, tier, two[0], &two, at(0));
+            assert_eq!(gives_up(&mut m, tier, two[0], &two, at(100)), 180);
+            for same in [
+                &["10.0.0.1:9", "10.0.0.2:9"][..],
+                &["10.0.0.2:1"],
+                &[],
+                &two,
+                &["no address"],
+            ] {
+                assert!(changes(&mut m, same, 110).is_empty(), "{tier:?}: {same:?}");
+                assert_eq!(m.lost_data_s(&p, tier, at(110)), Some(170), "{same:?}");
+            }
+            let to = ["10.0.0.1:1", "10.0.0.3:1"];
+            assert_eq!(changes(&mut m, &to, 120), [tier_label(tier)]);
+            assert!(m.eligible(&p, tier, at(120)), "{tier:?}: dialled at once");
+            assert_eq!(
+                gives_up(&mut m, tier, to[0], &to, at(150)),
+                360,
+                "the next rung"
+            );
+            assert!(
+                changes(&mut m, &["10.0.0.3:1"], 160).is_empty(),
+                "given up on"
+            );
+            // No hold is open: there is nothing to end.
+            assert!(changes(&mut m, &["10.0.0.4:1"], 600).is_empty());
+        }
+    }
+
+    /// While a dial takes its 20 s the peer can move, or its control socket can go. The
+    /// address that is remembered is the one that was dialled, and a new one is not held.
+    #[test]
+    fn a_give_up_goes_by_where_the_dial_went() {
+        let (p, t0) = (oid(1), Instant::now());
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let (home, cafe) = ("203.0.113.1:1", "203.0.113.2:1");
+        let srflx = DirectTier::Srflx;
+        // Withdrawn while it was dialled: held, and the same address is not news.
+        let mut m = PathMonitor::new(true);
+        gives_up(&mut m, srflx, home, &[], at(0));
+        assert_eq!(gives_up(&mut m, srflx, home, &[], at(100)), 180);
+        assert!(
+            m.on_endpoint_change(&p, &[], &list(&[home]), at(110))
+                .is_empty()
+        );
+        // It moved: the new address is free, and the old one is given up on.
+        let mut m = PathMonitor::new(true);
+        gives_up(&mut m, srflx, home, &[home], at(0));
+        assert_eq!(gives_up(&mut m, srflx, home, &[cafe], at(100)), 0);
+        assert_eq!(gives_up(&mut m, srflx, cafe, &[home], at(200)), 360);
+        for known in [home, cafe] {
+            assert!(
+                m.on_endpoint_change(&p, &[], &list(&[known]), at(210))
+                    .is_empty()
+            );
+        }
+    }
+
+    /// Four give-ups of a chain may have a new address behind them. Then the holds run
+    /// their time: a peer that gets another address each time is not dialled as if there
+    /// were none. Nor is one that shows a second address between the dials and not during
+    /// them: that address counts too, though no dial went there. One that brought data
+    /// does not count.
+    #[test]
+    fn new_addresses_end_a_few_holds_of_a_chain_and_no_more() {
+        let (p, t0) = (oid(1), Instant::now());
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let lan = DirectTier::Lan;
+        let ip = |n: u64| format!("10.0.0.{n}:1");
+        // A new address each time, and it is dialled. One and the same beside the dialled.
+        for (what, dialled, shown, good, want) in [
+            ("a new one each time", 1, 1, false, 2),
+            ("one that comes and goes", 0, 0, false, 3),
+            ("a good one that comes and goes", 0, 0, true, 9),
+        ] {
+            let mut m = PathMonitor::new(true);
+            // Two chains, with hours between them: the second is like the first.
+            for chain in [0, 20_000] {
+                let mut ended = 0;
+                for n in 1..=10 {
+                    let now = at(chain + n * 1000);
+                    let to = ip(1 + dialled * n);
+                    gives_up(&mut m, lan, &to, &[&to], now);
+                    let news = ip(if shown == 0 { 99 } else { 2 + n });
+                    let e = m.on_endpoint_change(&p, &list(&[&news]), &[], now);
+                    ended += e.len();
+                    if good {
+                        m.on_healthy_rx(&p, lan);
+                    }
+                    m.on_endpoint_change(&p, &list(&[&to]), &[], now);
+                }
+                assert_eq!(ended, want, "{what}, from {chain} s");
+            }
+        }
+    }
+
+    /// A rebuild of this end's own sockets ends a hold once a chain.
+    #[test]
+    fn a_rebuild_ends_a_hold_once_a_chain() {
+        let (p, t0) = (oid(1), Instant::now());
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        for tier in DIRECT_TIERS {
+            let mut m = PathMonitor::new(true);
+            let give_up =
+                |m: &mut PathMonitor, s| gives_up(m, tier, "10.0.0.1:1", &["10.0.0.1:1"], at(s));
+            give_up(&mut m, 0);
+            m.on_local_rebuild(at(1));
+            assert_eq!(give_up(&mut m, 100), 180, "{tier:?}: none was open before");
+            m.on_local_rebuild(at(101));
+            assert!(m.eligible(&p, tier, at(101)), "{tier:?}: the first");
+            assert_eq!(give_up(&mut m, 200), 360, "{tier:?}: the ladder goes on");
+            m.on_local_rebuild(at(201));
+            assert_eq!(m.lost_data_s(&p, tier, at(201)), Some(359), "{tier:?}");
+            assert_eq!(give_up(&mut m, 2001), 0, "{tier:?}: a new chain");
+            give_up(&mut m, 2100);
+            m.on_local_rebuild(at(2101));
+            assert!(m.eligible(&p, tier, at(2101)), "{tier:?}: once again");
+        }
+    }
+
+    /// `why` names the tier's own hold, and not the penalty that runs out under it. The
+    /// follow's hold is asked first, as in `eligible`.
+    #[test]
+    fn explain_names_the_hold_of_the_tier_that_lost_data() {
+        let (p, t0) = (oid(1), Instant::now());
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut m = PathMonitor::new(true);
+        let row = |m: &PathMonitor, t: DirectTier, s: u64| {
+            let e = m.explain(&p, at(s));
+            let r = *e.tiers.iter().find(|r| r.tier == t).unwrap();
+            assert_eq!(r.eligible, m.eligible(&p, t, at(s)));
+            (
+                r.blocked_by.map(BlockedBy::as_str),
+                r.lost_data_s,
+                r.lost_data_strikes,
+            )
+        };
+        let give_up =
+            |m: &mut PathMonitor, s| gives_up(m, DirectTier::Lan, "10.0.0.1:1", &[], at(s));
+        give_up(&mut m, 0);
+        assert_eq!(row(&m, DirectTier::Lan, 1), (Some("penalty"), None, 0));
+        give_up(&mut m, 100);
+        for s in [101, 200] {
+            let left = Some(280 - s);
+            assert_eq!(row(&m, DirectTier::Lan, s), (Some("loses-data"), left, 1));
+        }
+        assert_eq!(row(&m, DirectTier::Srflx, 101), (None, None, 0));
+        assert_eq!(m.explain(&p, at(101)).relayed_instead_s, None);
+        assert_eq!(row(&m, DirectTier::Lan, 281), (None, None, 1), "it is over");
+        assert_eq!(
+            row(&m, DirectTier::Lan, 1901),
+            (None, None, 0),
+            "and forgotten"
+        );
+        give_up(&mut m, 300);
+        m.on_lan_capture(&p, true);
+        assert_eq!(row(&m, DirectTier::Lan, 301).0, Some("lan-captured"));
+        m.on_peer_relayed_instead(&p, DirectTier::Srflx, true, at(302));
+        assert_eq!(row(&m, DirectTier::Lan, 303).0, Some("peer-relays-instead"));
+    }
+
+    /// A peer over some hours, for [`hours`].
+    struct Peer {
+        lan: bool,
+        srflx: bool,
+        /// In tick `n` of 5 s: the last byte of its addresses, their port, and whether its
+        /// control socket is away, which withdraws the srflx one.
+        at: fn(u64) -> (u8, u16, bool),
+        /// Does a dial of this tier to where the peer is carry data?
+        good: fn(DirectTier, u8) -> bool,
+        /// Does a `/derp` frame of the peer's book give-up `n`?
+        frame: fn(u32) -> bool,
+    }
+
+    /// Seconds in all, and dials. For a peer that moved to where a path carries data: how
+    /// often it did, the seconds until this end was on that path, in all, and at most.
+    #[derive(Default, Debug, Clone, Copy, PartialEq)]
+    struct Sum {
+        dark: u64,
+        good: u64,
+        relay: u64,
+        dials: u64,
+        moves: u64,
+        waits: u64,
+        worst: u64,
+    }
+
+    /// A model: the real monitor, asked at its own times, on paths that pass every handshake
+    /// at once and lose the data of a dial that is not `good`. A dial to such a path is dark
+    /// for 20 s. `proof` is `ROOMLERD_OVERLAY_DATA_PROOF`: off, a give-up books what it
+    /// booked before #3618. No NAT, no loss, one peer.
+    fn hours(proof: bool, c: &Peer, phase: u64, ticks: u64) -> Sum {
+        let (mut m, nid, t0) = (PathMonitor::new(true), oid(9), Instant::now());
+        let ip = |t: DirectTier, last: u8| match t {
+            DirectTier::Srflx => format!("203.0.113.{last}"),
+            _ => format!("192.168.7.{last}"),
+        };
+        let (mut on, mut since, mut to, mut brought) = (DirectTier::Relay, 0, 0, false);
+        let mut probe: Option<(DirectTier, u64, u8)> = None;
+        let (mut before, mut moved, mut round) = ((c.at)(phase), None, 0);
+        let mut s = Sum::default();
+        for n in 0..ticks {
+            let now = t0 + Duration::from_secs(5 * n);
+            let is = (c.at)(n + phase);
+            let (addr, port, away) = is;
+            let lan = [format!("{}:{port}", ip(DirectTier::Lan, addr))];
+            let srflx = [format!("{}:{port}", ip(DirectTier::Srflx, addr))];
+            let srflx = if away { &[][..] } else { &srflx[..] };
+            if addr != before.0 {
+                let carries = (c.lan && (c.good)(DirectTier::Lan, addr))
+                    || (c.srflx && (c.good)(DirectTier::Srflx, addr));
+                moved = carries.then_some(n);
+            }
+            let direct = on.is_direct();
+            let carries = direct && to == addr && (c.good)(on, addr);
+            if carries {
+                s.good += 5;
+                if let Some(at) = moved.take() {
+                    s.moves += 1;
+                    s.waits += 5 * (n - at);
+                    s.worst = s.worst.max(5 * (n - at));
+                }
+            } else if direct {
+                s.dark += 5;
+            } else {
+                s.relay += 5;
+            }
+            // The sweep.
+            if direct && !carries {
+                if n - since >= 2 {
+                    m.on_bad_sweep(&nid, on);
+                }
+                if n - since >= 4 {
+                    if (c.frame)(round) {
+                        m.on_peer_relayed_instead(&nid, on, true, now);
+                    } else if proof && !brought {
+                        let dst = format!("{}:1", ip(on, to)).parse().ok();
+                        let offered = if on == DirectTier::Lan {
+                            &lan[..]
+                        } else {
+                            srflx
+                        };
+                        m.on_own_give_up(&nid, on, dst, offered, true, now);
+                    } else {
+                        m.on_death(&nid, on, DeathReason::OneWay, true, now);
+                    }
+                    round += 1;
+                    on = DirectTier::Relay;
+                    m.on_installed(&nid, on, now);
+                }
+            } else {
+                m.on_heard(&nid, on);
+                if direct {
+                    (since, brought) = (n, true);
+                    m.on_healthy_rx(&nid, on);
+                }
+            }
+            if let Some((t, at, dst)) = probe
+                && n > at
+            {
+                let latency_ms = Some(40.0);
+                m.on_probe_result(&nid, t, ProbeOutcome::Latched { latency_ms }, true, now);
+                (on, since, to, brought, probe) = (t, n, dst, false, None);
+            }
+            let changed = is != before;
+            before = is;
+            if changed {
+                m.on_endpoint_change(&nid, &lan, srflx, now);
+            }
+            // The walk: each 30 s, and at once on a change.
+            if (n % 6 == 0 || changed) && probe.is_none() {
+                let avail = TierAvailability {
+                    lan: c.lan,
+                    public: false,
+                    srflx: c.srflx && !away,
+                };
+                let holds = match on {
+                    DirectTier::Relay => Incumbent::Relay,
+                    t => Incumbent::Direct(t),
+                };
+                let dial = match m.decide(&nid, holds, avail, true, now, true) {
+                    PathAction::Probe(t) => Some(t),
+                    _ if on.is_direct() => m.upward_candidate(&nid, on, avail, now),
+                    _ => None,
+                };
+                if let Some(t) = dial {
+                    m.on_probe_started(&nid, t, now);
+                    probe = Some((t, n, addr));
+                    s.dials += 1;
+                }
+            }
+        }
+        s
+    }
+
+    /// `phases` runs, each a tick later in what the peer does.
+    fn all(proof: bool, c: &Peer, phases: u64, ticks: u64) -> Sum {
+        let mut all = Sum::default();
+        for phase in 0..phases {
+            let s = hours(proof, c, phase, ticks);
+            all.dark += s.dark;
+            all.good += s.good;
+            all.relay += s.relay;
+            all.dials += s.dials;
+            all.moves += s.moves;
+            all.waits += s.waits;
+            all.worst = all.worst.max(s.worst);
+        }
+        all
+    }
+
+    type At = fn(u64) -> (u8, u16, bool);
+    const STILL: At = |_| (1, 1, false);
+    /// The peer's control socket reconnects.
+    const AWAY_90_S: At = |n| (1, 1, n % 18 == 17);
+    const DARK: fn(DirectTier, u8) -> bool = |_, _| false;
+    const SRFLX: fn(DirectTier, u8) -> bool = |t, _| t == DirectTier::Srflx;
+    const SECOND: fn(DirectTier, u8) -> bool = |_, addr| addr == 2;
+    const NEVER: fn(u32) -> bool = |_| false;
+    const IN_TURN: fn(u32) -> bool = |n| n % 2 == 1;
+    const EACH: fn(u32) -> bool = |_| true;
+
+    fn peer(
+        on: [bool; 2],
+        at: At,
+        good: fn(DirectTier, u8) -> bool,
+        frame: fn(u32) -> bool,
+    ) -> Peer {
+        let [lan, srflx] = on;
+        Peer {
+            lan,
+            srflx,
+            at,
+            good,
+            frame,
+        }
+    }
+
+    /// An hour on paths that pass handshakes and lose data, in the model of [`hours`]. A bad
+    /// path costs what it costs when the peer's addresses stay, or one dial more, whatever
+    /// they do. A bad LAN leaves a good srflx alone. No row is worse than with the switch
+    /// off, and where a follow books, nothing differs.
+    #[test]
+    fn an_hour_on_paths_that_lose_data() {
+        let (one, both) = ([false, true], [true, true]);
+        // Seconds dark, on a good direct path and on the relay, and dials: off, then on.
+        for (what, c, off, on) in [
+            (
+                "srflx dark",
+                peer(one, STILL, DARK, NEVER),
+                [800, 0, 2800, 40],
+                [140, 0, 3460, 7],
+            ),
+            (
+                "another port each 20 s",
+                peer(one, |n| (1, (n / 4) as u16, false), DARK, NEVER),
+                [1801, 0, 1798, 90],
+                [140, 0, 3460, 7],
+            ),
+            (
+                "reconnects each 90 s",
+                peer(one, AWAY_90_S, DARK, NEVER),
+                [810, 0, 2789, 40],
+                [140, 0, 3460, 7],
+            ),
+            (
+                "two uplinks in turn each 20 s",
+                peer(one, |n| (1 + (n / 4 % 2) as u8, 1, false), DARK, NEVER),
+                [1801, 0, 1798, 90],
+                [160, 0, 3440, 8],
+            ),
+            (
+                "a new address each 5 min",
+                peer(one, |n| (1 + (n / 60) as u8, 1, n % 60 == 59), DARK, NEVER),
+                [900, 0, 2699, 45],
+                [140, 0, 3460, 7],
+            ),
+            (
+                "LAN dark, srflx good",
+                peer(both, STILL, SRFLX, NEVER),
+                [620, 2670, 310, 61],
+                [140, 3380, 80, 14],
+            ),
+            (
+                "the same, reconnects each 90 s",
+                peer(both, AWAY_90_S, SRFLX, NEVER),
+                [620, 2662, 317, 61],
+                [140, 3375, 84, 14],
+            ),
+            (
+                "LAN and srflx dark",
+                peer(both, STILL, DARK, NEVER),
+                [1600, 0, 2000, 80],
+                [280, 0, 3320, 14],
+            ),
+            (
+                "the same, reconnects each 90 s",
+                peer(both, AWAY_90_S, DARK, NEVER),
+                [1611, 0, 1988, 80],
+                [280, 0, 3319, 14],
+            ),
+            (
+                "srflx dark, a frame each second round",
+                peer(one, STILL, DARK, IN_TURN),
+                [200, 0, 3400, 10],
+                [160, 0, 3440, 8],
+            ),
+            (
+                "LAN and srflx dark, the same",
+                peer(both, STILL, DARK, IN_TURN),
+                [240, 0, 3360, 12],
+                [240, 0, 3360, 12],
+            ),
+            (
+                "LAN dark, srflx good, the same",
+                peer(both, STILL, SRFLX, IN_TURN),
+                [200, 420, 2980, 17],
+                [160, 1380, 2060, 14],
+            ),
+            (
+                "srflx dark, a frame each round",
+                peer(one, STILL, DARK, EACH),
+                [120, 0, 3480, 6],
+                [120, 0, 3480, 6],
+            ),
+            (
+                "LAN and srflx dark, reconnects, the same",
+                peer(both, AWAY_90_S, DARK, EACH),
+                [120, 0, 3480, 6],
+                [120, 0, 3480, 6],
+            ),
+        ] {
+            for (proof, want) in [(false, off), (true, on)] {
+                let s = all(proof, &c, 18, 720);
+                let got = [s.dark, s.good, s.relay, s.dials].map(|x| x / 18);
+                println!("model, {what}, switch {proof}: {got:?}");
+                assert_eq!(got, want, "{what}, switch {proof}");
+            }
+        }
+    }
+
+    /// The same model: a peer that moves to where its path carries data is dialled no later
+    /// than with the switch off, whatever its control socket did before, and each time.
+    #[test]
+    fn a_peer_that_moves_to_a_good_path_is_dialled_as_soon_as_ever() {
+        let (lan, srflx) = ([true, false], [false, true]);
+        // Mean and longest seconds until this end is on that path: off, then on.
+        for (what, on, at, phases, off, with) in [
+            (
+                "after reconnects each 90 s",
+                srflx,
+                (|n| {
+                    if n < 198 {
+                        (1, 1, n % 18 == 17)
+                    } else {
+                        (2, 1, false)
+                    }
+                }) as At,
+                18,
+                (22, 90),
+                (10, 10),
+            ),
+            (
+                "after reconnects each 5 min",
+                srflx,
+                |n| {
+                    if n < 198 {
+                        (1, 1, n % 60 == 59)
+                    } else {
+                        (2, 1, false)
+                    }
+                },
+                60,
+                (39, 95),
+                (15, 95),
+            ),
+            (
+                "at any moment of an hour",
+                srflx,
+                |n| (1 + u8::from(n >= 720), 1, false),
+                708,
+                (27, 95),
+                (12, 95),
+            ),
+            (
+                "at any moment of an hour",
+                lan,
+                |n| (1 + u8::from(n >= 720), 1, false),
+                708,
+                (34, 95),
+                (13, 95),
+            ),
+            (
+                "there and back, 6 min each",
+                srflx,
+                |n| (1 + (n / 72 % 2) as u8, 1, false),
+                18,
+                (47, 95),
+                (11, 95),
+            ),
+            (
+                "there and back, 9 min each",
+                srflx,
+                |n| (1 + (n / 108 % 2) as u8, 1, false),
+                18,
+                (46, 95),
+                (10, 10),
+            ),
+        ] {
+            let c = peer(on, at, SECOND, NEVER);
+            for (proof, want) in [(false, off), (true, with)] {
+                let s = all(proof, &c, phases, 1440);
+                let got = (s.waits / s.moves, s.worst);
+                println!(
+                    "model, moves {what}, switch {proof}: {got:?} of {}",
+                    s.moves
+                );
+                assert_eq!(got, want, "{what}, switch {proof}");
+            }
+        }
     }
 }

@@ -1659,6 +1659,22 @@ impl OverlayRuntime {
         Some(f(&mut s))
     }
 
+    /// rc.225, P3 PR-A — `p` advertises other direct endpoints than before
+    /// ([`direct_endpoints_changed`]): a clean slate in the monitor (penalties, strikes
+    /// AND quality — F1). A tier held for lost data (#3618) stays held, unless one of the
+    /// addresses is new, and the line names the tiers whose hold that ended.
+    fn forget_path_evidence(&self, p: &NetmapPeer) {
+        let (lan, srflx) = (&p.lan_endpoints, &p.srflx_endpoints);
+        let ended = self.shadow(|s| {
+            s.mon
+                .on_endpoint_change(&p.node_id, lan, srflx, Instant::now())
+        });
+        debug!(
+            peer = %p.node_id, holds_ended = ?ended.unwrap_or_default(),
+            "overlay: peer's direct endpoints changed — cleared its path-monitor evidence"
+        );
+    }
+
     /// Phase 1 — set the subnet routes this node advertises as a router.
     pub fn with_advertised_routes(mut self, routes: Vec<String>) -> Self {
         self.advertised_routes = routes;
@@ -1987,6 +2003,8 @@ impl OverlayRuntime {
                                 penalty: t.penalty,
                                 score: t.score,
                                 fails: t.fails,
+                                lost_data_s: t.lost_data_s,
+                                lost_data_strikes: t.lost_data_strikes,
                             })
                             .collect(),
                         relayed_instead_s: e.relayed_instead_s,
@@ -4149,7 +4167,7 @@ impl OverlayRuntime {
                             // Our view of the old sockets goes too — holding
                             // it would keep the ports alive past the ack.
                             direct_ctx = None;
-                            self.shadow(|s| s.mon.on_local_rebuild());
+                            self.shadow(|s| s.mon.on_local_rebuild(Instant::now()));
                             let _ = ack.send(()).await;
                             warn_if_slow("arm:plane_teardown", t_arm);
                         }
@@ -4285,10 +4303,7 @@ impl OverlayRuntime {
                             if let Some(old) = old_peers.get(&p.node_id)
                                 && direct_endpoints_changed(old, p)
                             {
-                                // P3 PR-A — same clean slate in the monitor
-                                // (penalties, strikes AND quality — F1).
-                                self.shadow(|s| s.mon.on_endpoint_change(&p.node_id));
-                                debug!(peer = %p.node_id, "overlay: peer's direct endpoints changed — cleared its path-monitor evidence");
+                                self.forget_path_evidence(p);
                             }
                         }
                         // The full netmap is AUTHORITATIVE: anything we still
@@ -4368,10 +4383,7 @@ impl OverlayRuntime {
                             if let Some(old) = current_peers.insert(p.node_id, p.clone())
                                 && direct_endpoints_changed(&old, p)
                             {
-                                // P3 PR-A — same clean slate in the monitor
-                                // (penalties, strikes AND quality — F1).
-                                self.shadow(|s| s.mon.on_endpoint_change(&p.node_id));
-                                debug!(peer = %p.node_id, "overlay: peer's direct endpoints changed — cleared its path-monitor evidence");
+                                self.forget_path_evidence(p);
                             }
                         }
                         // P4 — a delta can change a peer's grant without any
