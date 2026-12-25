@@ -579,9 +579,13 @@ pub enum ClientMsg {
         /// Subnet CIDRs the agent advertises it can route for the tunnel mesh
         /// subnet-router (from its `advertise_routes` config). Admin-gated —
         /// stored as untrusted suggestions until approved into `Agent.routes`.
-        /// `#[serde(default)]` keeps pre-feature agents (no field) compatible.
-        #[serde(default)]
-        advertised_routes: Vec<String>,
+        ///
+        /// #3471 — `None`, and no field on the wire, is "not known yet": the
+        /// computer had not listed its interfaces in time. Never an empty list
+        /// in its place, which says that there are none. A pre-feature agent
+        /// sends no field either.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        advertised_routes: Option<Vec<String>>,
         /// Multi-region relay PoPs: the agent can receive
         /// [`ServerMsg::RelayRegions`] and answer with
         /// [`ClientMsg::RelayProbeReport`]. Capability-gates the push — a
@@ -4521,7 +4525,7 @@ mod tests {
             agent_version: "0.3.0".into(),
             displays: vec![],
             caps: Box::new(AgentCaps::default()),
-            advertised_routes: vec!["192.168.1.0/24".into()],
+            advertised_routes: Some(vec!["192.168.1.0/24".into()]),
             supports_relay_regions: true,
             ssh_host_pubkey: String::new(),
             peer_auth_key: String::new(),
@@ -4534,23 +4538,25 @@ mod tests {
         match serde_json::from_str::<ClientMsg>(&s).unwrap() {
             ClientMsg::AgentHello {
                 advertised_routes, ..
-            } => assert_eq!(advertised_routes, vec!["192.168.1.0/24".to_string()]),
+            } => assert_eq!(advertised_routes, Some(vec!["192.168.1.0/24".to_string()])),
             other => panic!("wrong variant: {other:?}"),
         }
 
-        // Old (pre-feature) agent: the same hello minus the field must
-        // deserialize with advertised_routes defaulted to [] (wire back-compat).
+        // A pre-feature agent, and one whose computer has not listed its
+        // interfaces yet (#3471): no field, which reads as "not said", and
+        // which such an agent writes as no field again. Never as `null`: an
+        // older server takes a list or nothing there.
         let mut obj = serde_json::to_value(&m).unwrap();
         obj.as_object_mut().unwrap().remove("advertised_routes");
-        match serde_json::from_value::<ClientMsg>(obj).unwrap() {
+        let unsaid = serde_json::from_value::<ClientMsg>(obj.clone()).unwrap();
+        assert!(matches!(
+            unsaid,
             ClientMsg::AgentHello {
-                advertised_routes, ..
-            } => assert!(
-                advertised_routes.is_empty(),
-                "a hello without advertised_routes must default to none"
-            ),
-            other => panic!("wrong variant: {other:?}"),
-        }
+                advertised_routes: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&unsaid).unwrap(), obj);
     }
 
     /// P8 wire lock. The tag and the `kind` spellings are a compatibility
@@ -4981,7 +4987,7 @@ mod tests {
             agent_version: "0.3.0".into(),
             displays: vec![],
             caps: Box::new(AgentCaps::default()),
-            advertised_routes: vec![],
+            advertised_routes: Some(vec![]),
             supports_relay_regions: true,
             ssh_host_pubkey: KEY.into(),
             peer_auth_key: String::new(),
@@ -5025,7 +5031,7 @@ mod tests {
             agent_version: "0.3.0".into(),
             displays: vec![],
             caps: Box::new(AgentCaps::default()),
-            advertised_routes: vec![],
+            advertised_routes: Some(vec![]),
             supports_relay_regions: true,
             ssh_host_pubkey: String::new(),
             peer_auth_key: String::new(),
@@ -5075,7 +5081,7 @@ mod tests {
             agent_version: "0.4.145".into(),
             displays: vec![],
             caps: Box::new(AgentCaps::default()),
-            advertised_routes: vec![],
+            advertised_routes: Some(vec![]),
             supports_relay_regions: true,
             ssh_host_pubkey: String::new(),
             peer_auth_key,
@@ -5432,7 +5438,7 @@ mod tests {
             agent_version: "0.4.142".into(),
             displays: vec![],
             caps: Box::new(AgentCaps::default()),
-            advertised_routes: vec![],
+            advertised_routes: Some(vec![]),
             supports_relay_regions: true,
             ssh_host_pubkey: String::new(),
             peer_auth_key: String::new(),
@@ -5470,7 +5476,7 @@ mod tests {
             agent_version: "0.4.142".into(),
             displays: vec![],
             caps: Box::new(AgentCaps::default()),
-            advertised_routes: vec![],
+            advertised_routes: Some(vec![]),
             supports_relay_regions: false,
             ssh_host_pubkey: String::new(),
             peer_auth_key: String::new(),
@@ -9736,7 +9742,7 @@ mod fr138_wire_tests {
                 rpc: vec!["rc-resume".into()],
                 ..Default::default()
             }),
-            advertised_routes: vec![],
+            advertised_routes: Some(vec![]),
             supports_relay_regions: true,
             ssh_host_pubkey: String::new(),
             peer_auth_key: String::new(),

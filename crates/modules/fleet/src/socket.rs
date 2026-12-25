@@ -193,7 +193,7 @@ pub async fn handle_agent_socket(
             &agent_version,
             &displays,
             &caps,
-            &advertised_routes,
+            &advertised_routes.unwrap_or_default(),
             &ssh_host_pubkey,
             &peer_auth_key,
             &arch,

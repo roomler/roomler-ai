@@ -1,16 +1,47 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
-//! #3471 — what the hello asks the operating system.
+//! #3471 — what the hello asks the operating system, on threads of its own.
+//!
+//! Two calls that take milliseconds on an idle computer ask a Windows service
+//! first: the display list (`CreateDXGIFactory1`) and the interface list
+//! (`GetAdaptersAddresses`). On a computer whose processors belonged to other
+//! work, that service got no turn, and each call held a runtime thread, and the
+//! hello with it, for up to 73 s.
+//!
+//! So each look runs on a thread of its own, and a hello takes what is there
+//! after [`HELLO_WAITS`]: this look's answer, or the last one, or none.
+//!
+//! - ⚠️ A thread, not `spawn_blocking`: a runtime's shutdown waits for those,
+//!   and a look can hang for good.
+//! - At most one thread for each look, whatever it does: a reconnect finds a
+//!   hung one running and starts no second.
+//! - No answer is said as none. The displays become the stub every hello has
+//!   without a list, and the routes stay out of the hello, never as an empty or
+//!   a shorter list (`ClientMsg::AgentHello::advertised_routes`).
+
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use roomler_ai_remote_control::models::DisplayInfo;
+use tokio::sync::Notify;
+use tracing::warn;
 
 use crate::config::AgentConfig;
 
+/// How long a hello waits for its looks, both together. The looks of every
+/// computer that has a processor to spare answer within it, and a hello without
+/// them costs little: the next one carries them.
+const HELLO_WAITS: Duration = Duration::from_secs(2);
+
+/// A look, or a step on the way to the hello, that took longer than this is a
+/// line in the log.
+const SLOW: Duration = Duration::from_secs(1);
+
 /// The two looks a hello needs: the attached displays, and the local subnets
-/// it suggests as routes. `None` is a look that failed.
+/// it suggests as routes.
 pub struct HostLooks {
-    displays: fn() -> Option<Vec<DisplayInfo>>,
-    subnets: fn() -> Option<Vec<String>>,
+    displays: Look<Vec<DisplayInfo>>,
+    subnets: Look<Vec<String>>,
 }
 
 /// This computer's.
@@ -20,26 +51,192 @@ pub static HERE: HostLooks = HostLooks::new(
 );
 
 impl HostLooks {
+    /// `None` from either is a look that failed.
     pub const fn new(
         displays: fn() -> Option<Vec<DisplayInfo>>,
         subnets: fn() -> Option<Vec<String>>,
     ) -> Self {
-        Self { displays, subnets }
+        Self {
+            displays: Look::new("the displays", displays),
+            subnets: Look::new("the local subnets", subnets),
+        }
     }
 
-    /// What the hello of `cfg` says of this computer.
+    /// Looks ahead of the first hello, which on a busy computer comes long
+    /// after the loop's start: it may find these answers where its own looks
+    /// are late.
+    pub(crate) fn begin(&'static self, cfg: &AgentConfig) {
+        self.displays.begin();
+        if cfg.advertise_local_subnets {
+            self.subnets.begin();
+        }
+    }
+
+    /// What the hello of `cfg` says of this computer: its displays, and the
+    /// routes it offers. `None` for the routes while the subnets are not known.
     pub(crate) async fn for_hello(
         &'static self,
         cfg: &AgentConfig,
-    ) -> (Vec<DisplayInfo>, Vec<String>) {
-        let displays = (self.displays)().unwrap_or_default();
-        let local = if cfg.advertise_local_subnets {
-            (self.subnets)().unwrap_or_default()
-        } else {
-            Vec::new()
+    ) -> (Vec<DisplayInfo>, Option<Vec<String>>) {
+        let subnets = async {
+            if cfg.advertise_local_subnets {
+                self.subnets.answer().await
+            } else {
+                Some(Vec::new())
+            }
         };
-        let routes = crate::subnet_detect::advertised_routes(&cfg.advertise_routes, local);
-        (displays, routes)
+        let (displays, subnets) = tokio::join!(self.displays.answer(), subnets);
+        (
+            displays.unwrap_or_else(|| vec![crate::displays::stub_primary()]),
+            subnets
+                .map(|local| crate::subnet_detect::advertised_routes(&cfg.advertise_routes, local)),
+        )
+    }
+}
+
+/// One question to the operating system.
+struct Look<T: 'static> {
+    what: &'static str,
+    ask: fn() -> Option<T>,
+    state: Mutex<State<T>>,
+    /// Rung as a look ends.
+    ended: Notify,
+}
+
+struct State<T> {
+    running: bool,
+    /// How many looks have ended.
+    ended: u64,
+    /// The last answer there was: a failed look keeps it.
+    last: Option<T>,
+    /// The running look was said to be late.
+    said_late: bool,
+}
+
+impl<T: Clone + Send + 'static> Look<T> {
+    const fn new(what: &'static str, ask: fn() -> Option<T>) -> Self {
+        Self {
+            what,
+            ask,
+            state: Mutex::new(State {
+                running: false,
+                ended: 0,
+                last: None,
+                said_late: false,
+            }),
+            ended: Notify::const_new(),
+        }
+    }
+
+    /// Never held across a look.
+    fn state(&self) -> MutexGuard<'_, State<T>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Starts a look unless one runs. Returns how many had ended by then.
+    fn begin(&'static self) -> u64 {
+        let mut state = self.state();
+        if !state.running {
+            let thread = std::thread::Builder::new().name("host-look".into());
+            match thread.spawn(|| self.run()) {
+                Ok(_) => (state.running, state.said_late) = (true, false),
+                Err(e) => warn!(look = self.what, %e, "no thread to look at this computer"),
+            }
+        }
+        state.ended
+    }
+
+    fn run(&self) {
+        let began = Instant::now();
+        let answer = std::panic::catch_unwind(self.ask).ok().flatten();
+        let took = began.elapsed();
+        if took > SLOW {
+            warn!(
+                look = self.what,
+                took_ms = took.as_millis() as u64,
+                answered = answer.is_some(),
+                "a look at this computer took over 1 s (#3471)"
+            );
+        }
+        let mut state = self.state();
+        state.running = false;
+        state.ended += 1;
+        if answer.is_some() {
+            state.last = answer;
+        }
+        drop(state);
+        self.ended.notify_waiters();
+    }
+
+    /// The answer of a look that ends from now on, or after [`HELLO_WAITS`] the
+    /// last one there was.
+    async fn answer(&'static self) -> Option<T> {
+        let asked = Instant::now();
+        let before = self.begin();
+        let ends = async {
+            loop {
+                // Made before the read: a look that ends in between rings it.
+                let ended = self.ended.notified();
+                if self.state().ended > before {
+                    return;
+                }
+                ended.await;
+            }
+        };
+        let in_time = tokio::time::timeout(HELLO_WAITS, ends).await.is_ok();
+        let (last, say) = {
+            let mut state = self.state();
+            // Once for a look, so a hung one is not a line at every reconnect.
+            let say = !in_time && !std::mem::replace(&mut state.said_late, true);
+            (state.last.clone(), say)
+        };
+        if say {
+            warn!(
+                look = self.what,
+                waited_ms = asked.elapsed().as_millis() as u64,
+                last_answer = last.is_some(),
+                "a look at this computer has not answered; the hello goes out with the last \
+                 answer, or with none (#3471)"
+            );
+        }
+        last
+    }
+}
+
+/// The step in which a hello waits for its looks. They have lines of their own,
+/// one for a look, so [`Way`] has none for it.
+pub(crate) const LOOKS: &str = "setup.looks";
+
+/// #3471 — one connection's way to its hello, step by step. A step that took
+/// over a second is a line with its name. One that never ends is named by the
+/// watchdog, because each step after the first is the stage of the loop's pump.
+pub(crate) struct Way {
+    pump: &'static str,
+    step: &'static str,
+    began: Instant,
+}
+
+impl Way {
+    pub(crate) fn begin(pump: &'static str, step: &'static str) -> Self {
+        Self {
+            pump,
+            step,
+            began: Instant::now(),
+        }
+    }
+
+    /// The step before has ended, and `step` begins.
+    pub(crate) fn next(&mut self, step: &'static str) {
+        let took = self.began.elapsed();
+        if took > SLOW && self.step != LOOKS {
+            warn!(
+                step = self.step,
+                took_ms = took.as_millis() as u64,
+                "a step on the way to the hello took over 1 s (#3471)"
+            );
+        }
+        crate::watchdog::stage(self.pump, step);
+        (self.step, self.began) = (step, Instant::now());
     }
 }
 
@@ -48,13 +245,14 @@ mod tests {
     use super::*;
     use crate::session_setup_cells::{Conn, Device};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
     /// The hello is out by then: the looks' 2 s, and room for a busy runner.
     const HELLO_BY: Duration = Duration::from_millis(4_500);
     /// A timer beside the hello is never later than this.
     const LATE_BY: Duration = Duration::from_millis(1_500);
+    /// The line of a hello that goes out without a look.
+    const LATE: &str = "a look at this computer has not answered";
     /// Longer than anything a cell waits for.
     const NEVER: Duration = Duration::from_secs(30);
 
@@ -104,6 +302,17 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             Duration::from_millis(self.0.load(Ordering::Relaxed))
         }
+    }
+
+    /// The lines logged on this thread that hold `needle`, while `body` runs.
+    /// The fixture's runtime polls the loop on this thread.
+    fn lines_with<T>(needle: &str, body: impl FnOnce() -> T) -> (T, Vec<String>) {
+        let log = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(log.clone()).finish();
+        let out = roomler_log_capture::with_default(subscriber, body);
+        let text = log.text();
+        let lines = text.lines().filter(|l| l.contains(needle));
+        (out, lines.map(str::to_string).collect())
     }
 
     /// Looks that take 5 s, as on a computer whose services get no processor
@@ -172,29 +381,99 @@ mod tests {
         static HUNG: HostLooks = HostLooks::new(hangs, hangs);
 
         let probe = crate::encode::caps::loop_fixture();
-        let stopped = probe.block_on(async {
-            let timer = TimerBeside::start();
-            let (device, mut plane) = Device::start_asking(&HUNG, &[]).await;
-            for connection in ["the first", "the second"] {
-                let mut conn = plane.next().await;
-                let dialled = Instant::now();
-                hello_on(&mut conn).await;
-                let took = dialled.elapsed();
-                let late = timer.worst().await;
-                assert!(
-                    took < HELLO_BY && late < LATE_BY,
-                    "{connection} hello went out after {took:?}, and a timer beside it woke \
+        let body = || {
+            probe.block_on(async {
+                let timer = TimerBeside::start();
+                let (device, mut plane) = Device::start_asking(&HUNG, &[]).await;
+                for connection in ["the first", "the second"] {
+                    let mut conn = plane.next().await;
+                    let dialled = Instant::now();
+                    hello_on(&mut conn).await;
+                    let took = dialled.elapsed();
+                    let late = timer.worst().await;
+                    assert!(
+                        took < HELLO_BY && late < LATE_BY,
+                        "{connection} hello went out after {took:?}, and a timer beside it woke \
                      {late:?} late"
-                );
-            }
-            assert_eq!(ASKED.load(Ordering::SeqCst), 2, "one thread for each look");
-            device.stop().await;
-            Instant::now()
-        });
-        let took = stopped.elapsed();
+                    );
+                }
+                assert_eq!(ASKED.load(Ordering::SeqCst), 2, "one thread for each look");
+                device.stop().await;
+                Instant::now()
+            })
+        };
+        let ((stopped, ended), late) = lines_with(LATE, || (body(), Instant::now()));
+        let took = ended - stopped;
         assert!(
             took < Duration::from_secs(1),
             "the runtime's end took {took:?}"
         );
+        assert_eq!(late.len(), 2, "one line for each look: {late:?}");
+        for look in ["the displays", "the local subnets"] {
+            assert!(late.iter().any(|l| l.contains(look)), "{look}: {late:?}");
+        }
+    }
+
+    /// A look that fails is no list of subnets, and not an empty one; the one
+    /// before it stands.
+    #[tokio::test]
+    async fn a_failed_look_says_no_routes_and_keeps_the_last_answer() {
+        static FAILS: AtomicBool = AtomicBool::new(true);
+        fn subnets() -> Option<Vec<String>> {
+            (!FAILS.load(Ordering::SeqCst)).then(|| vec!["192.0.2.0/24".into()])
+        }
+        static HOST: HostLooks = HostLooks::new(|| Some(vec![display(0)]), subnets);
+
+        let cfg = crate::config::test_fixture();
+        let known = Some(vec!["192.0.2.0/24".to_string()]);
+        for (fails, routes) in [(true, None), (false, known.clone()), (true, known)] {
+            FAILS.store(fails, Ordering::SeqCst);
+            assert_eq!(HOST.for_hello(&cfg).await.1, routes);
+        }
+    }
+
+    /// With the switch off nothing asks for the subnets, and the config's own
+    /// routes are the whole list.
+    #[tokio::test]
+    async fn without_the_switch_the_configs_routes_are_the_list() {
+        static ASKED: AtomicU32 = AtomicU32::new(0);
+        fn subnets() -> Option<Vec<String>> {
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+        static HOST: HostLooks = HostLooks::new(|| Some(vec![display(0)]), subnets);
+
+        let mut cfg = crate::config::test_fixture();
+        cfg.advertise_local_subnets = false;
+        cfg.advertise_routes = vec!["198.51.100.0/24".into()];
+        HOST.begin(&cfg);
+        assert_eq!(
+            HOST.for_hello(&cfg).await.1,
+            Some(vec!["198.51.100.0/24".to_string()])
+        );
+        assert_eq!(ASKED.load(Ordering::SeqCst), 0);
+    }
+
+    /// A step, or a look, of over a second is one line with its name; a quick
+    /// step, and the wait for the looks, are none.
+    #[test]
+    fn what_takes_over_a_second_is_named() {
+        static LOOK: Look<()> = Look::new("a-look", || {
+            std::thread::sleep(Duration::from_millis(1_050));
+            None
+        });
+        let slow = Duration::from_millis(1_050);
+        let ((), said) = lines_with("took over 1 s", || {
+            let mut way = Way::begin("a-pump", "dial");
+            way.next("setup.keys");
+            std::thread::sleep(slow);
+            way.next(LOOKS);
+            std::thread::sleep(slow);
+            way.next("setup");
+            LOOK.run();
+        });
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].contains("setup.keys"), "{said:?}");
+        assert!(said[1].contains("a-look"), "{said:?}");
     }
 }

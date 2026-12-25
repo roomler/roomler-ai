@@ -1381,6 +1381,8 @@ pub async fn run(
     // config reloaded from the file (a runtime org join) holds the owner's
     // `ssh_enabled` and not that this run's start could not mint the host key.
     remote_cfg.carry_run_state(&mut cfg);
+    // #3471 — before the wait for the probe: a busy computer takes its time.
+    ctx.host_looks.begin(&cfg);
     // #2551 — the encoder capability probe runs at the process's first
     // `caps::detect()` (memoized after). That used to be the hello's, inside
     // `connect_once` with the pump already counting. On a probe-cache miss
@@ -2414,6 +2416,7 @@ async fn connect_once(
     // same hello every connection says.
     handed: Option<crate::handover::Replacement>,
 ) -> Result<(), ConnectError> {
+    let mut way = crate::host_looks::Way::begin(ctx.pump, "dial");
     let (mut ws, token) = if let Some(replacement) = handed {
         info!(
             server = %cfg.ws_url(),
@@ -2471,6 +2474,7 @@ async fn connect_once(
         debug!(status = ?response.status(), "ws upgrade complete");
         (ws, token)
     };
+    way.next("setup");
     // FR-156 P2b1b — the address this control socket reached, a dialled one
     // or the hand-over's: netstate looks up the route toward it, and a move
     // of that route is a move of the control path.
@@ -2508,6 +2512,20 @@ async fn connect_once(
         );
     }
 
+    // #3471 — the hello's looks at this computer run on threads of their own.
+    // It waits 2 s for them at most, and what the last connection kept is
+    // served meanwhile, as at the dial.
+    way.next(crate::host_looks::LOOKS);
+    let (displays, advertised_routes) = serving_kept(
+        ctx.host_looks.for_hello(cfg),
+        peers,
+        side,
+        kill_rx,
+        idle_rx,
+        &indicator,
+    )
+    .await;
+    way.next("setup.kept");
     // Say hello.
     // #3439 — subscribed before the generation is read, so an answer that lands
     // after this wakes the loop, which announces it at once.
@@ -2549,6 +2567,7 @@ async fn connect_once(
     // passes it: the primary, and on a one-row Mac every org (FR-43 P3b).
     // Each such loop subscribes to what the worker says after the hello before
     // the hello reads its words.
+    way.next("setup.caps");
     let announcer = Announcer {
         agent_id: &cfg.agent_id,
         ssh_enabled: cfg.ssh_on_this_run(),
@@ -2575,8 +2594,8 @@ async fn connect_once(
     } = announcer.hello(delegation.host());
     let hello_permissions = hello_caps.permissions.clone();
     let hello_session_policy = hello_caps.session_policy;
+    way.next("setup.keys");
     let (arch, arch_emulated) = crate::arch::native();
-    let (displays, advertised_routes) = ctx.host_looks.for_hello(cfg).await;
     let hello = ClientMsg::AgentHello {
         machine_name: cfg.machine_name.clone(),
         os: detect_os(),
@@ -2589,7 +2608,8 @@ async fn connect_once(
         // Tunnel mesh subnet-router: advertise the CIDRs this host offers to
         // route — explicit `advertise_routes` config unioned with auto-detected
         // local subnets. Admin-gated server-side (untrusted until an admin
-        // approves them into this agent's `routes`).
+        // approves them into this agent's `routes`). #3471 — left out while the
+        // subnets are not known.
         advertised_routes,
         // Multi-region relay PoPs: advertise the probe capability so the
         // server may push `rc:relay.regions` (it never sends the variant to
@@ -2621,6 +2641,7 @@ async fn connect_once(
             .chain(kept_client_tunnels)
             .collect(),
     };
+    way.next("setup.send");
     // FR-138 P2a-2 (L8) — the send can take `WS_SEND_TIMEOUT`, and what the
     // last connection kept is served meanwhile: its deadlines, its ends.
     serving_kept(
@@ -2633,6 +2654,7 @@ async fn connect_once(
     )
     .await
     .context("sending hello")?;
+    way.next("setup");
     // rc.58: explicit tick on hello — the 25 s keepalive timer hasn't
     // fired yet, and a slow first server response (no inbound frame
     // for 30+ s) would otherwise leave the pump's `last_tick` at the
