@@ -830,8 +830,10 @@ mod tests {
             assert!(!self.sweep().await, "convicted");
         }
 
-        /// The real health sweep; whether B's carrier is still installed.
+        /// The real health sweep; whether B's carrier is still installed. That
+        /// one: a `/derp` floor in its place is another.
         async fn sweep(&mut self) -> bool {
+            let since = self.by_node.get(&self.nid).map(|e| e.since);
             self.rt
                 .sweep_carrier_health(
                     &mut self.b,
@@ -843,7 +845,7 @@ mod tests {
                     ForcedPoke::No,
                 )
                 .await;
-            self.by_node.contains_key(&self.nid)
+            since.is_some() && self.by_node.get(&self.nid).map(|e| e.since) == since
         }
 
         /// #5173 — B's last proof that its packets arrive is 121 s old, so the
