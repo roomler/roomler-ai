@@ -235,6 +235,23 @@ pub struct HostLedger {
     /// taken back out, one per overlay adapter.
     #[serde(default)]
     pub pf: Vec<PfRecord>,
+    /// #5050 — on Windows, the run of the daemon that wrote this
+    /// ([`this_run`]). Two starts of one router write the same adapters and the
+    /// same instances, and a stop's PowerShell can still be at work when the
+    /// second one does.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub run: String,
+}
+
+/// #5050 — this run of the daemon, in digits and a dash. A pid alone comes
+/// round again.
+pub(crate) fn this_run() -> &'static str {
+    static RUN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    RUN.get_or_init(|| {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let nanos = since.map_or(0, |d| d.as_nanos());
+        format!("{}-{nanos}", std::process::id())
+    })
 }
 
 impl HostLedger {
@@ -292,6 +309,7 @@ static LEDGER: Mutex<HostLedger> = Mutex::new(HostLedger {
     pins: Vec::new(),
     nat: Vec::new(),
     pf: Vec::new(),
+    run: String::new(),
 });
 
 /// FR-97 P0b-2c — a WinNAT instance name a router of ours creates:
@@ -430,9 +448,14 @@ impl HostLedger {
             store::remove();
             return;
         }
-        if let Ok(body) = serde_json::to_string(self) {
+        if let Some(body) = self.body() {
             store::write(&body);
         }
+    }
+
+    /// What [`Self::store`] writes.
+    fn body(&self) -> Option<String> {
+        serde_json::to_string(self).ok()
     }
 }
 
@@ -747,6 +770,7 @@ mod tests {
                 onlink: false,
             }],
             pf: Vec::new(),
+            run: String::new(),
         };
         let router = HostLedger {
             pins: Vec::new(),
@@ -829,6 +853,7 @@ mod tests {
                 v4_was_off: true,
                 v6_was_off: false,
             }],
+            run: String::new(),
         };
         let back: HostLedger = serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
         assert_eq!(back, l);
@@ -871,6 +896,30 @@ mod tests {
             written["pf"][0]["tokens"],
             serde_json::json!([13889181449326457865u64])
         );
+    }
+
+    /// #5050 — on Windows a stored record names the run that wrote it. Elsewhere
+    /// no child of a stop outlives it, and the file reads as it did.
+    #[test]
+    fn a_stored_record_names_its_run_on_windows() {
+        let l = HostLedger {
+            nat: vec!["roomler-overlay".into()],
+            ..HostLedger::default()
+        };
+        let body = l.body().unwrap();
+        if cfg!(windows) {
+            let read: HostLedger = serde_json::from_str(&body).unwrap();
+            assert_eq!(read.nat, l.nat);
+            assert_eq!(read.run, this_run());
+            assert!(this_run().starts_with(&format!("{}-", std::process::id())));
+        } else {
+            assert!(!body.contains("run"), "{body}");
+        }
+        let only_a_run = HostLedger {
+            run: this_run().into(),
+            ..HostLedger::default()
+        };
+        assert!(only_a_run.is_empty(), "a run alone records nothing");
     }
 
     /// FR-97 P0b-2c — only an instance named like ours is ever removed, and

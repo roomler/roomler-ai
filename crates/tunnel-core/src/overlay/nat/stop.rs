@@ -124,13 +124,24 @@ impl StopGate {
     }
 }
 
+/// #5050 — the ledger's record as the stop's child may treat it. That child
+/// can still be at work when the next start has written its own.
+pub(super) struct Record {
+    /// The key it is in, as PowerShell names it.
+    key: String,
+    /// The run that wrote it (`host_ledger::this_run`).
+    run: String,
+    /// The child undoes all that a router put in it, so it may clear it.
+    whole: bool,
+}
+
 /// The stop's one child: forwarding off on `if_indexes`, then our WinNAT
 /// instances out, then the host read back. Exit 0 = nothing of it is left.
 ///
 /// Both lists are read whole, and a read that fails is no answer. A read by
 /// index fails for an adapter that is gone as it does for a provider that
 /// never answered, and "nothing left" would drop the only record there is.
-fn undo_script(if_indexes: &[u32], nat: &[String]) -> String {
+fn undo_script(if_indexes: &[u32], nat: &[String], _record: Option<&Record>) -> String {
     let indexes: Vec<String> = if_indexes.iter().map(u32::to_string).collect();
     let nat: Vec<String> = nat.iter().map(|n| format!("'{n}'")).collect();
     format!(
@@ -216,7 +227,7 @@ pub(super) fn revert() -> bool {
             None => if_indexes.extend(id.strip_prefix("if:").and_then(|i| i.parse::<u32>().ok())),
         }
     }
-    let script = undo_script(&if_indexes, &nat);
+    let script = undo_script(&if_indexes, &nat, None);
     // Null stdio: the child may outlive this process, and must not hang on it.
     let undo = || {
         super::hidden_command(&[
@@ -478,10 +489,24 @@ mod tests {
         let s = undo_script(
             &[7, 12],
             &["roomler-overlay".into(), "roomler-overlay-1".into()],
+            None,
         );
         assert!(s.starts_with("$ifs = @(7,12); $nat = @('roomler-overlay','roomler-overlay-1');"));
         // A router whose WinNAT never came up, or that found forwarding on.
-        assert!(undo_script(&[], &[]).starts_with("$ifs = @(); $nat = @();"));
+        assert!(undo_script(&[], &[], None).starts_with("$ifs = @(); $nat = @();"));
+        // With no record that is ours to look at, it asks for none.
+        assert!(!s.contains("HostLedger"));
+        for whole in [true, false] {
+            let beside = Record {
+                key: r"HKLM:\SOFTWARE\Roomler\Overlay".into(),
+                run: "7-1".into(),
+                whole,
+            };
+            let s = undo_script(&[7], &[], Some(&beside));
+            assert!(s.contains(r"'HKLM:\SOFTWARE\Roomler\Overlay'"), "{s}");
+            assert!(s.contains(r#"'"run":"7-1"'"#), "{s}");
+            assert_eq!(s.contains("Remove-ItemProperty"), whole, "{s}");
+        }
     }
 
     /// `script` as the daemon runs it, behind functions named like the network
@@ -537,7 +562,7 @@ mod tests {
         let theirs = interface(9, "Enabled");
         let off = format!("{}, {theirs}", interface(7, "Disabled"));
         let on = format!("{}, {theirs}", interface(7, "Enabled"));
-        let script = undo_script(&[7], &["roomler-overlay".into()]);
+        let script = undo_script(&[7], &["roomler-overlay".into()], None);
         let mut wrong = Vec::new();
         for (what, stubs, code) in [
             ("undone", reads(&instance("DockerNAT"), &off), 0),
@@ -559,6 +584,151 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The undo of run `1-1` on two adapters and an instance, beside `record` in
+    /// a key of the test's own under `HKCU`, never the daemon's. `as_one_goes_off`
+    /// runs as the first change is made. Returns its exit code, what it changed,
+    /// and what the key holds behind it.
+    #[cfg(windows)]
+    fn undo_beside(
+        record: Option<&str>,
+        whole: bool,
+        as_one_goes_off: &str,
+        still_there: &str,
+    ) -> (Option<i32>, Vec<String>, String) {
+        use std::sync::atomic::AtomicU32;
+        static KEYS: AtomicU32 = AtomicU32::new(0);
+        let n = KEYS.fetch_add(1, Ordering::SeqCst);
+        let key = format!(
+            "HKCU:\\Software\\roomler-test-5050-{}-{n}",
+            std::process::id()
+        );
+        let holds = |record: &str| {
+            format!("Set-ItemProperty -Path '{key}' -Name HostLedger -Value '{record}'")
+        };
+        let script = undo_script(
+            &[7, 9],
+            &["roomler-overlay".into()],
+            Some(&Record {
+                key: key.clone(),
+                run: "1-1".into(),
+                whole,
+            }),
+        );
+        let stubs = format!(
+            "function Set-NetIPInterface {{ [CmdletBinding()] \
+               param($ifIndex, $AddressFamily, $Forwarding) \
+               Write-Output ('SET ' + $ifIndex + ' ' + $Forwarding); \
+               if ($ifIndex -eq 7) {{ {} }} }}; \
+             function Remove-NetNat {{ [CmdletBinding()] param($Name, [switch]$Confirm) \
+               Write-Output ('REMOVE ' + $Name) }}; \
+             function Get-NetNat {{ [CmdletBinding()] param() {still_there} }}; \
+             function Get-NetIPInterface {{ [CmdletBinding()] param($AddressFamily) \
+               [pscustomobject]@{{ ifIndex = 7; Forwarding = 'Disabled' }} }}; \
+             $null = New-Item -Path '{key}' -Force; {}",
+            if as_one_goes_off.is_empty() {
+                String::new()
+            } else {
+                holds(as_one_goes_off)
+            },
+            record.map(holds).unwrap_or_default(),
+        );
+        let (code, mut lines) = behind_stubs(
+            &stubs,
+            &format!(
+                "try {{ {script} }} finally {{ \
+                   Write-Output ('HOLDS ' + (Get-ItemProperty -Path '{key}').HostLedger); \
+                   Remove-Item -Path '{key}' -Recurse }}"
+            ),
+        );
+        let held = lines.pop().expect("the key is read back");
+        let held = held.strip_prefix("HOLDS").expect("the last line").trim();
+        (code, lines, held.to_string())
+    }
+
+    /// What a router of run `run` has in the ledger, as it is written. Two
+    /// starts of one router differ in their run alone.
+    #[cfg(windows)]
+    fn recorded_by(run: &str) -> crate::overlay::host_ledger::HostLedger {
+        crate::overlay::host_ledger::HostLedger {
+            forwarding: vec!["{4D36E972-E325-11CE-BFC1-08002BE10318}".into()],
+            nat: vec!["roomler-overlay".into()],
+            run: run.into(),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(windows)]
+    const ALL_UNDONE: [&str; 3] = ["SET 7 Disabled", "SET 9 Disabled", "REMOVE roomler-overlay"];
+
+    /// #5050 — the service host ends the worker at its 8 s, and the child ends
+    /// its work alone. So the child clears the record, once it has read that
+    /// nothing is left, and only where the record is no more than it undid.
+    #[cfg(windows)]
+    #[test]
+    fn the_undo_clears_its_runs_record_with_no_daemon_left_to_do_it() {
+        let json = |l: &crate::overlay::host_ledger::HostLedger| serde_json::to_string(l).unwrap();
+        let record = json(&recorded_by("1-1"));
+        let undone = ALL_UNDONE.map(String::from).to_vec();
+        let run = |record: &str, whole, still_there: &str| {
+            undo_beside(Some(record), whole, "", still_there)
+        };
+
+        let cleared = (Some(0), undone.clone(), String::new());
+        assert_eq!(run(&record, true, ""), cleared);
+
+        // An adapter that was not there to switch off stays recorded.
+        let kept = (Some(0), undone.clone(), record.clone());
+        assert_eq!(run(&record, false, ""), kept);
+
+        // So does a pin beside it: that one is the exit client's to take out.
+        let mut with_a_pin = recorded_by("1-1");
+        with_a_pin
+            .pins
+            .push(crate::overlay::host_ledger::PinRecord {
+                ip: "203.0.113.9".parse().unwrap(),
+                gateway: "192.0.2.1".into(),
+                interface: "12".into(),
+                onlink: false,
+            });
+        let with_a_pin = json(&with_a_pin);
+        let kept = (Some(0), undone.clone(), with_a_pin.clone());
+        assert_eq!(run(&with_a_pin, true, ""), kept);
+
+        // And all of it where something is left, or does not read.
+        for still_there in [
+            "[pscustomobject]@{ Name = 'roomler-overlay' }",
+            "Write-Error 'the provider does not answer'",
+        ] {
+            let kept = (Some(1), undone.clone(), record.clone());
+            assert_eq!(run(&record, true, still_there), kept, "{still_there}");
+        }
+    }
+
+    /// #5050 — the next start's router can have written its record while a slow
+    /// child of the stop before is still at work. Its adapters and its instance
+    /// are the same, and so are the names in it: the child ends there. It takes
+    /// nothing out from under that router, and not the only record of it.
+    #[cfg(windows)]
+    #[test]
+    fn a_late_undo_leaves_a_newer_runs_router_and_its_record_alone() {
+        let json = |run: &str| serde_json::to_string(&recorded_by(run)).unwrap();
+        // One of 0.4.260 or older, after a rollback, names no run.
+        for newer in [json("1-2"), json("")] {
+            let before_it = undo_beside(Some(&newer), true, "", "");
+            assert_eq!(before_it, (Some(1), vec![], newer.clone()));
+
+            // And one that comes while the child is at work.
+            let amid_it = undo_beside(Some(&json("1-1")), true, &newer, "");
+            let first = vec!["SET 7 Disabled".to_string()];
+            assert_eq!(amid_it, (Some(1), first, newer));
+        }
+
+        // A start that has purged, and serves nothing yet: nothing to spare.
+        let undone = ALL_UNDONE.map(String::from).to_vec();
+        let purged = undo_beside(None, true, "", "");
+        assert_eq!(purged, (Some(0), undone, String::new()));
     }
 
     /// The setup names an adapter before it turns it on, and turns none on once
