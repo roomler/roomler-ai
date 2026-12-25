@@ -634,6 +634,8 @@ impl Drop for Ladder {
 mod tests {
     use super::*;
 
+    mod on_disk;
+
     /// The organisation of the cells with one, in the shape the code takes now.
     const MINE: &str = "myorg.example";
 
@@ -1176,6 +1178,88 @@ mod tests {
         l.tick(&unanswered(1), &names(&[]), false);
         assert!(!l.is_active(), "no names, no block");
         assert_eq!(s.get(), b"::1 localhost\n");
+    }
+
+    /// #5247 — the names are checked before they are written: letters, digits, `-` and
+    /// `_`, in parts of 1 to 63 bytes, 253 in all. One that does not pass is left out,
+    /// the others are written, and the log says it once for each change.
+    #[test]
+    fn a_name_that_does_not_pass_the_check_is_left_out_and_said_once() {
+        let (lines, _guard) = super::super::said::Lines::start();
+        let (longest, too_long) = ("a".repeat(63), "b".repeat(64));
+        let s = Scratch::with(b"::1 localhost\n");
+        let mut l = ladder(&s, true);
+        let mut all = vec![
+            ("alpha", [100, 64, 0, 14]),
+            ("B-2_c", [100, 64, 0, 15]),
+            (longest.as_str(), [100, 64, 0, 16]),
+            ("", [100, 64, 0, 17]),
+            ("my device", [100, 64, 0, 18]),
+            ("my\tdevice", [100, 64, 0, 19]),
+            ("device#1", [100, 64, 0, 20]),
+            ("b\u{fc}ro", [100, 64, 0, 21]),
+            ("a..b", [100, 64, 0, 22]),
+            (too_long.as_str(), [100, 64, 0, 23]),
+        ];
+        for seq in [1, 1, 2, 3] {
+            l.tick(&unanswered(seq), &names(&all), false);
+            assert!(l.is_active());
+        }
+        let entry = |ip: u8, name: &str| {
+            (
+                format!("{name}.{MINE}"),
+                Ipv4Addr::from([100, 64, 0, ip]),
+                None,
+            )
+        };
+        let mut good: Vec<Entry> =
+            vec![entry(14, "alpha"), entry(15, "B-2_c"), entry(16, &longest)];
+        good.sort();
+        let block = render(&good, "\n", false);
+        assert_eq!(
+            String::from_utf8(s.get()).unwrap(),
+            format!("::1 localhost\n{block}")
+        );
+        assert_eq!(lines.with("left out").len(), 1, "{:?}", warned(&lines));
+
+        // Another one comes: said again, once. All of them go: nothing to say.
+        all.push(("your device", [100, 64, 0, 24]));
+        for left in [11, 11, 3, 3] {
+            l.tick(&unanswered(3), &names(&all[..left]), false);
+        }
+        assert_eq!(lines.with("left out").len(), 2, "{:?}", warned(&lines));
+        assert_eq!(
+            String::from_utf8(s.get()).unwrap(),
+            format!("::1 localhost\n{block}")
+        );
+    }
+
+    /// An organisation whose domain does not pass has no name that does: it gets no
+    /// block, and the status claims none.
+    #[test]
+    fn a_domain_that_does_not_pass_the_check_gets_no_block() {
+        let far_too_long = ["a".repeat(60).as_str(); 5].join(".");
+        for domain in [
+            "",
+            "my org.example",
+            "org..example",
+            ".example",
+            "b\u{fc}ro.example",
+            far_too_long.as_str(),
+        ] {
+            let (lines, _guard) = super::super::said::Lines::start();
+            let s = Scratch::with(b"::1 localhost\n");
+            let (mut l, map) = on_the_rung(&s, domain);
+            assert_eq!(s.get(), b"::1 localhost\n", "{domain:?}");
+            assert!(!l.is_active(), "{domain:?}");
+            l.tick(&unanswered(2), &map, false);
+            assert_eq!(lines.with("left out").len(), 1, "{domain:?}");
+
+            // Another organisation's names are none of its business.
+            let (other, _) = on_the_rung(&s, "two.example");
+            l.tick(&unanswered(3), &map, false);
+            assert!(other.is_active() && has(&s.get(), " alpha.two.example\n"));
+        }
     }
 
     /// A block as every version before #5247 wrote it, with no organisation.
