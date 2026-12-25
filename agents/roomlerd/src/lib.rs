@@ -405,15 +405,16 @@ pub mod ws_connect;
 /// routes; the userspace netstack has none). Best-effort + scoped to the
 /// roomler NIC.
 pub fn purge_exit_routes() {
-    purge_at_exit(None);
+    purge_at_exit(None, true);
 }
 
 /// [`purge_exit_routes`], which waits for the exit-DNS purge for `dns_wait` at
 /// most, or to its end. Returns `false` when it handed that purge over.
 ///
 /// #5223 — each step's time goes into the line the exit ends with
-/// ([`runtime_exit::say`]).
-fn purge_at_exit(dns_wait: Option<std::time::Duration>) -> bool {
+/// ([`runtime_exit::say`]). `say_look`: whether a purge with a bound logs what it
+/// found of our DNS rules; one without a bound always does.
+fn purge_at_exit(dns_wait: Option<std::time::Duration>, say_look: bool) -> bool {
     #[cfg(feature = "overlay-l3")]
     {
         // #5223 — an exit that skipped the run loop's stop says it here.
@@ -429,7 +430,7 @@ fn purge_at_exit(dns_wait: Option<std::time::Duration>) -> bool {
         // rule pointing at a dead resolver would blackhole ALL DNS until removed —
         // this purge (and a start's) is the load-bearing cleanup for it.
         let dns_ended = match dns_wait {
-            Some(wait) => tunnel_core::overlay::dns::purge_exit_dns_before_exit(wait),
+            Some(wait) => tunnel_core::overlay::dns::purge_exit_dns_before_exit(wait, say_look),
             None => {
                 tunnel_core::overlay::dns::purge_exit_dns();
                 true
@@ -448,7 +449,7 @@ fn purge_at_exit(dns_wait: Option<std::time::Duration>) -> bool {
     }
     #[cfg(not(feature = "overlay-l3"))]
     {
-        let _ = dns_wait;
+        let _ = (dns_wait, say_look);
         true
     }
 }
@@ -567,25 +568,36 @@ fn exit_dns_purge_wait_from(setting: Option<&str>) -> Option<std::time::Duration
 ///
 /// Returns `false` when it handed the DNS purge over.
 pub fn purge_exit_routes_before_restart() -> bool {
+    purge_before_restart(false)
+}
+
+/// [`purge_exit_routes_before_restart`], which logs what it found of our DNS rules
+/// if `say_look`: never for a watchdog, whose exit may wait on no log line.
+fn purge_before_restart(say_look: bool) -> bool {
     #[cfg(feature = "overlay-l3")]
     let wait = exit_dns_purge_wait();
     #[cfg(not(feature = "overlay-l3"))]
     let wait = None;
-    purge_at_exit(wait)
+    purge_at_exit(wait, say_look)
 }
 
 /// #5223 — the purge of a daemon that has ended (`app::purge_after_daemon`): the
 /// bounded one where a replacement follows ([`runtime_exit::leaves`]), else the
 /// whole. Then the exit's line, with its slow steps.
 pub fn purge_exit_routes_after_daemon() {
+    purge_after_daemon_by(purge_exit_routes, || purge_before_restart(true));
+    runtime_exit::say();
+}
+
+/// [`purge_exit_routes_after_daemon`]'s choice between the two purges.
+fn purge_after_daemon_by(whole: impl FnOnce(), bounded: impl FnOnce() -> bool) {
     if !runtime_exit::is_replaced() {
-        purge_exit_routes();
-    } else if !purge_exit_routes_before_restart() {
+        whole();
+    } else if !bounded() {
         tracing::info!(
             "exit: the DNS purge still runs; the next start's DNS changes wait for it (#3440)"
         );
     }
-    runtime_exit::say();
 }
 
 /// #1690 — [`purge_exit_routes`] for a process that may NOT own the overlay
@@ -678,6 +690,29 @@ mod tests {
     #[test]
     fn a_running_daemon_keeps_its_routes() {
         assert!(!super::purge_exit_routes_unless_owned(true));
+    }
+
+    /// #5223 — the bounded purge, which may hand its end over, runs only where the
+    /// daemon's end said that a replacement follows. The one test that says so in
+    /// this process.
+    #[test]
+    fn only_a_replaced_daemon_takes_the_bounded_purge() {
+        let taken = || {
+            let taken = std::cell::RefCell::new(Vec::new());
+            super::purge_after_daemon_by(
+                || taken.borrow_mut().push("whole"),
+                || {
+                    taken.borrow_mut().push("bounded");
+                    true
+                },
+            );
+            taken.into_inner()
+        };
+        assert_eq!(taken(), ["whole"], "an end that said nothing");
+        super::runtime_exit::leaves(true, false);
+        assert_eq!(taken(), ["bounded"], "an update, a requested restart");
+        super::runtime_exit::leaves(true, true);
+        assert_eq!(taken(), ["whole"], "an OS stop");
     }
 
     /// #3440 — an exit's wait for the DNS purge: 5 s, a number of seconds, or

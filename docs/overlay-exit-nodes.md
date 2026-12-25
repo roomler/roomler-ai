@@ -424,7 +424,7 @@ flowchart TD
 
 An exit ends with one line that names its slow steps: `exit: every step has ended, over
 1 s: the runtime 3.0 s, the DNS rules 2.0 s` with the whole time in `elapsed_ms`, or `none
-over 1 s` (`runtime_exit::say`, `agents/roomlerd/src/runtime_exit.rs`).
+over 1 s` (`runtime_exit::say`, `agents/roomlerd/src/runtime_exit.rs`). What the look found is a line of its own (`say_left` in `dns.rs`), except on a watchdog's exit, which waits on no log line.
 
 ### A start waits for the DNS purge 10 s at most (#3291)
 

@@ -504,20 +504,26 @@ pub(super) mod nrpt {
     /// `Add-DnsClientNrptRule` writes the local one, and Microsoft names both
     /// ([MS-GPNRPT]). No store is no rule.
     pub(in crate::overlay) fn whole_stores() -> Vec<Store> {
-        // A local store that is not there is believed where its parent is.
-        let parent = open(HKEY_LOCAL_MACHINE, &wide(LOCAL_PARENT))
-            .map(drop)
-            .map_err(|rc| format!("{LOCAL_PARENT} does not open (error {rc})"));
-        let local = parent.and_then(|()| whole_store(LOCAL));
-        vec![local, whole_store(POLICY)]
+        let parent = open(HKEY_LOCAL_MACHINE, &wide(LOCAL_PARENT)).map(drop);
+        whole_stores_by(parent, |path| read_store(path, rule_comment))
     }
 
-    fn whole_store(path: &str) -> Store {
-        match read_store(path, rule_comment) {
+    /// [`whole_stores`] with `parent`, how the local store's parent opened, and
+    /// `read`, which answers as [`read_store`] does.
+    fn whole_stores_by(
+        parent: Result<(), u32>,
+        read: impl Fn(&str) -> Result<(Vec<Comment>, u32), u32>,
+    ) -> Vec<Store> {
+        let whole = |path: &str| match read(path) {
             Ok((rules, ERROR_NO_MORE_ITEMS)) => Ok(rules),
             Err(ERROR_FILE_NOT_FOUND) => Ok(Vec::new()),
             Ok((_, rc)) | Err(rc) => Err(format!("{path} was not read whole (error {rc})")),
-        }
+        };
+        // A local store that is not there is believed where its parent is.
+        let local = parent
+            .map_err(|rc| format!("{LOCAL_PARENT} does not open (error {rc})"))
+            .and_then(|()| whole(LOCAL));
+        vec![local, whole(POLICY)]
     }
 
     /// The comment of one rule. The rule is opened first: one that does not open
@@ -655,6 +661,10 @@ pub(super) mod nrpt {
 
     #[cfg(test)]
     mod tests {
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+        use super::*;
+
         /// Read-only, on whatever host runs it: a namespace nobody writes is
         /// never read as present. (`None` is allowed: a reader the stores
         /// refuse gives no words rather than wrong ones.)
@@ -665,6 +675,42 @@ pub(super) mod nrpt {
                 r,
                 Some(crate::localapi::DnsUnreachedReason::NrptRulePresent)
             );
+        }
+
+        /// #5223 — "none of ours" needs both stores, each read to the end of its
+        /// list. Anything less is an error, which a purge takes as a doubt.
+        #[test]
+        fn a_purge_asks_both_stores_and_believes_only_a_whole_one() {
+            let rule = |comment: &str| Ok(Some(comment.to_string()));
+            let whole = |comment: &str| Ok((vec![rule(comment)], ERROR_NO_MORE_ITEMS));
+            let stores = |parent, local: Result<_, u32>, policy: Result<_, u32>| {
+                whole_stores_by(parent, |path| match path {
+                    LOCAL => local.clone(),
+                    POLICY => policy.clone(),
+                    other => panic!("no store of rules: {other}"),
+                })
+            };
+            let both = stores(Ok(()), whole("local"), whole("policy"));
+            assert_eq!(both, [Ok(vec![rule("local")]), Ok(vec![rule("policy")])]);
+
+            // No store is no rule, but the local one only where its parent is.
+            let none = Err(ERROR_FILE_NOT_FOUND);
+            let neither = stores(Ok(()), none.clone(), none.clone());
+            assert_eq!(neither, [Ok(vec![]), Ok(vec![])]);
+            let hidden = stores(Err(ERROR_FILE_NOT_FOUND), none.clone(), none);
+            assert!(hidden[0].is_err(), "{hidden:?}");
+
+            // Past MAX_RULES, a key that changed under the read, no access.
+            for cut in [
+                Ok((vec![rule("vpn")], ERROR_SUCCESS)),
+                Ok((vec![rule("vpn")], ERROR_MORE_DATA)),
+                Err(ERROR_ACCESS_DENIED),
+            ] {
+                let local = stores(Ok(()), cut.clone(), whole("vpn"));
+                assert!(local[0].is_err() && local[1].is_ok(), "{local:?}");
+                let policy = stores(Ok(()), whole("vpn"), cut);
+                assert!(policy[0].is_ok() && policy[1].is_err(), "{policy:?}");
+            }
         }
     }
 }

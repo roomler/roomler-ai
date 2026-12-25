@@ -922,8 +922,8 @@ fn exit_dns_left() -> ours::Left {
 }
 
 /// #5223 — say what the look found. Never on a watchdog's way out
-/// ([`purge_exit_dns_before_exit`]): a line can wait for whatever reads stdout,
-/// which may be what stalled the process.
+/// ([`purge_exit_dns_before_exit`] with `say_look` false): a line can wait for
+/// whatever reads stdout, which may be what stalled the process.
 #[cfg(target_os = "windows")]
 fn say_left(left: ours::Left) -> ours::Left {
     match &left {
@@ -1028,10 +1028,17 @@ pub fn purge_exit_dns_within(wait: Duration) -> bool {
 /// Linux waits as before. A daemon outside systemd (a container, a hand run)
 /// would leave `resolvectl revert` running beside its replacement's steer, and
 /// the link config dies with `roomler0` anyway.
-pub fn purge_exit_dns_before_exit(wait: Duration) -> bool {
+///
+/// `say_look` (#5223) — whether the log says what the look at Windows' store
+/// found, as a start's does. Never on a watchdog's way out ([`say_left`]).
+pub fn purge_exit_dns_before_exit(wait: Duration, say_look: bool) -> bool {
     #[cfg(target_os = "windows")]
     {
-        let Some(wait) = exit_dns_left().wait(wait) else {
+        let mut left = exit_dns_left();
+        if say_look {
+            left = say_left(left);
+        }
+        let Some(wait) = left.wait(wait) else {
             return true;
         };
         let Some(mut child) = spawn_exit_dns_purge() else {
@@ -1048,7 +1055,7 @@ pub fn purge_exit_dns_before_exit(wait: Duration) -> bool {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = wait;
+        let _ = (wait, say_look);
         purge_exit_dns();
         true
     }

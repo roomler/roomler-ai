@@ -65,13 +65,14 @@ impl Drop for Clean {
                 ),
             ])
             .status();
+        super::handoff::keep(&[]);
     }
 }
 
 #[tokio::test]
 async fn a_rule_of_ours_is_known_and_another_programs_stays() {
     if std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted") {
-        eprintln!("skipped: it changes the host's DNS rules, so only GitHub's own runners run it");
+        say("skipped: this test changes the host's DNS rules, so only GitHub's own runners run it");
         return;
     }
     let from = Instant::now();
@@ -90,7 +91,7 @@ async fn a_rule_of_ours_is_known_and_another_programs_stays() {
     assert_eq!(super::exit_dns_left(), Left::Nothing);
     let from = Instant::now();
     super::purge_exit_dns();
-    assert!(super::purge_exit_dns_before_exit(Duration::ZERO));
+    assert!(super::purge_exit_dns_before_exit(Duration::ZERO, true));
     assert!(super::purge_exit_dns_within(Duration::ZERO));
     let took = from.elapsed();
     say(&format!(
@@ -122,7 +123,10 @@ async fn a_rule_of_ours_is_known_and_another_programs_stays() {
         &format!("-Comment '{EXIT_DNS_NRPT_TAG}'"),
     );
     assert_eq!(super::exit_dns_left(), Left::CatchAll);
-    assert!(super::purge_exit_dns_before_exit(Duration::from_secs(60)));
+    assert!(super::purge_exit_dns_before_exit(
+        Duration::from_secs(60),
+        false
+    ));
     assert_eq!(super::exit_dns_left(), Left::Nothing);
     assert_eq!(stored(), format!("{theirs} .{ZONE}"));
 
@@ -134,4 +138,46 @@ async fn a_rule_of_ours_is_known_and_another_programs_stays() {
     let left = super::exit_dns_left();
     say(&format!("a comment that is a number: {left:?}"));
     assert!(matches!(left, Left::Unsure(_)), "{left:?}");
+    powershell(&format!("Remove-Item -Path '{ODD}'"));
+
+    // The daemon stops with a zone set. Its setup clears by namespace, so the
+    // rule another program had for it is gone.
+    let guard = super::configure_os(Ipv4Addr::LOCALHOST, ZONE, None).await;
+    assert!(guard.active(), "the setup took");
+    let with_zone = format!("{theirs} .{ZONE}");
+    assert_eq!(super::exit_dns_left(), Left::Zones);
+    assert_eq!(stored(), with_zone);
+    // Never undone in this process. No other test of this binary changes a DNS
+    // rule or waits for a purge through the daemon's own statics.
+    super::note_stopping();
+    let from = Instant::now();
+    drop(guard);
+    let late = super::configure_os(Ipv4Addr::LOCALHOST, "late-5223.invalid", None).await;
+    let took = from.elapsed();
+    say(&format!(
+        "a zone's end and a setup after the stop took {} us",
+        took.as_micros()
+    ));
+    assert!(!late.active(), "no setup begins after the stop");
+    assert_eq!(super::exit_dns_left(), Left::Zones, "left to the purge");
+    assert_eq!(stored(), with_zone, "neither changed a rule");
+    assert!(took < Duration::from_millis(500), "no powershell: {took:?}");
+
+    // The exit's purge is on the next start's record for as long as it runs.
+    // The record is below HKLM\SOFTWARE, which a runner's administrator, the one
+    // who may add a rule at all, can write.
+    let recorded = || super::handoff::live().len();
+    assert_eq!(recorded(), 0, "every purge before this one has ended");
+    let purge = std::thread::spawn(super::purge_exit_dns);
+    let mut seen = 0;
+    while seen == 0 && !purge.is_finished() {
+        seen = recorded();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    purge.join().expect("the purge ends");
+    say(&format!("purges on record while one ran: {seen}"));
+    assert_eq!(seen, 1, "the running purge is on record");
+    assert_eq!(recorded(), 0, "it has ended");
+    assert_eq!(super::exit_dns_left(), Left::Nothing);
+    assert_eq!(stored(), theirs, "the zone's rule went, the others stay");
 }
