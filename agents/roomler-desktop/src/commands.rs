@@ -489,7 +489,7 @@ const SERVICE_NOT_KNOWN: &str =
     "Windows did not say which service this device has. Please try again.";
 
 /// #5214 — [`active_config`] for a command that WRITES it, by the kind of this device's
-/// service ([`probe_service_state`]), `None` where the question itself failed. Every
+/// service ([`kind_to_write`]), `None` where the question itself failed. Every
 /// writer gets its config here, and an enroll before it sends its token, which works
 /// once.
 fn config_to_write(kind: Option<&str>) -> Result<ActiveConfig, String> {
@@ -500,18 +500,29 @@ fn config_to_write(kind: Option<&str>) -> Result<ActiveConfig, String> {
 /// Windows: taken for "no service", as a page that only reads takes it, the write would go
 /// to the person's own config, which the service never reads. Elsewhere there is one
 /// config, whatever the kind.
-fn is_the_services(kind: Option<&str>, windows: bool) -> Result<bool, String> {
+pub(crate) fn is_the_services(kind: Option<&str>, windows: bool) -> Result<bool, String> {
     match kind {
         None | Some("unknown") if windows => Err(SERVICE_NOT_KNOWN.to_string()),
         kind => Ok(kind == Some("scmService")),
     }
 }
 
-/// The kind of this device's service, asked off the async runtime's worker threads, as the
-/// question waits on the OS. `None` where it failed.
+/// The kind of this device's service for a command that writes the config: `"unknown"`
+/// only where the service manager itself did not answer, and no task told either.
+#[cfg(windows)]
+fn kind_to_write() -> String {
+    crate::service_state::here_to_write()
+}
+
+#[cfg(not(windows))]
+fn kind_to_write() -> String {
+    probe_service_state().0
+}
+
+/// [`kind_to_write`], asked off the async runtime's worker threads, as the question waits
+/// on the OS. `None` where it failed.
 async fn service_kind() -> Option<String> {
-    let asked = tokio::task::spawn_blocking(|| probe_service_state().0).await;
-    asked.ok()
+    tokio::task::spawn_blocking(kind_to_write).await.ok()
 }
 
 /// [`active_config`] with the machine config under `tree` and the person's
@@ -1351,7 +1362,7 @@ fn config_set_blocking(
     key: String,
     value: Option<String>,
 ) -> Result<localapi::ConfigEntry, String> {
-    let active = config_to_write(Some(&probe_service_state().0))?;
+    let active = config_to_write(Some(&kind_to_write()))?;
     let path = active.path();
     let machine_global = is_machine_global(path);
     let mut cfg = active.load()?.ok_or_else(|| no_config_here(path))?;
@@ -2555,7 +2566,7 @@ fn set_device_name_blocking(name: String) -> Result<StatusReport, String> {
     if trimmed.is_empty() {
         return Err("Device name is empty".to_string());
     }
-    let active = config_to_write(Some(&probe_service_state().0))?;
+    let active = config_to_write(Some(&kind_to_write()))?;
     let path = active.path();
     let machine_global = is_machine_global(path);
     let mut cfg = active.load()?.ok_or_else(|| no_config_here(path))?;
@@ -7325,17 +7336,21 @@ mod tests {
 
     /// #5214 — and every command that writes the config asks that first: before the save,
     /// and before it sends a token, which works once. One more writer has to come here.
+    /// It reads the sources, so it does not see one that calls a bare `save(` or
+    /// `enroll(` after a `use` of it.
     #[test]
     fn every_writer_of_the_config_asks_whose_it_is_first() {
-        let src = include_str!("commands.rs").replace("\r\n", "\n");
-        let code = src.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+        // A file's code: neither its tests nor its comments.
+        let code_of = |src: &str| {
+            let code = src.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+            let lines = code.lines();
+            let lines = lines.filter(|line| !line.trim_start().starts_with("//"));
+            lines.collect::<Vec<_>>().join("\n")
+        };
+        let writes = ["config::save(", "enrollment::enroll("];
+        let code = code_of(&include_str!("commands.rs").replace("\r\n", "\n"));
         let mut writers = Vec::new();
-        for item in code.split("\n}\n") {
-            let lines = item
-                .lines()
-                .filter(|line| !line.trim_start().starts_with("//"));
-            let body = lines.collect::<Vec<_>>().join("\n");
-            let writes = ["config::save(", "enrollment::enroll("];
+        for body in code.split("\n}\n") {
             let Some(first) = writes.iter().filter_map(|w| body.find(w)).min() else {
                 continue;
             };
@@ -7353,14 +7368,26 @@ mod tests {
             "set_device_name_blocking",
         ];
         assert_eq!(writers, want);
-        for (file, other) in [
-            ("editor.rs", include_str!("editor.rs")),
-            ("first_run.rs", include_str!("first_run.rs")),
-            ("main.rs", include_str!("main.rs")),
-            ("panels.rs", include_str!("panels.rs")),
-            ("tray.rs", include_str!("tray.rs")),
-        ] {
-            assert!(!other.contains("config::save("), "{file}");
+        // And no other file of the app writes it.
+        let mut read = Vec::new();
+        let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    let source = code_of(&source.replace("\r\n", "\n"));
+                    let file = path.file_name().unwrap().to_str().unwrap().to_string();
+                    let found = writes.iter().any(|w| source.contains(w));
+                    assert_eq!(found, file == "commands.rs", "{file}");
+                    read.push(file);
+                }
+            }
+        }
+        for file in ["commands.rs", "main.rs", "tray.rs"] {
+            assert!(read.iter().any(|f| f == file), "{file} was read");
         }
     }
 

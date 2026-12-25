@@ -40,12 +40,18 @@ const config = [
 let known = true
 let enrolled = true
 let written: Array<[string, Args]> = []
+// While it is a list, each save of a setting waits in it for its answer: a refusal, or null.
+let held: Array<(refusal: string | null) => void> | null = null
 const status = () => ({ agent_version: '0', service_kind: 'unknown', enrolled, device_name: 'old' })
 
 async function invoke(name: string, args: Args) {
   if (WRITERS.includes(name)) {
     if (!known) throw SAID
     written.push([name, args])
+  }
+  if (name === 'cmd_config_set' && held) {
+    const refusal = await new Promise<string | null>((answer) => held!.push(answer))
+    if (refusal) throw refusal
   }
   if (name === 'cmd_config_set') return { ...config.find((e) => e.key === args.key), ...args }
   if (name === 'cmd_config_entries') return { entries: config, machine_merged: false }
@@ -106,6 +112,35 @@ describe('Windows did not say which service this device has', () => {
     expect(setting.textContent).not.toContain(SAID)
     expect(select.value).toBe('debug')
     expect(written).toEqual([['cmd_config_set', { key: 'log_level', value: 'debug', group: 'General' }]])
+  })
+
+  /* Saves answered in `order`, by the place of the change they came from: the page then
+   * shows the value of the last one that saved. */
+  it.each([
+    ['a refused one before the last', ['debug', 'info', 'debug'], [1, 0, 2], [0], 'debug'],
+    ['a refused one at the end', ['debug', 'info', 'debug'], [1, 2, 0], [0], 'debug'],
+    ['a saved one after a refused later one', ['debug', 'info'], [1, 0], [1], 'debug'],
+    ['all refused', ['debug', 'info', 'debug'], [1, 0, 2], [0, 1, 2], 'info'],
+  ])('quick changes of one setting end on the value in force: %s', async (_, values, order, refused, inForce) => {
+    known = true
+    await show('settings')
+    const select = document.querySelector<HTMLSelectElement>('.cfg-row[data-key="log_level"] select')!
+    // The page is the same one through all cases: each starts with `info` in force.
+    select.value = 'info'
+    await change(select)
+    held = []
+    for (const value of values) {
+      select.value = value
+      await change(select)
+    }
+    const saves = held
+    held = null
+    expect(saves).toHaveLength(values.length)
+    for (const at of order) {
+      saves[at]!(refused.includes(at) ? SAID : null)
+      await settled()
+    }
+    expect(select.value).toBe(inForce)
   })
 
   it('the settings page says so for the name, and saves it at the next try', async () => {

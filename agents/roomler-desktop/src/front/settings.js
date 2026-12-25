@@ -328,13 +328,17 @@
   }
 
   /* A choice that was not saved goes back to the one in force (#5214): were it
-   * still chosen, choosing it again would change nothing, and save nothing. */
+   * still chosen, choosing it again would change nothing, and save nothing. Not
+   * while another change waits for its answer: the last answer settles it. */
   function saveOnChange(sel, key, row) {
     let saved = sel.value;
+    let waiting = 0;
     sel.addEventListener('change', async () => {
       const chosen = sel.value;
+      waiting += 1;
       if (await applyCfg(key, chosen, row)) saved = chosen;
-      else if (sel.value === chosen) sel.value = saved;
+      waiting -= 1;
+      if (!waiting) sel.value = saved;
     });
   }
 
