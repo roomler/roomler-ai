@@ -6,15 +6,22 @@
 
 use super::*;
 
-/// The block comes, changes and goes, and `check` holds after each step.
+/// The block comes, changes and goes, and `check` holds after each step. Each time a
+/// new file takes the place, or the file is written `in_place`, for a reason with
+/// these words in it.
 #[track_caller]
-fn through_the_rung(path: &Path, check: impl Fn(&str)) {
+fn through_the_rung(path: &Path, in_place: Option<&str>, check: impl Fn(&str)) {
     for (step, entries) in [
         ("the write", one()),
         ("the update", two()),
         ("the clear", Vec::new()),
     ] {
-        assert!(write_block(path, &entries).unwrap(), "{step}");
+        let way = super::super::write_block(0, path, MINE, &entries).unwrap();
+        match (in_place, way.expect(step)) {
+            (None, file::Way::New) => {}
+            (Some(words), file::Way::InPlace(why)) if why.contains(words) => {}
+            (_, way) => panic!("{step}: {way:?}"),
+        }
         assert_eq!(
             has(&std::fs::read(path).unwrap(), " alpha.myorg.example"),
             !entries.is_empty(),
@@ -117,7 +124,7 @@ fn the_file_keeps_its_mode() {
         let s = Scratch::with(b"::1 localhost\n");
         std::fs::set_permissions(s.hosts(), std::fs::Permissions::from_mode(mode)).unwrap();
         let before = rights(&s.hosts());
-        through_the_rung(&s.hosts(), |step| {
+        through_the_rung(&s.hosts(), None, |step| {
             assert_eq!(rights(&s.hosts()), before, "{step}");
         });
         assert_eq!(listed(&s.0), ["hosts"]);
@@ -150,7 +157,7 @@ fn the_file_keeps_its_owner_and_its_label() {
             let before = rights(&s.hosts());
             assert!(before.starts_with(&format!("{mode:o} {uid}:{gid} ")));
             assert_eq!(before.ends_with(":net_conf_t:s0"), labelled);
-            through_the_rung(&s.hosts(), |step| {
+            through_the_rung(&s.hosts(), None, |step| {
                 assert_eq!(rights(&s.hosts()), before, "{step}");
             });
             assert_eq!(listed(&s.0), ["hosts"]);
@@ -183,7 +190,7 @@ fn the_file_keeps_its_owner_and_its_rights() {
         own_rights(&s.hosts(), kind);
         let before = rights(&s.hosts());
         assert!(before.contains(kind), "{before}");
-        through_the_rung(&s.hosts(), |step| {
+        through_the_rung(&s.hosts(), None, |step| {
             assert_eq!(rights(&s.hosts()), before, "{step}");
         });
         assert_eq!(listed(&s.0), ["hosts"]);
@@ -198,7 +205,7 @@ fn a_hidden_file_stays_hidden() {
     on_windows::put_hidden(&s.hosts(), b"::1 localhost\r\n");
     let before = attributes(&s.hosts());
     assert_eq!(before & ATTRIBUTES, ATTRIBUTES);
-    through_the_rung(&s.hosts(), |step| {
+    through_the_rung(&s.hosts(), None, |step| {
         assert_eq!(attributes(&s.hosts()), before, "{step}");
     });
 }
@@ -254,7 +261,7 @@ fn a_link_stays_a_link() {
     if !link(&far.hosts(), &s.hosts()) {
         return;
     }
-    through_the_rung(&s.hosts(), |step| {
+    through_the_rung(&s.hosts(), Some("it is a link"), |step| {
         assert_eq!(
             std::fs::read_link(s.hosts()).unwrap(),
             far.hosts(),
@@ -277,7 +284,7 @@ fn a_link_to_no_file_makes_the_file_it_leads_to() {
     if !link(&far.hosts(), &s.hosts()) {
         return;
     }
-    through_the_rung(&s.hosts(), |step| {
+    through_the_rung(&s.hosts(), Some("it is a link"), |step| {
         assert_eq!(
             std::fs::read_link(s.hosts()).unwrap(),
             far.hosts(),
@@ -303,7 +310,7 @@ fn a_temp_file_that_was_left_is_made_anew() {
         } else if !link(&far.hosts(), &left) {
             return;
         }
-        through_the_rung(&s.hosts(), |step| {
+        through_the_rung(&s.hosts(), None, |step| {
             assert_eq!(rights(&s.hosts()), before, "{step}");
             assert_eq!(listed(&s.0), ["hosts"], "{step}");
         });
@@ -328,13 +335,60 @@ fn a_file_that_cannot_be_replaced_is_written_in_place() {
     #[cfg(unix)]
     let inode = number(&s.hosts());
 
-    through_the_rung(&s.hosts(), |step| {
+    through_the_rung(&s.hosts(), Some("os error"), |step| {
         assert_eq!(rights(&s.hosts()), before, "{step}");
         #[cfg(unix)]
         assert_eq!(number(&s.hosts()), inode, "{step}");
     });
     assert_eq!(s.get(), original);
     assert_eq!(listed(&in_the_way), ["x"]);
+}
+
+/// The log says it when a write in place begins, not at each one: seen by nobody, the
+/// step from one whole file to the next would be lost for good.
+#[test]
+fn a_write_in_place_is_said_once_until_a_new_file_works_again() {
+    let (lines, _guard) = crate::overlay::said::Lines::start();
+    let s = Scratch::with(b"::1 localhost\n");
+    let in_the_way = s.0.join("hosts.roomler-tmp");
+    let mut l = ladder(&s, true);
+    let mut n = 0;
+    let mut write = |times: usize| {
+        for _ in 0..times {
+            n += 1;
+            l.tick(&unanswered(1), &names(&[("alpha", [100, 64, 0, n])]), false);
+            assert!(l.is_active());
+        }
+        lines.with("written in place").len()
+    };
+    assert_eq!(write(2), 0);
+    for said in [1, 2] {
+        std::fs::create_dir(&in_the_way).unwrap();
+        assert_eq!(write(3), said);
+        std::fs::remove_dir(&in_the_way).unwrap();
+        assert_eq!(write(2), said);
+    }
+}
+
+/// What somebody else wrote after the read stays, whichever way the write takes. The
+/// next tick reads it.
+#[test]
+fn a_change_since_the_read_is_not_written_over() {
+    for (in_the_way, now) in [
+        (false, "::1 localhost\n2001:db8::5 new\n"),
+        (true, "::1 new\n"),
+        (true, ""),
+    ] {
+        let s = Scratch::with(now.as_bytes());
+        if in_the_way {
+            std::fs::create_dir(s.0.join("hosts.roomler-tmp")).unwrap();
+        }
+        let err = file::write(&s.hosts(), b"::1 localhost\n", b"::1 localhost\nours\n")
+            .expect_err("it is another content");
+        assert!(err.to_string().contains("changed"), "{err}");
+        assert_eq!(s.get(), now.as_bytes());
+        assert_eq!(listed(&s.0).len(), 1 + usize::from(in_the_way));
+    }
 }
 
 /// A write in place that fails part of the way leaves the file as it was. The file
@@ -469,14 +523,34 @@ mod on_windows {
         }
     }
 
-    /// Give `path` rights that no new file has: this account as the owner (for an
-    /// administrator a new file's is the group), Users as the group, and an entry
-    /// for Guests. `D:P` is a list of its own, `D:AI` one that has the entries of the
-    /// folder as well.
+    /// Give `path` rights that no new file has: another owner, Users as the group, and
+    /// an entry for Guests. `D:P` is a list of its own, `D:AI` one that has the entries
+    /// of the folder as well. The other owner is the Administrators or, where a new file
+    /// is theirs, this account; an account that is no administrator can give the file to
+    /// nobody, and the test then says that the owner is not in it.
     pub(super) fn own_rights(path: &Path, kind: &str) {
         let me = me();
-        let sddl = wide(format!("O:{me}G:BU{kind}(A;;FA;;;{me})(A;;FR;;;BG)"));
-        let (name, mut sd) = (wide(path), null_mut());
+        let list = format!("G:BU{kind}(A;;FA;;;{me})(A;;FR;;;BG)");
+        let theirs = rights(path).starts_with("O:BA");
+        let other = if theirs { me.as_str() } else { "BA" };
+        match set(path, &format!("O:{other}{list}"), kind) {
+            0 => {}
+            // ERROR_INVALID_OWNER
+            1307 => {
+                assert_eq!(set(path, &format!("O:{me}{list}"), kind), 0);
+                let mut out = std::io::stderr();
+                let _ = std::io::Write::write_all(
+                    &mut out,
+                    b"hosts file: SKIPPED for the owner, this account can give a file to nobody\n",
+                );
+            }
+            rc => panic!("{}", std::io::Error::from_raw_os_error(rc as i32)),
+        }
+    }
+
+    /// Set the rights in `sddl`. The error, or 0.
+    fn set(path: &Path, sddl: &str, kind: &str) -> u32 {
+        let (sddl, name, mut sd) = (wide(sddl), wide(path), null_mut());
         // SAFETY: both texts end in NUL; the pointers read from `sd` are into it, and
         // it lives until the last line gives it back.
         unsafe {
@@ -509,8 +583,8 @@ mod on_windows {
                 dacl,
                 null_mut(),
             );
-            assert_eq!(rc, 0, "{}", std::io::Error::from_raw_os_error(rc as i32));
             LocalFree(sd);
+            rc
         }
     }
 }

@@ -33,6 +33,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+mod file;
+
 /// Markers delimiting a block this module owns. Anything between them is
 /// ours to rewrite; anything outside is never touched.
 ///
@@ -335,13 +337,15 @@ fn ladders() -> MutexGuard<'static, Vec<Listed>> {
 /// file at `path`, in step with `entries`; an empty slice removes it. For the
 /// ladder with this `id`.
 ///
-/// Returns `Ok(true)` when the file was actually rewritten — the caller uses
-/// that to keep a periodic reconcile from touching a system file every tick.
-///
-/// ⚠️ Only a file that is not there counts as empty (it is always present on
-/// Windows, and effectively always on Unix). Any other read that fails writes
-/// nothing: taken as empty, the file came back without its other lines (#5242).
-fn write_block(id: u64, path: &Path, domain: &str, entries: &[Entry]) -> io::Result<bool> {
+/// Returns how the file was rewritten, and `None` where it was in step already — a
+/// periodic reconcile must not touch a system file every tick. A read that fails
+/// writes nothing.
+fn write_block(
+    id: u64,
+    path: &Path,
+    domain: &str,
+    entries: &[Entry],
+) -> io::Result<Option<file::Way>> {
     let mut ladders = ladders();
     if let Some(own) = ladders.iter_mut().find(|l| l.id == id) {
         own.wants = !entries.is_empty();
@@ -351,37 +355,25 @@ fn write_block(id: u64, path: &Path, domain: &str, entries: &[Entry]) -> io::Res
         wanted.any(|l| l.domain.as_bytes() == d)
     };
     let because = |what: &str, e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
-    let original = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(because("it could not be read, so nothing was written", e)),
-    };
+    let original =
+        file::read(path).map_err(|e| because("it could not be read, so nothing was written", e))?;
     let next = with_block(&original, domain, lives, entries)?;
     if next == original {
-        return Ok(false);
+        return Ok(None);
     }
-    write_atomic(path, &next).map_err(|e| because("it could not be written", e))?;
-    Ok(true)
+    file::write(path, &original, &next)
+        .map(Some)
+        .map_err(|e| because("it could not be written", e))
 }
 
-/// Write via a sibling temp file + rename, so a crash mid-write cannot leave
-/// the system's hosts file truncated.
-///
-/// ⚠️ Falls back to a direct write when the rename fails: on Windows an AV or
-/// backup agent can hold a transient handle on `etc\hosts`, and refusing to
-/// write at all would mean the fallback silently stops working on exactly the
-/// managed hosts it exists for. The direct write is the lesser risk — the file
-/// is small and written in one call.
-fn write_atomic(path: &Path, content: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("roomler-tmp");
-    match std::fs::write(&tmp, content).and_then(|()| std::fs::rename(&tmp, path)) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            tracing::debug!(%e, "magicdns hosts: atomic replace failed, writing in place");
-            std::fs::write(path, content)
-        }
-    }
+/// A name a hosts file takes: letters, digits, `-` and `_`, in parts of 1 to 63
+/// bytes, 253 in all. Every program on the device must be able to read the file.
+fn is_a_name(name: &str) -> bool {
+    let good = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    name.len() <= 253
+        && name
+            .split('.')
+            .all(|part| (1..=63).contains(&part.len()) && part.bytes().all(good))
 }
 
 /// What one tick does to the hosts file, decided apart from the file.
@@ -458,6 +450,11 @@ pub struct Ladder {
     /// Why the passes since the last good one failed, each reason once: what
     /// the log has said already.
     said: Vec<String>,
+    /// The names of the netmap that are no names for a hosts file, as the log has
+    /// said them.
+    left_out: Vec<String>,
+    /// The last write went into the file in place, and the log has said why.
+    in_place: bool,
     /// The last probe reading acted on ([`super::dns_probe::Reading::seq`]).
     seen: u64,
 }
@@ -496,6 +493,8 @@ impl Ladder {
             wanted: false,
             ours: Ours::Unknown,
             said: Vec::new(),
+            left_out: Vec::new(),
+            in_place: false,
             seen: 0,
         };
         ladder.clear("left by a previous run");
@@ -542,22 +541,37 @@ impl Ladder {
         }
     }
 
+    /// ⚠️ Here every name is checked, and nowhere after. A domain that is none fails
+    /// each name with it, so there are no entries: no block, and none claimed or
+    /// wanted.
     fn write(&mut self, names: &super::dns::NameMap, answer_aaaa: bool) {
         // `try_read` on purpose: the map is written by the netmap path, and a
         // periodic reconcile must never block it. A skipped tick costs at most
         // one interval.
         let Ok(map) = names.try_read() else { return };
-        let mut entries: Vec<Entry> = map
-            .iter()
-            .map(|(label, v4)| {
-                let name = format!("{label}.{}", self.magic_domain);
-                let v6 = answer_aaaa.then(|| super::router::derive_overlay_v6(*v4));
-                (name, *v4, v6)
-            })
-            .collect();
+        let all = map.iter().map(|(label, v4)| {
+            let name = format!("{label}.{}", self.magic_domain);
+            let v6 = answer_aaaa.then(|| super::router::derive_overlay_v6(*v4));
+            (name, *v4, v6)
+        });
+        let (mut entries, left_out): (Vec<Entry>, Vec<Entry>) =
+            all.partition(|(name, ..)| is_a_name(name));
         drop(map);
         // Deterministic order, so an unchanged netmap never rewrites the file.
         entries.sort();
+        let mut left_out: Vec<String> = left_out.into_iter().map(|(name, ..)| name).collect();
+        left_out.sort();
+        if left_out != self.left_out {
+            if let Some(first) = left_out.first() {
+                tracing::warn!(
+                    domain = ?self.magic_domain,
+                    count = left_out.len(),
+                    ?first,
+                    "magicdns hosts: names that a hosts file does not take are left out"
+                );
+            }
+            self.left_out = left_out;
+        }
         if self.pass(&entries) {
             tracing::info!(
                 domain = %self.magic_domain,
@@ -586,7 +600,7 @@ impl Ladder {
     /// owed, so a reason it fails for is said once until a pass works again.
     fn pass(&mut self, entries: &[Entry]) -> bool {
         match write_block(self.id, &self.path, &self.magic_domain, entries) {
-            Ok(rewritten) => {
+            Ok(way) => {
                 self.ours = if entries.is_empty() {
                     Ours::Gone
                 } else {
@@ -596,7 +610,19 @@ impl Ladder {
                     self.said.clear();
                     tracing::info!("magicdns hosts: the hosts file can be used again");
                 }
-                rewritten
+                if let Some(file::Way::InPlace(why)) = &way
+                    && !self.in_place
+                {
+                    tracing::info!(
+                        path = %self.path.display(),
+                        %why,
+                        "magicdns hosts: no new file can take its place, it is written in place"
+                    );
+                }
+                if let Some(way) = &way {
+                    self.in_place = matches!(way, file::Way::InPlace(_));
+                }
+                way.is_some()
             }
             Err(e) => {
                 self.ours = Ours::Unknown;
@@ -648,7 +674,7 @@ mod tests {
     }
 
     fn write_block(path: &Path, entries: &[Entry]) -> io::Result<bool> {
-        super::write_block(0, path, MINE, entries)
+        super::write_block(0, path, MINE, entries).map(|way| way.is_some())
     }
 
     fn e(name: &str, v4: [u8; 4]) -> Entry {
