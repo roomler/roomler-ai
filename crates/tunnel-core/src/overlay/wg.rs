@@ -2651,11 +2651,19 @@ impl WgDevice {
     /// The active-revalidation poke: a healthy peer MUST answer a valid
     /// initiation, so the (lock-free) [`Self::peer_initiator_hs_answered`]
     /// stamp advancing is proof the round trip works, and its silence past the
-    /// tier's handshake deadline is proof it doesn't — boringtun auto-retries
-    /// the in-flight initiation every ~5 s either way. `false` if the peer is
-    /// unknown. Same lock-then-send split as the timer tasks (rc.211): the
-    /// `Tunn` lock is never held across a carrier send, and never touched by
-    /// the sweep itself (rc.137).
+    /// tier's handshake deadline is proof it doesn't, because the question goes
+    /// out again about every 5 s until then:
+    ///
+    /// * boringtun repeats it for as long as it is the newest handshake of the
+    ///   session (its `REKEY_TIMEOUT`);
+    /// * #5173 — once an initiation of the peer's has come in, boringtun repeats
+    ///   nothing: it answers that one and keeps ours only for a late answer, and a
+    ///   second one of the peer's makes it forget ours. Then the sweep repeats it
+    ///   ([`Self::repeat_poke`]).
+    ///
+    /// `false` if the peer is unknown. Same lock-then-send split as the timer
+    /// tasks (rc.211): the `Tunn` lock is never held across a carrier send, and
+    /// never touched by the sweep itself (rc.137).
     pub fn poke_handshake(&self, peer_public: &[u8; 32]) -> bool {
         let Some(p) = self.peers.get(peer_public) else {
             return false;
@@ -2677,6 +2685,16 @@ impl WgDevice {
         true
     }
 
+    /// #5173 — ask again, for a poke that nothing has answered yet: an initiation
+    /// goes out only if boringtun has none of ours to repeat by itself
+    /// ([`Self::poke_handshake`]). Off this call path, and a no-op for an unknown
+    /// peer.
+    pub fn repeat_poke(&self, peer_public: &[u8; 32]) {
+        if let Some(p) = self.peers.get(peer_public) {
+            spawn_initiation(p.tunn.clone(), p.carrier.clone(), Duration::ZERO);
+        }
+    }
+
     /// Test-only: stamp `peer_public`'s initiator-handshake instant to NOW, as
     /// if a poke had just been answered (mirrors the recv-path stamp without a
     /// live two-device session).
@@ -2686,6 +2704,15 @@ impl WgDevice {
             p.stats
                 .hs_response_at
                 .store(mono_ms_now().max(1), Ordering::Relaxed);
+        }
+    }
+
+    /// Test-only: no handshake that WE initiated ever completed on this session,
+    /// as on one the peer opened: the proof's age counts from the install.
+    #[cfg(test)]
+    pub fn test_forget_initiator_hs(&self, peer_public: &[u8; 32]) {
+        if let Some(p) = self.peers.get(peer_public) {
+            p.stats.hs_response_at.store(0, Ordering::Relaxed);
         }
     }
 

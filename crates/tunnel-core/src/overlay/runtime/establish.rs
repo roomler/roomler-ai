@@ -564,8 +564,7 @@ impl OverlayRuntime {
                 // `POKE_SILENCE_AFTER`, or no initiator-role handshake within
                 // `POKE_PROOF_AFTER` (`since_proof` counts from install for a
                 // carrier we never initiated on). One in-flight poke per
-                // carrier; boringtun retries the initiation every ~5 s on its
-                // own.
+                // carrier, asked again every ~5 s until it is answered or judged.
                 let since_proof = wg
                     .peer_initiator_hs_age(&e.pubkey)
                     .map_or(e.since.elapsed(), |age| age.min(e.since.elapsed()));
@@ -604,6 +603,15 @@ impl OverlayRuntime {
                         );
                     }
                 }
+            } else if e
+                .poke
+                .is_some_and(|p| now.saturating_duration_since(p.at) >= POKE_REPEAT_AFTER)
+            {
+                // #5173 — not answered yet, and boringtun may have dropped the
+                // question for one of the peer's. Data on the carrier is no
+                // answer: it proves the peer's outbound, not ours. `PokeArm::at`
+                // stays, so the verdict falls when it would have.
+                wg.repeat_poke(&e.pubkey);
             }
         }
         // #3530 — how late the last sweep tick came (a net-change sweep reads
