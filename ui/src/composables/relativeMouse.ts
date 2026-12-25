@@ -75,6 +75,57 @@ export function relativeAutoSwitchedOff(storage: Pick<Storage, 'getItem'> | null
   }
 }
 
+/** #5219 — how soon after our own motion or typing a `cursor:hide` is taken for
+ *  its doing, and how long the host has to show its cursor again after a move. */
+export const OWN_DOING_MS = 500
+
+/** #5219 — did an app take the host's pointer, or is its cursor only out of
+ *  sight? A desktop hides it too: a text field while a person types, and any
+ *  spot that shows no cursor when the pointer lands on it. There the next move
+ *  brings it back; an app that holds the pointer keeps it hidden through every
+ *  move. Times are `performance.now()`. */
+export interface HiddenCursorReader {
+  /** This viewer sent the host motion or a key. */
+  acted(now: number): void
+  /** The host's cursor went out of sight. */
+  hid(now: number): void
+  /** The pointer went to another place with no button held. A drag says
+   *  nothing: many apps hide the cursor for as long as one lasts. */
+  moved(now: number): void
+  /** The cursor is back, or the channel that tells is a new one. */
+  shown(): void
+  /** An app holds the pointer. The hide came by itself, not on the heels of what
+   *  we sent; or a move after it had its time, and brought nothing back. */
+  captured(now: number): boolean
+}
+
+export function createHiddenCursorReader(): HiddenCursorReader {
+  let actedAt = Number.NEGATIVE_INFINITY
+  let hidden = false
+  let ownDoing = false
+  let movedAt: number | null = null
+  return {
+    acted(now) {
+      actedAt = now
+    },
+    hid(now) {
+      if (hidden) return
+      hidden = true
+      ownDoing = now - actedAt < OWN_DOING_MS
+      movedAt = null
+    },
+    moved(now) {
+      if (hidden) movedAt ??= now
+    },
+    shown() {
+      hidden = false
+    },
+    captured(now) {
+      return hidden && (!ownDoing || (movedAt !== null && now - movedAt >= OWN_DOING_MS))
+    },
+  }
+}
+
 /** What the auto-switch decides on, read at the moment of a click inside the
  *  picture. */
 export interface AutoEnterState {
@@ -82,8 +133,9 @@ export interface AutoEnterState {
   allowed: boolean
   /** `roomler-rc-relative-auto` is `off`. */
   autoOff: boolean
-  /** The agent said `cursor:hide` and no `cursor:pos` has come since. */
-  cursorHidden: boolean
+  /** The agent said `cursor:hide`, no `cursor:pos` has come since, and the hide
+   *  is an app's hold on the pointer (`HiddenCursorReader.captured`). */
+  pointerCaptured: boolean
   /** The agent has reported the host's pointer on this channel (a `cursor:pos`
    *  or `cursor:shape`). A tracker that cannot see the pointer (Linux without
    *  DRM capture, macOS) sends one `cursor:hide` at the start and nothing
@@ -98,15 +150,15 @@ export interface AutoEnterState {
   inputGranted: boolean
 }
 
-/** FR-109 P3 — should this click enter relative mode by itself? Only when the
- *  host has hidden its cursor (an app captured the pointer) and every other
- *  gate agrees. ⚠️ The lock screen hides the cursor too, so a locked host never
+/** FR-109 P3 — should this click enter relative mode by itself? Only when an app
+ *  on the host captured the pointer and every other gate agrees. ⚠️ A hidden
+ *  cursor alone is not that (#5219). ⚠️ The lock screen hides the cursor too, so a locked host never
  *  switches; once the person has left with Esc, a still-hidden cursor does not
  *  pull them back in on the next click; and a host that never reported a
  *  pointer (whose only cursor message is that first `cursor:hide`) never
  *  switches, or its first click would take the pointer. */
 export function shouldAutoEnterRelative(s: AutoEnterState): boolean {
-  return s.allowed && !s.autoOff && s.cursorHidden && s.cursorTracked && !s.hostLocked
+  return s.allowed && !s.autoOff && s.pointerCaptured && s.cursorTracked && !s.hostLocked
     && !s.suppressed && !s.relativeActive && s.inputGranted
 }
 

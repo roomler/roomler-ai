@@ -114,7 +114,9 @@ happens while the host is locked.
   written. The agent sends a shape only when it changes, and a position on every tick while the cursor
   shows.
 - **The entering click is not forwarded.** As an absolute press it would jump the captured pointer to the
-  click, and its button-up is swallowed too.
+  click, and its button-up is swallowed too. *(Changed by #5219: it goes out as `mouse_press` and
+  `mouse_release`, which carry no position. And a hide on the heels of the viewer's own motion or typing no
+  longer counts as an app capturing the pointer: `docs/relative-mouse.md`, "Switching on by itself".)*
 - **Esc while the cursor stays hidden** suppresses the switch until the cursor shows again. Without that, a
   host that keeps its cursor hidden would re-enter on every click.
 - A lock from the toolbar is never ended by the cursor coming back; only the auto-switch's own lock is.

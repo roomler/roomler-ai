@@ -314,6 +314,156 @@ describe('#3316 — which channel a frame goes on', () => {
   })
 })
 
+describe('#5219 — a click while the host shows no cursor always reaches it', () => {
+  /** A viewer whose device has shown its pointer, half a second and more ago. */
+  const shown = async () => {
+    const v = await viewer(['mouse-rel'])
+    v.rc.setRelativeMouseAllowed(true)
+    const cursor = v.pc.made.find((c) => c.label === 'cursor')!
+    const host = (m: Frame) => (cursor.onmessage as (ev: { data: string }) => void)({ data: JSON.stringify(m) })
+    const asked = vi.fn(async () => {})
+    Object.assign(v.stage, { requestPointerLock: asked })
+    document.exitPointerLock = () => v.lock(false)
+    v.pointer('pointermove', 20, 50)
+    host({ t: 'cursor:pos', id: 1, x: 20, y: 50 })
+    await vi.advanceTimersByTimeAsync(1_000)
+    v.sent()
+    const hide = () => host({ t: 'cursor:hide' })
+    const wait = (ms: number) => vi.advanceTimersByTimeAsync(ms)
+    const kinds = () => v.sent().map(([, f]) => (f as Frame).t)
+    /** Moves with no button held, one every 100 ms, for this long. */
+    const wander = async (ms: number) => {
+      for (let i = 0; i < ms / 100; i++) {
+        v.pointer('pointermove', 60 + i, 50)
+        await wait(100)
+      }
+    }
+    return { ...v, host, hide, wait, kinds, wander, asked }
+  }
+
+  it('a drag right after the pointer jumped onto a text field is a drag', async () => {
+    const v = await shown()
+    v.key('keydown', { key: 'a', code: 'KeyA' })
+    v.key('keyup', { key: 'a', code: 'KeyA' })
+    v.pointer('pointermove', 100, 50)
+    await v.wait(20)
+    v.hide()
+    await v.wait(200)
+    v.sent()
+    v.pointer('pointerdown', 100, 50)
+    v.pointer('pointermove', 50, 50, { buttons: 1 })
+    await v.wait(20)
+    v.pointer('pointerup', 50, 50)
+    expect(v.frames()).toEqual([
+      { t: 'mouse_button', btn: 'left', down: true, x: 0.5, y: 0.5, mon: 0 },
+      { t: 'mouse_move', x: 0.25, y: 0.5, mon: 0 },
+      { t: 'mouse_button', btn: 'left', down: false, x: 0.25, y: 0.5, mon: 0 },
+    ])
+    expect(v.asked).not.toHaveBeenCalled()
+  })
+
+  it('a click where the person just typed is a click', async () => {
+    const v = await shown()
+    v.key('keydown', { key: 'a', code: 'KeyA' })
+    await v.wait(20)
+    v.hide()
+    v.key('keyup', { key: 'a', code: 'KeyA' })
+    // Not 4 s: this rig answers no request, and the viewer then asks anew.
+    await v.wait(2_000)
+    v.sent()
+    v.pointer('pointerdown', 20, 50)
+    v.pointer('pointerup', 20, 50)
+    expect(v.kinds()).toEqual(['mouse_button', 'mouse_button'])
+    expect(v.asked).not.toHaveBeenCalled()
+  })
+
+  it('an app that hides the cursor by itself: the first click enters, and reaches it where the pointer is', async () => {
+    const v = await shown()
+    v.hide()
+    await v.wait(20)
+    // The click's own move is still waiting for its turn: it goes first.
+    v.pointer('pointermove', 90, 50)
+    v.pointer('pointermove', 100, 50)
+    v.pointer('pointerdown', 100, 50)
+    expect(v.asked).toHaveBeenCalledTimes(1)
+    v.pointer('pointerup', 100, 50)
+    expect(v.frames()).toEqual([
+      { t: 'mouse_move', x: 0.45, y: 0.5, mon: 0 },
+      { t: 'mouse_move', x: 0.5, y: 0.5, mon: 0 },
+      { t: 'mouse_press', btn: 'left' },
+      { t: 'mouse_release', btn: 'left' },
+    ])
+    v.sent()
+    v.lock(true)
+    await v.wait(0)
+    expect(v.rc.relativeMouseAuto.value).toBe(true)
+    await v.wait(20)
+    v.counts(5)
+    expect(v.kinds()).toEqual(['mouse_rel'])
+    v.host({ t: 'cursor:pos', id: 1, x: 100, y: 50 })
+    expect(v.rc.relativeMouse.value).toBe(false)
+  })
+
+  it('an app that takes the pointer under a moving hand: once moves have brought no cursor back', async () => {
+    const v = await shown()
+    v.pointer('pointermove', 50, 50)
+    await v.wait(20)
+    v.hide()
+    v.pointer('pointerdown', 50, 50)
+    v.pointer('pointerup', 50, 50)
+    expect(v.kinds()).toEqual(['mouse_move', 'mouse_button', 'mouse_button'])
+    await v.wander(500)
+    v.sent()
+    v.pointer('pointerdown', 64, 50)
+    expect(v.kinds()).toEqual(['mouse_press'])
+    expect(v.asked).toHaveBeenCalledTimes(1)
+  })
+
+  it('a drag that keeps the cursor out of sight is no app holding it', async () => {
+    const v = await shown()
+    v.pointer('pointermove', 50, 50)
+    await v.wait(20)
+    v.hide()
+    v.pointer('pointerdown', 50, 50)
+    for (let i = 0; i < 10; i++) {
+      v.pointer('pointermove', 60 + i, 50, { buttons: 1 })
+      await v.wait(100)
+    }
+    v.pointer('pointerup', 69, 50)
+    v.sent()
+    v.pointer('pointerdown', 69, 50)
+    expect(v.kinds()).toEqual(['mouse_button'])
+    expect(v.asked).not.toHaveBeenCalled()
+  })
+
+  it('the app answers the click with its cursor before the browser gives the lock: the lock goes again', async () => {
+    const v = await shown()
+    v.hide()
+    v.pointer('pointerdown', 20, 50)
+    v.host({ t: 'cursor:pos', id: 1, x: 20, y: 50 })
+    v.lock(true)
+    expect(v.rc.relativeMouse.value).toBe(false)
+    v.pointer('pointerup', 20, 50)
+    expect(v.kinds().filter((t) => t === 'mouse_button')).toEqual([])
+  })
+
+  it('a lock the browser refuses: the press is let go where it was made', async () => {
+    const v = await shown()
+    v.asked.mockRejectedValue(new Error('refused'))
+    v.hide()
+    v.pointer('pointerdown', 20, 50)
+    await v.wait(0)
+    expect(v.rc.relativeMouseAuto.value).toBe(false)
+    v.pointer('pointercancel', 20, 50)
+    expect(v.kinds()).toEqual(['mouse_press', 'mouse_release'])
+    // And the next one is a click of its own again, once the cursor is back.
+    v.host({ t: 'cursor:pos', id: 1, x: 20, y: 50 })
+    v.pointer('pointerdown', 20, 50)
+    v.pointer('pointerup', 20, 50)
+    expect(v.kinds()).toEqual(['mouse_button', 'mouse_button'])
+  })
+})
+
 describe('#3316 — a press or a release in relative mode, on the shipped stage', () => {
   /** A viewer whose person has taken the mouse. One send has just gone, so what
    *  the mouse moves next is gathered, not sent. */

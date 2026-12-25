@@ -170,16 +170,37 @@ stateDiagram-v2
     Untracked --> Untracked: cursor:hide (a tracker that sees no pointer says only this)
     Absolute --> Hidden: cursor:hide
     Hidden --> Absolute: cursor:pos (the cursor is back)
-    Hidden --> Relative: a click inside the picture (not forwarded)
+    Hidden --> Hidden: a click while nothing says an app holds the pointer (a click like any other)
+    Hidden --> Relative: a click inside the picture, an app holding the pointer (sent as a press where the pointer is)
     Relative --> Absolute: cursor:pos (the auto-switch's own lock goes)
     Relative --> Suppressed: Esc, the cursor still hidden
     Suppressed --> Absolute: cursor:pos
 ```
 
-- **The click that switches is the gesture, not input**
-  ([`useRemoteControl.ts:12876`](../ui/src/composables/useRemoteControl.ts#L12876)). Forwarded as an
-  absolute press, it would first jump the captured pointer to where the click happened. Its button-up is
-  swallowed too.
+- ⚠️ **A hidden cursor alone is not an app holding the pointer** (#5219). A desktop hides it too: a text
+  field while a person types, and any spot that shows no cursor when the pointer lands on it. On a GNOME
+  guest 129 of 160 drags were taken for a game's that way: letters typed, the pointer put onto the field in
+  one jump, `cursor:hide` about 20 ms later, then the press. What tells the two apart
+  ([`relativeMouse.ts:102`](../ui/src/composables/relativeMouse.ts#L102) `createHiddenCursorReader`):
+
+  | The hide | Read as |
+  |---|---|
+  | comes by itself: this viewer sent no motion and no key in the half second before it | an app's hold; the next click switches |
+  | comes on the heels of our own motion or typing | its doing; a click stays a click, however long the pointer rests there |
+  | the same, but half a second has gone by since the pointer moved again with no button held, and the cursor has not come back | an app's hold after all; the next click switches |
+
+  A cursor no app holds comes back with the next move. Motion with a button held says nothing, since many
+  apps hide the cursor for as long as a drag lasts.
+- **The click that switches reaches the host too** (#5219), as `mouse_press` and `mouse_release`, where the
+  pointer is. An absolute press would first jump the captured pointer to where the click happened. It goes
+  out at once, before the browser has given the lock, so a refused lock costs no click. Before #5219 it was
+  dropped.
+- **An app may answer that click with its cursor** before the browser gives the lock. The lock then goes
+  again as it comes ([`useRemoteControl.ts:13920`](../ui/src/composables/useRemoteControl.ts#L13920)
+  `onPointerLockChange`), because no later `cursor:pos` would end it.
+- Two cases still switch with no app holding the pointer: a video player that hides an idle cursor, clicked
+  before the mouse moves, and a hide of our own doing that takes longer than half a second to be told here.
+  The click arrives in both, and the next move brings the cursor and the absolute mouse back.
 - **The cursor coming back** is the next `cursor:pos` after a `cursor:hide`, not `cursor:shape`, which
   arrives only when the shape changes ([`useRemoteControl.ts:7778`](../ui/src/composables/useRemoteControl.ts#L7778)
   `onHostCursorShown`). It ends a lock the auto-switch took. A lock the person took from the toolbar stays
