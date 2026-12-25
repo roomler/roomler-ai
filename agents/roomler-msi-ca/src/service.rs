@@ -501,7 +501,7 @@ impl<'a> Live<'a> {
     /// only for what the service started, and for what started this install. The worst a
     /// foreign program of the same name can do there: the service stops while that one
     /// has a file of ours open, the question after the stop finds it, and the service
-    /// starts again a few seconds later. As a launcher it is waited for, 30 s at most.
+    /// starts again a few seconds later. As a launcher it is waited for (`LAUNCHER_BOUND`).
     fn runs_ours(&self, pid: u32, name: &str) -> bool {
         match image(pid) {
             Some(path) => self.files.iter().any(|file| same_path(file, &path)),

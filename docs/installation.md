@@ -2103,7 +2103,7 @@ there, by an action of the NEW package: it counts from the first update INTO a r
 flowchart TD
     A["an upgrade or a repair, before InstallValidate"] --> R{"does the service run, and may this run stop and start it?"}
     R -->|no| T["as before #5196: Windows Installer looks,<br/>and the service's own step stops it later"]
-    R -->|yes| U{"is the updater that started this run gone within 30 s?"}
+    R -->|yes| U{"is the updater that started this run gone within 75 s?"}
     U -->|no| T
     U -->|yes| H{"watched for 3 s or more: is nobody else at our files, nor due there?"}
     H -->|"somebody stays, or comes again and again, or no answer"| T
@@ -2148,7 +2148,10 @@ flowchart TD
 - **It waits for the updater**, because that starts the watcher of its install only after
   `msiexec`: 1 to 5 s later, and its process was gone after up to 11 s (one PC, seven updates). A stop
   before that could end it first, and nobody would watch the install. On a hosted runner the wait
-  took 0.8 to 2.5 s, with the service running.
+  took 0.8 to 2.5 s, with the service running. A worker of 0.4.258 on a PC that routes for its
+  network was gone 32 s after `msiexec`, past the 30 s the action waited then, and both looks came: 257 s in
+  all (#5223). It waits 75 s now (`LAUNCHER_BOUND`). Where that program never goes, the
+  install takes that much longer and the service runs on.
 - **The time offline** stays about what it was: 1.4 to 2.0 s in the hosted cells, 1.1 to 1.3 s
   without the action. The install itself takes 3 s longer, and with the app running 3 to 12 s, 7 s on
   average, less the time it waits for the updater anyway.
