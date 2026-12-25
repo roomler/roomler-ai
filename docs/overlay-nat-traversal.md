@@ -20,7 +20,7 @@ order, and demotes to the next tier if it can't establish:
 
 | Tier | Carrier | When it wins | Flag (default) |
 |---|---|---|---|
-| LAN direct | UDP on the shared interface socket | peer shares one of our /24s | `ROOMLERD_OVERLAY_DIRECT` (**on**) |
+| LAN direct | UDP on the shared interface socket | peer is on one of our LANs (the same /24, or our own prefix down to /16) | `ROOMLERD_OVERLAY_DIRECT` (**on**) |
 | **A** direct-to-public | UDP via an unbound egress socket | peer's NIC holds a public IP | `ROOMLERD_OVERLAY_PUBLIC_DIRECT` (**off**) |
 | **C** srflx hole-punch | UDP via the **punch socket** | both ends NAT'd (not both symmetric) | `ROOMLERD_OVERLAY_SRFLX` (**on** since rc.200) |
 | **D** single-relay | ONE coturn allocation + a raw dialer, QUIC-over-TURN | nothing direct works **and ≥1 side is UDP-capable** | `ROOMLERD_OVERLAY_RELAY_SINGLE` (**on** since rc.200) |
@@ -46,7 +46,7 @@ Getting off the relay is the whole point.
 
 ```mermaid
 flowchart TB
-    START["peer appears in netmap"] --> LAN{"shares one of<br/>our /24s?"}
+    START["peer appears in netmap"] --> LAN{"on one of<br/>our LANs?"}
     LAN -->|yes| LOK["LAN direct<br/>(interface socket)"]
     LAN -->|no| PUB{"peer NIC holds<br/>a public IP?<br/>(flag: off)"}
     PUB -->|yes| POK["direct-to-public<br/>(unbound egress socket)"]
@@ -62,10 +62,10 @@ flowchart TB
 
 ## What each direct tier needs
 
-- **LAN direct** — the peer advertised an `ip:port` sharing one of our /24s.
+- **LAN direct** — the peer advertised an `ip:port` on one of our LANs.
   Reliable L2, no NAT games. One socket per interface (bound to the interface
   IP + `IP_UNICAST_IF`-pinned on Windows) so a full-tunnel VPN can't steal the
-  egress.
+  egress. What counts as our LAN is the next section.
 - **Phase A (direct-to-public)** — the peer's NIC holds a **public** IP (bare
   metal / Hetzner, not 1:1-NAT). A NAT'd client dials it directly; WireGuard
   endpoint-roaming + the exit-side *accept* path (below) complete the handshake.
@@ -75,6 +75,45 @@ flowchart TB
   two dial each other simultaneously so both NATs' filters open. This is the
   classic UDP hole-punch, described in detail below.
 - **Phase D (relay)** — last resort; see "Relay" below.
+
+### Which peer counts as on our LAN
+
+A device sends its peers its LAN addresses without their prefix, so each end
+decides alone, from its own interfaces
+(`resolve_direct_candidates` in `crates/tunnel-core/src/overlay/runtime/establish.rs`):
+
+1. **The same /24** as one of our addresses. It needs no prefix, and holds where
+   ours is narrower too (a cloud network's `/32`).
+2. If no address of the peer's passes that: **inside the prefix of one of our
+   interfaces, when that is /16 to /23** (#5150). An office on a /22 is one LAN,
+   and a neighbour's third octet differs. A wider mask (a carrier's or a VPN
+   client's `/8`, a classful one typed by hand) says nothing about the segment, and
+   an unknown one neither: there rule 1 stands alone.
+
+Both are guesses. The same private range is in use at many sites, and a hotel's
+/16 isolates its guests. So the LAN is dialed as a probe beside the carrier in use,
+and a wrong guess ends at the probe's 12 s deadline.
+
+**A wrong guess is probed again about every 75 s, for as long as the pair is on a
+relay.** With make-before-break on, a failed LAN probe never earns a longer pause
+(`suppression_half_life` in `crates/tunnel-core/src/overlay/path.rs`). In a
+simulated hour that was 48 probes, and they held the pair's one probe slot for 720 s,
+a fifth of the time. The path prober also pings the guessed address every 5 s, as it
+does every candidate. The relay carries the pair throughout, and the punch gets its
+turns between the probes.
+
+Rule 2 is wrong more often, and is kept cheaper:
+
+- It never holds the srflx punch back. For a pair behind one public address rule 1
+  does, until the LAN has failed three times.
+- It is off with make-before-break off (`ROOMLERD_OVERLAY_MBB=0`), where an upgrade
+  takes the relay down before the LAN has answered.
+
+Two more networks where rule 2 guesses wrong: a carrier that hands its customers a
+/16 to /23, and a VPN whose pool is one. Most VPN adapters are not among the
+interfaces the LAN tier uses, but it knows them by name and does not know them all.
+
+Nothing a device advertises depends on this.
 
 ### When the LAN tier is gated: a VPN capture, or a dead own route
 
@@ -305,6 +344,10 @@ cascade's guarantees while replacing its reactive counters:
   a responder session proves the peer can reach us, not that we can reach
   them; the rx-anchored rules are structurally blind to a carrier whose tx
   is dead while the peer's own traffic keeps arriving, field 2026-08-08).
+  The question goes out again about every 5 s until it is answered or its
+  deadline passes. WireGuard's own timer does that only until an initiation of
+  the peer's crosses ours, which a long round trip makes likely; from then on the
+  sweep does it (#5173). A repeat never moves the deadline.
   A poke unanswered past the tier's handshake deadline dies
   `RekeyUnanswered` — detection in ~42 s for the VPN-filter class and
   bounded ~2.5 min for the one-way class, vs. the 60/90 s rx-stale backstop
@@ -468,6 +511,10 @@ cascade's guarantees while replacing its reactive counters:
   re-upgrades normally once the network settles. Both `deliver` drop classes
   now carry counters (`DerpMux::drop_counts`); they were silent, which is why
   this cost a day of field time to find.
+
+  **Since FR-139 the follow asks before it moves** (next section). What is above
+  still says why a follow exists and what a strike means. What changed is that a
+  frame alone moves no pair off an established carrier and books no strike.
 - **A route must not outlive the conn that consumes it (#32).** The mux's
   `src_pubkey → {wg, tunnel}` table is written by the vend methods, replaced
   "last one wins", and was never cleaned — it relied entirely on a dropped
@@ -516,7 +563,8 @@ cascade's guarantees while replacing its reactive counters:
   be argued about from an absence of log lines. `NodeStatus.derp_inbound_drops`
   carries `(unrouted, backpressure)` and `roomler status` prints a `derp drops`
   line when either is non-zero — silent at zero, because a permanent zero line
-  is noise, but after a transition `unrouted` is the first thing to read.
+  is noise, but after a transition `unrouted` is the first thing to read. The
+  `follows` line under it says what those frames came to (FR-139).
   Since FR-148 D52 each `/derp` socket's drop line carries the same two counts,
   its mux's own, beside the two outbound ones and with each count's move since
   the line before ([every drop on the relay path](overlay-communication.md#every-drop-on-the-relay-path-and-where-it-reports-fr-148-d52)).
@@ -552,6 +600,147 @@ cascade's guarantees while replacing its reactive counters:
 `ROOMLERD_OVERLAY_PATHMON` (default `on`) now governs only telemetry
 verbosity (the 10-min decision summaries); selection is always
 monitor-driven — rollback is a release revert, not an env flip.
+
+### Verify, then follow: the demote-follow is make-before-break (FR-139)
+
+A `/derp` frame from a peer held on another carrier says that the peer *may*
+have left it. A restarting peer sends one without having left: the first send of
+the DERP floor it builds at birth, let go when its `/derp` socket registers, about
+47 ms after it re-handshook on the LAN. Followed at once, that frame unregistered
+the session the peer had just made. Measured on 0.4.207: 9 of 10 restarts split a
+LAN pair for 15.7 s, and an idle pair stayed on `/derp` for a whole holdoff.
+
+So the follow is a question first
+(`crates/tunnel-core/src/overlay/runtime/follow.rs`). The carrier that holds the
+peer stays installed and answering while it is asked with a forced rekey
+(`poke_handshake`). An established path answers in one round trip. A question can be
+lost like any datagram, so it goes out again every 500 ms until it is answered or 2 s
+old. Unanswered for 500 ms, a `/derp` carrier is built in the make-before-break probe
+slot. The first verdict that holds wins (`follow_tick`):
+
+| Verdict | When | Then |
+|---|---|---|
+| **stay** | the rekey is answered, or the peer's own initiation came in on the carrier since the frame and was answered; and that is believed (below) | drop the probe, book nothing |
+| **moved** | an IP packet decrypts on the `/derp` probe | promote the probe, book the strike and its holdoff |
+| **moved** | 2 s passed since the first question (`MAJOR_POKE_DEADLINE`) without an answer, and the probe latched | the same |
+| **gone** | 15 s passed (`STAMP_PROBE_DEADLINE`) and nothing above held, or 4 s when the carrier answered and is not believed | drop the probe, book nothing; the carrier's own death path decides |
+
+```mermaid
+stateDiagram-v2
+    [*] --> Asked: a /derp frame from a peer held on a direct carrier
+    Asked --> Stay: the rekey is answered, or the peer initiates
+    Asked --> Probing: 500 ms unanswered, the /derp probe is built
+    Probing --> Stay: the rekey is answered, or the peer initiates
+    Probing --> Moved: an IP packet decrypts on the probe
+    Probing --> Moved: 2 s unanswered and the probe latched
+    Probing --> Gone: 15 s and nothing proven
+    Stay --> [*]: no strike
+    Moved --> [*]: probe promoted, strike booked
+    Gone --> [*]: no strike
+```
+
+```mermaid
+sequenceDiagram
+    participant A as A, restarted
+    participant L as LAN
+    participant D as /derp
+    participant B as B, silent
+    A->>L: handshake initiation from the new daemon
+    L->>B: B's LAN session answers it
+    A->>D: one stray frame, about 47 ms later
+    D->>B: B holds no DERP connection for A
+    alt the switch is off, or an older release
+        B->>B: installs DERP, unregisters the LAN session, books a strike
+        A->>L: data
+        L-xB: dropped, UNREGISTERED receiver index
+        Note over A,B: split until A's 15 s retry, or a whole holdoff on /derp when A is idle
+    else verify, then follow
+        B->>L: a forced rekey on the LAN session
+        L->>A: A answers it
+        Note over B: stay, nothing sent over /derp, no strike
+        A->>L: data
+        L->>B: decrypted on the LAN session
+    end
+```
+
+- ⚠️ **The `/derp` probe is built late, not only kept quiet.** A registered
+  session answers the peer's stray initiation, and a peer on an older release that
+  gets a `/derp` frame past its promote grace follows it, break-before-make.
+- ⚠️ **A latch is not a move.** Two probes that met each other latch and exchange
+  keepalives. Only a peer's *active* carrier sends IP packets, so a packet moves the
+  pair at once and a latch only after the 2 s.
+- ⚠️ **The peer's own initiation on the carrier is an answer** (`peer_init_answered`). A
+  peer that has just restarted sends from its `/derp` floor until its direct handshake is
+  through. Over a slow direct path its packets are there before it can answer the
+  question, and would read as a move. By then the carrier has answered its initiation,
+  and the peer takes the carrier into use on that answer: to leave it now is to split the
+  pair. This holds up to a round trip of about 1.3 s. Above that the packets come before
+  the initiation too: a strike and a stay on the relay, and no split.
+- ⚠️ **A `stay` is believed once in 60 s** (`FOLLOW_STAY_MEMORY`). A path can pass
+  handshakes and drop data, and a peer that left it for `/derp` still answers the
+  question there: an initiation is always answered from a relay (#33). Its answer says
+  the path carries a handshake, not that the peer uses it. A second follow of the same
+  carrier within 60 s therefore turns the order round. The `/derp` probe goes out at
+  once, and the peer's own packets on it move the pair. The question follows only after
+  1 s (`FOLLOW_ASK_LATE`), because it can pull the peer back onto the path it left. Its
+  answer proves nothing and ends the follow at 4 s (`FOLLOW_PACKETS_WITHIN`). Its
+  **silence** still proves a dead path: then a latch moves the pair, 3 s after the frame,
+  also when the peer has nothing to send.
+- **What a peer can make this end send:** one follow a peer at a time and one per 5 s
+  (`DERP_FOLLOW_COOLDOWN`), and in each at most four handshake initiations on the
+  carrier. The `/derp` probe adds one, and boringtun repeats it every 5 s only while
+  the carrier stays silent.
+- **A frame that comes while a direct probe is in flight is owed, not lost**
+  (`Installed::follow_owed`). That probe has the slot, for up to 30 s. The follow starts
+  when it settles without replacing the carrier.
+- ⚠️ **A promoted probe brings the peer's subnet routes back** (`keep_subnets`). The
+  health check can convict the carrier while the probe is out, and that removes the peer
+  from the crypto-routes, its approved subnets included. The promotion restores what the
+  netmap approves now, so a route revoked meanwhile stays gone. It writes nothing when
+  the routes still hold: an install would drop an exit peer's split default until the
+  next reconcile. The same holds for a stamp probe and for a direct upgrade.
+- **A relay carrier is not asked.** A pair on TURN or an org relay is probed at once
+  and moves on the latch: a relay-to-relay move splits no pair and books no strike.
+  Until the latch the old relay keeps the traffic, where it used to be dropped first.
+- **A follow is about one carrier**, the one installed when the frame came
+  (`Installed::since`). If another replaced it, the follow ends with no verdict. A
+  direct initiation from the peer takes the probe slot from a follow.
+- **A peer with no carrier, or with one that never handshook, is followed at once**,
+  as before: there is no session to protect.
+- **A resume and a Major net change clear the relayed-instead holdoff** and its
+  strikes (`PathMonitor::on_resume`). Where the peer was before the world moved is
+  no evidence of where it is.
+
+**Old meets new.** A roll is a mixed fleet, and the end that restarts is the end
+that just updated. The switch, `ROOMLERD_OVERLAY_FOLLOW_MBB=0`, brings the old follow
+back on its own node only, and that node then reads as the old release here:
+
+| The end that restarts | The silent end | What happens |
+|---|---|---|
+| any release | verifies | no split: the silent end's question is answered |
+| this release | older | no split where the stray frame is not sent; in one ordering it still is, and then as in the next row (below) |
+| older | older | split, then the holdoff: the silent end follows the stray frame |
+
+**The restarted end sends no stray frame** (P2), which is what protects a silent end on
+an older release. The `/derp` writer drops a frame that was queued before its socket
+registered, for a carrier a direct one has replaced since (`is_stray`,
+`agents/roomlerd/src/derp.rs`; `DerpMux::superseded` reads the route the floor retired
+when it was dropped). `ROOMLERD_OVERLAY_DERP_QUIET=0` sends it, as before. The restarted
+end says so in one INFO line a peer and socket, `overlay derp: dropped what was queued
+before /derp registered`. ⚠️ When the socket registers *before* the LAN carrier is up, 1
+of 10 restarts on 0.4.207, the frame still goes out, and an older silent end follows it.
+Where the frame overtakes the LAN initiation that costs a strike and no split. Where the
+initiation is first, as on a relay slower than the LAN, the follow drops the new LAN
+session and the pair splits for about 15 s, as between two older ends.
+
+**What to read.** `roomler status` prints a `follows` line
+(`NodeStatus.follow_verdicts`) when a follow has ended: `stay` climbing at a peer's
+restart is the follow doing its job, `moved` without a network move is what to look
+into, and `legacy` counts follows taken with the switch off. Each verdict is one log
+line, `overlay relay: follow verdict`, with the carrier (`was`), `poke_ms`,
+`probe_ms` and, on a `stay`, `inited` (true with no `poke_ms`: the peer's own
+initiation settled it): `moved` at WARN, `stay` and `gone` at INFO, which a packaged Linux
+daemon's default level does not write.
 
 ## Phase D: the relay tiers
 
@@ -649,6 +838,10 @@ the floor. Which direction pays depends on who probes:
   the stamp reaches both in one fan, and if one end's nudge arrives before the other
   end has acted on its own stamp, that end follows instead of probing. Which case a
   pair gets is that race.
+  ⚠️ That holds for a follower before FR-139. Since then it keeps TURN and answers from
+  a `/derp` probe of its own ([verify, then
+  follow](#verify-then-follow-the-demote-follow-is-make-before-break-fr-139)), so both
+  ends move on a latch and this case reads as the one above. Not measured yet.
 - **One end on 0.4.175–0.4.177**, which still promotes on its tick: both probe,
   and the gap is however far that end's tick falls behind the latch, up to 5 s.
 

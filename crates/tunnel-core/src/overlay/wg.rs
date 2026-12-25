@@ -484,6 +484,12 @@ pub struct PeerStats {
     /// minutes (a rebirthing DERP floor re-initiating every ~70 s). The
     /// sweep turns sustained pressure into an immediate revalidation poke.
     reinit_seen: AtomicU64,
+    /// FR-139 — mono-ms (against [`wg_epoch`]) when this session last ACCEPTED
+    /// and answered an initiation of the peer's; 0 = never. The peer takes the
+    /// carrier into use when the answer reaches it, so a demote-follow in flight
+    /// must not drop it. One that only the shadow answered (#3528) is not
+    /// stamped: that can be a replay, which says nothing about the peer.
+    init_answered_at: AtomicU64,
     /// Phase C — latched `true` the moment a WG handshake to this peer
     /// completes (a session exists), for EITHER role (the responder establishes
     /// on receiving the init, the initiator on receiving the response). The
@@ -2305,6 +2311,15 @@ impl WgDevice {
         })
     }
 
+    /// FR-139 — has an IP packet of the peer's decrypted on its probe? Only a
+    /// peer's ACTIVE carrier sends one, so this says the peer uses the path,
+    /// where the latch says only that the path carries.
+    pub fn probe_saw_payload(&self, peer_public: &[u8; 32]) -> bool {
+        self.probes
+            .get(peer_public)
+            .is_some_and(|p| p.stats.rx.load(Ordering::Relaxed) > 0)
+    }
+
     /// Test-only: latch a probe's handshake-done flag without a live two-device
     /// session (mirrors [`test_latch_handshake_done`] for the shadow map).
     #[cfg(test)]
@@ -2318,6 +2333,14 @@ impl WgDevice {
     #[cfg(test)]
     pub fn probe_count(&self) -> usize {
         self.probes.len()
+    }
+
+    /// Test-only: is the shadow probe a direct one, not a `/derp` one?
+    #[cfg(test)]
+    pub fn probe_carrier_is_direct(&self, peer_public: &[u8; 32]) -> bool {
+        self.probes
+            .get(peer_public)
+            .is_some_and(|p| p.carrier.is_direct())
     }
 
     /// Which peer the crypto-router currently resolves `ip` to — so the
@@ -2608,6 +2631,16 @@ impl WgDevice {
         at != 0 && at >= since.saturating_duration_since(wg_epoch()).as_millis() as u64
     }
 
+    /// FR-139 — did `peer_public`'s session accept and answer an initiation of
+    /// the peer's at-or-after `since`? Lock-free. `false` for an unknown peer.
+    pub fn peer_init_answered(&self, peer_public: &[u8; 32], since: Instant) -> bool {
+        let Some(p) = self.peers.get(peer_public) else {
+            return false;
+        };
+        let at = p.stats.init_answered_at.load(Ordering::Relaxed);
+        at != 0 && at >= since.saturating_duration_since(wg_epoch()).as_millis() as u64
+    }
+
     /// Stage 2 — how long since the last INITIATOR-role handshake completion
     /// for `peer_public` (`None` = never, or unknown peer). Drives the
     /// stale-proof poke trigger (`lifecycle::should_poke`).
@@ -2626,11 +2659,19 @@ impl WgDevice {
     /// The active-revalidation poke: a healthy peer MUST answer a valid
     /// initiation, so the (lock-free) [`Self::peer_initiator_hs_answered`]
     /// stamp advancing is proof the round trip works, and its silence past the
-    /// tier's handshake deadline is proof it doesn't — boringtun auto-retries
-    /// the in-flight initiation every ~5 s either way. `false` if the peer is
-    /// unknown. Same lock-then-send split as the timer tasks (rc.211): the
-    /// `Tunn` lock is never held across a carrier send, and never touched by
-    /// the sweep itself (rc.137).
+    /// tier's handshake deadline is proof it doesn't, because the question goes
+    /// out again about every 5 s until then:
+    ///
+    /// * boringtun repeats it for as long as it is the newest handshake of the
+    ///   session (its `REKEY_TIMEOUT`);
+    /// * #5173 — once an initiation of the peer's has come in, boringtun repeats
+    ///   nothing: it answers that one and keeps ours only for a late answer, and a
+    ///   second one of the peer's makes it forget ours. Then the sweep repeats it
+    ///   ([`Self::repeat_poke`]).
+    ///
+    /// `false` if the peer is unknown. Same lock-then-send split as the timer
+    /// tasks (rc.211): the `Tunn` lock is never held across a carrier send, and
+    /// never touched by the sweep itself (rc.137).
     pub fn poke_handshake(&self, peer_public: &[u8; 32]) -> bool {
         let Some(p) = self.peers.get(peer_public) else {
             return false;
@@ -2652,6 +2693,16 @@ impl WgDevice {
         true
     }
 
+    /// #5173 — ask again, for a poke that nothing has answered yet: an initiation
+    /// goes out only if boringtun has none of ours to repeat by itself
+    /// ([`Self::poke_handshake`]). Off this call path, and a no-op for an unknown
+    /// peer.
+    pub fn repeat_poke(&self, peer_public: &[u8; 32]) {
+        if let Some(p) = self.peers.get(peer_public) {
+            spawn_initiation(p.tunn.clone(), p.carrier.clone(), Duration::ZERO);
+        }
+    }
+
     /// Test-only: stamp `peer_public`'s initiator-handshake instant to NOW, as
     /// if a poke had just been answered (mirrors the recv-path stamp without a
     /// live two-device session).
@@ -2661,6 +2712,15 @@ impl WgDevice {
             p.stats
                 .hs_response_at
                 .store(mono_ms_now().max(1), Ordering::Relaxed);
+        }
+    }
+
+    /// Test-only: no handshake that WE initiated ever completed on this session,
+    /// as on one the peer opened: the proof's age counts from the install.
+    #[cfg(test)]
+    pub fn test_forget_initiator_hs(&self, peer_public: &[u8; 32]) {
+        if let Some(p) = self.peers.get(peer_public) {
+            p.stats.hs_response_at.store(0, Ordering::Relaxed);
         }
     }
 
@@ -2780,6 +2840,9 @@ pub(crate) async fn process_inbound(
         && answers_init(&res)
     {
         ingress.heal.accepted(eph, now);
+        stats
+            .init_answered_at
+            .store(mono_ms_now().max(1), Ordering::Relaxed);
     }
     let authenticated = n > 0 && !matches!(res, TunnResult::Err(_));
     // rc.206 — a non-empty inbound datagram that passed WG decapsulation (data, a
@@ -5203,8 +5266,13 @@ mod tests {
         let init = initiation(&mut real);
         rig.handshake(&mut real, &init).await;
         rig.ingress.heal.test_age(PAST_WINDOWS);
+        // FR-139 — the real one is the peer asking for this carrier. The replay
+        // is not, though the shadow answers it: it must hold no follow back.
+        let asked = &rig.stats.init_answered_at;
+        assert_ne!(asked.swap(0, Ordering::Relaxed), 0);
 
         assert!(!rig.deliver(&captured).await, "refused: below B's mark");
+        assert_eq!(rig.stats.init_answered_at.load(Ordering::Relaxed), 0);
         let useless = rig.sent().await.expect("the shadow answers it");
         assert!(
             answer(&mut real, &useless).is_none(),

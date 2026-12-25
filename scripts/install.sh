@@ -467,11 +467,14 @@ verify_sha256() {
         warn "no sha256 digest published for $(basename "$file") — skipping verification"
         return 0
     fi
-    want="$(printf '%s' "$digest" | sed 's/^sha256://')"
+    want="$(printf '%s' "$digest" | tr 'A-Z' 'a-z' | sed 's/^sha256://')"
     if command -v sha256sum >/dev/null 2>&1; then
         got="$(sha256sum "$file" | awk '{print $1}')"
-    else
+    elif command -v shasum >/dev/null 2>&1; then
         got="$(shasum -a 256 "$file" | awk '{print $1}')"
+    else
+        echo "error: no sha256sum or shasum here, so $(basename "$file") cannot be checked against its digest" >&2
+        exit 1
     fi
     if [ "$got" != "$want" ]; then
         echo "error: sha256 mismatch for $file (got $got, want $want)" >&2
@@ -498,7 +501,7 @@ asset_field_for() {
 download() {
     url="$1"; out="$2"
     say "downloading $(basename "$out")"
-    curl -fsSL -o "$out" "$url"
+    fetch "$url" "$out"
 }
 
 # FR-129 A4 — how the dry run spells the enroll's credential.
@@ -657,7 +660,7 @@ restart_old_user_daemon() {
 install_daemon_linux() {
     releases="$STAGE/releases.json"
     say "resolving the latest roomlerd release from $SERVER"
-    curl -fsSL -o "$releases" "$SERVER/api/agent/latest-release"
+    fetch "$SERVER/api/agent/latest-release" "$releases"
 
     # Two axes, same rules as the agent's own updater
     # (docs/linux-self-update.md): the arch we are running, and a format this
@@ -830,7 +833,7 @@ place_system_config() {
     target="$1"; daemon_bin="$2"
     grp=root; [ "$OS" = Darwin ] && grp=wheel
     if [ -f "$target" ] && "$daemon_bin" adopt-enrollment --help </dev/null >/dev/null 2>&1; then
-        say "a config already exists at $target — folding the new enrollment into it (operator settings kept)"
+        say "a config already exists at $target — folding the new enrollment into it"
         take_args=""
         if [ -n "$CONFIG_TAKE" ]; then
             for k in $(printf '%s' "$CONFIG_TAKE" | tr ',' ' '); do take_args="$take_args --take $k"; done
@@ -855,7 +858,7 @@ place_system_config() {
 install_daemon_macos() {
     releases="$STAGE/releases.json"
     say "resolving the latest roomlerd release from $SERVER"
-    curl -fsSL -o "$releases" "$SERVER/api/agent/latest-release"
+    fetch "$SERVER/api/agent/latest-release" "$releases"
     url="$(asset_field_for "$releases" 'aarch64-apple-darwin[^"]*\.pkg' browser_download_url)"
     digest="$(asset_field_for "$releases" 'aarch64-apple-darwin[^"]*\.pkg' digest)"
     [ -n "$url" ] || { echo "error: no macOS .pkg asset in the latest roomlerd release" >&2; exit 1; }
@@ -1284,6 +1287,27 @@ enroll_daemon() {
 
 # ─── tunnel role ────────────────────────────────────────────────────────────
 
+# The roomler CLI as the proxy's $1 into $2, held against the digest the proxy's
+# manifest names for it, as install.ps1 does. The file is asked for by the
+# manifest's own release: "latest" can move on between the two requests, and one
+# release's digest fits no other's file.
+download_tunnel() {
+    manifest="$STAGE/tunnel.json"
+    if ! fetch "$SERVER/api/tunnel/installer/$1/health?version=latest" "$manifest"; then
+        # An aarch64 build starts with the first tunnel release that has one.
+        [ "$fetch_code" != 404 ] || echo "error: $SERVER serves no $1 build of the roomler CLI (its latest tunnel release has none)" >&2
+        exit 1
+    fi
+    tunnel_tag="$(sed -n 's/.*"tag":"\([A-Za-z0-9._-]*\)".*/\1/p' "$manifest")"
+    if [ -z "$tunnel_tag" ] || ! grep -q '"filename":"[^"]' "$manifest"; then
+        echo "error: $SERVER named no $1 file of the roomler CLI" >&2
+        exit 1
+    fi
+    tunnel_digest="$(sed -n 's/.*"digest":"\([^"]*\)".*/\1/p' "$manifest")"
+    download "$SERVER/api/tunnel/installer/$1?version=$tunnel_tag" "$2"
+    verify_sha256 "$2" "$tunnel_digest"
+}
+
 install_tunnel_linux() {
     # FR-97 P7b — the build for this host's arch. The x86_64 names are the
     # proxy's first ones (`linux-x86_64`, `linux-deb`), kept as they were.
@@ -1294,17 +1318,10 @@ install_tunnel_linux() {
         aarch64|arm64)  tunnel_tar=linux-aarch64; tunnel_deb=linux-deb-aarch64 ;;
         *) echo "error: unsupported Linux architecture $(uname -m)" >&2; exit 1 ;;
     esac
-    # aarch64 builds start with the first tunnel release that has them; before
-    # it the proxy answers 404, which on its own says nothing.
-    if [ "$tunnel_tar" = linux-aarch64 ] &&
-        ! curl -fs -o /dev/null "$SERVER/api/tunnel/installer/linux-aarch64/health?version=latest"; then
-        echo "error: $SERVER serves no aarch64 build of the roomler CLI yet (its latest tunnel release has none)" >&2
-        exit 1
-    fi
     if command -v dpkg >/dev/null 2>&1; then
         deb="$STAGE/roomler-cli.deb"
         say "downloading the roomler CLI (.deb, $tunnel_deb) via the proxy"
-        download "$SERVER/api/tunnel/installer/$tunnel_deb?version=latest" "$deb"
+        download_tunnel "$tunnel_deb" "$deb"
         if [ "$DOWNLOAD_ONLY" = 1 ]; then
             say "download-only: would run: sudo dpkg -i $deb (the tarball instead, if its dependencies cannot be met here)"
             return 0
@@ -1317,13 +1334,13 @@ install_tunnel_linux() {
         if ! tunnel_cli_runs; then
             warn "the .deb did not install here (its dependencies cannot be met on this distro) — installing the tarball instead"
             tarball="$STAGE/roomler-cli.tar.gz"
-            download "$SERVER/api/tunnel/installer/$tunnel_tar?version=latest" "$tarball"
+            download_tunnel "$tunnel_tar" "$tarball"
             install_tunnel_tarball "$tarball"
         fi
     else
         tarball="$STAGE/roomler-cli.tar.gz"
         say "downloading the roomler CLI (tarball, $tunnel_tar) via the proxy"
-        download "$SERVER/api/tunnel/installer/$tunnel_tar?version=latest" "$tarball"
+        download_tunnel "$tunnel_tar" "$tarball"
         if [ "$DOWNLOAD_ONLY" = 1 ]; then
             say "download-only: would extract to /usr/local/bin"
             return 0
@@ -1337,7 +1354,7 @@ install_tunnel_linux() {
 install_tunnel_macos() {
     tarball="$STAGE/roomler-cli.tar.gz"
     say "downloading the roomler CLI (universal tarball) via the proxy"
-    download "$SERVER/api/tunnel/installer/macos?version=latest" "$tarball"
+    download_tunnel macos "$tarball"
     if [ "$DOWNLOAD_ONLY" = 1 ]; then
         say "download-only: would extract to /usr/local/bin"
         return 0
@@ -1497,8 +1514,10 @@ install_desktop_linux() {
         return 0
     fi
     desktop_pkg="$STAGE/roomler-desktop.${desktop_ext}"
-    download "$desktop_url" "$desktop_pkg"
-    verify_sha256 "$desktop_pkg" "$desktop_digest"
+    # Never fatal: the daemon is in place by now. The check ends the shell it
+    # runs in where the bytes are other ones, so it has one of its own.
+    download "$desktop_url" "$desktop_pkg" || { warn "skipping the companion, roomler-desktop (the daemon is unaffected)"; return 0; }
+    ( verify_sha256 "$desktop_pkg" "$desktop_digest" ) || { warn "skipping the companion, roomler-desktop (the daemon is unaffected)"; return 0; }
 
     if [ "$DOWNLOAD_ONLY" = 1 ]; then
         if [ "$desktop_ext" = deb ]; then
@@ -2225,6 +2244,43 @@ if [ "$UNINSTALL" = 1 ]; then
     esac
     uninstall_finish
 fi
+
+# #3509 — every download of this script. One error GitHub's edge had kept for
+# one address, or one body cut part-way, used to end the install. So up to
+# three tries, 2 s and then 5 s apart, and only where a moment can change the
+# answer: a server's error (5xx), "too many" (429), or a connection or a body
+# that broke off, which curl reports when fewer bytes came than were announced,
+# or that sent nothing for 300 s. Not less: a proxy that takes the whole file and
+# scans it before its first byte is silent for as long as that lasts.
+# Any other answer is final at once: a 404 above all, a certificate, a full disk.
+# The HTTP status decides first: curl 8.7 (macOS) ends 56 for an HTTP/2 answer
+# of 404, not 22.
+# The kept error was the exact address's, so a later try of an address with no
+# query of its own gets one. That changes no check: the caller still holds the
+# file against the digest the server names. Returns curl's exit code, with the
+# HTTP status in fetch_code.
+fetch() {
+    fetch_n=1; fetch_from="$1"
+    while :; do
+        fetch_rc=0
+        fetch_code="$(curl -fsSL --connect-timeout 20 --speed-limit 1 --speed-time 300 -w '%{http_code}' -o "$2" "$fetch_from")" || fetch_rc=$?
+        [ "$fetch_rc" != 0 ] || return 0
+        fetch_why="the server answered $fetch_code"
+        case "$fetch_code" in
+            5??|408|429) ;;
+            4??) break ;;
+            *)  fetch_why="the connection failed or broke off (curl $fetch_rc)"
+                case "$fetch_rc" in 5|6|7|16|18|28|35|52|55|56|92) ;; *) break ;; esac ;;
+        esac
+        [ "$fetch_n" -lt 3 ] || break
+        fetch_wait=$((fetch_n * 3 - 1)); fetch_n=$((fetch_n + 1))
+        warn "$fetch_why; try $fetch_n of 3 in $fetch_wait s"
+        sleep "$fetch_wait"
+        case "$1" in *\?*) ;; *) fetch_from="$1?retry=$$-$fetch_n" ;; esac
+    done
+    echo "error: could not fetch $1: $fetch_why (tries: $fetch_n)" >&2
+    return "$fetch_rc"
+}
 
 HALF=""
 [ "$PRIV_STEPS" = 1 ] && HALF=" half=privileged"

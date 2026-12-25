@@ -375,6 +375,10 @@ pub struct AgentConfig {
     /// Roomler patch (#4549): see [`ServerSocketBind`]. `Unspecified`, the
     /// default, binds as upstream does.
     pub server_socket_bind: ServerSocketBind,
+
+    /// Roomler patch (#2781): where the relay gather notes what each TURN URL
+    /// came to. `None`, the default: nobody reads it.
+    pub relay_report: Option<Arc<super::relay_report::RelayReport>>,
 }
 
 impl AgentConfig {

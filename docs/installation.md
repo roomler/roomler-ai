@@ -400,7 +400,7 @@ which is GitHub's (`github.com/…/releases/download/…`, redirected to
 
 A host behind an allow-list needs both GitHub hosts for those. `install.ps1`
 also fetches the Visual C++ runtime from `aka.ms` when it is missing
-(`scripts/install.ps1:183`).
+(`scripts/install.ps1:195`), and starts it only with Microsoft's own valid signature.
 
 **The release itself is looked up through roomler.ai** (`GET /api/agent/latest-release`, or
 `ROOMLERD_UPDATE_URL`). Only the bytes come from GitHub's download hosts:
@@ -413,6 +413,31 @@ also fetches the Visual C++ runtime from `aka.ms` when it is missing
 
 So a daemon host that reaches roomler.ai needs `github.com` and `release-assets.githubusercontent.com`,
 and not `api.github.com`.
+
+**When a download fails** (#3509). GitHub's edge once kept a 504 for minutes under one asset's exact
+address, and a body can end part-way. Who asks again, and how often:
+
+| Who | Tries | Asks again after | Then |
+|---|---|---|---|
+| `install.sh` (`fetch`), `install.ps1` (`Get-Remote`) | 3, after 2 s and 5 s | a 5xx, 408 or 429, no connection, 300 s of silence (in `install.ps1` before the first byte only), a body shorter than announced | the error names the address, the last answer and the tries |
+| the server's installer routes (`open`, `crates/modules/fleet/src/asset_stream.rs`) | 1, under a query of its own | | a 500 that names the last answer; a body that breaks off reaches the caller short |
+| the wizard, the daemon's updater, `roomler self-update` | 1 | | the wizard's Retry; the updater's next check |
+
+300 s, because a proxy that takes the whole file and scans it before its first byte is silent for as long
+as that lasts. A body that goes silent part-way ends by the same limit in `install.sh`; in Windows
+PowerShell 5.1 by .NET's own 5 min, and in PowerShell 7 by none.
+
+So one install asks GitHub for a file three times at most, through the server or not. A 404, or any other
+answer, is final at once. A later try of an address with no query of its own gets `?retry=…`, and the
+server's one request `?at=…`: neither meets an error kept for the exact address. Every package the two
+scripts install is held, after the last try, against the digest the server names; where it names none,
+the script says so and goes on (an elevated half stops). A file that has a manifest (`…/health`) is asked
+for by that manifest's release, so a release that comes out in between cannot bring other bytes. A
+companion that cannot be fetched, or has another digest, is left out and named; the daemon's install
+goes on. `scripts/install-fetch-check.cjs` runs the two scripts' own functions against a
+local server that fails in these ways, under dash, bash, Windows PowerShell 5.1 and PowerShell 7 (CI:
+`install-fetch`). A short body needs the size the release names: Windows PowerShell 5.1's
+`Invoke-WebRequest` ends one without an error.
 
 `machine_id` is a stable hardware hash and `(tenant_id, machine_id)` is unique —
 re-running an installer on a known machine reuses its identity instead of
@@ -1176,7 +1201,7 @@ Details worth knowing:
   mirror the sh script's, download it first or use
   `& ([scriptblock]::Create((irm https://roomler.ai/api/setup/install.ps1))) -Role daemon-system -Pair`:
   `-Pair [-PairOrg <slug>]` pairs in the browser instead of taking `-Token`
-  ([above](#pairing-from-a-terminal)).
+  ([above](#pairing-from-a-terminal)). With its output redirected inside PowerShell (`*>`, `2>&1`) it ends in `==> done.` with exit 0, or with exit 1 and `enrollment failed (exit N)`: the exit code of `roomlerd enroll` decides, never what it wrote to stderr (#4180).
 - Binaries are Authenticode-signed; the MSI's payload EXEs are signed before
   packaging.
 - On a perMachine install the SCM host writes the Defender rule

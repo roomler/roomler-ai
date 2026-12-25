@@ -538,6 +538,27 @@ impl DerpMux {
         }
     }
 
+    /// FR-139 P2 — was this outbound `frame` (`[dst_pubkey(32) || payload]`, as
+    /// a [`DerpConn`] queued it) sent by an overlay carrier that is gone? The
+    /// route table says so, since a conn retires its own route when it drops
+    /// (#32). A carrier is dropped when another took its place, and a peer that
+    /// now gets the old one's frame reads that this node moved to the relay.
+    ///
+    /// Only the overlay's own frames count: WireGuard, disco and the one-byte
+    /// permission bootstrap. A tunnel's frames are its own to lose.
+    pub fn superseded(&self, frame: &[u8]) -> bool {
+        let Some((dst, payload)) = frame.split_first_chunk::<32>() else {
+            return false;
+        };
+        (payload == [0] || payload_is_wg_or_disco(payload))
+            && self
+                .peers
+                .lock()
+                .unwrap()
+                .get(dst)
+                .is_none_or(|r| r.wg.is_none())
+    }
+
     /// This node's own DERP pubkey (the WG identity the mux registered with).
     pub fn self_pubkey(&self) -> DerpPubKey {
         self.self_pubkey

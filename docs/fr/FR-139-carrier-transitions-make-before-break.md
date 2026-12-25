@@ -1,6 +1,6 @@
 # FR-139: A daemon restart never splits a pair — every carrier transition is make-before-break on both ends
 
-**Issue:** [#3618](https://github.com/gjovanov/roomler-ai/issues/3618) · **Status:** claimed 2026-11-10; P0 read on 0.4.207 (the RED, §9); D1–D5 (§7) open; nothing built · **Owner:** the overlay's carrier state machine (`crates/tunnel-core/src/overlay`) · **Anchors:** master `0d0f55d55`, a doc-level pin: every `file:line` below is at that commit, and a later PR does not shift them · **Opened by:** [#3541](https://github.com/gjovanov/roomler-ai/issues/3541), found by #3528's lab and re-specced by its triage on 2026-11-08 · **Builds on:** [FR-9](FR-9-lan-pairs-converge-direct.md) (the promote grace), the demote-follow and its holdoff (#27, #31 and #34 in the code's notes), the DERP stamp probe (#2820), the shadow `Tunn` (#3602) · **Related:** #3528, [FR-140](FR-140-one-pause-signal.md) (#3619, from #3539)
+**Issue:** [#3618](https://github.com/gjovanov/roomler-ai/issues/3618) · **Status:** claimed 2026-11-10; P0 read on 0.4.207 (the RED, §9); D1–D5 ruled 2026-12-23 (§7); P1 and P2 built (§3.12, §3.13), the lab matrix (§5) not run yet · **Owner:** the overlay's carrier state machine (`crates/tunnel-core/src/overlay`) · **Anchors:** master `0d0f55d55`, a doc-level pin: every `file:line` below is at that commit, and a later PR does not shift them · **Opened by:** [#3541](https://github.com/gjovanov/roomler-ai/issues/3541), found by #3528's lab and re-specced by its triage on 2026-11-08 · **Builds on:** [FR-9](FR-9-lan-pairs-converge-direct.md) (the promote grace), the demote-follow and its holdoff (#27, #31 and #34 in the code's notes), the DERP stamp probe (#2820), the shadow `Tunn` (#3602) · **Related:** #3528, [FR-140](FR-140-one-pause-signal.md) (#3619, from #3539)
 
 ## Summary, for the operator
 
@@ -25,9 +25,8 @@ really moved. The restarted side stops sending the stray frame, which also prote
 older release. A real move is still followed, within about 2 s, or in under a second when the peer has
 traffic to send. Before the follow existed, it took 67 s.
 
-**What you decide** (§7): the scope (the follow first, or every transition in one program), the model
-(per-carrier sessions, or one session per peer), the deadlines, how it ships, and whether a resume clears
-the holdoff. Each one has a recommendation.
+**What was decided** on 2026-12-23 (§7): the follow only (P1 and P2), on today's per-carrier sessions, with a
+2 s poke and a 15 s probe, on by default once the lab matrix is green, and a resume clears the holdoff.
 
 ## 1. Goal
 
@@ -201,9 +200,10 @@ carrier that the follow has just installed.
 
 So three things race at A's birth: the LAN probe, the WS registration and the 100 ms bound. If the probe
 goes out first, the pair splits (9 of 10 runs in §5). If the WS registers first, B follows before the LAN
-initiation reaches it and takes that initiation as a probe, so the pair does not split (run 5). If the WS
-registers more than 100 ms after the floor's send, the writer sheds both frames, and B has nothing to
-follow. The lab has not produced that third case.
+initiation reaches it and takes that initiation as a probe, so the pair does not split (run 5). That holds
+only when the frame overtakes the initiation: §3.13 has the other half. If the WS registers more than 100 ms
+after the floor's send, the writer sheds both frames, and B has nothing to follow. The lab has not produced that
+third case.
 
 **The frame is load-bearing.** The floor exists so that a reachable peer is never carrier-less, and on a
 pair whose direct tiers never come up its first send is what opens the relay. So P2 defers it (§3.5); it
@@ -391,7 +391,8 @@ defers it and does not remove it. There are two shapes, and P2 picks one with it
 - **Hold the floor's first send while a direct probe is in flight.** The floor stays silent until the
   probe misses its deadline, or at once when no direct tier is a candidate. This also covers the ordering
   in which the WS registers first, which §5 measured once in 10 runs. In that ordering B follows before the
-  LAN initiation reaches it, so the pair does not split, but B still books a strike.
+  LAN initiation reaches it, so the pair does not split, but B still books a strike. When the initiation is
+  first, as on a relay slower than the LAN, the pair splits as today (§3.13).
 
 ### 3.6 Old meets new
 
@@ -401,7 +402,7 @@ A fleet roll is a mixed-version window, and **the end that restarts is always th
 |---|---|---|---|---|
 | old | old | split, then the holdoff | the same | the same |
 | old | new | split, then the holdoff | **no split**: the silent end's verify is answered | no split |
-| new | old | split, then the holdoff | split: the old end follows | **no split**: no stray frame is sent |
+| new | old | split, then the holdoff | split: the old end follows | **no split**: no stray frame is sent. Except where the `/derp` socket registers first (§3.13): then as today |
 | new | new | split, then the holdoff | no split | no split |
 
 So P1 alone fixes a pair only once its silent end has updated. P2 is what fixes a roll while it is running.
@@ -488,19 +489,157 @@ shows that per-carrier make-before-break is not enough (D2 = C records that foll
   `FOLLOW_GONE`, and `FOLLOW_LEGACY` for a follow taken with the switch off. P0 specifies where they are
   read (`roomler why` or the daemon's stats), and P1 adds them.
 
+### 3.12 As built (P1)
+
+The verify is `crates/tunnel-core/src/overlay/runtime/follow.rs`: `follow_tick` is §3.3's table as a pure
+function, `begin_follow` asks, and `drive_follows` acts on the verdict, every 100 ms while a follow is in
+flight and at a probe's latch. Eleven points differ from §3.3 and §3.4, or are settled only here:
+
+- **The `/derp` probe is built late, not only quiet.** §3.3 builds it at once and holds its first
+  initiation for 500 ms. A registered probe session also *answers*, so it would have replied over `/derp` to
+  the peer's own stray initiation, which is the frame an older peer follows (§3.6). So the probe is built
+  after 500 ms, and only if the poke is still unanswered. A relay incumbent's is built at once.
+- **The poke has no class of its own.** §3.3 names a `Follow` class on `PokeArm` that convicts nothing. The
+  follow asks with `poke_handshake` and reads the answer itself, so the health sweep has no arm that it
+  could convict on.
+- **A follow is bound to one carrier**, by its `Installed::since`. When another one replaced it, the follow
+  ends without a verdict. When the carrier died and nothing replaced it, the latch alone moves the pair, and
+  no strike is booked.
+- **The peer's own initiation is an answer too** (`FollowLook::inited`, `WgDevice::peer_init_answered`). §3.3
+  takes a packet on the `/derp` probe as proof of a move, because only a peer's active carrier sends one. But a
+  peer that has just restarted sits on its `/derp` floor until its direct handshake is through. Over a direct
+  path with a round trip of about 0.64 to 1.1 s its packets were there before it could answer the question, and
+  read as a move. By then the carrier had answered the peer's own initiation. The peer took it into use when that
+  answer arrived, and its other end was gone: a split of about 16 s, a strike and a holdoff at each restart, which
+  the follow of before this FR does not cost. So an initiation that comes in on the carrier after the frame, and
+  is answered, is a *stay*. The table below has what holds by round trip. Only one that the session itself
+  accepted counts: the shadow of #3528 answers a replay too. (Suspected from the code, not shown: a session that
+  has accepted no initiation of the peer's yet may take a repeated old one as well, as stock WireGuard does, and
+  read one *stay* from it.) What an initiation does not say is that our answer gets back. **The known limit:** on a
+  direct path slower than `/derp` that brings but does not carry back, or that dies in that first round trip, the
+  answer is lost, and both ends are dark until a later `/derp` frame of the peer's moves the pair (the `stay` is not
+  believed twice, next point) or a health check gives the path up: 10 to 37 s at 350 ms one way, and it ends by
+  itself. In the same case the follow of before this FR moved on the first frame: at most 0.25 s dark in 26 of 30
+  runs and 15 to 35 s in the other four, but 15 to 36 s in all 8 in which the path died 0.4 or 0.7 s after the restart.
+- **A `stay` is believed once in 60 s** (`FOLLOW_STAY_MEMORY`), which §3.3 does not have. A path can pass
+  handshakes and drop data. A peer that left it for `/derp` still answers the question there, on a shadow
+  probe, because an initiation is always answered from a relay (#33). Then either it stays on `/derp` and this
+  end does not, or its probe latches and takes it back onto the dead path until its own health check gives
+  that up again. With §3.3 alone every new frame would repeat that, where today's follow books the holdoff.
+  So a second follow of the same carrier within 60 s does not take an answer for a `stay`. It builds the
+  `/derp` probe at once and moves on the peer's packets there. It asks the carrier only after 1 s
+  (`FOLLOW_ASK_LATE`): the question itself can pull the peer back onto the path it left, one LAN round trip
+  before its packets arrive over `/derp`. While the carrier answers, a latch moves nothing, or two ends that
+  both stayed would follow each other. When it is silent for 2 s, the latch moves the pair as in §3.3, so a
+  LAN that really dies inside the 60 s is left after 3 s even by a peer with nothing to send. The cost on a
+  path that passes handshakes and drops data is one dark cycle, 5 s when the peer stayed on `/derp`, before
+  the pair settles on the relay.
+- **An older peer that restarts twice within 60 s** gets one initiation over `/derp` from that second follow,
+  at once, so inside its promote grace of 15 s, where it ignores it. The follow ends 4 s after the frame when
+  the carrier answers (`FOLLOW_PACKETS_WITHIN`), before boringtun repeats the initiation at 5 s. Without that
+  end the repeat at 15 s could arrive just past the grace. The older peer would then follow it
+  break-before-make: a strike and a holdoff on its side, and a split of seconds. What remains is an older peer
+  whose `/derp` socket registers more than 15 s after its LAN handshake, twice within a minute. It pays that
+  cost.
+- **A second restart within 60 s, by a peer with traffic, can still read *moved*.** The `stay` of the first one is
+  not believed twice, so the `/derp` probe goes out at once, and the restarted peer's first packets, from its
+  floor, are there before its direct probe has started. That books a strike and a 3 min holdoff. It is no split:
+  an initiation is answered in a holdoff too, so the peer's own direct probe brings the pair back, after at most
+  0.2 s over a LAN and 0.75 s over a 700 ms round trip. The follow of before this FR is dark as long and books two
+  strikes. Waiting for the peer's initiation here as well would not help, since the packets come first, and it would
+  hold the pair on a path that passes handshakes and drops data, which is what this rule is for.
+- **The question is asked again every 500 ms until 2 s** (`FOLLOW_ASK_EVERY`). §3.3 asks once, and boringtun
+  repeats an initiation only after 5 s, so one lost datagram read as an unanswered poke. The bound on what a
+  peer can cause: four initiations on the carrier a follow, one follow a peer at a time, one per 5 s.
+- **A frame beside a direct probe is owed** (`Installed::follow_owed`). §3.3 waits for the next frame, which
+  from an idle peer can be a keepalive interval away. The follow starts when that probe settles and the
+  carrier it left in place is still there.
+- **A promotion restores the subnet routes** (`keep_subnets`). The health sweep can convict the carrier while
+  the probe is out, and that takes the peer's approved subnets with it. The promotion brings back what the
+  netmap approves at that moment. It writes nothing when the routes hold, so an exit peer keeps its split
+  default. A stamp probe's promotion and a direct upgrade's had the same hole before this FR.
+- **Today's follow stays** where there is nothing to protect: no carrier for that peer, or one whose
+  handshake never completed. It also stays for a relay incumbent beside a direct probe in flight, because
+  the follow would need that probe's slot.
+
+**What a restart costs by the direct path's round trip**, for a peer with traffic, whose `/derp` frame arrives
+first. Read on two real runtimes in two network namespaces, the relay 20 ms one way, 12 restarts swept over the
+path's delay with a `/derp` socket that registers 40 ms after the peer's birth. The last row's way back is from 90 more
+restarts, watched for 9 min each, 48 of them with lost packets:
+
+| Round trip | Verdict | The pair |
+|---|---|---|
+| up to 0.5 s | *stay*, on the answer | nothing goes out over `/derp` |
+| 0.5 to 1.1 s | *stay*, on the peer's initiation, one way after the frame | no strike. The peer's packets arrive after three one-way trips, 0.95 to 1.7 s |
+| 1.1 to 1.3 s | the same | no strike, and up to 3 s until both directions carry: this end's second question can cost the peer its own handshake, because boringtun keeps two handshakes and an initiation that comes in takes a place. The peer then gets there on ours |
+| from about 1.4 s | a false *moved*: the peer's packets are there before its initiation | a strike on this end, and no split. The pair is on `/derp` until the restarted end, which has no holdoff, probes the direct path again, and an initiation is answered in a holdoff too: all 47 pairs that read a false *moved* came back, 44 of them after 86 to 97 s and three after 2 to 11 s |
+
+A `/derp` socket that registers more than 100 ms after the frame was queued makes this end ask nothing, at any round
+trip: the frame is past FR-18's age bound and is shed, so there is no follow and no verdict. That was so in 24 more
+restarts with the socket at 0.5 and 0.9 s, and in 40 with it at 0.15 s. None booked a strike.
+
+A real move costs what it did (§3.10): 0.65 s for a peer with traffic, 2.1 s for an idle one, in the same runs.
+With 5 % of the packets lost each way, 64 restarts over a 4 ms and a 700 ms round trip split no pair, and 63 of
+them kept it direct with no strike. In the other one, over 700 ms, the peer's first initiation did not arrive, so
+its packets came first: a false *moved*, as in the last row.
+
+The grace stays the follow's first gate, so §3.6's reverse row with P1 alone heals when the grace ends. The
+*moved* line is a WARN, as the follow's line is today, because the packaged Linux default writes the overlay's
+lines from WARN up. *stay* and *gone* are INFO. The counters are on `roomler status` (`follows`) and in
+`NodeStatus.follow_verdicts`.
+
+### 3.13 As built (P2)
+
+P2 takes §3.5's first shape, *drop what was superseded*. The `/derp` writer (`agents/roomlerd/src/derp.rs`,
+`is_stray`) drops a frame when both hold:
+
+- **It was queued before this socket registered.** Later, an upgrade off `/derp` leaves data in the queue
+  that the peer still reads there, so those frames go out as before.
+- **Its carrier is gone** (`DerpMux::superseded`): the mux holds no overlay route for that peer. A
+  `DerpConn` retires its own route when it drops (#32), and the LAN promote drops the floor. A tunnel's
+  frames are never dropped.
+
+This shape was picked because it delays nothing. Holding the floor's first send back would cost every pair
+whose direct tiers fail at birth the direct probe's deadline.
+
+**What it does not cover:** the ordering in which the socket registers before the LAN carrier is up, which §5
+read once in 10 runs. The floor still carries the pair then, so its frame goes out. A silent end with P1
+verifies it and stays. An older one follows it, and what that costs depends on what reaches it first:
+
+- **The frame.** It follows, then takes the LAN initiation as a probe: no split, but a strike and a holdoff on
+  its side. This is run 5 of §5.
+- **The LAN initiation.** It has made the new LAN session already, and the follow drops it. The pair splits for
+  about 15 s, until the restarted end's promote grace is over, and the silent end books the strike. This needs
+  only a relay slower than the LAN and a socket that registers at about the moment of the LAN promotion. The
+  review of this PR read it on two real runtimes with an emulated relay: 4 of 12 restarts swept over the
+  registration time, dark for 15.0 to 15.3 s, and 3 of 6 on a node with 20 further peers, whose route installs
+  widen that moment.
+
+It is today's split, so P2 makes this ordering no better and no worse, and it ends for a pair when both ends
+have P1.
+
+**How to see that it acted.** The restarted end writes one INFO line for each peer whose frames a socket
+dropped, `overlay derp: dropped what was queued before /derp registered`, with the peer's key prefix. Both
+default log levels write it. Not every restart without a split has one: a socket that needs more than 100 ms to
+register finds the frames past FR-18's age bound, and they are shed and counted as `dropped_stale`.
+
 ## 4. Phases
+
+**D1 = A drops P3 and P4** (2026-12-23), and AC7 and AC8 with them. §3.8 stays as the record of what they
+were.
 
 Each phase is one PR. Each is shown RED on the release before it, in the lab of §5. Every switch is a node
 env read through `node_env`, so `ROOMLERD_<NAME>` and `ROOMLER_NODE_<NAME>` both work (`env.rs:197`, `:254`).
-Setting a switch to `0` restores today's behaviour byte for byte.
+Setting a switch to `0` restores today's behaviour, but for one fix that no switch holds: a promoted stamp probe
+or direct upgrade brings the peer's subnet routes back (`keep_subnets`, §3.12).
 
 | Phase | What | Lives in | Kill switch, default | RED | GREEN | Retires |
 |---|---|---|---|---|---|---|
 | **P0** | The lab rig and the restart cell as a script. The RED on the current release, 10 runs of §5's LAN cell. The stray frame named, with A at DEBUG; if the existing DEBUG lines cannot name it, one DEBUG line at the `/derp` send path naming each frame's kind (inert). The far-end loss window at a promotion measured, for P3. Each tier's topology proven to classify (`roomler peers` reads the tier) before its RED. **As run (§9): the LAN pair only.** The RED, the named frame, three promotion cells, three reverse cells and two idle cells. The other tiers' topology proof and their REDs open P1's field read, in a lab that can route them | `scripts/` (the cell), the lab | none: a read | — | The RED in §9 | — |
 | **P1** | Verify, then follow, for a direct incumbent (§3.3). A plain make-before-break follow for a relay incumbent (§3.4). The strike only on a *moved* verdict (§3.7). The verdict line and counters (§3.11). A resume clears the holdoff, if D5 = A | `runtime/establish.rs`, `runtime.rs` (`PokeArm`), `relay_link.rs` (the probe variant of the follow), `wg.rs` (payload counted on a probe), `path.rs` | `ROOMLERD_OVERLAY_FOLLOW_MBB`, on (D4) | §5's LAN, public and srflx cells, and the mixed pair (old restarts, new is silent) | §6's AC1–AC3, AC5, AC6 | the switch, one release after the fleet read is GREEN |
 | **P2** | The restarted side sends no stray frame (§3.5) | `relay_link.rs` (`build_floor`), `runtime/establish.rs` (`install_ready`), the `/derp` mux's flush at registration | `ROOMLERD_OVERLAY_DERP_QUIET`, on (D4) | the mixed pair (new restarts, old is silent) | AC4 | as P1 |
-| **P3** | The drain after any switch (§3.8), if D1 = B | `wg.rs` (`promote_direct_probe`, `add_peer`), `carrier_plane.rs` | `ROOMLERD_OVERLAY_SWITCH_DRAIN`, on | P0's far-end window | AC7 | as P1 |
-| **P4** | The DERP→TURN regrade as a probe (§3.8), if D1 = B | `runtime/establish.rs` (`maybe_regrade_derp`), `relay_link.rs` (`derp_regrade_due`, `:1294`) | `ROOMLERD_OVERLAY_REGRADE_MBB`, on | a regrade's carrier-less gap, read in the lab | AC8 | as P1 |
+| ~~**P3**~~ | **Dropped by D1 = A, 2026-12-23.** The drain after any switch (§3.8) | `wg.rs` (`promote_direct_probe`, `add_peer`), `carrier_plane.rs` | `ROOMLERD_OVERLAY_SWITCH_DRAIN`, on | P0's far-end window | AC7 | as P1 |
+| ~~**P4**~~ | **Dropped by D1 = A, 2026-12-23.** The DERP→TURN regrade as a probe (§3.8) | `runtime/establish.rs` (`maybe_regrade_derp`), `relay_link.rs` (`derp_regrade_due`, `:1294`) | `ROOMLERD_OVERLAY_REGRADE_MBB`, on | a regrade's carrier-less gap, read in the lab | AC8 | as P1 |
 | **PF** | The fleet read after the release that carries P1 and P2 rolls (AC10) | a read, with the hub's OK per device | none: a read | — | AC10 | — |
 | **Docs** | AC11 | `docs/overlay-nat-traversal.md`, `docs/overlay-communication.md`, the node-env table, a `docs/README.md` row for any page added | none | — | Written with each phase | — |
 
@@ -605,10 +744,10 @@ Both ends read the pair direct on the cell's tier at +60 s. `roomler why` shows 
   commits (#2820).
 - [ ] **AC6, Windows.** The restart cell on a Windows ↔ Windows LAN pair, on per-machine installs, meets AC1
   and AC2.
-- [ ] **AC7, the drain** (P3, if D1 = B). At a promotion, the far end's frames on the old carrier are
-  delivered, against P0's measured loss window.
-- [ ] **AC8, the regrade** (P4, if D1 = B). A DERP→TURN regrade leaves no gap without a carrier, read in the
-  lab.
+- ~~**AC7, the drain** (P3). At a promotion, the far end's frames on the old carrier are delivered, against
+  P0's measured loss window.~~ Dropped by D1 = A, 2026-12-23.
+- ~~**AC8, the regrade** (P4). A DERP→TURN regrade leaves no gap without a carrier, read in the lab.~~ Dropped
+  by D1 = A, 2026-12-23.
 - [ ] **AC9, the switches.** Each phase's switch set to `0` restores today's behaviour: a unit test per
   switch, and one lab run of the LAN cell with P1's and P2's switches off reproducing the RED.
 - [ ] **AC10, the fleet.** After the release that carries P1 and P2 rolls, a read-only sweep of the
@@ -621,6 +760,9 @@ Both ends read the pair direct on the cell's tier at +60 s. `roomler why` shows 
   switches are in the node-env table, and any page added gets its row in `docs/README.md`.
 
 ## 7. Decisions for the operator
+
+**Ruled on 2026-12-23: D1 = A, D2 = A, D3 = A, D4 = A, D5 = A.** D1 went against the recommendation: this FR is
+the follow only, P1 and P2, and P3, P4, AC7 and AC8 fall away.
 
 | # | Question | Options | Recommend | Why, and what it costs |
 |---|---|---|---|---|

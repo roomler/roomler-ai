@@ -179,6 +179,18 @@ function Assert-Sha256([string]$File, [string]$Digest) {
     Say ("sha256 verified: " + (Split-Path -Leaf $File))
 }
 
+# Only a file with Microsoft's own valid signature passes. The module is named by
+# its path: a Windows PowerShell started from PowerShell 7 can inherit that one's
+# module path, and then does not find its own.
+function Assert-Microsoft([string]$File) {
+    Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security') -ErrorAction SilentlyContinue
+    $sig = Get-AuthenticodeSignature -LiteralPath $File
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike 'CN=Microsoft Corporation, O=Microsoft Corporation, *') {
+        throw ((Split-Path -Leaf $File) + " does not carry Microsoft's valid signature ($($sig.Status)), so it was not started")
+    }
+    Say ("signature verified: " + (Split-Path -Leaf $File))
+}
+
 # The release roomlerd.exe links the MSVC runtime dynamically (its C++
 # encoder objects), and pre-rc.266 MSIs ship no app-local CRT: on a fresh
 # Windows box without any VC++ 2015-2022 x64 redistributable the first
@@ -207,7 +219,8 @@ function Ensure-VcRuntime {
     }
     $redist = Join-Path $stage 'vc_redist.x64.exe'
     Say "downloading the Microsoft VC++ runtime (aka.ms/vs/17/release/vc_redist.x64.exe)"
-    Invoke-WebRequest -UseBasicParsing 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile $redist
+    Get-Remote 'https://aka.ms/vs/17/release/vc_redist.x64.exe' $redist
+    Assert-Microsoft $redist
     Say "installing the VC++ runtime (quiet)"
     $p = Start-Process -FilePath $redist -ArgumentList '/install', '/quiet', '/norestart' -Wait -PassThru
     if ($p.ExitCode -eq 1638) {
@@ -277,6 +290,18 @@ if ($Role -eq 'daemon-system') { $mgFlag = ' --machine-global' }
 
 Say "roomler install.ps1 -- role=$Role server=$Server"
 
+# #4180 -- runs one of our programs; $LASTEXITCODE is the verdict, never a line it
+# wrote. Where the script's error stream is redirected inside PowerShell (*> or
+# 2>&1 on the script), Windows PowerShell 5.1 makes an error record of every line
+# a program writes to stderr, and under 'Stop' the first one ends the script:
+# after a good enroll, whose note goes there, and before the service restart. The
+# program keeps the console, so nothing here redirects it. One that does not
+# start at all still ends the script.
+function Invoke-Program([string]$Exe, [string[]]$Arguments) {
+    $ErrorActionPreference = 'Continue'
+    try { & $Exe @Arguments } catch { throw }
+}
+
 # --- daemon roles: MSI (carries roomlerd + the roomler CLI) -----------------
 
 function Install-Daemon {
@@ -284,12 +309,12 @@ function Install-Daemon {
     $flavour = 'permachine'
     if ($Role -eq 'daemon-user') { $flavour = 'peruser' }
     Say "resolving the latest $flavour MSI from $Server"
-    $health = Invoke-RestMethod -UseBasicParsing "$Server/api/agent/installer/$flavour/health?version=latest"
+    $health = Get-Manifest "/api/agent/installer/$flavour"
     $msi = Join-Path $stage $health.filename
     # The file name carries the version; the release tag is a wire name, not
     # something to show (FR-133).
     Say ("downloading " + $health.filename)
-    Invoke-WebRequest -UseBasicParsing ($Server + $health.uri) -OutFile $msi
+    Get-Remote ($Server + $health.uri) $msi $health.size
     Assert-Sha256 -File $msi -Digest $health.digest
 
     $sysCtx = '0'
@@ -377,7 +402,7 @@ function Install-Daemon {
     if ($Role -eq 'daemon-user') { $env:ROOMLER_INSTALL_SCOPE = 'per-user' }
     if ($Role -eq 'daemon-machine') { $env:ROOMLER_INSTALL_SCOPE = 'attended' }
     try {
-        & $daemon @enrollArgs
+        Invoke-Program $daemon $enrollArgs
         $enrollExit = $LASTEXITCODE
     } finally {
         # $env: is process-wide, and an `irm | iex` run shares the caller's
@@ -400,7 +425,7 @@ function Install-Daemon {
         # #3801: the task is this account's own (Roomler-<SID>; Roomler on a
         # release before it), and the daemon knows which, so it starts it.
         Say "starting this account's Scheduled Task"
-        & $daemon service start | Out-Null
+        Invoke-Program $daemon @('service', 'start') | Out-Null
         if ($LASTEXITCODE -ne 0) { Warn "roomlerd service start exited $LASTEXITCODE; the daemon starts at the next sign-in" }
     } else {
         Say "restarting the 'Roomler' service so it picks up the enrollment"
@@ -421,7 +446,7 @@ function Install-Daemon {
 function Install-Desktop([string]$InstallDir) {
     Say "resolving roomler-desktop from $Server"
     try {
-        $releases = Invoke-RestMethod -UseBasicParsing "$Server/api/agent/latest-release"
+        $releases = Get-Remote "$Server/api/agent/latest-release"
         $asset = $null
         foreach ($r in $releases) {
             if ($r.tag_name -notlike 'agent-v*' -or $r.draft) { continue }
@@ -433,7 +458,7 @@ function Install-Desktop([string]$InstallDir) {
         if (-not $asset) { Warn "no roomler-desktop asset found in the recent roomlerd releases -- skipped"; return }
         $exe = Join-Path $stage 'roomler-desktop.exe'
         Say ("downloading " + $asset.name)
-        Invoke-WebRequest -UseBasicParsing $asset.browser_download_url -OutFile $exe
+        Get-Remote $asset.browser_download_url $exe $asset.size
         Assert-Sha256 -File $exe -Digest $asset.digest
         Copy-Item $exe (Join-Path $InstallDir 'roomler-desktop.exe') -Force
         Say "placed roomler-desktop.exe in $InstallDir"
@@ -450,10 +475,10 @@ function Install-Desktop([string]$InstallDir) {
 
 function Install-TunnelClient {
     Say "resolving the CLI zip via $Server/api/tunnel/installer/windows-x86_64/health"
-    $health = Invoke-RestMethod -UseBasicParsing "$Server/api/tunnel/installer/windows-x86_64/health?version=latest"
+    $health = Get-Manifest '/api/tunnel/installer/windows-x86_64'
     $zip = Join-Path $stage $health.filename
     Say ("downloading " + $health.filename + " (tag " + $health.tag + ")")
-    Invoke-WebRequest -UseBasicParsing ($Server + $health.uri) -OutFile $zip
+    Get-Remote ($Server + $health.uri) $zip $health.size
     Assert-Sha256 -File $zip -Digest $health.digest
 
     # The roomler-setup wizard's canonical per-user install root -- a
@@ -491,7 +516,7 @@ function Install-TunnelClient {
         return
     }
     Say "enrolling this tunnel client as '$Name' against $Server (token is single-use, never echoed)"
-    & $cli enroll --server $Server --token $Token --name $Name
+    Invoke-Program $cli @('enroll', '--server', $Server, '--token', $Token, '--name', $Name)
     if ($LASTEXITCODE -ne 0) { throw "enrollment failed (exit $LASTEXITCODE)" }
 }
 
@@ -623,6 +648,54 @@ function Uninstall-Roomler {
             }
         } catch { Warn "tunnel-client cleanup: $_" }
     }
+}
+
+# #3509 -- every download of this script: to a file, or with no file the JSON
+# answer. One error GitHub's edge had kept for one address, or one body cut
+# part-way, used to end the install. So up to three tries, 2 s and then 5 s
+# apart, and only where a moment can change the answer: a server's error (5xx),
+# "too many" (429), no connection, no answer for 300 s (a proxy that scans the
+# whole file first is silent that long), or a file shorter than the size the release
+# names (Windows PowerShell 5.1 can end such a download without an error). Any
+# other answer is final at once, a 404 above all. The kept error was the exact
+# address's, so a later try of an address with no query of its own gets one.
+# That changes no check: the caller still holds the file against its digest.
+function Get-Remote([string]$Uri, [string]$OutFile, [long]$Size) {
+    $from = $Uri
+    for ($try = 1; ; $try++) {
+        $final = $false
+        try {
+            if (-not $OutFile) { return Invoke-RestMethod -UseBasicParsing -TimeoutSec 300 $from }
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 $from -OutFile $OutFile
+            $got = (Get-Item -LiteralPath $OutFile).Length
+            if (-not $Size -or $got -eq $Size) { return }
+            $why = "it ended after $got of $Size bytes"
+        } catch {
+            $why = $_.Exception.Message
+            $answer = $_.Exception.PSObject.Properties['Response']
+            if ($answer -and $answer.Value) {
+                $status = [int]$answer.Value.StatusCode
+                $why = "the server answered $status"
+                $final = ($status -lt 500) -and ($status -notin 408, 429)
+            }
+        }
+        if ($final -or $try -eq 3) { throw "could not fetch ${Uri}: $why (tries: $try)" }
+        $wait = $try * 3 - 1
+        Warn "$why; try $($try + 1) of 3 in $wait s"
+        Start-Sleep -Seconds $wait
+        if (-not $Uri.Contains('?')) { $from = $Uri + "?retry=$PID-$($try + 1)" }
+    }
+}
+
+# What the server says of the file that $Route serves: its name, size, digest and
+# release. The file is then asked for by that release: "latest" can move on between
+# the two requests, and one release's digest fits no other's file. An answer that is
+# no manifest, a network's sign-in page for one, names no file.
+function Get-Manifest([string]$Route) {
+    $health = Get-Remote "$Server$Route/health?version=latest"
+    if (-not $health.filename) { throw "$Server named no file at $Route" }
+    $health.uri = $health.uri -replace 'version=latest$', "version=$($health.tag)"
+    $health
 }
 
 # --- main -------------------------------------------------------------------
