@@ -1461,6 +1461,29 @@ system install, typing into `wlab-probe`, 0.4.145 dropped `zyäöüß@€<>|` on
 German layout, and the candidate typed it, and `aqé1à€` on a French one,
 character for character.
 
+⚠️ **uinput: a place that repeats goes out one step beside itself** (#5241). The
+kernel drops an axis value that repeats, so a report with the tablet's last place
+moves nothing. The pointer may have left that place since: relative mode moves it
+through the device beside the tablet, and the person's own mouse moves it with
+nothing told to the daemon. A click at that place then landed where the pointer
+was. `move_abs` (`agents/roomlerd/src/input/uinput_backend.rs`) now writes both
+axes one step beside a place that repeats, 1/32767 of the screen and less than a
+pixel, in the same report as the button:
+
+| The viewer sends | What reaches the desktop |
+|---|---|
+| a move or a press at the tablet's last place, no button held | the place, within a step |
+| the second press of a double click | the place, within a step of the first press |
+| a move at the last place while a button is held, or the release of a click | no motion: a drag that stands still does not move |
+| any other place | that place, as before |
+
+It is not the step aside and back that wakes a dark display (§1.2.1), 15 pixels on
+a full HD screen. A click repeats the place of the move before it, so every click
+would leave what it hovers and come back, and a toolkit that takes a pointer which
+moved more than a few pixels between two presses for two clicks would lose every
+double click. XTest and a RemoteDesktop session have no such rule: they name a
+place to the X server or the compositor, which owns the pointer.
+
 ⚠️ **uinput: the injector opens before the first event** (FR-93 P4c). libinput
 adds a new uinput device asynchronously. Under load, a move written after the
 backend's 300 ms settle still reached nobody: 2 of 8 fresh devices on KDE on

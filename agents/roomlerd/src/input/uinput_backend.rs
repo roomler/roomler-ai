@@ -24,6 +24,10 @@
 //!   mode (FR-109 P2b) is the one exception: it carries movement, never a
 //!   position, through a second, relative-only pointer made on its first
 //!   frame (`open_rel_device`).
+//! - ⚠️ **The kernel drops an axis value that repeats**, so a report that only
+//!   repeats the tablet's last place moves nothing, wherever the pointer has
+//!   gone since. `UinputInjector::move_abs` sees to it that a place asked for
+//!   is always told (#5241).
 //! - **HID usage → Linux keycode is an explicit table.** It cannot be
 //!   arithmetic: HID orders letters alphabetically (`0x04` = A) while Linux
 //!   keycodes follow the physical QWERTY row order (`KEY_Q` = 16, `KEY_A` = 30).
@@ -45,7 +49,7 @@ use std::time::Duration;
 use tracing::{info, warn};
 
 use super::hid_evdev::{KEYMAP, hid_to_evdev};
-use super::{InputInjector, InputMsg, WheelMode, button_code};
+use super::{Button, InputInjector, InputMsg, WheelMode, button_code};
 
 const UINPUT_PATH: &str = "/dev/uinput";
 
@@ -239,6 +243,10 @@ pub struct UinputInjector {
     /// where the pointer is: relative motion, and the person's own mouse, move
     /// that on.
     at: Option<(i32, i32)>,
+    /// #5241 — the buttons this device holds down, a bit each from `BTN_LEFT`
+    /// up. The kernel's own state, whoever pressed: while it is not zero, a
+    /// place that repeats moves nothing.
+    buttons_down: u8,
     /// FR-93 P4c — the shift keys a viewer holds down through `Key` (left,
     /// right), so KeyText neither presses shift again nor lets go of the
     /// viewer's own.
@@ -468,6 +476,7 @@ impl UinputInjector {
             auto_system: false,
             passes: Passes::All,
             at: None,
+            buttons_down: 0,
             shift_held: [false; 2],
             altgr_held: false,
         })
@@ -490,6 +499,7 @@ impl UinputInjector {
             auto_system: false,
             passes: Passes::All,
             at: None,
+            buttons_down: 0,
             shift_held: [false; 2],
             altgr_held: false,
         }
@@ -514,9 +524,53 @@ impl UinputInjector {
         self.emit(EV_SYN, SYN_REPORT, 0)
     }
 
+    /// Put the pointer at a place on the wire, `0..1`.
+    ///
+    /// #5241 — the kernel drops an axis value that repeats, and the pointer may
+    /// have left the tablet's last place since: relative motion moves it, and
+    /// so does the person's own mouse, which nothing here sees. A click there
+    /// would land where the pointer is. So a place that repeats goes out one
+    /// step beside itself, on both axes, which the kernel hands on.
+    ///
+    /// One step is 1/32767 of the screen, less than a pixel. ⚠️ Not a step
+    /// aside and back, as a wake's ([`Self::stir`]): every click repeats the
+    /// place of the move before it, so each would take the pointer 15 pixels
+    /// off what it hovers, and between the two presses of a double click.
+    ///
+    /// With a button held a repeat stays one: nothing moves in a drag that
+    /// stands still, or between a press and its release.
     fn move_abs(&mut self, x: f32, y: f32) -> Result<()> {
-        let (x, y) = on_the_tablet(x, y);
+        let place = on_the_tablet(x, y);
+        let (x, y) = match self.stands_at(place) {
+            false => place,
+            true if self.buttons_down != 0 => self.axes(),
+            true => beside(self.axes()),
+        };
         self.put(x, y)
+    }
+
+    /// The tablet's axes as the kernel holds them: a new device's stand at 0.
+    fn axes(&self) -> (i32, i32) {
+        self.at.unwrap_or((0, 0))
+    }
+
+    /// Whether the tablet is at `place` already, or the step beside it that
+    /// stood in for it.
+    fn stands_at(&self, place: (i32, i32)) -> bool {
+        let axes = self.axes();
+        axes == place || axes == beside(place)
+    }
+
+    /// A button's edge.
+    fn button(&mut self, btn: Button, down: bool) -> Result<()> {
+        let code = button_code(btn);
+        let bit = 1 << (code - BTN_LEFT);
+        if down {
+            self.buttons_down |= bit;
+        } else {
+            self.buttons_down &= !bit;
+        }
+        self.emit(EV_KEY, code, i32::from(down))
     }
 
     fn put(&mut self, x: i32, y: i32) -> Result<()> {
@@ -562,6 +616,13 @@ impl Drop for UinputInjector {
 fn on_the_tablet(x: f32, y: f32) -> (i32, i32) {
     let clamp = |v: f32| (v.clamp(0.0, 1.0) * ABS_MAX as f32).round() as i32;
     (clamp(x), clamp(y))
+}
+
+/// #5241 — the place that stands in for `place` where it repeats: each axis on
+/// the other value of its pair, so it stays on the tablet, and the one beside
+/// it is `place` again.
+fn beside((x, y): (i32, i32)) -> (i32, i32) {
+    (x ^ 1, y ^ 1)
 }
 
 /// Write one event to a uinput device.
@@ -652,9 +713,10 @@ impl InputInjector for UinputInjector {
         let event = match self.may_inject() {
             Passes::All => event,
             Passes::Wake => match only_wakes(event) {
-                // To where the tablet already is, a move the kernel drops.
+                // To where the tablet already is, a plain move is one step at
+                // most (#5241), and #3696 saw displays wake on more.
                 Wakes::By(InputMsg::MouseMove { x, y, .. })
-                    if self.at == Some(on_the_tablet(x, y)) =>
+                    if self.stands_at(on_the_tablet(x, y)) =>
                 {
                     return self.stir();
                 }
@@ -679,20 +741,20 @@ impl InputInjector for UinputInjector {
                 // syncs its move separately can land at the old position if the
                 // compositor samples between the two.
                 self.move_abs(x, y)?;
-                self.emit(EV_KEY, button_code(btn), i32::from(down))?;
+                self.button(btn, down)?;
                 self.sync()
             }
             // #1945 — the arbiter's release-all: no EV_ABS, so the button
             // lets go where the pointer is. With one, a viewer that vanished
             // mid-drag threw the cursor to (0,0), GNOME's hot corner.
             InputMsg::MouseRelease { btn } => {
-                self.emit(EV_KEY, button_code(btn), 0)?;
+                self.button(btn, false)?;
                 self.sync()
             }
             // FR-109 — relative mode's press: no EV_ABS, so it lands where the
             // pointer is, the twin of the release above.
             InputMsg::MousePress { btn } => {
-                self.emit(EV_KEY, button_code(btn), 1)?;
+                self.button(btn, true)?;
                 self.sync()
             }
             // FR-109 P2b — the tablet is absolute by design (the module docs),
@@ -870,8 +932,9 @@ impl InputInjector for UinputInjector {
     /// FR-92 P9 — keep busy's move: the same absolute report a controller's
     /// move makes, so it enters through libinput like a person's tablet and
     /// resets the compositor's idle clock. ⚠️ The kernel drops an `EV_ABS`
-    /// that repeats the axis's current value, so a "move" to where the
-    /// device already is resets nothing — keep busy never sends one twice.
+    /// that repeats the axis's current value, so a "move" to where the device
+    /// already is goes out as one step (#5241) — keep busy never sends one
+    /// twice.
     /// #3696 — it wakes no display for a capture that waits: that is a
     /// controller's to ask for.
     fn move_norm(&mut self, x: f64, y: f64) -> Result<()> {
@@ -991,8 +1054,6 @@ mod tests {
 
     // The HID→evdev table tests moved to `super::super::hid_evdev` with the
     // table itself.
-
-    use crate::input::Button;
 
     /// Inject one event into an injector over a plain file and decode what
     /// it wrote, as `(type, code, value)`.
