@@ -49,8 +49,9 @@ use std::time::{Duration, Instant};
 use bson::oid::ObjectId;
 use webrtc::data_channel::RTCDataChannel;
 
+use super::door::Door;
 use super::held_back::HeldBack;
-use super::{Button, InputMsg};
+use super::{Button, Frame, InputMsg};
 use crate::lock_state::Observed;
 
 /// HID usage codes for the 8 modifier keys (L/R Ctrl, Shift, Alt, Meta) —
@@ -131,7 +132,7 @@ impl Mode {
 
 /// One held thing — a key (HID code) or a mouse button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Held {
+pub(super) enum Held {
     Key(u32),
     Btn(Button),
 }
@@ -153,8 +154,21 @@ impl Held {
     fn is_modifier(&self) -> bool {
         matches!(*self, Held::Key(code) if MODIFIER_CODES.contains(&code))
     }
+    /// What `msg` presses; `None` when it is no press.
+    pub(super) fn pressed_by(msg: &InputMsg) -> Option<Held> {
+        match *msg {
+            InputMsg::Key {
+                code, down: true, ..
+            } => Some(Held::Key(code)),
+            InputMsg::MouseButton {
+                btn, down: true, ..
+            }
+            | InputMsg::MousePress { btn } => Some(Held::Btn(btn)),
+            _ => None,
+        }
+    }
     /// What `msg` lets go of; `None` when it is no release.
-    fn let_go_by(msg: &InputMsg) -> Option<Held> {
+    pub(super) fn let_go_by(msg: &InputMsg) -> Option<Held> {
         match *msg {
             InputMsg::Key {
                 code, down: false, ..
@@ -700,6 +714,31 @@ impl ArbiterState {
         true
     }
 
+    /// A switch to exclusive leaves the floor to `session`: what every other
+    /// one holds, to let go of now. What `session` holds too stays down on the
+    /// host: its own release still comes. Nothing on a switch to free.
+    fn release_the_others(
+        &mut self,
+        session: ObjectId,
+        mode: Mode,
+    ) -> Vec<(ObjectId, Vec<InputMsg>)> {
+        if mode == Mode::Free {
+            return Vec::new();
+        }
+        let own = self.sessions.get(&session).map(|c| c.held.clone());
+        let own = own.unwrap_or_default();
+        let others: Vec<_> = self.sessions.keys().copied().collect();
+        others
+            .into_iter()
+            .filter(|other| *other != session)
+            .map(|other| {
+                let mut releases = self.release_held(other);
+                releases.retain(|m| Held::let_go_by(m).is_none_or(|held| !own.contains(&held)));
+                (other, releases)
+            })
+            .collect()
+    }
+
     /// FR-92 — is any session holding a mouse button? A keep-busy move
     /// spliced into a controller's drag would drag whatever they hold.
     pub fn any_button_held(&self) -> bool {
@@ -896,20 +935,21 @@ struct Sinks {
 
 impl Cmd {
     /// #3316 — whether a full queue still takes it: what opens a session, what
-    /// ends one and what lets go. Without it a key stays down on the host, or
-    /// a session that is gone keeps its place, for the life of the process.
+    /// ends one and what lets go of all it holds. Without it a key stays down
+    /// on the host, or a session that is gone keeps its place, for the life of
+    /// the process. One event does too, the release of what its session has
+    /// down: its [`Door`] knows ([`CmdSender::send_past`]).
     fn always_arrives(&self) -> bool {
-        match self {
+        matches!(
+            self,
             Cmd::Open { .. }
-            | Cmd::Close { .. }
-            | Cmd::ReleaseHeld { .. }
-            | Cmd::ControlReady { .. }
-            | Cmd::LockRow { .. }
-            | Cmd::LockMoved { .. }
-            | Cmd::HoldOver { .. } => true,
-            Cmd::Event { msg, .. } => Held::let_go_by(msg).is_some(),
-            _ => false,
-        }
+                | Cmd::Close { .. }
+                | Cmd::ReleaseHeld { .. }
+                | Cmd::ControlReady { .. }
+                | Cmd::LockRow { .. }
+                | Cmd::LockMoved { .. }
+                | Cmd::HoldOver { .. }
+        )
     }
 }
 
@@ -920,7 +960,7 @@ const QUEUE: usize = 512;
 /// The worker's queue: first in, first out, and never blocking. ⚠️ Nothing in
 /// it is ever merged or moved: a relative move and the press behind it mean
 /// what they mean by their order. A full one takes only what
-/// [`Cmd::always_arrives`].
+/// [`Cmd::always_arrives`], and the release of what is down.
 #[derive(Clone)]
 struct CmdSender {
     tx: std::sync::mpsc::Sender<Cmd>,
@@ -950,6 +990,11 @@ impl CmdSender {
         if self.waiting.load(Ordering::Relaxed) >= self.room && !cmd.always_arrives() {
             return false;
         }
+        self.send_past(cmd)
+    }
+
+    /// [`Self::send`], full or not.
+    fn send_past(&self, cmd: Cmd) -> bool {
         // Counted first: the worker may take it before `send` returns.
         self.waiting.fetch_add(1, Ordering::Relaxed);
         self.tx.send(cmd).is_ok()
@@ -973,10 +1018,13 @@ impl CmdReceiver {
 /// Process-global handle. Cheap to clone; all methods are non-blocking
 /// sends into the worker (a full queue drops a press, a move or text: input is
 /// a realtime stream, stale events are worse than lost ones. It never drops a
-/// release or a session's end, [`Cmd::always_arrives`]).
+/// session's end or the release of what is down, [`Door`]).
 #[derive(Clone)]
 pub struct Arbiter {
     tx: CmdSender,
+    /// #3316 — the way in of each session that may input. A session without a
+    /// door queues no input.
+    doors: Arc<std::sync::Mutex<HashMap<ObjectId, Door>>>,
 }
 
 /// The global arbiter. First call must happen inside a tokio runtime (the
@@ -1016,7 +1064,8 @@ where
     let held_back = HeldBack::new(move || {
         handle.spawn(tell_when_the_hold_is_over(to_worker.clone(), monitor()));
     });
-    (Arbiter { tx }, rx, held_back)
+    let doors = Arc::default();
+    (Arbiter { tx, doors }, rx, held_back)
 }
 
 /// A lock monitor no session's end ends. It joins the sessions' reads (FR-164
@@ -1063,6 +1112,12 @@ fn live_edge(tx: CmdSender) -> crate::capture::seat_guard::LiveHook {
 }
 
 impl Arbiter {
+    /// The sessions' doors. Never held across an await or an injection. What
+    /// goes to the queue goes while it is held: a session's two channels are
+    /// read by two tasks, and the order they settle here is the order it has.
+    fn doors(&self) -> std::sync::MutexGuard<'_, HashMap<ObjectId, Door>> {
+        self.doors.lock().unwrap_or_else(|e| e.into_inner())
+    }
     pub fn session_open(
         &self,
         session: ObjectId,
@@ -1072,6 +1127,12 @@ impl Arbiter {
         control: DcStash,
         cursor: DcStash,
     ) {
+        let mut doors = self.doors();
+        if can_input {
+            doors.insert(session, Door::default());
+        } else {
+            doors.remove(&session);
+        }
         self.tx.send(Cmd::Open {
             session,
             name,
@@ -1082,28 +1143,61 @@ impl Arbiter {
         });
     }
     pub fn session_closed(&self, session: ObjectId) {
+        let mut doors = self.doors();
+        doors.remove(&session);
         self.tx.send(Cmd::Close { session });
     }
-    /// Input DC died mid-session — release this session's held keys/buttons
-    /// without removing it from the participants rail.
-    pub fn release_held(&self, session: ObjectId) {
+    /// An input DC died mid-session — release this session's held keys/buttons
+    /// without removing it from the participants rail. #3316 — not when it
+    /// carried the motion alone (`keys` is `false`, and the keys' channel
+    /// lives): what is down is still down in the person's hand, and its
+    /// release still comes. Motion that waited for a press or a release of the
+    /// keys' channel waits for nothing now: it goes on, behind the letting go.
+    fn channel_closed(&self, session: ObjectId, keys: bool, seen: Observed) {
+        let mut doors = self.doors();
+        let mut waited = Vec::new();
+        if let Some(door) = doors.get_mut(&session) {
+            if door.keys_apart && !keys {
+                return;
+            }
+            door.keys_apart = false;
+            door.all_let_go();
+            waited = door.waits_no_more();
+        }
         self.tx.send(Cmd::ReleaseHeld { session });
+        if !seen.holds() {
+            for msg in waited {
+                self.tx.send(Cmd::Event { session, msg });
+            }
+        }
     }
     /// A session's control DC opened — (re)deliver `rc:control.state`.
     pub fn control_ready(&self, session: ObjectId) {
         self.tx.send(Cmd::ControlReady { session });
     }
-    /// #3316 — the road of one session's input channel to the worker, which
-    /// follows the session's reading of the host's lock (`lock`) from now on.
+    /// #3316 — the road of one of a session's input channels to the worker,
+    /// which follows the session's reading of the host's lock (`lock`) from its
+    /// first channel on: every channel of a session has the same one. `keys`:
+    /// the channel is the one for keys and buttons (it is reliable and
+    /// ordered), beside one for motion.
     pub fn session_input(
         &self,
         session: ObjectId,
         lock: tokio::sync::watch::Receiver<Observed>,
+        keys: bool,
     ) -> SessionInput {
-        self.follow_lock(session, lock.clone());
+        // No door: the session may not input, or it is over. Nothing of it
+        // reaches the worker, so there is nothing to follow.
+        if let Some(door) = self.doors().get_mut(&session) {
+            if !std::mem::replace(&mut door.follows_lock, true) {
+                self.follow_lock(session, lock.clone());
+            }
+            door.keys_apart |= keys;
+        }
         SessionInput {
             arbiter: self.clone(),
             session,
+            keys,
             lock,
             suppressed: AtomicU64::new(0),
         }
@@ -1120,17 +1214,24 @@ impl Arbiter {
             }
         });
     }
-    /// #3316 — an event, and the host's lock as its session read it then.
-    /// While that holds, a release alone goes on to the worker, which owes it
-    /// until the hold is over; the rest is dropped.
-    fn event_seen(&self, session: ObjectId, seen: Observed, msg: InputMsg) {
-        if !seen.holds() || Held::let_go_by(&msg).is_some() {
-            self.event(session, msg);
-        }
-    }
-    fn event(&self, session: ObjectId, msg: InputMsg) {
-        if !self.tx.send(Cmd::Event { session, msg }) {
-            tracing::debug!(%session, "input arbiter queue full — event dropped");
+    /// #3316 — what came on an input channel at `now`, and the host's lock as
+    /// its session read it then. The session's [`Door`] says what goes on, in
+    /// which order. While the lock holds, a release alone goes on to the
+    /// worker, which owes it until the hold is over; the rest is dropped.
+    fn came(&self, session: ObjectId, seen: Observed, frame: impl Into<Frame>, now: Instant) {
+        let mut doors = self.doors();
+        let Some(door) = doors.get_mut(&session) else {
+            return;
+        };
+        for msg in door.in_order(frame.into(), now) {
+            if seen.holds() && Held::let_go_by(&msg).is_none() {
+                continue;
+            }
+            let within = |msg| self.tx.send(Cmd::Event { session, msg });
+            let past = |msg| self.tx.send_past(Cmd::Event { session, msg });
+            if !door.pass(msg, within, past) {
+                tracing::debug!(%session, "input arbiter queue full — event dropped");
+            }
         }
     }
     pub fn request_floor(&self, session: ObjectId) {
@@ -1181,6 +1282,8 @@ impl Arbiter {
 pub struct SessionInput {
     arbiter: Arbiter,
     session: ObjectId,
+    /// This channel is the one for keys and buttons.
+    keys: bool,
     lock: tokio::sync::watch::Receiver<Observed>,
     /// How many events came while the host was held.
     suppressed: AtomicU64,
@@ -1191,9 +1294,20 @@ impl SessionInput {
     /// it is held (`Observed::holds`: the console locked, or input not on this
     /// worker's desktop; never under SystemContext). In that order: a release
     /// goes on during a hold too, and the arbiter owes it until the hold ends.
-    pub fn takes(&self, msg: InputMsg) -> bool {
+    pub fn takes(&self, frame: impl Into<Frame>) -> bool {
+        self.takes_at(frame, Instant::now())
+    }
+
+    /// The channel closed. What the session still holds is let go, once, by
+    /// the channel that carries its keys and buttons, or by the session's end.
+    pub fn closed(&self) {
         let seen = *self.lock.borrow();
-        self.arbiter.event_seen(self.session, seen, msg);
+        self.arbiter.channel_closed(self.session, self.keys, seen);
+    }
+
+    fn takes_at(&self, frame: impl Into<Frame>, now: Instant) -> bool {
+        let seen = *self.lock.borrow();
+        self.arbiter.came(self.session, seen, frame, now);
         if !seen.holds() {
             return true;
         }
@@ -1553,6 +1667,10 @@ fn run_command(
         Cmd::SetMode { session, mode } => {
             if state.set_mode(session, mode) {
                 tracing::info!(%session, mode = mode.as_str(), "input arbiter: mode changed");
+                // The others' own releases are refused from now on.
+                for (other, releases) in state.release_the_others(session, mode) {
+                    let_go(injector, regrant, held_back, releases, other);
+                }
             }
             viewers.tell_if(true, state, sinks);
         }
@@ -2210,8 +2328,20 @@ impl WorkerHere {
         session: ObjectId,
         lock: &tokio::sync::watch::Sender<Observed>,
     ) -> SessionInput {
+        self.channel(arbiter, session, lock, false)
+    }
+
+    /// One of its two channels: the one for `keys` and buttons, or the
+    /// motion's.
+    fn channel(
+        &self,
+        arbiter: &Arbiter,
+        session: ObjectId,
+        lock: &tokio::sync::watch::Sender<Observed>,
+        keys: bool,
+    ) -> SessionInput {
         let _in = self.rt.enter();
-        arbiter.session_input(session, lock.subscribe())
+        arbiter.session_input(session, lock.subscribe(), keys)
     }
 
     /// [`Self::run`], then `time` passes for the tasks, on a paused clock, and
@@ -2238,6 +2368,26 @@ impl WorkerHere {
             run_command(parts, cmd, self.rt.handle(), |_, _| ());
         }
         std::mem::take(&mut self.reached.lock().unwrap())
+    }
+}
+
+#[cfg(test)]
+#[path = "two_channels_tests.rs"]
+mod two_channels_tests;
+
+#[cfg(test)]
+impl Arbiter {
+    /// An event of a session whose host is free.
+    fn event(&self, session: ObjectId, msg: InputMsg) {
+        let free = Observed::user_desktop(crate::lock_state::LockState::Unlocked);
+        self.event_seen(session, free, msg);
+    }
+    fn event_seen(&self, session: ObjectId, seen: Observed, msg: InputMsg) {
+        self.came(session, seen, msg, Instant::now());
+    }
+    fn release_held(&self, session: ObjectId) {
+        let free = Observed::user_desktop(crate::lock_state::LockState::Unlocked);
+        self.channel_closed(session, true, free);
     }
 }
 
@@ -2401,14 +2551,10 @@ mod tests {
         for msg in &sent {
             arbiter.event(a, msg.clone());
         }
-        // The queue holds the open and 511 of these; then releases alone.
-        let taken: Vec<InputMsg> = sent
-            .iter()
-            .enumerate()
-            .filter(|(at, m)| *at < QUEUE - 1 || Held::let_go_by(m).is_some())
-            .map(|(_, m)| m.clone())
-            .collect();
-        assert_eq!(worker.run(), taken);
+        // The queue holds the open and 511 of these; then the one release of
+        // what is down. The releases of presses it dropped are dropped too.
+        assert_eq!(sent[QUEUE - 1], InputMsg::MouseRelease { btn });
+        assert_eq!(worker.run(), sent[..QUEUE]);
     }
 
     /// #3316 — while the host is held nothing reaches it, whatever lets go: an

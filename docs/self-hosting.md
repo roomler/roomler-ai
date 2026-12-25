@@ -294,7 +294,8 @@ to use nothing else. It is optional: the DERP floor over the API's own port keep
 remote desktop, tunnels, SSH and the overlay connected without it. That is also
 how a broken coturn goes unnoticed. `/health` stays 200, the server keeps
 advertising the TURN URLs, and the only sign is in a client's log:
-`TURN allocate failed … attribute not found` when nothing answers on 3478.
+`TURN allocate failed … no answer to any try` when nothing answers on 3478
+(`attribute not found` from a daemon older than #2781).
 
 ### How to tell that it is healthy
 
@@ -762,7 +763,7 @@ another project's may hold its data.
 
 ⚠️ **Agent updates are a separate track from your server.** Enrolled agents ask
 *your* server for the current release, but that endpoint proxies the upstream
-[GitHub releases](https://github.com/gjovanov/roomler-ai/releases) — it does not
+[GitHub releases](https://github.com/roomler/roomler-ai/releases) — it does not
 serve builds you produced. Your server is the download host (so corporate
 allow-lists only need to trust your hostname, and `github.com` need not be
 reachable from the endpoint), while the *version* your fleet converges on is the
@@ -850,6 +851,6 @@ anything; on this server that name carries no limits (`Core::plans_sold`,
 
 ## Getting help
 
-[Open an issue](https://github.com/gjovanov/roomler-ai/issues). Include
+[Open an issue](https://github.com/roomler/roomler-ai/issues). Include
 `docker compose ... logs roomler | tail -100`, your OS, and whether you are
 behind a reverse proxy — those three answer most of it.

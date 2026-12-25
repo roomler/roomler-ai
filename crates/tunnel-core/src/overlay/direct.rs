@@ -701,6 +701,11 @@ pub fn public_direct_enabled() -> bool {
     }
 }
 
+/// One process has one environment: a test that sets `ROOMLERD_OVERLAY_MBB` holds
+/// this, and so does one that must not run while another has it at `0`.
+#[cfg(test)]
+pub(crate) static MBB_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Gate for **make-before-break** carrier upgrades (`ROOMLERD_OVERLAY_MBB`).
 /// **Default ON since rc.210** — field-proven 2026-07-25 on the netns NAT lab
 /// (buildhost↔fleet-host-2, the false-same-/24-LAN-match freeze scenario):
@@ -1858,6 +1863,7 @@ mod tests {
     /// (Serialises env mutation; the overlay-l3 suite runs `--test-threads=1`.)
     #[test]
     fn make_before_break_defaults_on_with_kill_switch() {
+        let _env = MBB_ENV.blocking_lock();
         let n = "ROOMLERD_OVERLAY_MBB";
         let a = "ROOMLERD_OVERLAY_MBB";
         let (rn, ra) = (std::env::var(n).ok(), std::env::var(a).ok());

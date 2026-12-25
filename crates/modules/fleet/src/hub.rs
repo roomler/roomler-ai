@@ -37,8 +37,9 @@ use roomler_ai_remote_control::models::{
 use roomler_ai_remote_control::permissions::Permissions;
 use roomler_ai_remote_control::session::{ClientTx, LiveSession};
 use roomler_ai_remote_control::signaling::{
-    AgentCloseReason, ClientMsg, IceServer, LIMIT_NO_COMMON_CODEC, LOCAL_RELAYS_MAX,
-    LocalRelayDescriptor, LocalRelayRefusal, RcOverlayAutoWire, Role, ServerMsg,
+    AgentCloseReason, ClientMsg, IceServer, LIMIT_NO_COMMON_CODEC, LIMIT_NO_PATH,
+    LIMIT_NO_PATH_MESH_OFF, LOCAL_RELAYS_MAX, LocalRelayDescriptor, LocalRelayRefusal,
+    RcOverlayAutoWire, Role, ServerMsg,
 };
 use roomler_ai_remote_control::turn_creds::{
     self, RelayLoadMap, TurnConfig, TurnMap, ice_servers_for_session, pick_region_with_load,
@@ -738,6 +739,8 @@ pub fn refusals_wire(refused: &FeatureRefusals) -> Option<BTreeMap<String, Strin
 /// track can send, and the offer that carries none of them). A controller's
 /// claim would put the device's verdict in the audit and stop every other
 /// viewer's retry.
+/// #2781 — likewise `no_path_mesh_off` and `no_path`: only the device knows
+/// what its network let through.
 /// A `&'static str` so the hub's own vocabulary is what reaches the viewer
 /// and the audit, never a string off the wire.
 pub fn device_end_limit(
@@ -747,7 +750,11 @@ pub fn device_end_limit(
 ) -> Option<&'static str> {
     match (role, reason, claimed) {
         (Role::Agent, EndReason::IdleTimeout, Some("idle")) => Some("idle"),
-        (Role::Agent, EndReason::Error, Some(LIMIT_NO_COMMON_CODEC)) => Some(LIMIT_NO_COMMON_CODEC),
+        (Role::Agent, EndReason::Error, Some(word)) => {
+            [LIMIT_NO_COMMON_CODEC, LIMIT_NO_PATH_MESH_OFF, LIMIT_NO_PATH]
+                .into_iter()
+                .find(|known| *known == word)
+        }
         _ => None,
     }
 }
@@ -4962,6 +4969,32 @@ mod tests {
             "the idle limit stays with `IdleTimeout`"
         );
         assert_eq!(device_end_limit(Role::Agent, EndReason::Error, None), None);
+    }
+
+    /// #2781 — that a session has no network path is the device's to name, and
+    /// only with `Error`: each of its two words, and no other.
+    #[test]
+    fn only_the_device_names_a_session_without_a_path() {
+        use EndReason::{AgentHangup, IdleTimeout};
+        for word in ["no_path_mesh_off", "no_path"] {
+            let said = |role, reason| device_end_limit(role, reason, Some(word));
+            assert_eq!(said(Role::Agent, EndReason::Error), Some(word));
+            assert_eq!(
+                said(Role::Controller, EndReason::Error),
+                None,
+                "a viewer does not know what the device's network lets through"
+            );
+            assert_eq!(said(Role::Agent, IdleTimeout), None);
+            assert_eq!(said(Role::Agent, AgentHangup), None);
+        }
+        // An address, a network's name, a word of a newer device: none passes.
+        for word in ["no_path 192.0.2.7", "no_path_corp", "NO_PATH", ""] {
+            assert_eq!(
+                device_end_limit(Role::Agent, EndReason::Error, Some(word)),
+                None,
+                "{word:?}"
+            );
+        }
     }
 
     /// The media path's consent gate. The agent builds a peer from any offer

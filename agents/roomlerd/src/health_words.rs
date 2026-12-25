@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
-//! FR-67 P5 / #3332 — the two host-health words the caps carry: the last
-//! install's verdict (`last_install`) and the crash ladder's state
-//! (`crash_health`).
+//! FR-67 P5 / #3332 — the host-health words the caps carry: the last
+//! install's verdict (`last_install`), the crash ladder's state
+//! (`crash_health`), the release this device leaves alone (`held_release`,
+//! #5125), and the one that is installed while its `roomlerd.exe` waits
+//! (`held_file`, #5132).
 //!
-//! Both come from records on disk: the post-install watcher's
+//! They come from records on disk: the post-install watcher's
 //! `last-install.json` (`post_install::last_install_status`), the daemon's
-//! config (the crash ladder, `config::read_crash_ladder`) and its attention
-//! sentinels (`notify::read_all_attention`). None of them is read on the
+//! config (the crash ladder, `config::read_crash_ladder`), its attention
+//! sentinels (`notify::read_all_attention`) and the held release's own record
+//! ([`crate::held_release`]). The held file is no record: it is what Windows
+//! Installer has registered against the version that runs, and one look at the
+//! file where the two differ ([`crate::held_files::waiting_here`]). None of them
+//! is read on the
 //! signalling loop (#3439's rule): a thread of its own reads them every
 //! [`REFRESH`], and at once on [`refresh_soon`], into a cache, and the hello
 //! and the heartbeat only ever read the cache ([`current`]). The heartbeat
@@ -26,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use roomler_ai_remote_control::models::{CrashHealth, LastInstallWord};
+use roomler_ai_remote_control::models::{CrashHealth, HeldFile, HeldRelease, LastInstallWord};
 use tunnel_core::localapi::LastInstallStatus;
 
 use crate::config::{self, CrashLadder};
@@ -42,13 +48,17 @@ const REFRESH: Duration = Duration::from_secs(30);
 /// carries them.
 const FIRST_READ_WAIT: Duration = Duration::from_secs(2);
 
-/// The words as last read. Both `None` until the first read lands, and in a
+/// The words as last read. All `None` until the first read lands, and in a
 /// process that never starts the refresher (a view, FR-43 P3a): the caps then
-/// carry neither, as an agent older than the words does.
+/// carry none, as an agent older than the words does.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Words {
     pub last_install: Option<LastInstallWord>,
     pub crash_health: Option<CrashHealth>,
+    /// #5125 — `None` too where nothing is held back.
+    pub held_release: Option<HeldRelease>,
+    /// #5132 — `None` too where nothing waits.
+    pub held_file: Option<HeldFile>,
 }
 
 struct Cache {
@@ -61,6 +71,8 @@ static LATEST: Mutex<Cache> = Mutex::new(Cache {
     words: Words {
         last_install: None,
         crash_health: None,
+        held_release: None,
+        held_file: None,
     },
     landed: false,
 });
@@ -115,7 +127,7 @@ pub fn start(config_path: PathBuf) {
     });
 }
 
-/// One read of the three records. A ladder that does not read keeps the last
+/// One read of the records. A ladder that does not read keeps the last
 /// one: a save renames a new file into place, and a read that meets it can
 /// fail once. Before any ladder was read the crash word is `None`, a device
 /// that cannot say.
@@ -130,6 +142,11 @@ fn read_now(config_path: &Path, ladder: &mut Option<CrashLadder>) -> Words {
         ),
     }
     let held = notify::read_all_attention();
+    let waiting = crate::held_files::waiting_here();
+    let records = crate::held_release::beside(
+        crate::held_release::Store::here().records(),
+        waiting.as_ref(),
+    );
     Words {
         last_install: Some(last_install_word(
             &crate::post_install::last_install_status(),
@@ -138,7 +155,26 @@ fn read_now(config_path: &Path, ladder: &mut Option<CrashLadder>) -> Words {
         crash_health: ladder
             .as_ref()
             .map(|ladder| crash_health_from(ladder, &held, running, now)),
+        held_release: held_release_word(&records, running),
+        held_file: waiting
+            .map(|waiting| waiting.word())
+            .filter(|word| version_word(&word.version).is_some()),
     }
+}
+
+/// #5125 — the word for the release a device that runs `running` leaves alone. The
+/// record's own reason stays on the device.
+fn held_release_word(
+    records: &[crate::held_release::Record],
+    running: &str,
+) -> Option<HeldRelease> {
+    let record = crate::held_release::to_tell(records, running)?;
+    Some(HeldRelease {
+        version: version_word(&record.version)?,
+        cause: record.cause.code().into(),
+        tries: record.tries,
+        since_unix: (record.since_unix > 0).then_some(record.since_unix),
+    })
 }
 
 /// Keep `words` as the latest, said once per change, so the journal shows
@@ -160,6 +196,11 @@ fn store(words: Words) {
                 .as_ref()
                 .map_or("-", |w| w.state.as_str()),
             crashes = words.crash_health.as_ref().map_or(0, |w| w.crashes),
+            held_release = words
+                .held_release
+                .as_ref()
+                .map_or("-", |w| w.version.as_str()),
+            held_file = words.held_file.as_ref().map_or("-", |w| w.version.as_str()),
             "health words (FR-67 P5 / #3332)"
         );
     }
@@ -353,6 +394,62 @@ mod tests {
     use crate::notify::{AttentionInfo, REASON_GOODBYE, REASON_ROLLBACK};
     use roomler_ai_remote_control::models::{CrashHealth, LastInstallWord};
     use tunnel_core::localapi::LastInstallStatus;
+
+    /// #5125 — only a release still held above the running one is a word, and the
+    /// record's own reason (it can name a path) never leaves the device.
+    #[test]
+    fn the_held_release_is_a_word_while_it_holds() {
+        let mut record = crate::held_release::Record {
+            version: "0.4.241".into(),
+            cause: crate::held_release::Cause::InstallFailed,
+            tries: 1,
+            since_unix: NOW,
+            last_try_unix: NOW,
+            why: "see C:\\Users\\somebody".into(),
+        };
+        assert_eq!(held_release_word(&[record.clone()], RUNNING), None);
+        record.tries = 2;
+        let word = held_release_word(&[record.clone()], RUNNING).expect("held");
+        assert_eq!(
+            serde_json::to_value(&word).unwrap(),
+            serde_json::json!({
+                "version": "0.4.241", "cause": "install_failed", "tries": 2, "since_unix": NOW,
+            })
+        );
+        assert_eq!(held_release_word(&[record], "0.4.241"), None);
+    }
+
+    /// #5132 — one read of a device where a release waits for its file: the caps' word names
+    /// it, and none calls it held back as well. A later release that is held back keeps its
+    /// word.
+    #[test]
+    fn a_release_that_waits_is_a_word_and_not_a_held_back_one() {
+        use crate::held_release::Store;
+        use crate::update_holds::tests::{Here, failed_twice};
+        let dir = tempfile::tempdir().expect("a folder");
+        let store = Store::at(dir.path());
+        let read = || read_now(&dir.path().join("no-config.toml"), &mut None);
+        failed_twice(&store, &["99.0.1"]);
+        {
+            let _here = Here::waits_for("99.0.1", store.clone());
+            let words = read();
+            let held = words.held_file.expect("it waits");
+            assert_eq!(
+                (held.version.as_str(), held.file.as_str()),
+                ("99.0.1", "held")
+            );
+            assert_eq!(words.held_release, None);
+            failed_twice(&store, &["99.0.2"]);
+            assert_eq!(read().held_release.expect("held back").version, "99.0.2");
+        }
+        // Nothing waits: the same record is a word.
+        let store = Store::at(&dir.path().join("another"));
+        failed_twice(&store, &["99.0.1"]);
+        let _here = Here::waits_for(env!("CARGO_PKG_VERSION"), store);
+        let words = read();
+        assert_eq!(words.held_file, None);
+        assert_eq!(words.held_release.expect("held back").version, "99.0.1");
+    }
 
     /// The build that runs in these cells.
     const RUNNING: &str = "0.4.240";

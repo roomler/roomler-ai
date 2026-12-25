@@ -490,6 +490,7 @@ mod front_tests {
             ("running", "running"),
             ("done", "ok"),
             ("failed", "error"),
+            ("later", "later"),
             ("not_reached", "not-reached"),
             ("warning", "warning"),
         ] {

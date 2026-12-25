@@ -9,6 +9,8 @@ import { isKeepBusyPattern, type KeepBusyPattern } from '@/composables/keepBusy'
 import type { AgentReleaseBrief } from '@/utils/updateStall'
 import type { PowerBrief, SleepView } from '@/utils/devicePresence'
 import type { CrashHealth, LastInstallWord } from '@/utils/deviceHealth'
+import type { HeldFile } from '@/utils/heldFile'
+import type { HeldRelease } from '@/utils/heldRelease'
 import type { ExternalAuditEntry, ExternalPrincipal } from '@/utils/externalAudit'
 import { sentPush, type PushResult, type SentPush, type UpdateWaitWord } from '@/utils/updateWait'
 
@@ -228,6 +230,12 @@ export interface AgentCapabilities {
   last_install?: LastInstallWord
   /** #3332 — the crash ladder's state on the host. Absent on older agents. */
   crash_health?: CrashHealth
+  /** #5125 — the release this device leaves alone. Absent with none, and on older
+   *  agents. See utils/heldRelease.ts. */
+  held_release?: HeldRelease
+  /** #5132 — the release that is installed while the device still runs the one before
+   *  it. Absent with none, and on older agents. See utils/heldFile.ts. */
+  held_file?: HeldFile
   /** FR-156 — the device's report of the last update push it took: the push
    *  it answers and its state for it. Only the machine's primary enrollment
    *  carries it; absent on older agents. See utils/updateWait.ts. */
@@ -342,8 +350,9 @@ export interface AgentCapabilities {
   /** P6 input arbitration, FR-92 and FR-109. Known values, matched by
    *  equality: 'arbiter', 'exclusive', 'ghost-cursor', 'keep-busy' (this
    *  agent can run keep busy here and its owner allows it, so the viewer
-   *  offers the Keep busy menu), and 'mouse-rel' (it takes `mouse_rel` and
-   *  `mouse_press`, so the viewer offers relative mouse). Mirrors
+   *  offers the Keep busy menu), 'mouse-rel' (it takes `mouse_rel` and
+   *  `mouse_press`, so the viewer offers relative mouse), and 'reliable-keys'
+   *  (#3316: it takes keys and buttons on a channel of their own). Mirrors
    *  `AgentCaps.input`. */
   input?: string[]
   /** FR-77 — every cell (codec × chroma format) the host can produce, one
@@ -1437,7 +1446,8 @@ export const useAgentStore = defineStore('agents', () => {
    *  `triggerUpdate`. MANAGE_AGENTS. A row the server did not push carries
    *  `refused` (a sentence) and `refused_code`: `pin_downgrade` (FR-2),
    *  `version_unreported` (#3565: a pin to a row with no reported version,
-   *  unless forced), `primary_org` or `auto_update_off` (FR-67 P7). */
+   *  unless forced), `primary_org` or `auto_update_off` (FR-67 P7), `held_back`
+   *  (#5125: the newest release is the one the device leaves alone). */
   async function triggerUpdateAll(tenantId: string, deadlineSecs?: number): Promise<BulkUpdateResponse> {
     const resp = await api.post<BulkUpdateResponse>(
       `/tenant/${tenantId}/agent/update`,

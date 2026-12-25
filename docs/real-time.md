@@ -175,10 +175,11 @@ sequenceDiagram
 | Leave | `rooms.ts:288` `leaveCall`, `call.rs:236`, `finalize_call_leave_db` (`call.rs:313`), `leave_participant` (`dao/room.rs:951`) | Names the socket's id at leave time and closes that connection's open session. With no body (older clients) it closes every open session of the person in the room |
 | Socket close | `ws_media.rs:84` `on_closed` | The leave the page never sent. The room comes from the socket's media (`media:join`), else from Mongo by the connection id (`:137`), and the same leave runs naming the socket (`:144`) |
 | Socket back | `stores/conference.ts:825` `onSocketBack`, `:843` `rejoin` | The page's side of a socket close: a page in a call whose socket came back under another connection enters the call again on it, session and media ([below](#a-call-follows-its-pages-socket-5041)) |
-| A miss | `dao/room.rs:960`, the close itself `close_sessions` (`:1028`) | A leave or a socket close whose connection **never held** a session in that room closes the person's open sessions there that have no connection id: a page whose join went out before its socket had an id, or an older client's. A connection that holds its own session never touches them. Nor does one that held a session and closed it, because it is leaving twice: a repeated leave, a leave racing its socket's close, a leave after the call ended. A closed session keeps its `connection_id`, so the filter can tell (`$ne` on `sessions.connection_id`) |
-| Sweep | `maintenance.rs:63` `close_orphaned_call_state`, every rollup cycle | Closes the open sessions in rooms that are **not** `in_progress`. A room in progress is skipped, so the sweep never reaches a session that keeps its call's count above 0 |
-| Nobody in it | `call.rs:41` `start_call_after_an_orphan` (`:573`), `dao/room.rs:1268` `end_orphaned_call` | A call in progress that has held nobody for a minute, such as a start whose join never came, has no leave left to end it. The next `call/start` ends it and begins a new one, which tells the room ([below](#a-call-left-in-progress-with-nobody-in-it-5048)) |
-| Boot | `maintenance.rs:21` `stale_call_reset`, at startup under the lease (`crates/modules/conference/src/lib.rs:298`) | No call outlives a server start: every `in_progress` room is ended, then the sweep runs |
+| A miss | `dao/room.rs:973`, the close itself `close_sessions` (`:1047`) | A leave or a socket close whose connection **never held** a session in that room closes the person's open sessions there that have no connection id: a page whose join went out before its socket had an id, or an older client's. A connection that holds its own session never touches them. Nor does one that held a session and closed it, because it is leaving twice: a repeated leave, a leave racing its socket's close, a leave after the call ended. A closed session keeps its `connection_id`, so the filter can tell (`$ne` on `sessions.connection_id`) |
+| Sweep | `maintenance.rs:68` `close_orphaned_call_state`, every rollup cycle | Closes the open sessions in rooms that are **not** `in_progress`. A room in progress is skipped, so the sweep never reaches a session that keeps its call's count above 0 |
+| Nobody in it | `call.rs:41` `start_call_after_an_orphan` (`:629`), `dao/room.rs:1287` `end_orphaned_call` | A call in progress that has held nobody for a minute, such as a start whose join never came, has no leave left to end it. The next `call/start` ends it and begins a new one, which tells the room ([below](#a-call-left-in-progress-with-nobody-in-it-5048)) |
+| Boot | `maintenance.rs:26` `stale_call_reset`, at startup under the lease (`crates/modules/conference/src/lib.rs:298`) | No call outlives a server start: every `in_progress` room is ended, then the sweep runs |
+| Pod gone | `maintenance.rs:201` `end_call_sessions_of_gone_pods`, on every pod: at boot, whoever holds the lease, and each minute | A dying pod runs no socket's close, so its people's sessions stay open. Each one whose connection a gone process held leaves the call as its socket's close would have had it leave ([below](#what-a-pod-that-is-gone-leaves-open-5056-5059)) |
 | Room deleted | `crates/modules/chat/src/room.rs:373`, `dao/room.rs:348` `cascade_delete` | The room's `room_members` rows go with its document, and their sessions with them. The call ends for everyone in it, on the pod serving it ([below](#a-room-deleted-mid-call-ends-its-call)) |
 
 What a leave naming connection C may close:
@@ -317,7 +318,7 @@ it:
   count to 0 and end it;
 - a last leave whose end never ran: the leave closed the session and the count
   (`dao/room.rs:951` `leave_participant`), and the pod went before
-  `settle_call_after_departure` (`call.rs:342`) ended the call;
+  `settle_call_after_departure` (`call.rs:354`) ended the call;
 - a room leave whose owner pod did not answer (`revoke.rs:223` `room_membership_ended`).
 
 Since #5047 a start tells the room only when it flips the call to `in_progress`, so the
@@ -337,19 +338,19 @@ flowchart TD
 
 | Part | Where | Rule |
 |---|---|---|
-| The check | `crates/modules/conference/src/call.rs:41`, `start_call_after_an_orphan` (`:573`) | Every `call/start` runs it before its transition (`start_call`). A check that fails is logged, and the start goes on as before it |
-| Nobody in it | `crates/services/src/dao/room.rs:1268` `end_orphaned_call` | The call is `in_progress` with `participant_count` 0, no session of the room is open, and none closed within the window |
-| The window | `ORPHANED_AFTER` (`call.rs:547`), 60 s | Counted from the later of the call's start (`actual_start_time`) and the last close of a session in the room. A call begun or emptied seconds ago is no orphan, however long the meeting has run |
-| The end | `dao/room.rs:1291` | One `find_one_and_update` on the room with every condition in its filter, writing what `end_call` writes: `ended`, `actual_end_time`, `current_call_id` unset. Of two pods' starts racing, one ends the call and one wins the transition. A join landing between the sessions' read and the room's write pushes its session before it bumps the count, so its session belongs to the new call |
-| The stats record | `call.rs:592` | The orphan's `call_sessions` record closes with `end_reason: "orphaned"` (`ORPHANED`, `:550`). The new call gets its own, as every transition does |
+| The check | `crates/modules/conference/src/call.rs:41`, `start_call_after_an_orphan` (`:629`) | Every `call/start` runs it before its transition (`start_call`). A check that fails is logged, and the start goes on as before it |
+| Nobody in it | `crates/services/src/dao/room.rs:1287` `end_orphaned_call` | The call is `in_progress` with `participant_count` 0, no session of the room is open, and none closed within the window |
+| The window | `ORPHANED_AFTER` (`call.rs:596`), 60 s | Counted from the later of the call's start (`actual_start_time`) and the last close of a session in the room. A call begun or emptied seconds ago is no orphan, however long the meeting has run |
+| The end | `dao/room.rs:1298` | One `find_one_and_update` on the room with every condition in its filter, writing what `end_call` writes: `ended`, `actual_end_time`, `current_call_id` unset. Of two pods' starts racing, one ends the call and one wins the transition. A join landing between the sessions' read and the room's write pushes its session before it bumps the count, so its session belongs to the new call |
+| The stats record | `call.rs:642` | The orphan's `call_sessions` record closes with `end_reason: "orphaned"` (`ORPHANED`, `:599`). The new call gets its own, as every transition does |
 | Left out | | No `room:call_ended`: the start that follows at once says the call is on, and a page rejoining that room would take an end as its leave (`ui/src/stores/ws.ts:906`). The media room stays: the start claims or routes it (`call.rs:56`), and the new call takes it over |
 
 **A pod roll is never taken for an orphan.** What each moment of a roll leaves in the store:
 
 | Moment | What the store holds | What a rejoining page's start does |
 |---|---|---|
-| The dying pod exits | On SIGTERM it runs `shutdown_cleanup` and exits 3 s later without ending its user sockets (`crates/api/src/main.rs:370`), so their close (`crates/api/src/ws/handler.rs:672`) never runs. Every session stays open, the count up, the call in progress | Sessions are open: no orphan. The page's start (`stores/conference.ts:917`) and join (`:919`) tell no one |
-| A new pod boots | The pod that takes the startup lease (`main.rs:235`, 120 s) ends every call in progress and closes their sessions (`maintenance.rs:21`, `:63`) | The first page back flips the call and tells the room once, as since #5047. The other pages' starts find it begun seconds ago: no orphan |
+| The dying pod exits | On SIGTERM it runs `shutdown_cleanup` and exits 3 s later without ending its user sockets (`crates/api/src/main.rs:375`), so their close (`crates/api/src/ws/handler.rs:671`) never runs. Every session stays open, the count up, the call in progress | Sessions are open: no orphan. The page's start (`stores/conference.ts:917`) and join (`:919`) tell no one |
+| A new pod boots | The pod that takes the startup lease (`main.rs:240`, 120 s) ends every call in progress and closes their sessions (`maintenance.rs:26`, `:68`) | The first page back flips the call and tells the room once, as since #5047. The other pages' starts find it begun seconds ago: no orphan |
 | The leaves ran, the end did not | Every session closed seconds ago, the count 0, the call in progress since long ago | The room emptied within the window: no orphan |
 
 **Tests.** `crates/tests/src/conference_rejoin_tests.rs`: two orphans, a start whose join
@@ -360,9 +361,58 @@ room no more than master does. Against master the two orphans fail and the three
 pass. A window of 0 fails the roll after the boot reset, and a window counted from the
 call's start alone fails the roll whose leaves ran.
 
+Two more hold the check itself (#5056): a start while a session is open and not counted yet
+leaves the call, and fails without the filter's `{ left_at: null }` branch; three pages'
+starts at once of one orphan begin one call, ring once, and leave one record `orphaned` and
+one open.
+
 **Still open.** Until a start comes, such a call stays `in_progress`: nothing ends it on its
 own before the next boot's reset or the plan's meeting cap, and the room list shows a call
 in progress meanwhile.
+
+### What a pod that is gone leaves open (#5056, #5059)
+
+A pod's exit closes none of its sockets, so two kinds of row stay open behind it: the
+`ws_sessions` row of each socket, which the statistics read as connected until now, and the
+call session of each person on one, which held a call's count up and every later
+`call/start` silent. Any pod that is alive ends both, at its own boot and each minute.
+
+```mermaid
+flowchart TD
+    R["an open row"] --> P{"which process held it?"}
+    P -->|"ws_sessions.epoch, or the first 8 digits<br/>of the session's connection_id"| D{"its record in pod_processes"}
+    D -->|"stopped_at is set"| G["gone"]
+    D -->|"a beat within 3 min"| L["running: left alone"]
+    D -->|"no beat for 3 min"| A{"asked for a beat<br/>50 s ago or more?"}
+    A -->|no| U
+    A -->|"yes, and none came"| Q{"roomler:pod-alive names<br/>this process?"}
+    Q -->|yes| L
+    Q -->|"no answer from Redis"| U["not decided: left alone,<br/>asked again in a minute"]
+    Q -->|"absent, or another process's"| G
+    G --> W["a socket's row ends at once"]
+    G -->|"for 60 s or more"| C["the person leaves the call"]
+```
+
+| Part | Where | Rule |
+|---|---|---|
+| The process on record | `crates/core/src/cluster/process.rs`, collection `pod_processes` | One record a process, not a pod: a pod id is a node's address, which the next process on it takes over. A beat every 15 s by the database's clock, the first one before the pod serves, and `stopped_at` from an orderly stop (`shutdown_cleanup`) |
+| Gone | `process.rs` `life_of` | It stopped, or both stores have lost it. A pod whose writes to the database wait is slow, and Redis still hears it. A Redis that does not answer decides nothing. A server without Redis goes by the beats alone |
+| Asked first | `process.rs` `ask`, `asked_at` | When both stores were away, the first pod to reach the database finds every other one silent, though its beat is seconds away. So the pod that finds a process silent for a minute writes `asked_at` on its record, which that process's next beat takes off again. Only one that left the question open for 50 s (`ANSWERS_WITHIN`), with the database answering, is gone |
+| Whose a call session is | `crates/core/src/cluster/identity.rs` `connection_id`, `epoch_of` | The connection id is a UUID whose first group is the epoch of the process that holds the socket. The page's `call/join` may reach another pod, so the session cannot ask the pod that wrote it |
+| A socket's row | `crates/core/src/user_analytics.rs` `end_rows_of_gone_pods` | Ends at the process's last sign of life, never at the sweep's clock and never before it began, with `end_source: "pod_gone"`. Should its own pod turn out to be alive, that pod's close still has the last word (`close_row`) |
+| A row that names no process | the same | Written before #5059. It ends when it began before the process now on its pod did, or when nobody runs that pod. Nothing says when its socket ended, so it ends where it began: a visit, with no time |
+| A call session | `maintenance.rs` `end_call_sessions_of_gone_pods` | The normal leave, dated at the last sign of life: media on another pod, session, count, and the call when nobody else is in it. It waits until the process has been gone for `ORPHANED_AFTER` (60 s), so a roll's pages are back by then: a person who joined again holds a session of the new socket and stays |
+| Two pods at once | | Every write is conditional on the row being open, so each row ends once and the count drops once |
+| A leave cut between its writes | `call.rs` `finish_cut_leaves`, `dao/room.rs` `calls_nobody_is_left_in` | A leave closes the session, lowers the count, then ends the call. A pod that stops drops the sweep it is in, and the database can refuse the second write. No session is open then, so nobody is left to leave. Each run therefore also ends the calls in progress that people joined and nobody has been in for 60 s, with `room:call_ended`, and puts a count nobody holds to 0. A call that was started and not joined yet goes on: its page may still be asking for the camera |
+
+A crash is seen 3 to 4 minutes after it by a pod that ran beside it, and 1 to 3 minutes after its
+own boot by one that starts later; an orderly stop at the next minute. A session with no
+connection id (an older client's join) names no socket: the boot's reset is still what ends it.
+
+**Tests.** `crates/tests/src/gone_pod_tests.rs`: the end time, a slow pod, a pod restarted at the
+same address, a Redis that does not answer, rows from before, a call only a gone pod held, two
+pods at once, a person who came back, an orderly stop, a run cut between its writes, a leave
+under way and a start not yet joined, and a live pod right after both stores were away.
 
 ### Who may use `media:*`: the participants of the call
 
@@ -385,7 +435,7 @@ flowchart LR
 
 | Command | Requires | Checked |
 |---|---|---|
-| `media:join` | What `call/join` checks: a member of the **room's** tenant (read from the room, never from the frame), the room's visibility, and an open call session for **this** connection, or one with no connection id (an older client). A session opened for another socket of the same person does not count | `media_gate.rs:114` `admit_join`, the session by `dao/room.rs:1108` `has_open_call_session`. Before placement (`ws_media.rs:169`), so a refused join claims no room and builds no router, and again on the pod that seats the connection, the owner of a forwarded join (`media_cluster.rs:982`) |
+| `media:join` | What `call/join` checks: a member of the **room's** tenant (read from the room, never from the frame), the room's visibility, and an open call session for **this** connection, or one with no connection id (an older client). A session opened for another socket of the same person does not count | `media_gate.rs:114` `admit_join`, the session by `dao/room.rs:1127` `has_open_call_session`. Before placement (`ws_media.rs:169`), so a refused join claims no room and builds no router, and again on the pod that seats the connection, the owner of a forwarded join (`media_cluster.rs:998`) |
 | every other `media:*` | This connection's seat in the room's media, as this user: a participant entry that only an admitted join creates | `media_gate.rs:151` `seat`, by `room_manager.rs:1086` `holds_seat`, in `dispatch_media_local` (`ws_media.rs:281`) on the pod that runs the command, so a forwarded command is checked at the owner, where the seats are |
 
 - The handlers take the gate's proof, a `JoinPass` or a `Seat`, never a bare room, user or
@@ -443,20 +493,20 @@ sequenceDiagram
 
 | Trigger | Told by | What ends |
 |---|---|---|
-| Removed from the org by an admin, or left it (`DELETE …/member/{user_id}`) | `crates/api/src/routes/user.rs:239`, `org_member_removed` | every call of the org they may sit in: the rooms they belong to whose call is live, and any where they still hold an open call session (`dao/room.rs:1141` `call_rooms_of_member`), plus any room on the pod where they sit (`revoke.rs:251`). Their open call sessions close through the hang-up path, `finalize_call_leave_db` |
-| Left the room (`POST …/room/{room_id}/leave`) | `crates/modules/chat/src/room.rs:239`, `room_member_removed` | their seats in that room's call (`revoke.rs:223`). The membership row held their call sessions, so the leave itself drops the call's count (`dao/room.rs:526`), and a call they were the last one in ends (`call.rs:342` `settle_call_after_departure`) |
+| Removed from the org by an admin, or left it (`DELETE …/member/{user_id}`) | `crates/api/src/routes/user.rs:239`, `org_member_removed` | every call of the org they may sit in: the rooms they belong to whose call is live, and any where they still hold an open call session (`dao/room.rs:1160` `call_rooms_of_member`), plus any room on the pod where they sit (`revoke.rs:251`). Their open call sessions close through the hang-up path, `finalize_call_leave_db` |
+| Left the room (`POST …/room/{room_id}/leave`) | `crates/modules/chat/src/room.rs:239`, `room_member_removed` | their seats in that room's call (`revoke.rs:223`). The membership row held their call sessions, so the leave itself drops the call's count (`dao/room.rs:526`), and a call they were the last one in ends (`call.rs:354` `settle_call_after_departure`) |
 | The room was deleted (`DELETE …/room/{room_id}`) | `crates/modules/chat/src/room.rs:393`, `room_removed` | the room's call, for everyone in it (`revoke.rs:120` `room_deleted`): every seat, the router, the claim and the call's stats record ([below](#a-room-deleted-mid-call-ends-its-call)) |
 
 - The seats close on the pod that holds them (`revoke.rs:355` `withdraw_seats_here`), reached
   over the bus as `media.withdraw_seats` when it is the other pod (`revoke.rs:316`,
-  `media_cluster.rs:882`). A withdrawal that does not reach that pod (no answer within the
+  `media_cluster.rs:898`). A withdrawal that does not reach that pod (no answer within the
   bus deadline, or no bus on this pod) is not taken to mean the pod is gone: it may be alive
   and serving the call. It is a warning with the org, the room, the person and the pod
   (`alert = membership_seat_unreached`), conference's hook still answers `Ok` so the hooks
   after it run, and the pod serving the call ends the seat by its own check where it runs
   one ([below](#the-pod-serving-a-call-checks-its-own-seats)). A request that was only late
   closed the seat there and settled nothing: a call a room leave emptied stays `in_progress`
-  at count 0 until the next leave in it or the next pod start (`maintenance.rs:21`
+  at count 0 until the next leave in it or the next pod start (`maintenance.rs:26`
   `stale_call_reset`), as before the check. An org removal's hook settles the call itself.
 - `room:call_ended` is what the web client already reads as "this call is over for you"
   (`ui/src/stores/ws.ts:906`): it tears the call down, with no client change.
@@ -617,7 +667,7 @@ sequenceDiagram
   (`seat_check.rs:485`): the person's open call sessions in the room close and the count
   drops (`finalize_call_leave_db`, `call.rs:313`), and the call is settled once: by finalize
   when it closed their last session, else by the check (`settle_call_after_departure`,
-  `call.rs:342`), as when the membership's hook closed the sessions already or finalize
+  `call.rs:354`), as when the membership's hook closed the sessions already or finalize
   failed. So a call they were the last one in ends on the pod where its media is. A pass that
   closed nothing for a verdict logs nothing and keeps no books. A room row deleted by a raw
   write took its call sessions with it; the count it leaves is the stale sweep's, not the
@@ -660,7 +710,9 @@ sequenceDiagram
   `seat check: on this pod` or `seat check: off on this pod` at info; with it off, a seat no
   withdrawal reached keeps its call.
 - **The log, read by hand.** Each line has one wording, and most an `alert` field: a handle
-  for a person reading the pod logs, on which nothing files or pages. Count them with
+  for a person, on which nothing files or pages. The count of an `alert` since a time, across
+  pods and rolls, is in `server_alerts` for 30 days
+  ([deployment.md](deployment.md#reading-the-servers-alerts), #3959). In a pod's log, count with
   `grep -F` on plain text (strip the colour codes from a log older than #4402's roll first):
 
   | Line (its wording, and what it carries) | `alert` | Expected | A count above that means | Seen firing in |
@@ -762,7 +814,7 @@ sequenceDiagram
   seat or its router (`ws_media.rs:500`, `call.rs:63`), and a room that is gone takes an
   empty router with it.
 - **One teardown.** Whatever finds a deleted room's call ends it in `close_room_here`
-  (`media_cluster.rs:475`), the way `call/end` ends a call: every seat's transports,
+  (`media_cluster.rs:491`), the way `call/end` ends a call: every seat's transports,
   producers and consumers close, the router goes and the claim is released. The release
   waits at most `CLAIM_RELEASE_BOUND`, 2 s: a Redis link lost without a reset parks a
   command with no answer, and the people are told all the same, while the record's own
@@ -773,8 +825,8 @@ sequenceDiagram
   member list went too, so the connections to tell come from the call's media, and they are
   told wherever their sockets are (`send_to_connection_routed`).
 - **The other pod.** A delete that reaches the pod not serving the call asks the one serving
-  it over the bus: `media.close_room` with `reason: "room_deleted"` (`media_cluster.rs:397`
-  `close_room_everywhere`, handled at `:898`). The hook awaits one directory read, at most
+  it over the bus: `media.close_room` with `reason: "room_deleted"` (`media_cluster.rs:413`
+  `close_room_everywhere`, handled at `:914`). The hook awaits one directory read, at most
   one request whose reply waits at most `RPC_DEADLINE`, 2 s
   (`crates/core/src/cluster/bus.rs:42`), a second read and a release when no reply comes,
   and one update of the stats record.
@@ -788,27 +840,27 @@ sequenceDiagram
   delete answered says how long it took.
 - **The pod serving the call ends it on its own** when no word of the delete reached it: the
   hook failed, its request was lost, or a pod whose code ends no call served the delete. Its
-  reconcile (`end_calls_of_rooms_gone`, `media_cluster.rs:704`), a loop of its own every
-  `MEDIA_REFRESH_SECS` = 10 s (`:934`), apart from the claim heartbeat so that neither
+  reconcile (`end_calls_of_rooms_gone`, `media_cluster.rs:720`), a loop of its own every
+  `MEDIA_REFRESH_SECS` = 10 s (`:950`), apart from the claim heartbeat so that neither
   waits for the other, reads the documents of the rooms it serves media for, and a room
-  with no document in `MISSES_TO_END` = 2 reads in a row (`:680`) is gone: its call ends
+  with no document in `MISSES_TO_END` = 2 reads in a row (`:696`) is gone: its call ends
   through the same teardown, within about 20 s. Only a read that completes counts: one that
-  fails, breaks off or takes longer than 5 s (`:684`) changes nothing, and from the third
-  failed read in a row (`FAILED_READS_TO_WARN`, `:688`) each one is a warning, so a
+  fails, breaks off or takes longer than 5 s (`:700`) changes nothing, and from the third
+  failed read in a row (`FAILED_READS_TO_WARN`, `:704`) each one is a warning, so a
   reconcile that cannot read shows in the log. "No document" is literal: a legacy room that
   still carries `deleted_at` has a document, and its call is left alone. The reconcile runs
   on every pod, whether or not it has a cluster directory.
 - **The delete answers 200 whatever the hook says**, since the room is gone. When the pod
-  serving the call could not be reached (`RoomClose::NotReached`, `media_cluster.rs:377`),
+  serving the call could not be reached (`RoomClose::NotReached`, `media_cluster.rs:393`),
   the hook fails, the delete logs it as an error with the org and the room, and that pod
   ends the call itself as above. When no reply comes in time, the claim is read again
-  (`media_cluster.rs:434`): a claim gone with the media means that pod closed the call and
+  (`media_cluster.rs:450`): a claim gone with the media means that pod closed the call and
   answered late, and nothing failed (`RoomClose::Owner` with no seats); a claim that still
   names it, as a crashed pod's does until its record runs out, is pruned and stays a
   failure. Every holder of `room_removed` runs even when one before it fails
   (`crates/core/src/hooks.rs:455`), and the error names each failure. A stats record that
   does not close behind the reconcile or a guard of a join or a start is closed by the stats
-  rollup's orphan sweep as `stale_reset` within 15 minutes (`maintenance.rs:63`
+  rollup's orphan sweep as `stale_reset` within 15 minutes (`maintenance.rs:68`
   `close_orphaned_call_state`, each cycle at `crates/api/src/stats_rollup.rs:633`).
 - **It is idempotent.** A call that already ended, or a second `room_removed`, finds no
   media and no open record: nothing closes and nobody hears anything.
@@ -1266,7 +1318,7 @@ first Ping one period in, and say why in their own two lines
   a bounded queue in front of it (#4675, core's writer with no Ping period,
   `crates/modules/fleet/src/socket.rs:292-295`, started once the Hub admits the
   connection). The pump puts each of the Hub's messages to the device on the queue and
-  returns, and the writer sends it (`pump_server_messages`, `:1823`). The pump starts only
+  returns, and the writer sends it (`pump_server_messages`, `:1844`). The pump starts only
   once the registration's read of the row admits the connection (`:494`,
   [below](#how-an-agent-socket-ended-3517)). The queue holds 64 messages, as many as the Hub's
   channel to a device (`SERVER_TX_CAPACITY`, `crates/modules/fleet/src/hub.rs:47`), and
@@ -1279,11 +1331,11 @@ first Ping one period in, and say why in their own two lines
   `crates/core/src/ws/writer.rs:327`; [tunnels.md](tunnels.md#the-claim-p2b)). Each
   write has a send deadline of 30 s plus its
   size at 32 KiB/s (`AGENT_SOCKET_SEND_DEADLINE`, `AGENT_SOCKET_SEND_FLOOR`,
-  `socket.rs:1793`, `:1804`), so the netmap a large organisation sends at each join,
+  `socket.rs:1814`, `:1825`), so the netmap a large organisation sends at each join,
   several MB, gets the time a slow link needs. A write that misses it ends the socket as
   a lost link (`cause=send_deadline`, [below](#how-an-agent-socket-ended-3517)), and the
   device dials again. At the teardown the writer writes what is queued, within 1 s,
-  then ends; a device that does not read is cut at the bound (`socket.rs:1299-1317`).
+  then ends; a device that does not read is cut at the bound (`socket.rs:1320-1338`).
   The server sends no Ping on this socket: the device's own pings and heartbeats feed
   its receive deadline, and a socket silent past `rc.ws_rx_deadline_secs` is reaped.
 - Each pod ends the control socket of a device whose row reads removed or quarantined
@@ -1298,7 +1350,7 @@ first Ping one period in, and say why in their own two lines
   `crates/modules/fleet/src/hub/row_check.rs:81`). A quarantined row's is told the
   upgrade's goodbye and ends `by=quarantined`, and its teardown closes the socket with
   the upgrade's close frame 4003 `agent_deleted` (`close_queue`,
-  `crates/modules/fleet/src/socket.rs:2256`). A row the read does not return ends its
+  `crates/modules/fleet/src/socket.rs:2277`). A row the read does not return ends its
   connection at the second read in a row that misses it, as a removed row's. A read that
   fails ends nothing, a row of another tenant is left as it is with a warning, and an end
   takes the entry only while it holds the connection the round read. The presence
@@ -1331,7 +1383,7 @@ first Ping one period in, and say why in their own two lines
   redial (FR-162 P2, `:746` `park`): it dials once when it comes into view again, or
   when its person presses Reconnect on its notice (`:774` `resume`). Every dial names
   its page (`:316`). Every end of the socket runs its cleanup once
-  (`crates/api/src/ws/handler.rs:459`).
+  (`crates/api/src/ws/handler.rs:458`).
 - The page holds the other direction (#5041,
   [below](#a-socket-that-delivers-nothing-to-the-page-5041)): a `ping` it sends in view
   must be followed by some frame from the server within 60 s, or 30 s for a ping someone
@@ -1342,8 +1394,8 @@ first Ping one period in, and say why in their own two lines
   ends it and dials again (#5052).
 - One rule holds on an agent's control socket and on a browser tab's socket: the
   WebSocket library answers a Ping with one Pong, with the Ping's payload, and neither
-  read loop sends a Pong (#4675, `crates/modules/fleet/src/socket.rs:1194`; #4692,
-  `crates/api/src/ws/handler.rs:500`).
+  read loop sends a Pong (#4675, `crates/modules/fleet/src/socket.rs:1196`; #4692,
+  `crates/api/src/ws/handler.rs:499`).
 - Every socket holds a place in its pod's table of sockets, under its identity, from
   its upgrade to the end of its task. The table is counted and recorded, and it
   refuses no socket. At `act` it ends one kind: a device's oldest socket that has said
@@ -1360,7 +1412,7 @@ reached the server, each was answered into the socket, and no answer reached the
 whose ladder re-sent each retry into the same socket
 ([remote-control.md §12.1.9](remote-control.md#1219-a-signalling-socket-that-delivers-nothing-down-5041)).
 
-The server answers each `ping` with a `pong` (`crates/api/src/ws/handler.rs:725-728`).
+The server answers each `ping` with a `pong` (`crates/api/src/ws/handler.rs:724-727`).
 The page now holds the socket to it, as an agent holds its control socket to its
 receive deadline:
 
@@ -1404,7 +1456,7 @@ way, a stale NAT, proxy or middlebox state on that one flow, or a writer that se
 nothing. It does not see #5041's hypothesis B, a reply lost before it reaches the
 socket's pod:
 - the cross-pod path: Redis pub/sub and the relay (`crates/modules/remote/src/relay.rs:180-215`);
-- the Hub's channel and its pump (`crates/api/src/compose.rs:745-762`).
+- the Hub's channel and its pump (`crates/api/src/compose.rs:750-767`).
 
 Such a socket answers every ping, no deadline fires, and the remote-control ladder
 behaves as before. A redial would not reach B anyway: the dial carries `tid=`
@@ -1445,11 +1497,11 @@ stateDiagram-v2
 
 | | The server's connect path, and the deadline that holds it |
 |---|---|
-| Before the open | The session check (`verify_access_token`, `crates/api/src/ws/handler.rs:154`), the tenant check for a dial that names one (`member_within`, `:183`, held to 20 s since #5052's [server half](#before-the-open-5052)), and the socket budget (`admit_person`, `:226`). All of it is the handshake's, so none of it is against this deadline, which runs from the upgrade's answer. The dial's own wait holds it (#5052, [below](#before-the-open-5052)). |
-| Between the open and the frame | The upgrade task (`:234`) checks the budget's verdict (`:242`) and starts the socket's analytics row when stats are on (`SessionRow::open`, `:261`). That builds the row and hands its one `insert_one` to a task of its own (`spawn_row`, `crates/core/src/user_analytics.rs:299-306`), so it returns at once. The upgrade task then queues `connected` as the socket's first frame (`handler.rs:313-318`), ahead of the writer it starts (`:320`). The writer sends it under the 30 s send deadline (`USER_SOCKET_SEND_DEADLINE`, `crates/core/src/ws/writer.rs:65`). Since #5053 nothing between the open and the frame waits on the database. |
+| Before the open | The session check (`verify_access_token`, `crates/api/src/ws/handler.rs:153`), the tenant check for a dial that names one (`member_within`, `:182`, held to 20 s since #5052's [server half](#before-the-open-5052)), and the socket budget (`admit_person`, `:225`). All of it is the handshake's, so none of it is against this deadline, which runs from the upgrade's answer. The dial's own wait holds it (#5052, [below](#before-the-open-5052)). |
+| Between the open and the frame | The upgrade task (`:234`) checks the budget's verdict (`:242`) and starts the socket's analytics row when stats are on (`SessionRow::open`, `:261`). That builds the row and hands its one `insert_one` to a task of its own (`spawn_row`, `crates/core/src/user_analytics.rs:302-309`), so it returns at once. The upgrade task then queues `connected` as the socket's first frame (`handler.rs:312-317`), ahead of the writer it starts (`:319`). The writer sends it under the 30 s send deadline (`USER_SOCKET_SEND_DEADLINE`, `crates/core/src/ws/writer.rs:65`). Since #5053 nothing between the open and the frame waits on the database. |
 | What can delay it | Only the writer's send deadline. A database with no primary, or one that takes the row's write and never answers (a majority write concern with no `wtimeout` while replication stalls, a stalled disk), holds the row's task, not the frame. Until #5053 the write sat ahead of `connected` with no bound of its own. No primary held the frame to the driver's server selection, 30 s (`crates/db/src/connection.rs:8-17` sets no `serverSelectionTimeoutMS`, and no connection string in this repository does, so the driver's default applies), and a write the driver retries makes two selections, so the page's first 30 s wait lost that race every time. A write never answered held the frame for as long as that lasted, and each socket the page ended left one upgrade task on the server waiting on its row. The deadline below is sized for such a server. |
-| The analytics row | `SessionRow` (`crates/core/src/user_analytics.rs:207`) is a guard that stands for the socket. The upgrade task hands it to the connection, whose cleanup drops it first, ahead of every await there (`UserConn::close`, `handler.rs:601`). `serve` runs that cleanup once the writer has gone, within 1 s of the socket's end (`WRITER_ENDS_WITHIN`, `crates/core/src/ws/writer.rs:103`; a page told its seat is ended has 5 s to answer first). So the guard's drop stamps the socket's end (`user_analytics.rs:213-219`), not the cleanup's: the cleanup awaits Redis, bounded, and the conference module's read for a call session on the connection (`find_call_room_for_connection`), which has no bound of its own. The row's task (`spawn_row`, `:292`) writes the row, waits for the guard to go, and then closes it with the end the guard stamped (`close_row`, `:312`, which moves only an open row). A row whose write returns after its socket ended is closed at once, at the socket's end, so its `duration_s` does not carry the stall. While the database answers, a socket's end never leaves its row open. The write has no timeout, on purpose: a timeout that drops a write the server has already taken lets the row land later with nothing left to close it, and the analytics read an open row as connected until now (`$ifNull: [$ended_at, $$NOW]`, `crates/api/src/routes/stats.rs:1311`). What a stalled write costs: one parked task for each socket opened during the stall, the ended ones included, and, while a primary that has taken the write leaves it unanswered, one of the pool's connections. In a stall of writes alone (a majority write concern with no `wtimeout` while replication stalls), ten such writes hold the whole pool, the driver's default (no deploy configuration in this repository sets `max_pool_size`, `crates/db/src/connection.rs:10`), and the pod's other operations on the primary, reads included (the handshake's `is_member`, the cleanup's call-session read), wait behind them until the stall ends. With no primary at all the write waits in server selection, which holds no connection. The bound that would free the pool and still leave the row to its close is the server's, a `wtimeout` on the row's write concern: a follow-up. A row is still left open by a close that fails (no primary at the socket's end), by a pod's exit, which closes no socket's row, and by an insert whose answer was lost and which lands after the close. |
-| The display name | The name the viewee's overlay and the owner's approval show for a controller (`ControllerName`, `handler.rs:764`): the profile's display name, else the login username. Its read starts with the socket, beside the read loop (`:350`). Until #5053 the read loop waited on it, so a read the database never answered left every frame unread, the page's `ping` among them. Now the first frame that needs the name waits on it, a frame whose text holds `"rc:` (`:696-702`), for up to 2 s (`NAME_WITHIN`, `:753`). The read loop takes one frame at a time, so the frames behind that one, a `ping` among them, wait with it, once per connection. Past the 2 s the login username stands for the connection's life, the sessions it starts later included, even if the read answers after. A read still out then, or at the connection's end, is aborted. |
+| The analytics row | `SessionRow` (`crates/core/src/user_analytics.rs:207`) is a guard that stands for the socket. The upgrade task hands it to the connection, whose cleanup drops it first, ahead of every await there (`UserConn::close`, `handler.rs:600`). `serve` runs that cleanup once the writer has gone, within 1 s of the socket's end (`WRITER_ENDS_WITHIN`, `crates/core/src/ws/writer.rs:103`; a page told its seat is ended has 5 s to answer first). So the guard's drop stamps the socket's end (`user_analytics.rs:213-219`), not the cleanup's: the cleanup awaits Redis, bounded, and the conference module's read for a call session on the connection (`find_call_room_for_connection`), which has no bound of its own. The row's task (`spawn_row`, `:295`) writes the row, waits for the guard to go, and then closes it with the end the guard stamped (`close_row`, `:317`, which moves only an open row). A row whose write returns after its socket ended is closed at once, at the socket's end, so its `duration_s` does not carry the stall. While the database answers, a socket's end never leaves its row open. The write has no timeout, on purpose: a timeout that drops a write the server has already taken lets the row land later with nothing left to close it, and the analytics read an open row as connected until now (`$ifNull: [$ended_at, $$NOW]`, `crates/api/src/routes/stats.rs:1311`). What a stalled write costs: one parked task for each socket opened during the stall, the ended ones included, and, while a primary that has taken the write leaves it unanswered, one of the pool's connections. In a stall of writes alone (a majority write concern with no `wtimeout` while replication stalls), ten such writes hold the whole pool, the driver's default (no deploy configuration in this repository sets `max_pool_size`, `crates/db/src/connection.rs:10`), and the pod's other operations on the primary, reads included (the handshake's `is_member`, the cleanup's call-session read), wait behind them until the stall ends. With no primary at all the write waits in server selection, which holds no connection. The bound that would free the pool and still leave the row to its close is the server's, a `wtimeout` on the row's write concern: a follow-up. A row is still left open by a close that fails (no primary at the socket's end), and by an insert whose answer was lost and which lands after the close. A pod's exit closes no socket's row either: another pod ends those within minutes ([above](#what-a-pod-that-is-gone-leaves-open-5056-5059)). |
+| The display name | The name the viewee's overlay and the owner's approval show for a controller (`ControllerName`, `handler.rs:763`): the profile's display name, else the login username. Its read starts with the socket, beside the read loop (`:349`). Until #5053 the read loop waited on it, so a read the database never answered left every frame unread, the page's `ping` among them. Now the first frame that needs the name waits on it, a frame whose text holds `"rc:` (`:695-701`), for up to 2 s (`NAME_WITHIN`, `:752`). The read loop takes one frame at a time, so the frames behind that one, a `ping` among them, wait with it, once per connection. Past the 2 s the login username stands for the connection's life, the sessions it starts later included, even if the read answers after. A read still out then, or at the connection's end, is aborted. |
 | The deadline | 30 s from the open (`WS_CONNECTED_DEADLINE_MS`, `ui/src/stores/ws.ts:116`), one ping period: a person waits on this frame, as on an asked ping, and no ask can come due sooner, so `checkDownward` has nothing to tighten before the frame (`:679`). Each socket in a row that missed its frame doubles the next one's wait, up to 120 s (`connectedDeadlineMs`, `:153`; `WS_CONNECTED_DEADLINE_MAX_MS`, `:132`; counted in `connectedLate`, `:655`), and any `connected` frame, a page's first or a re-connect, sets it back to 30 s (`markConnected`, `:452`), as a sign-out does (`disconnect`, `:1056`). A close before the frame, a socket ended for a dead ping leg (#5041) and a hidden page neither count nor set it back. The second wait is twice a selection, so a frame one selection holds lands 30 s inside it; it equals a retried write's two selections, so a frame that write holds can race it, and then the third socket connects with 60 s in hand. The cap is twice a retried write's two selections, so no bound of the server's sits on it. It stays at 120 s because a socket whose frame never comes is ended only at the cap. |
 | The redial | The same end and jitter as #5041's (`redialDead`, `:534`). A pod that opens sockets and answers none is dialed by each of its pages after 30 s, 60 s, then every 120 s, each plus the jitter: never faster than an asked ping's redial, and four times slower once at the cap. A socket that closes still redials after 3 s. |
 | The remote-control viewer | Its pre-flight waits up to 5 s for a connected socket, then sends its request into the open one anyway; its request bound's ask finds no connected socket and asks nothing, and its ladder waits for the socket (`ws_down`). The store's own deadline ends the socket 30 s after its open (longer after sockets in a row that missed their frame), and the request goes again on the next socket the moment it connects. |
@@ -1509,7 +1561,7 @@ sequenceDiagram
 | | |
 |---|---|
 | What held a dial | Until the server half (below), nothing on the server's side. The pod's nginx waits a day for the upgrade's answer (`proxy_read_timeout 86400`, `files/nginx-pod.conf:211`), and the handler's steps before the answer had no deadline of their own: the tenant read for a dial that names one was one `count` with none (`is_member`, `crates/services/src/dao/tenant.rs:639`). The browser's own handshake timeout was the only end. Chromium's is 240 s, so a Chromium page whose upgrade was held sat 4 min on each dial, then dialed again 3 s after the failure. Firefox's is 20 s (`network.websocket.timeout.open`, its `modules/libpref/init/all.js`), so a Firefox page fails each held dial itself, before the page's wait, and dials again 3 s after the failure, with no jitter and no count: about 26 dials in ten minutes. That is so before and after #5052; counting such a close as a miss is #5069. |
-| The server's bound | Since #5052's server half the tenant read is held to 20 s (`TENANT_READ_WITHIN`, `crates/api/src/ws/handler.rs:834`; `member_within`, `:840`, called at `:183`). The bound is around the whole read: its server selection, its wait for a pool connection a stall of writes holds (#5065), and a read the database takes and never answers. A read that cannot tell within it, given up at the bound or failed (`member_verdict`, `:855`), refuses the dial 503 (`cannot_tell`, `:868`), with one `warn!` that names the org, the person and why. It fails closed: the refusal comes ahead of the socket budget (`admit_person`, `:226`) and the upgrade (`:234`), so it takes no seat and writes no row. Its body is the same for a member and a non-member, so it says nothing of membership. A read that answers decides as before: 101 for a member, 403 for anyone else. Until then a read that failed was a 403, which told a member they were not one. Giving a read up mid-flight is safe: the driver closes a connection dropped mid-operation and opens its slot again (#5065). The browser sees the 503 only as a failed handshake (close code 1006), so the page takes the close's redial at 3 s. |
+| The server's bound | Since #5052's server half the tenant read is held to 20 s (`TENANT_READ_WITHIN`, `crates/api/src/ws/handler.rs:833`; `member_within`, `:839`, called at `:182`). The bound is around the whole read: its server selection, its wait for a pool connection a stall of writes holds (#5065), and a read the database takes and never answers. A read that cannot tell within it, given up at the bound or failed (`member_verdict`, `:854`), refuses the dial 503 (`cannot_tell`, `:867`), with one `warn!` that names the org, the person and why. It fails closed: the refusal comes ahead of the socket budget (`admit_person`, `:225`) and the upgrade (`:233`), so it takes no seat and writes no row. Its body is the same for a member and a non-member, so it says nothing of membership. A read that answers decides as before: 101 for a member, 403 for anyone else. Until then a read that failed was a 403, which told a member they were not one. Giving a read up mid-flight is safe: the driver closes a connection dropped mid-operation and opens its slot again (#5065). The browser sees the 503 only as a failed handshake (close code 1006), so the page takes the close's redial at 3 s. |
 | Why 20 s | Above a primary election (MongoDB's 10 s `electionTimeoutMillis` and the catch-up), so an election alone refuses no dial. Below the page's first 30 s wait, with about 10 s left for the dial's way in (DNS, TCP, TLS, the proxies) and the answer's way back, so the page hears the refusal and does not cut the dial itself. Below the driver's own 30 s server selection, so a pod with no primary refuses at the bound, not at the selection's failure. |
 | The deadline | From the dial (`connect`, `ui/src/stores/ws.ts:384`; `awaitOpen`, `:565`), the wait #5049 gives the frame, by the same count (`connectedDeadlineMs(connectedMisses)`, `:153`): 30 s, then 60 s, then 120 s while sockets in a row miss their open or their frame. |
 | Why that length | Before the upgrade's answer, the server's path waits only on the tenant read. Until the server half, with no primary the read waited out the database's 30 s server selection and failed, and the dial was refused (403), not opened. Nothing bounded the read past its selection: it carries no `maxTimeMS`, and the client sets no socket timeout (`crates/db/src/connection.rs`). A read the database took and never answered (a stalled disk, a lock) held the dial for good, and so did a read queued for a connection in a stall of writes alone, which holds the primary's pool until the stall ends ([the analytics row](#before-the-connected-frame-5049); the bound that frees the pool is #5065). Those were the dials this wait ends: none of them would have opened within any wait. The server's bound now refuses them at 20 s, inside this wait, so the wait ends what that bound does not reach: an upgrade held by a pod that answers nothing, or by a box on the way. A primary election holds the read for seconds. TCP and TLS ahead of it take a healthy link seconds. So the first 30 s cuts no handshake that would have opened, short of one whose read is answered after 30 s, and that dial opens on the second, which waits 60 s, or the third. |
@@ -1564,7 +1616,7 @@ sequenceDiagram
 
 | | |
 |---|---|
-| The gap | `disconnect()` (`ui/src/stores/ws.ts:1056`) closed the socket with its handlers on. The close event reached the store's own `onclose` (`:430`), which dials again 3 s later after any close (`:440`). The session cookie was gone, so the server refused that dial (401, `crates/api/src/ws/handler.rs:61-62`), the refusal's close armed the next one, and a signed-out page dialed every ~3 s until a sign-in or a reload: 20 dials in a minute. Nothing else ended it: the Logout button calls `disconnect()` once (`ui/src/composables/useAuth.ts:20-22`), and the login page is a route of the same page, so the store lives on. |
+| The gap | `disconnect()` (`ui/src/stores/ws.ts:1056`) closed the socket with its handlers on. The close event reached the store's own `onclose` (`:430`), which dials again 3 s later after any close (`:440`). The session cookie was gone, so the server refused that dial (401, `crates/api/src/ws/handler.rs:60-61`), the refusal's close armed the next one, and a signed-out page dialed every ~3 s until a sign-in or a reload: 20 dials in a minute. Nothing else ended it: the Logout button calls `disconnect()` once (`ui/src/composables/useAuth.ts:20-22`), and the login page is a route of the same page, so the store lives on. |
 | A sign-in right after it | The old socket's late events reached the sign-in's socket. A dial's error closes the store's socket (`onerror`, `ws.ts:443`), which was by then the sign-in's dial, and a close's `cleanup` (`:1040`) cleared the sign-in dial's wait for its open (#5052). |
 | The rule | `disconnect()` takes all four handlers off (`onopen`, `onmessage`, `onclose`, `onerror`) and then closes the socket, in a `try` (`:1069-1081`), as the page's other closes do: a forced redial (`forceRedial`, `:345`, which takes the open's handler off too since #5061), a dead downward leg, a missed frame or a missed open (`redialDead`, `:534`), and an ended seat (`seatEnded`, `:726`, which leaves only the open's, on a socket already open). Nothing the closed socket does after reaches the page. |
 | What still dials | A close of the store's socket that the page did not make: the server's, the network's, the browser's own handshake timeout. Each takes the close's 3 s redial, as before, if it is the socket the store still holds (`ui/src/stores/ws.ts:432`): the late close of one that another dial has replaced schedules nothing (#5070). |
@@ -1886,14 +1938,14 @@ brings the next dial to under 15 s after the one before it. With the switch off,
 ### How an agent socket ended (#3517)
 
 Every end of a registered agent socket leaves one line on the pod that held it, at the
-end of its teardown (`crates/modules/fleet/src/socket.rs:1377-1389`), and its `cause`
+end of its teardown (`crates/modules/fleet/src/socket.rs:1398-1410`), and its `cause`
 says how the socket ended:
 
 ```
 INFO roomler_ai_mod_fleet::socket: remote-control agent WS disconnected agent_id=… cause=error kind=eof error="…"
 ```
 
-Each exit of the read loop (`socket.rs:713`) breaks with a `SocketEnd`
+Each exit of the read loop (`socket.rs:715`) breaks with a `SocketEnd`
 (`crates/modules/fleet/src/socket_end.rs:34`), so an exit added later does not compile
 until it names its cause. A registration that its read of the row refuses ends with one
 too, `Refused`, and runs the same teardown with no read loop (#4685, `socket.rs:352-381`;
@@ -1922,8 +1974,8 @@ flowchart LR
 | `close` | `code`, `reason` (quoted) | the device sent a close frame with a status code |
 | `close_no_frame` | — | a close frame with no status code: the daemon's own clean stop, on a service stop, a restart or an update (`agents/roomlerd/src/signaling.rs:2895`), and since #4774 its end on the server's `rc:goodbye`, once its peers have ended (`end_on_goodbye`, `:10345`). So a told device whose row was removed or quarantined ends its socket this way before the 5 s of `removed` or `quarantined` (below) pass; before #4774 that line read `cause=error kind=eof`. A replaced connection's line still reads `by=replaced`: the Hub cancels its loop at once, before the daemon's close can arrive. Since #4780 a key rotation's end reads this way too, after the device's report and the end of its peers (`end_on_key_rotation`, `:10363`); before #4780 that line read `cause=error kind=eof`. Every such close goes through `close_control_socket` (`:10398`): after the frame the daemon reads on, and drops what it reads, until the pod answers, which it does by ending the socket once this line is written; for 2 s at most (`CLOSE_ANSWER_WITHIN`, `:10377`), within `WS_SEND_TIMEOUT` with the send. A socket dropped with input it has not read is reset on Linux and on Windows, and the reset discards a close that still waits in the device's kernel behind bytes the far end has not acknowledged; read to the answer, the drop leaves nothing unread and ends the socket after the close. The rotation's side: [overlay-key-rotation.md](overlay-key-rotation.md#how-a-rotations-end-reads-on-the-pod-4780) |
 | `error` | `kind`, `error` (quoted) | the read failed; `kind` below |
-| `liveness_deadline` | `elapsed_s` | no frame for longer than `rc.ws_rx_deadline_secs` (90 s by default): a half-open socket, reaped (`socket.rs:747`). The check runs on a tick, so `elapsed_s` reads past the deadline |
-| `send_deadline` | — | a write to the device did not complete within its send deadline, 30 s plus the write's size at 32 KiB/s ([above](#connection-hygiene), #4675): a lost link. The loop sees the writer's end in the arm right after the cancel's (`socket.rs:732`), and the device dials again |
+| `liveness_deadline` | `elapsed_s` | no frame for longer than `rc.ws_rx_deadline_secs` (90 s by default): a half-open socket, reaped (`socket.rs:749`). The check runs on a tick, so `elapsed_s` reads past the deadline |
+| `send_deadline` | — | a write to the device did not complete within its send deadline, 30 s plus the write's size at 32 KiB/s ([above](#connection-hygiene), #4675): a lost link. The loop sees the writer's end in the arm right after the cancel's (`socket.rs:734`), and the device dials again |
 | `write_error` | — | a write to the device failed: a lost link (#4675) |
 | `queue_full` · `writer_ended` · `queue_closed` · `writer_panicked` | — | the writer's other ends (`WriteEnd`, `crates/core/src/ws/writer.rs:237`), none expected here: the agent socket's queue drops a message that does not fit, the server ends the writer only in the teardown, and the loop holds a handle to the queue while it runs. `writer_panicked` is a panic in the writer's task |
 | `cancelled` | `by` | the Hub cancelled the loop; `by` below |
@@ -1945,7 +1997,7 @@ The cancel arm's own line, `agent connection cancelled by Hub; exiting read-loop
 | `shutdown` | this pod's graceful shutdown (`Hub::cancel_all_agents`, `hub.rs:1533`) |
 | `rotated` | the device's token rotated (FR-155), and this connection was admitted below the new generation (`Hub::end_below_generation`, `crates/modules/fleet/src/hub/rotation.rs:244`): on the pod the rotation reached, on another through the control channel's `end_below_generation` (`ctrl.rs:284`), or, while the rotation is on, in any pod's own check of its entries against their rows' generations, once a period of `rc.presence_sweep_secs` (FR-155 P1c: `generation_check::run`, `crates/modules/fleet/src/generation_check.rs:105`, with `rc.row_liveness_check` off, and the round's `after_read`, `:277`, with it on, #4704). Nothing is sent to the device first |
 | `removed` | the device was removed, and 5 s (`REMOVED_CLOSE_WITHIN`, `hub.rs:442`) have passed since the kick took this connection out of the hub (`Hub::kick_removed_agent`, `hub.rs:1394`, #4670): on the pod the removal ran on, or on the one that holds the socket, through the control channel's `kick` (`ctrl.rs:75`). The device was told `rc:goodbye AgentDeleted` at the kick when its removal tells it ([`device-credentials.md`](device-credentials.md#a-connected-device-is-told-at-once-and-its-socket-ends-within-5-s-2267-4670)). A pod's round ends a connection the same way, told unless `rc.removal_goodbye` is off, once it reads the device's row removed, or once two of its reads in a row miss the row (`Hub::end_for_its_row`, `crates/modules/fleet/src/hub/row_check.rs:81`, #4704, [above](#connection-hygiene)) |
-| `quarantined` | a pod's round read the device's row quarantined, and 5 s (`REMOVED_CLOSE_WITHIN`) have passed since it took this connection out of the hub (`Hub::end_for_its_row`, `crates/modules/fleet/src/hub/row_check.rs:81`, #4704). The device was told the upgrade's `rc:goodbye AgentDeleted`, and the teardown closes the socket with the upgrade's close frame 4003 `agent_deleted` (`close_queue`, `crates/modules/fleet/src/socket.rs:2256`) |
+| `quarantined` | a pod's round read the device's row quarantined, and 5 s (`REMOVED_CLOSE_WITHIN`) have passed since it took this connection out of the hub (`Hub::end_for_its_row`, `crates/modules/fleet/src/hub/row_check.rs:81`, #4704). The device was told the upgrade's `rc:goodbye AgentDeleted`, and the teardown closes the socket with the upgrade's close frame 4003 `agent_deleted` (`close_queue`, `crates/modules/fleet/src/socket.rs:2277`) |
 | `unknown` | a cancel with no trigger recorded. Nothing fires one today |
 
 `kind`, for `cause=error` (`error_kind`, `socket_end.rs:233`):
@@ -1971,12 +2023,12 @@ pins. If axum moves to another one, every error reads `other`, and the loopback 
 `socket::tests::a_dropped_tcp_leg_reads_eof` fails first.
 
 **Before the hello.** A socket that ends before its `rc:agent.hello` registered nothing,
-so it gets no disconnect line. The hello wait (`read_hello`, `socket.rs:2183`,
-over `read_next_rc`, `:1770`) says how it ended on its own warn line,
+so it gets no disconnect line. The hello wait (`read_hello`, `socket.rs:2204`,
+over `read_next_rc`, `:1791`) says how it ended on its own warn line,
 `agent opened WS without rc:agent.hello — closing`, with the same `cause`, `code`,
 `reason`, `kind` and `error`. Before #3517 that line read `other=None` for every end.
 
-A control socket has 120 s to say its hello (`HELLO_WAIT`, `socket.rs:2179`,
+A control socket has 120 s to say its hello (`HELLO_WAIT`, `socket.rs:2200`,
 FR-22 P5a). One that says none and does not end either is closed then, with
 `cause=no_hello elapsed_s=120` on that warning. The time is the whole wait's: frames that
 are no hello do not start it again. A device says its hello right after the upgrade.
@@ -2003,9 +2055,9 @@ A second end before the hello writes no warning either, and it is the server's o
 (FR-162 P1). At `act` the socket budget ends a device's oldest socket that has said no
 hello, once the device holds more of them than its number
 ([below](#the-sockets-an-identity-holds-on-a-pod-fr-162)). The hello wait hears that end
-beside its read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2288`), and
+beside its read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2309`), and
 the upgrade's wait on the database before it is over at that end (`unless_budget_ended`,
-`crates/modules/fleet/src/socket.rs:2327`). The
+`crates/modules/fleet/src/socket.rs:2348`). The
 server drops the socket and writes nothing to it: no close frame, and no typed goodbye.
 Its line is one debug line,
 `agent WS closed before its hello: ended by the socket budget`, with `cause=budget`
@@ -2052,19 +2104,19 @@ registered nothing either, and gets no disconnect line; its own line says why. `
 agent WS: below the generation this pod admits for the device`, with `floor`, is the Hub's
 refusal (`socket.rs:279`): a rotation's floor (P1b) or, while the rotation is on, the entry
 of a higher generation, which stays (P1c). While the rotation is on, the registration first
-reads the row after the hello (`registration_generation`, `socket.rs:1610`), and its
+reads the row after the hello (`registration_generation`, `socket.rs:1631`), and its
 refusals carry `at=registration`: `refusing agent WS: token of another generation`, with
 the upgrade's `reason` and `row_gen`, and `refusing agent WS: row gone (a reaped ephemeral
 device?)`. A row that is gone is answered there as the upgrade answers a removed one:
 `rc:goodbye AgentDeleted`, then the close frame 4003 `agent_deleted`, both within 1 s
-(`write_refusal`, `socket.rs:1748`).
+(`write_refusal`, `socket.rs:1769`).
 
 Then, whatever the rotation says, every registration runs in one order (#4685):
 
 1. **The admit.** The Hub takes the connection (`register_agent_resuming`, `socket.rs:260`),
    and the connection's writer starts (`:292-295`).
 2. **The row, on the primary.** The registration reads the device's row
-   (`registration_row`, `socket.rs:1677`) and judges it as the upgrade does
+   (`registration_row`, `socket.rs:1698`) and judges it as the upgrade does
    (`refusal_reason`): a row that is removed or quarantined refuses, and so does a row that
    is gone. A read that fails admits, as the rotation's read does, with the warning `agent row
    unreadable after the admit: admitted, as the rotation's read does`.
@@ -2076,7 +2128,7 @@ A refused row ends the connection at step 2 (`socket.rs:352-381`), as a kicked c
 ends. Its own entry leaves the Hub by its tx identity (`Hub::end_refused_registration`,
 `crates/modules/fleet/src/hub.rs:1444`), so a newer connection of the device is never taken
 out by it, and the device's sessions end. The goodbye and the close frame go on the writer's
-queue (`queue_refusal`, `socket.rs:1737`), and the teardown runs with `cause=refused`. The
+queue (`queue_refusal`, `socket.rs:1758`), and the teardown runs with `cause=refused`. The
 entry is gone by then, so the teardown writes no `Offline`, releases no presence and runs no
 overlay leave. The pump never starts, so nothing the Hub queued for the connection reaches
 the device. The line is `refusing agent WS with rc:goodbye`, with `at=registration`, the
@@ -2152,8 +2204,8 @@ person `act` ends the idle seat open longest for one page more
 
 | Role | Its upgrade, and where the permit is taken | The identity | Let in | Carries work |
 |---|---|---|---|---|
-| `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1996`, `:2096`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:637`) | once its hello is read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2288`) |
-| `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:146`, `:226`) | the signed-in user | at work, as its page's seat (`admit_person`, `crates/core/src/ws/budget.rs:772`) | from its first frame |
+| `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:2017`, `:2117`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:637`) | once its hello is read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2309`) |
+| `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:145`, `:225`) | the signed-in user | at work, as its page's seat (`admit_person`, `crates/core/src/ws/budget.rs:772`) | from its first frame |
 | `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:3417`, `:3478`) | the tunnel client | waiting (`admit`) | once its session is in the pod's table (`enter_session`, `crates/modules/network/src/tunnel/budget.rs:142`), or once the overlay admits its client's join over it (`after_join`, `crates/modules/network/src/tunnel/budget.rs:179`) |
 | `relay` | `admit` (`crates/modules/network/src/derp.rs:364`, `:487`) | the device, as a role of its own | waiting (`admit`) | once its registration frame is read and admitted, ahead of the write of its registration (`registers`, `crates/modules/network/src/derp.rs:780`) |
 
@@ -2183,7 +2235,7 @@ stateDiagram-v2
   `crates/core/src/ws/budget.rs:1693`), so every end of a socket's task gives the place
   back, and none has a line of its own to forget.
 - **A device's socket stops waiting when its hello is read** (`hello_under_budget`,
-  `crates/modules/fleet/src/socket.rs:2288`, over `Permit::working`,
+  `crates/modules/fleet/src/socket.rs:2309`, over `Permit::working`,
   `crates/core/src/ws/budget.rs:1321`). From there the table never chooses it. The step
   comes before anything registers, so no connection the Hub holds is one the budget
   ended.
@@ -2213,8 +2265,8 @@ stateDiagram-v2
   against the `shadow` hours of the same fleet.
 - **The end is heard at every wait between the refusal check and the hello.** That is
   the hello wait, and before it the upgrade's write of the credential's expiry
-  (`stamp_unless_budget_ended`, `crates/modules/fleet/src/socket.rs:2357`, over
-  `unless_budget_ended`, `crates/modules/fleet/src/socket.rs:2327`). The upgrade's task
+  (`stamp_unless_budget_ended`, `crates/modules/fleet/src/socket.rs:2378`, over
+  `unless_budget_ended`, `crates/modules/fleet/src/socket.rs:2348`). The upgrade's task
   waits there for as long as the database takes, and a slow database is when a daemon
   gives an attempt up and dials again. For a socket the budget ended that wait is over at
   once, and the socket's own task then hears the end in its hello wait. No other place
@@ -2339,7 +2391,7 @@ stateDiagram-v2
   budget's end, and the budget's end is asked once that read has answered and neither
   goodbye was due (`crates/modules/network/src/tunnel.rs:3571`).
 - **The level a pod runs at is the setting's** (`from_setting`,
-  `crates/core/src/ws/budget.rs:591`, read at `crates/api/src/state.rs:524`). The build's
+  `crates/core/src/ws/budget.rs:591`, read at `crates/api/src/state.rs:537`). The build's
   ceiling is `act` since P1, because a device's waiting socket hears its end and closes.
   A tunnel client's and the relay's sockets are ended at `act` only where their role's
   settings are set. A person's seats go as far as the level since P2,
@@ -2393,7 +2445,7 @@ stateDiagram-v2
   socket is left 90 s (`REPLACED_FOR`, `crates/core/src/ws/budget.rs:190`), and a seat
   keeps sixteen of them (`REPLACED_KEPT`, `:186`). Past either, `act` drops the socket
   with nothing written, as it drops a device's (`seat_end`,
-  `crates/api/src/ws/handler.rs:385`).
+  `crates/api/src/ws/handler.rs:384`).
   A replaced socket that carries a call or a session is not ended by its time: a page
   that has dialed again has its call on the older socket until it takes it over. Past its
   time, its task asks the table again as soon as nothing runs on it, and `act` drops it
@@ -2410,13 +2462,13 @@ stateDiagram-v2
   `crates/core/src/ws/budget.rs:406`). Its page reads the line
   `{"type":"socket:seat_ended"}` and then a close frame with the code 4030 and the reason
   `seat-ended`, on its connection's queue behind what that holds (`tell_page`,
-  `crates/api/src/ws/handler.rs:524`). The page answers with its own close, within 5 s or
+  `crates/api/src/ws/handler.rs:523`). The page answers with its own close, within 5 s or
   the socket is dropped, and waits for its person (`park`, `ui/src/stores/ws.ts:746`).
 - **When every seat carries a call or a session, the newest page is the one told**, as
   its socket's first frames and with no `connected` frame ahead of them, and nothing live
   is cut.
 - **A dial that names no page is a seat of its own.** At the ceiling `act` answers it 429
-  ahead of its upgrade (`at_the_ceiling`, `crates/api/src/ws/handler.rs:106`), and no seat
+  ahead of its upgrade (`at_the_ceiling`, `crates/api/src/ws/handler.rs:105`), and no seat
   ends for it.
 - **A seat carries work while a module holds a mark on one of its connections**
   (`SocketBudget::mark`, `crates/core/src/ws/budget.rs:1642`). The module names the
@@ -2534,7 +2586,7 @@ writes no registration; the registration in place stays while sockets that send 
 come and go, at the number and at their wait; and the kill switches end none.
 
 Six unit tests drive the hello wait under a budget on a loopback socket
-(`budgeted_hello_on_loopback`, `crates/modules/fleet/src/socket.rs:3079`): the oldest
+(`budgeted_hello_on_loopback`, `crates/modules/fleet/src/socket.rs:3100`): the oldest
 waiting socket is dropped and the newest stays, at `shadow` every socket stays, a socket
 whose hello is read is never the one ended, a socket told to end is dropped with its
 hello already sent, and is counted, one whose first frame is no hello ends as the
@@ -2543,7 +2595,7 @@ the upgrade's wait: the end is heard while the work is out and the work goes on,
 socket that is already ended starts none.
 
 Nine unit tests hold the end of a person's socket by the budget (`serve`,
-`crates/api/src/ws/handler.rs:459`, and `seat_end`, `:385`). A told page reads what its
+`crates/api/src/ws/handler.rs:458`, and `seat_end`, `:384`). A told page reads what its
 connection had queued, then the line and the close frame, and its own close ends the
 socket. A page that does not answer is dropped at the bound, the writer's end ends that
 wait at once, and a dropped socket is written nothing. The seat's end is heard as told at
@@ -2568,7 +2620,7 @@ connection ends, and a mark kept after its connection's close goes at the next c
 while a keep for a connection whose sender has closed keeps nothing. The pod's table ends
 a person's idle seat at `act` and none at
 `shadow` (`at_act_the_pods_table_ends_a_persons_idle_seat_at_the_ceiling`,
-`crates/api/src/state.rs:619`), and the table's own test holds the same with the hour's
+`crates/api/src/state.rs:635`), and the table's own test holds the same with the hour's
 `seats.level` (`a_persons_seats_go_as_far_as_the_tables_level_and_the_hour_says_it`,
 `crates/core/src/ws/budget.rs:2744`).
 The table keeps a replaced socket that carries a call past its time, wakes its task when

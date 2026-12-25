@@ -641,7 +641,7 @@ device offers ICE host candidates on its IPv6 addresses. One read decides that
 (`HostV6::now`, `crates/tunnel-core/src/transport/host_v6/mod.rs:522`), and two
 filters apply it: each remote-desktop session's (`RcOverlay::local_ip_filter`,
 `agents/roomlerd/src/rc_overlay.rs:866`) and each tunnel data-channel peer's
-(`host_ip_filter`, `crates/tunnel-core/src/transport/webrtc_dc.rs:381`). It is on
+(`host_ip_filter`, `crates/tunnel-core/src/transport/webrtc_dc.rs:405`). It is on
 by default, and the daemon never turns it off by itself, so on a device where
 nobody can run `roomler config set`, such as a GPO-locked desktop, a push is an
 admin's only lever. It rides the same document on `color_description`'s terms. It

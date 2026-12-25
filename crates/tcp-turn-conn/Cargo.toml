@@ -25,6 +25,12 @@ version = "0.26"
 default-features = false
 features = ["logging", "tls12", "ring"]
 
+# #2781: names who issued the certificate a TURN server showed. The release
+# webrtc's DTLS already resolves.
+[dependencies.x509-parser]
+version = "0.16"
+default-features = false
+
 [dependencies.webpki-roots]
 version = "0.26"
 

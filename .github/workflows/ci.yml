@@ -1687,7 +1687,7 @@ jobs:
       - name: cargo test the agent's Mac-only units
         if: matrix.part == 1
         run: |
-          cargo test -p roomlerd --lib --features clipboard,enigo-input -- macos_supervisor:: input::layout_mac:: apps:: macos_spawn:: thread_dump:: encode::clock:: exec::tests::a_command_keeps_only_its_standard_streams exec::mac_console_lookup_tests companion::tray_start_tests:: power:: consent_relay:: person_socket::machine_reply_tests:: one_row:: one_row_home:: helper_gate:: indicator::panel_gate:: indicator::console_watch:: indicator::exit_net:: daemon_error:: app::no_enrollment_exit_tests:: app::config_at_start:: indicator::session_panel:: delegate::tests::a_panel_question_is_read_on_the_attached_channel_only delegate::tests::the_panel_word_is_kept_by_equality localapi_state::tests::a_session_panel_click_on_the_roots_question_takes_the_apps_road consent::tests:: instance_lock:: credential_rotation:: key_order:: signaling::key_order_tests:: remote_config::tests::a_key_order_changes_an_overlay_off_orgs_entry probe_target:: capture::pace:: media_window:: capture::stage::tests::a_staged_frame_counts_every_frame_it_replaced_past_the_motion_s_cap capture::stage::tests::a_reopen_counts_every_frame_it_drains_from_the_slot
+          cargo test -p roomlerd --lib --features clipboard,enigo-input -- macos_supervisor:: input::layout_mac:: apps:: macos_spawn:: thread_dump:: encode::clock:: exec::tests::a_command_keeps_only_its_standard_streams exec::mac_console_lookup_tests companion::tray_start_tests:: power:: consent_relay:: person_socket::machine_reply_tests:: one_row:: one_row_home:: helper_gate:: indicator::panel_gate:: indicator::console_watch:: indicator::exit_net:: daemon_error:: app::no_enrollment_exit_tests:: app::config_at_start:: indicator::session_panel:: delegate::tests::a_panel_question_is_read_on_the_attached_channel_only delegate::tests::the_panel_word_is_kept_by_equality localapi_state::tests::a_session_panel_click_on_the_roots_question_takes_the_apps_road consent::tests:: instance_lock:: credential_rotation:: key_order:: signaling::key_order_tests:: remote_config::tests::a_key_order_changes_an_overlay_off_orgs_entry probe_target:: capture::pace:: media_window:: post_install::mac_record:: capture::stage::tests::a_staged_frame_counts_every_frame_it_replaced_past_the_motion_s_cap capture::stage::tests::a_reopen_counts_every_frame_it_drains_from_the_slot
 
       # FR-135 R12 (FR-167 #4996) — the vendored scrap's tests on the Mac, whose
       # capturer waits in `FrameSlot` for its stream's delivery: the slot's
@@ -3427,13 +3427,13 @@ jobs:
             timeout: 15
             patches: webrtc-sctp webrtc-ice rtp
             args: --lib
-          # Since FR-148 P4 the fork holds the carrier rank, and
-          # agent_carrier_rank_test.rs is its only proof: the candidates'
-          # priorities, the pair order, the follow gate and the checks after
-          # the first selection, against a real TURN server on vnet.
+          # agent_carrier_rank_test.rs is the only proof of FR-148 P4's rank,
+          # against a real TURN server on vnet; #2781's gather cell reads what
+          # the turn fork says of a server that never answers.
           - crate: webrtc-ice
             runner: ubuntu-latest
             timeout: 15
+            patches: turn
             args: --lib
           - crate: webrtc-sctp
             runner: ubuntu-latest
@@ -3876,3 +3876,29 @@ jobs:
       - uses: actions/checkout@v4
       - name: rc-pair.cjs, rc-rig.cjs and rc-path-timeline.cjs self-tests
         run: node scripts/rc-pair.cjs --self-test && node scripts/rc-rig.cjs --self-test && node scripts/rc-path-timeline.cjs --self-test
+
+  install-fetch:
+    # #3509 — what the two served install scripts do when a download fails: a
+    # 504 kept for one address, a body cut part-way, a 404. Their own download
+    # functions run against a server on the runner's loopback, under the shells
+    # people have: dash and bash, Windows PowerShell 5.1 and PowerShell 7.
+    # Needs only Node and the checkout, and takes a minute or two, so it runs on
+    # every pull request with no `needs`.
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: Install scripts retry a failed download (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fail the scripts' downloads and read what they do
+        run: node scripts/install-fetch-check.cjs

@@ -137,11 +137,21 @@ impl AppState {
         let pod = crate::cluster::identity::PodIdentity::resolve(settings.app.pod_id.clone());
         tracing::info!(pod_id = %pod.pod_id, epoch = %pod.epoch, "cluster identity resolved");
 
-        let redis_pubsub = match RedisPubSub::from_settings(&settings.redis, pod.origin()).await {
-            Ok(ps) => Some(Arc::new(ps)),
+        use roomler_core::ws::redis_pubsub::{answered_before, remember_it_answered};
+        let known = answered_before(&db).await;
+        let connected = RedisPubSub::from_settings(&settings.redis, pod.origin(), known).await;
+        let redis_pubsub = match connected {
+            Ok(ps) => {
+                if !known {
+                    remember_it_answered(&db).await;
+                }
+                Some(Arc::new(ps))
+            }
             Err(e) => {
                 tracing::warn!(
-                    "Failed to initialize Redis Pub/Sub: {} — cross-instance WS delivery disabled",
+                    "Failed to initialize Redis Pub/Sub: {} — this server runs without Redis, as \
+                     the only pod. With a Redis, start it and restart this server; without one, \
+                     an empty ROOMLER__REDIS__URL skips the wait",
                     e
                 );
                 None
@@ -343,6 +353,9 @@ impl AppState {
             // once every module is composed.
             mounted: roomler_core::state::MountedModules::default(),
         };
+        // #5059 — this process on record, ahead of the first socket that
+        // names it.
+        roomler_core::cluster::process::start(&core).await;
         // FR-69 P2 — the module crates, after the core and before the host
         // state that mounts them.
         let modules = crate::compose::Modules::init(core.clone(), &core.settings).await?;
@@ -552,6 +565,9 @@ pub async fn shutdown_cleanup(state: &AppState) {
     // FR-162 — the pod's last socket hour, a short one, goes on record: a
     // roll would otherwise leave a gap in every pod's count. Bounded.
     roomler_core::ws::budget_record::record_now(state).await;
+    // #5059 — this process stops now, and says so: what its sockets leave
+    // open is another pod's to end, at this time. Bounded.
+    roomler_core::cluster::process::stop(state).await;
 }
 
 #[cfg(test)]

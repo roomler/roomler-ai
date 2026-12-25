@@ -291,12 +291,30 @@ impl Module for ConferenceState {
     /// every `in_progress` room is ended and its orphaned sessions closed.
     /// Leader-gated — the host runs it under its startup lease, exactly where
     /// it ran inline before P4.
+    ///
+    /// #5056 — and the call sessions of a pod that is gone, on every pod: at
+    /// its boot, which finds the lease taken when it follows another's, and
+    /// then each minute. Each leave is a compare on the session being open.
     fn jobs(&self) -> Vec<Job> {
-        let state = self.clone();
-        vec![Job::at_startup("stale-call-reset", true, move || {
-            let state = state.clone();
-            async move { maintenance::stale_call_reset(&state).await }
-        })]
+        let (reset, boot, tick) = (self.clone(), self.clone(), self.clone());
+        let gone = |state: Self| async move {
+            maintenance::end_call_sessions_of_gone_pods(&state)
+                .await
+                .map(|_| ())
+        };
+        vec![
+            Job::at_startup("stale-call-reset", true, move || {
+                let state = reset.clone();
+                async move { maintenance::stale_call_reset(&state).await }
+            }),
+            Job::at_startup("gone-pod-call-sessions", false, move || gone(boot.clone())),
+            Job::every(
+                "gone-pod-call-sessions-sweep",
+                maintenance::SWEEP_EVERY,
+                false,
+                move || gone(tick.clone()),
+            ),
+        ]
     }
 
     /// C-4 — release this pod's media claims so a graceful deploy hands each

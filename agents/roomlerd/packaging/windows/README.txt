@@ -197,11 +197,11 @@ per-Machine MSI is listed as "Roomler (per-Machine)". A machine
 installed by an older release still lists
 "Roomler Agent" / "Roomler Agent (per-Machine)" until its next update.
 
-NOTE (per-User MSI): the Add/Remove record lives ONLY in the HKCU hive
-of the account that ran the install. If the install ran from an
-elevated shell using a DIFFERENT admin account (over-the-shoulder UAC),
-your Settings > Apps will not show it — look under that admin account,
-or use one of the account-independent routes below.
+NOTE (per-User MSI): the install belongs to the account that ran it, and
+only that account can remove it, with no administrator needed. If it ran
+from an elevated shell using a DIFFERENT admin account (over-the-shoulder
+UAC), sign in as that account to remove it. Settings > Apps can show it
+to other accounts too, on Windows 11.
 
 From PowerShell (either finds the product code for you):
 

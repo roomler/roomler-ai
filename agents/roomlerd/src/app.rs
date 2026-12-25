@@ -737,6 +737,10 @@ enum Command {
         /// update is available.
         #[arg(long)]
         check_only: bool,
+        /// Install the newest release even where this device holds it back: its
+        /// install failed here twice, or this device went back from it.
+        #[arg(long, conflicts_with = "check_only")]
+        retry_held: bool,
     },
     /// (internal) Remove cross-flavour MSI install leftovers before
     /// the fresh install lands. Invoked by the MSI's WiX custom action
@@ -2321,7 +2325,10 @@ async fn daemon_main() -> Result<()> {
             }
         }
         Command::Rc { disconnect } => rc_cmd(disconnect.as_deref()).await,
-        Command::SelfUpdate { check_only } => self_update_cmd(check_only).await,
+        Command::SelfUpdate {
+            check_only,
+            retry_held,
+        } => self_update_cmd(check_only, retry_held, &config_path).await,
         Command::EnableSystemContext { no_restart } => enable_system_context_cmd(no_restart),
         Command::DisableSystemContext { no_restart } => disable_system_context_cmd(no_restart),
         Command::KeepSystemContext { no_restart } => keep_system_context_cmd(no_restart),
@@ -2749,7 +2756,7 @@ pub(crate) fn rollback_attention_msg(
     }
     msg.push_str(
         "\nRecommended action: download the previous installer from\n\
-         https://github.com/gjovanov/roomler-ai/releases\n\
+         https://github.com/roomler/roomler-ai/releases\n\
          and reinstall manually.",
     );
     msg
@@ -2770,7 +2777,7 @@ pub(crate) fn crash_loop_no_rollback_msg(current: &str, target: &str, crash_coun
          usual when a newer release is published.\n\n\
          To go back sooner: set auto_update = false in this device's config.toml, \
          uninstall Roomler, then install {target} from\n\
-         https://github.com/gjovanov/roomler-ai/releases\n\
+         https://github.com/roomler/roomler-ai/releases\n\
          With updates left on, it takes {current} again at its first check.",
         win_min = config::CRASH_WINDOW_SECS / 60,
     )
@@ -4721,10 +4728,22 @@ async fn run_cmd(
                         path = %installer_path.display(),
                         "rollback installer downloaded — spawning + exiting"
                     );
+                    // #3346 — first the release this leaves, so that the older one
+                    // does not take it again at its next check. Not in the config: the
+                    // clean-run promotion resets what that knows of the crash loop.
+                    // It waits for a record in use, so not on this thread.
+                    let held = roomlerd::held_release::Store::here();
+                    let noted = held.clone();
+                    let why = format!("{} crashes; back to {target}", cfg.crash_count);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        noted.rolled_back(env!("CARGO_PKG_VERSION"), &why)
+                    })
+                    .await;
                     if let Err(e) =
                         updater::spawn_installer_with_watch(&installer_path, Some(&latest))
                     {
                         tracing::error!(error = %e, "rollback installer spawn failed");
+                        held.did_not_leave(current_pkg);
                         // FR-53: the build being accused, so a later healthy
                         // connect from a different one can clear this.
                         let _ = notify::raise_rollback_attention(
@@ -4749,6 +4768,8 @@ async fn run_cmd(
                     }
                 }
                 updater::CheckOutcome::Skipped(reason)
+                | updater::CheckOutcome::HeldBack { why: reason, .. }
+                | updater::CheckOutcome::WaitsForRestart { why: reason, .. }
                 | updater::CheckOutcome::Unreachable(reason) => {
                     tracing::error!(%reason, "rollback fetch skipped — operator action required");
                     let _ = notify::raise_rollback_attention(
@@ -4793,6 +4814,8 @@ async fn run_cmd(
             );
         }
     }
+    // #5125 — the release that runs is not one to leave alone, whoever put it here.
+    roomlerd::held_release::Store::here().found_running(current_pkg);
     // FR-155 P3b — the bookkeeping's hold ends with the rollback's last mark.
     // What the start kept while another run held the lock is written by its
     // settle, started with the LocalAPI below, once that lock is free.
@@ -4812,6 +4835,7 @@ async fn run_cmd(
         updater::opt_out_marker(),
     );
     let auto_update_enabled = auto_update == updater::AutoUpdate::On;
+    updater::note_updates_itself(auto_update_enabled);
     let update_interval = updater::resolve_check_interval(&cfg);
     // S1a — forced-update trigger channel (rc:agent.update → run_periodic),
     // installed only when the updater runs: with it off a push reports
@@ -5443,8 +5467,8 @@ async fn run_cmd(
         });
     }
     // #4367 — how the LocalAPI tells a tenant's live data plane from a dead
-    // one while that org's control socket is down: its overlay runtime still
-    // runs. A build without the overlay holds no mesh at all.
+    // one, that org's control socket up or down (#4461): its overlay runtime
+    // still runs. A build without the overlay holds no mesh at all.
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     let runtime_alive: localapi_state::RuntimeAlive =
         std::sync::Arc::new(roomlerd::overlay::runtime_alive);
@@ -5732,12 +5756,8 @@ async fn run_cmd(
         let remote_cfg_org = remote_cfg.clone();
         let rc_sessions_org = rc_sessions.clone();
         let org_cfg = cfg.for_org(&org);
-        let (org_view_tx, org_view_rx) =
-            tokio::sync::watch::channel(tunnel_core::localapi::OverlayView::default());
-        // Keep the receiver: this is what lets `peers` show this org.
-        if let Ok(mut v) = org_views.lock() {
-            v.push((org.label.clone(), org_view_rx));
-        }
+        // Registered: this is what lets `peers` show this org.
+        let org_view_tx = localapi_state::org_view(&org_views, &org);
         let org_slot: signaling::RttSampleSlot = Default::default();
         let org_hub = roomlerd::tunnel::client_mgr::TunnelClientHub::new(
             env!("CARGO_PKG_VERSION").to_string(),
@@ -5908,11 +5928,8 @@ async fn run_cmd(
                     }
                 };
                 let org_cfg = base.for_org(&org);
-                let (org_view_tx, org_view_rx) =
-                    tokio::sync::watch::channel(tunnel_core::localapi::OverlayView::default());
-                if let Ok(mut v) = org_views_for_join.lock() {
-                    v.push((org.label.clone(), org_view_rx));
-                }
+                // #4461 — the org's own channel, when its loop is re-spawned.
+                let org_view_tx = localapi_state::org_view(&org_views_for_join, &org);
                 let org_slot: signaling::RttSampleSlot = Default::default();
                 let org_hub = roomlerd::tunnel::client_mgr::TunnelClientHub::new(
                     env!("CARGO_PKG_VERSION").to_string(),
@@ -6105,6 +6122,8 @@ async fn run_cmd(
                     // at InProgress for good. Healthy this long, this daemon can say.
                     // FR-67 P5 — and the install word says what it settled.
                     let again = post_install::settle_record(&pkg);
+                    // #5125 — the start says nothing while an installer is at work.
+                    roomlerd::held_release::Store::here().found_running(&pkg);
                     roomlerd::health_words::refresh_soon();
                     if let Some(wait) = again {
                         tokio::select! {
@@ -6908,7 +6927,22 @@ async fn netd_cmd() -> Result<()> {
     }
 }
 
-async fn self_update_cmd(check_only: bool) -> Result<()> {
+/// #5125 — `self-update --retry-held` where a root helper installs. What another account
+/// left at the ask's path keeps the ask out, and only the helper can clear it: it is woken
+/// for that.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn ask_the_helper_for_the_held_release() -> Result<()> {
+    updater::ask_helper_to_try_again()
+        .inspect_err(|_| {
+            let _ = updater::queue_update_check();
+        })
+        .context(
+            "could not ask the root update helper for the release it holds back; it clears what \
+             is in the way at its next run, so ask again in a few minutes",
+        )
+}
+
+async fn self_update_cmd(check_only: bool, retry_held: bool, config_path: &PathBuf) -> Result<()> {
     // macOS: installs are owned by the root update helper
     // (com.roomler.update). A non-root invocation used to download the
     // whole pkg and then fail the spawn on the euid guard — queue the
@@ -6924,6 +6958,11 @@ async fn self_update_cmd(check_only: bool) -> Result<()> {
         // this string, so "Apply update" in the companion pointed at a log that no
         // longer exists on any Mac it had migrated. docs/fr/FR-46
         //
+        // #4484 — with no helper on this Mac nobody reads the wake: neither ask nor
+        // wake, and say so.
+        let Some(queued) = roomlerd::helper_gate::queued_or_says_why() else {
+            return Ok(());
+        };
         // FR-151 — first the person's own ask, recorded by the daemon behind
         // this account's OWN socket (never the system one, so it can never land
         // in a root daemon); the helper then installs over this person's own
@@ -6939,14 +6978,12 @@ async fn self_update_cmd(check_only: bool) -> Result<()> {
             .is_ok_and(|asked| asked.is_ok()),
             None => false,
         };
+        if retry_held {
+            ask_the_helper_for_the_held_release()?;
+        }
         return match updater::queue_update_check() {
             Ok(()) => {
-                println!(
-                    "Queued for the root update helper (com.roomler.update).\n\
-                     Watch: /var/log/roomler/update.log\n\
-                     (If this Mac set /etc/roomler/disable-auto-update, updates are manual:\n\
-                      sudo installer -pkg <pkg> -target /)"
-                );
+                println!("{queued}");
                 if recorded {
                     // #4423 — what the helper waits for depends on this Mac: a
                     // root half or none. The person's look is the connect alone
@@ -6984,6 +7021,9 @@ async fn self_update_cmd(check_only: bool) -> Result<()> {
     // `--check-only` touches nothing.
     #[cfg(target_os = "linux")]
     if !check_only && let Some(link) = updater::helper_owns_updates() {
+        if retry_held {
+            ask_the_helper_for_the_held_release()?;
+        }
         return match updater::queue_update_check() {
             Ok(()) => {
                 println!(
@@ -7004,26 +7044,26 @@ async fn self_update_cmd(check_only: bool) -> Result<()> {
     // afterwards `/proc/self/exe` names the replaced image (`… (deleted)`).
     #[cfg(target_os = "linux")]
     let exe_before_install = std::env::current_exe().ok();
-    let outcome = updater::check_once().await;
+    let rule = if retry_held {
+        updater::HeldRule::TryAgain
+    } else {
+        updater::HeldRule::LeaveAlone
+    };
+    // #5132 — the daemon reads this at its start; here it is only for what is said.
+    let setting = node_env("AUTO_UPDATE").or_else(|| {
+        let cfg = config::load_without_writing(config_path).ok()?;
+        (cfg.auto_update == Some(false)).then(|| "0".to_string())
+    });
+    let auto_update = updater::auto_update_decision(setting.as_deref(), updater::opt_out_marker());
+    updater::note_updates_itself(auto_update == updater::AutoUpdate::On);
+    let (outcome, says) = updater::check_for_a_person(rule, check_only).await;
+    println!("{says}");
     match outcome {
-        updater::CheckOutcome::UpToDate { current, latest } => {
-            println!("Up to date (current: {current}, latest: {latest})");
-            Ok(())
-        }
         updater::CheckOutcome::UpdateReady {
-            current,
             latest,
             installer_path,
-        } => {
-            if check_only {
-                println!("Update available: {current} -> {latest}");
-                println!("(skipping install — --check-only)");
-                return Ok(());
-            }
-            println!(
-                "Update available: {current} -> {latest}. Installer at {}. Spawning + exiting.",
-                installer_path.display()
-            );
+            ..
+        } if !check_only => {
             // rc.18: route through spawn_installer_with_watch so the
             // manual self-update produces a `last-install.json` trail
             // (matches the BG auto-update path). The watcher subprocess
@@ -7062,14 +7102,7 @@ async fn self_update_cmd(check_only: bool) -> Result<()> {
             }
             std::process::exit(0);
         }
-        updater::CheckOutcome::Skipped(reason) => {
-            println!("Update check skipped: {reason}");
-            Ok(())
-        }
-        updater::CheckOutcome::Unreachable(reason) => {
-            println!("Update check could not reach the release server: {reason}");
-            Ok(())
-        }
+        _ => Ok(()),
     }
 }
 

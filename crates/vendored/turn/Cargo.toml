@@ -15,8 +15,27 @@
 #     ended on the first error of any kind; on any other conn, the TURNS/TCP
 #     adapter among them, they still do. The client's loop also drops a
 #     datagram it cannot handle and reads on, where upstream's ended.
+#   - src/client/mod.rs (#2781): an allocation nobody answered ends with
+#     `ErrAllRetransmissionsFailed` (`answered`), where upstream's read a
+#     NONCE from the empty message of the failed transaction and said
+#     "attribute not found". A server that answered once and then fell silent
+#     is told from one nobody hears, and so is a resend this host refused:
+#     src/client/transaction.rs hands on that send's own error. Cells:
+#     src/client/no_answer_test.rs.
 #   - src/read_loops_test.rs, declared in src/lib.rs: the cells of the
 #     three loops and of src/read_past.rs (#4964).
+#   - a peer's channel outlives a failed bind (#4971): src/client/binding.rs
+#     keeps the binding and says when to try again, and
+#     src/client/relay_conn.rs does so in `send_to`, where upstream's forgot
+#     the channel, or kept it as failed for good. `bind` waits for its
+#     answer with no lock on the client: `start_transaction`, the sending
+#     half of `perform_transaction` (src/client/mod.rs), which also takes out
+#     the transaction of a request that could not be sent. A 438 answer's new
+#     nonce is used at once, where upstream's bind threw it away. The first
+#     failure in a row and the bind that ends them are logged from
+#     src/client/binding.rs.
+#   - src/client/relay_conn/rebind_test.rs, declared in
+#     src/client/relay_conn.rs: the cells of those (#4971).
 
 [package]
 edition = "2021"

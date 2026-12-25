@@ -83,6 +83,11 @@ impl HeldBack {
         self.moved(session, now);
     }
 
+    #[cfg(test)]
+    pub(super) fn rows_len(&self) -> usize {
+        self.rows.len()
+    }
+
     /// `session` is gone. What it owes stays owed. With no reading left that
     /// can show a hold which had begun unseen, the modifiers let go lately are
     /// in doubt, and the watch says. They are not owed as they are: after a

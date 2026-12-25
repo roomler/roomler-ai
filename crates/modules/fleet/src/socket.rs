@@ -701,6 +701,8 @@ pub async fn handle_agent_socket(
     // #4676 — what this connection writes for the `rc:rpc.result`s the Hub
     // did not resolve ([`ResultLines`]).
     let mut results = ResultLines::default();
+    // #4062 — the presence refresh of the last heartbeat.
+    let mut presence_refresh: Option<tokio::task::JoinHandle<()>> = None;
 
     // Read loop. rc.53: wrapped in `tokio::select!` so the Hub's
     // displacement-cancel notify exits this loop within milliseconds
@@ -1201,13 +1203,26 @@ pub async fn handle_agent_socket(
                                 // on STILL holding the hub slot (an admin-kicked
                                 // agent whose socket lingers must not re-assert
                                 // a record the hub no longer serves).
+                                // #4062 — beside the loop, one at a time: a
+                                // Redis that does not answer must not hold the
+                                // device's next frame for the 3 s bound, and
+                                // the next heartbeat refreshes it anyway.
                                 if state.rc_hub.is_agent_online(agent_id)
+                                    && presence_refresh
+                                        .as_ref()
+                                        .is_none_or(|refresh| refresh.is_finished())
                                     && let (Some(redis), Some(token)) =
                                         (&state.redis_pubsub, &presence_token)
-                                    && let Err(e) =
-                                        redis.agent_presence_set(&agent_hex, token).await
                                 {
-                                    debug!(%agent_id, %e, "agent presence refresh failed");
+                                    let (redis, token) = (redis.clone(), token.clone());
+                                    let agent_hex = agent_hex.clone();
+                                    presence_refresh = Some(tokio::spawn(async move {
+                                        if let Err(e) =
+                                            redis.agent_presence_set(&agent_hex, &token).await
+                                        {
+                                            debug!(agent_id = %agent_hex, %e, "agent presence refresh failed");
+                                        }
+                                    }));
                                 }
                             }
                         }
@@ -1226,6 +1241,12 @@ pub async fn handle_agent_socket(
         }
     };
 
+    // Ended, not left running: a refresh sent after the teardown's release
+    // would bring this connection's presence record back.
+    if let Some(refresh) = presence_refresh.take() {
+        refresh.abort();
+        let _ = refresh.await;
+    }
     teardown(
         Teardown {
             state: &state,

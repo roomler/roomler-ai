@@ -231,7 +231,7 @@ The no-command text, for R1 and R3 when a condition fails:
       It has to be <name>'s own before `sudo roomlerd one-row` can make this Mac one row;
       see docs/installation.md, section "Which account each step of the package's script writes as".
 
-That section is `docs/installation.md:4180`; P1 adds one-row's row to it. The lines are `chown_words`
+That is the heading of a section of its own there, below "macOS"; P1 adds one-row's row to it. The lines are `chown_words`
 (`one_row.rs:1514`) and `folder_words` (`:1647`), with `r5_words` (`:1693`); `refusals` (`:2136`) says them.
 
 ### Refusals at Plan
@@ -745,12 +745,12 @@ where macOS does not. Cell C8 reads it.
 
 The docs:
 
-- `docs/installation.md`, "The migration (FR-43 P3c)" (`docs/installation.md:3815`, its sequence at `:3908`): the
+- `docs/installation.md`, "The migration (FR-43 P3c)", with the `sequenceDiagram` of `sudo roomlerd one-row` in it: the
   person's child, root's records, the refusals and the revert of older Macs, with the conversion as a mermaid
   sequence.
-- `docs/installation.md`, "Which account each step of the package's script writes as" (`:3994`): one-row's row, and
+- `docs/installation.md`, "Which account each step of the package's script writes as": one-row's row, and
   what D8 decides.
-- `docs/installation.md`, where the give-up's line is described (`:3377-3468`): what D8 decides, in its place.
+- `docs/installation.md`, where the give-up's line is described (the same section): what D8 decides, in its place.
 - `docs/fr/FR-43-macos-single-enrollment.md`: the P3c row (`:76`) points here.
 - The module docs: `one_row.rs:3-115` (the step table) and `one_row_home.rs:3-70`.
 - `docs/README.md`: the `installation.md` row names the rule.

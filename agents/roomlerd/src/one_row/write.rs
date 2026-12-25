@@ -709,7 +709,9 @@ mod tests {
             ("app.rs config::save(", 7),
             ("app.rs config::save_fresh(", 2),
             ("app.rs config::load(", 2),
-            ("app.rs config::load_without_writing(", 2),
+            // The third is `self-update`'s read of whether this device updates
+            // itself (#5132): it writes nothing, so it takes no lock.
+            ("app.rs config::load_without_writing(", 3),
             ("app.rs config::load_existing_as_found(", 1),
             ("app.rs config::load_as_found(", 1),
             ("app.rs config::load_as_found_without_writing(", 1),

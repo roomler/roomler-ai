@@ -184,6 +184,10 @@ async fn belt_fallback(state: &ConferenceState, rid: &ObjectId, is_join: bool) -
     MediaRoute::Local { create }
 }
 
+/// What a person is told of a command that Redis lost on its way to the pod
+/// serving the room (#4062): the conference is where it was.
+const NO_ANSWER: &str = "The conference server did not answer — please try again";
+
 /// Forward one viewer command to the owning pod. Sends the viewer a
 /// `media:error` on terminal failure. Returns whether the owner acked.
 pub async fn forward_media_cmd(
@@ -247,7 +251,11 @@ pub async fn forward_media_cmd(
                 Err(e) => {
                     debug!(%e, "media.cmd retry toward re-declared owner failed");
                     if !best_effort {
-                        media_error(state, connection_id, "Conference moved — please rejoin").await;
+                        let why = match e {
+                            BusError::Redis(_) => NO_ANSWER,
+                            _ => "Conference moved — please rejoin",
+                        };
+                        media_error(state, connection_id, why).await;
                     }
                     false
                 }
@@ -261,12 +269,20 @@ pub async fn forward_media_cmd(
             media_error(state, connection_id, &format!("Conference error: {reason}")).await;
             false
         }
-        // Deadline/Redis — the owner is presumed dead: prune the record
+        // Deadline — the owner is presumed dead: prune the record
         // we acted on (compare-DEL against what we observed) so the next
         // join re-claims on a live pod. Never for a view: a dropped report
-        // is no evidence that the owner is dead.
+        // is no evidence that the owner is dead. Never for a Redis error
+        // either (#4062): it says nothing about the owner, and may even hide
+        // that the owner got the command. Without its claim the owner folds
+        // the room at its next refresh, and everyone in it rejoins.
         Err(e) if best_effort => {
             debug!(%owner_pod, %e, "media:view forward failed, report dropped (no prune)");
+            false
+        }
+        Err(e @ BusError::Redis(_)) => {
+            warn!(%owner_pod, %e, "media.cmd not relayed: Redis did not answer; the owner's claim stays");
+            media_error(state, connection_id, NO_ANSWER).await;
             false
         }
         Err(e) => {

@@ -146,8 +146,41 @@
 //! What has to go on waiting is looked after by the service host, which takes the
 //! delete out once the copy is gone ([`pending_ops::plan_copy_gone`],
 //! `agents/roomlerd/src/win_service/boot_ops.rs`).
+//!
+//! ## #5196 — the service is stopped before Windows Installer looks
+//!
+//! With Restart Manager off for the package (#5122) Windows Installer looks for files
+//! in use itself: in `InstallValidate` it goes through every module of every process,
+//! once for the new product and once for the removal of the old one. On a PC with many
+//! processes one look took 7.5 min. It looks only where one of the package's files, by
+//! its path, is open, and in an update that was our own service.
+//!
+//! - [`msi::StopServiceFirst`]: immediate, right before `InstallValidate`, on an
+//!   upgrade, a repair and a reinstall. Only the new package's immediate actions run
+//!   before both looks. It is the service manager's Stop, the one the later step
+//!   sends, and in here rather than in `roomlerd service stop`: a program that ran
+//!   from the install folder would be in use itself, an older release may not know the
+//!   verb, and only a DLL can hand on that the service has to come back.
+//! - It stops the service only where that spares the look. A program of somebody
+//!   else's that has a file of ours open, a plain handle included, brings the look
+//!   back, and then the service would be down for all of it (209 s measured). So it
+//!   asks first who has our files open, once more when the service is down, and starts
+//!   it again at once where somebody came ([`stop_first`]).
+//! - It picks its moment: it watches for 3 s first, and a program that opens a file of
+//!   ours again and again leaves the service running. The desktop app's own runs of
+//!   `roomlerd` come every 10 s: the stop goes between two ([`stop_first::APP_ROUND`]).
+//!   They are over before the next question, so they are read from the list of the
+//!   processes, taken one after another.
+//! - It waits for the program of ours that started `msiexec`: the updater starts the
+//!   watcher of its install after that.
+//! - [`msi::StartServiceAgain`]: immediate, as the install ends in an error or is
+//!   cancelled. An immediate action has no rollback partner, and nothing else starts
+//!   the service where a run ends before `InstallInitialize`.
+//!
+//! Every doubt leaves the service running for the step that has stopped it so far.
 
 pub mod carry;
+pub mod stop_first;
 
 #[cfg(windows)]
 pub use roomler_boot_ops::boot_values;
@@ -155,3 +188,5 @@ pub use roomler_boot_ops::pending_ops;
 
 #[cfg(windows)]
 pub mod msi;
+#[cfg(windows)]
+pub mod service;

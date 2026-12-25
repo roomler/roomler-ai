@@ -31,13 +31,13 @@ pub use upgrade_codes::{PERMACHINE_UPGRADE_CODE, PERUSER_UPGRADE_CODE};
 
 /// Best-effort metadata about a detected install. Fields are
 /// `Option` because the registry probe may find the UpgradeCode key
-/// (proving an install exists) without resolving every Uninstall
-/// value (corrupted install, key ACL'd, etc.).
+/// (proving an install exists) without resolving every value of the
+/// product's record (corrupted install, key ACL'd, etc.).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InstallInfo {
-    /// `DisplayVersion` from the matching Uninstall subkey.
+    /// `DisplayVersion` from Windows Installer's record of the product.
     pub version: Option<String>,
-    /// `InstallLocation` from the matching Uninstall subkey.
+    /// `InstallLocation` from the same record.
     pub install_location: Option<PathBuf>,
 }
 
@@ -96,7 +96,10 @@ pub(crate) fn decide_from_probe(probe: InstallProbe) -> ExistingInstall {
 pub fn detect_existing_install() -> ExistingInstall {
     #[cfg(target_os = "windows")]
     {
-        decide_from_probe(windows::probe())
+        decide_from_probe(probe_in(
+            &windows::Live,
+            crate::win_token::own_user_sid().as_deref(),
+        ))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -141,8 +144,8 @@ pub struct InstalledProduct {
     /// in the Uninstall key and as accepted by `msiexec /x` (e.g.
     /// `{1317F249-CDA7-4372-92B6-883239BCB780}`).
     pub product_code: String,
-    /// `DisplayVersion` (e.g. `0.3.0.99`); `None` when the Uninstall
-    /// key or value is missing.
+    /// `DisplayVersion` (e.g. `0.3.0.99`); `None` when no record of the
+    /// product has it.
     pub version: Option<String>,
 }
 
@@ -153,7 +156,7 @@ pub struct InstalledProduct {
 pub fn enumerate_installed_products() -> Vec<InstalledProduct> {
     #[cfg(target_os = "windows")]
     {
-        windows::enumerate()
+        enumerate_in(&windows::Live, crate::win_token::own_user_sid().as_deref())
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -161,13 +164,129 @@ pub fn enumerate_installed_products() -> Vec<InstalledProduct> {
     }
 }
 
+/// The hive a flavour's UpgradeCode key is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) enum Hive {
+    /// `HKEY_CURRENT_USER`: this account's own.
+    User,
+    /// `HKEY_LOCAL_MACHINE`.
+    Machine,
+}
+
+/// What this module reads of the registry. A trait, so that the tests read the
+/// layout of a real device, on any platform.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) trait Registry {
+    /// The names of the values of `key`. `None` when it does not open.
+    fn value_names(&self, hive: Hive, key: &str) -> Option<Vec<String>>;
+    /// A string value of `key`. `None` when there is none.
+    fn string(&self, hive: Hive, key: &str, value: &str) -> Option<String>;
+}
+
+/// Where Windows Installer keeps what it knows of each installed product, by the
+/// SID of the account it is installed for. Every account may read it.
+const INSTALLER_USER_DATA: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData";
+/// The account a per-machine product is installed for.
+const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
+
+/// The products of one flavour that Windows Installer has registered: for this
+/// account (per-user) or for the machine. `None` when the flavour's UpgradeCode
+/// key is absent. A key without a readable ProductCode is an empty list.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn products_of(
+    registry: &impl Registry,
+    own_sid: Option<&str>,
+    flavour: Flavour,
+) -> Option<Vec<(String, InstallInfo)>> {
+    let (hive, upgrade_codes, upgrade_code, uninstall, installed_for) = match flavour {
+        Flavour::PerUser => (
+            Hive::User,
+            r"Software\Microsoft\Installer\UpgradeCodes",
+            PERUSER_UPGRADE_CODE,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+            own_sid,
+        ),
+        Flavour::PerMachine => (
+            Hive::Machine,
+            r"SOFTWARE\Classes\Installer\UpgradeCodes",
+            PERMACHINE_UPGRADE_CODE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            Some(LOCAL_SYSTEM_SID),
+        ),
+    };
+    // Our constants are validated by the WiX parity tests; an error here is
+    // "not installed", never a panic.
+    let upgrade_key = format!("{upgrade_codes}\\{}", pack_msi_guid(upgrade_code).ok()?);
+    let packed = registry.value_names(hive, &upgrade_key)?;
+    Some(
+        packed
+            .iter()
+            .filter_map(|packed| Some((packed, unpack_msi_guid(packed).ok()?)))
+            .map(|(packed, code)| {
+                // Windows Installer's own record of the product comes first:
+                // it is under the account the product is installed for. The
+                // entry in Apps has the same values, but Windows 11 puts a
+                // per-user one under HKLM (#3331).
+                let record = installed_for.map(|sid| {
+                    format!(r"{INSTALLER_USER_DATA}\{sid}\Products\{packed}\InstallProperties")
+                });
+                let entry = format!("{uninstall}\\{code}");
+                let read = |value| {
+                    record
+                        .as_deref()
+                        .and_then(|key| registry.string(Hive::Machine, key, value))
+                        .or_else(|| registry.string(hive, &entry, value))
+                };
+                let info = InstallInfo {
+                    version: read("DisplayVersion"),
+                    install_location: read("InstallLocation").map(PathBuf::from),
+                };
+                (code, info)
+            })
+            .collect(),
+    )
+}
+
+/// What each flavour yielded. A flavour whose UpgradeCode key is there is
+/// installed, also when nothing more can be read of it.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn probe_in(registry: &impl Registry, own_sid: Option<&str>) -> InstallProbe {
+    let first = |flavour| {
+        products_of(registry, own_sid, flavour).map(|products| {
+            products
+                .into_iter()
+                .next()
+                .map(|(_, info)| info)
+                .unwrap_or_default()
+        })
+    };
+    InstallProbe {
+        peruser: first(Flavour::PerUser),
+        permachine: first(Flavour::PerMachine),
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn enumerate_in(registry: &impl Registry, own_sid: Option<&str>) -> Vec<InstalledProduct> {
+    [Flavour::PerUser, Flavour::PerMachine]
+        .into_iter()
+        .flat_map(|flavour| {
+            products_of(registry, own_sid, flavour)
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |(product_code, info)| InstalledProduct {
+                    flavour,
+                    product_code,
+                    version: info.version,
+                })
+        })
+        .collect()
+}
+
 #[cfg(target_os = "windows")]
 mod windows {
-    use super::{Flavour, InstallInfo, InstallProbe, InstalledProduct};
-    use crate::install_detect::{
-        PERMACHINE_UPGRADE_CODE, PERUSER_UPGRADE_CODE, pack_msi_guid, unpack_msi_guid,
-    };
-    use std::path::PathBuf;
+    use super::{Hive, Registry};
     use std::ptr;
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
@@ -210,32 +329,6 @@ mod windows {
         } else {
             None
         }
-    }
-
-    /// Return the FIRST value name under the given open key. The
-    /// values under `UpgradeCodes\<packed>` are packed-form ProductCodes;
-    /// the first one is the currently-active install.
-    fn first_value_name(key: &OpenKey) -> Option<String> {
-        let mut name_buf = vec![0u16; 256];
-        let mut name_len: u32 = name_buf.len() as u32;
-        // SAFETY: the buffer length is in-out per RegEnumValueW docs;
-        // we pass valid pointers + correct sizes.
-        let rc = unsafe {
-            RegEnumValueW(
-                key.0,
-                0,
-                name_buf.as_mut_ptr(),
-                &mut name_len,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-        };
-        if rc != ERROR_SUCCESS {
-            return None;
-        }
-        Some(String::from_utf16_lossy(&name_buf[..name_len as usize]))
     }
 
     /// Read a `REG_SZ` or `REG_EXPAND_SZ` value from an open key.
@@ -285,71 +378,6 @@ mod windows {
         Some(String::from_utf16_lossy(&wide_chars))
     }
 
-    /// Look up version + install location for one flavour. Returns
-    /// `None` when the UpgradeCode subkey is missing entirely; returns
-    /// `Some(InstallInfo::default())` when the subkey exists but the
-    /// Uninstall lookup fails (still a valid "is installed" signal).
-    fn probe_one(
-        hive: HKEY,
-        upgrade_codes_subpath: &str,
-        packed_upgrade_code: &str,
-        uninstall_subpath: &str,
-    ) -> Option<InstallInfo> {
-        let upgrade_path = format!("{upgrade_codes_subpath}\\{packed_upgrade_code}");
-        let upgrade_key = open_subkey_read(hive, &upgrade_path)?;
-
-        let Some(packed_product) = first_value_name(&upgrade_key) else {
-            // UpgradeCode key exists but is empty — treat as installed
-            // but with no version metadata.
-            return Some(InstallInfo::default());
-        };
-        drop(upgrade_key);
-
-        let Ok(canonical_product) = unpack_msi_guid(&packed_product) else {
-            return Some(InstallInfo::default());
-        };
-
-        let uninstall_path = format!("{uninstall_subpath}\\{canonical_product}");
-        let Some(uninstall_key) = open_subkey_read(hive, &uninstall_path) else {
-            return Some(InstallInfo::default());
-        };
-
-        Some(InstallInfo {
-            version: read_string_value(&uninstall_key, "DisplayVersion"),
-            install_location: read_string_value(&uninstall_key, "InstallLocation")
-                .map(PathBuf::from),
-        })
-    }
-
-    pub(super) fn probe() -> InstallProbe {
-        // Errors from pack_msi_guid here are impossible because our
-        // constants are validated by the WiX parity tests; but treat
-        // an error as "not installed" so we never panic on weird input.
-        let peruser = pack_msi_guid(PERUSER_UPGRADE_CODE).ok().and_then(|packed| {
-            probe_one(
-                HKEY_CURRENT_USER,
-                r"Software\Microsoft\Installer\UpgradeCodes",
-                &packed,
-                r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
-            )
-        });
-        let permachine = pack_msi_guid(PERMACHINE_UPGRADE_CODE)
-            .ok()
-            .and_then(|packed| {
-                probe_one(
-                    HKEY_LOCAL_MACHINE,
-                    r"SOFTWARE\Classes\Installer\UpgradeCodes",
-                    &packed,
-                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-                )
-            });
-
-        InstallProbe {
-            peruser,
-            permachine,
-        }
-    }
-
     /// Enumerate ALL value names under an open key. The
     /// `UpgradeCodes\<packed>` key holds one value per installed
     /// ProductCode (the value NAME is the packed ProductCode); when
@@ -386,57 +414,27 @@ mod windows {
         names
     }
 
-    /// Enumerate every ProductCode under one flavour's UpgradeCode key,
-    /// resolving each to its canonical `{GUID}` + `DisplayVersion`.
-    fn enumerate_one(
-        hive: HKEY,
-        upgrade_codes_subpath: &str,
-        packed_upgrade_code: &str,
-        uninstall_subpath: &str,
-        flavour: Flavour,
-    ) -> Vec<InstalledProduct> {
-        let upgrade_path = format!("{upgrade_codes_subpath}\\{packed_upgrade_code}");
-        let Some(upgrade_key) = open_subkey_read(hive, &upgrade_path) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for packed_product in all_value_names(&upgrade_key) {
-            let Ok(product_code) = unpack_msi_guid(&packed_product) else {
-                continue;
+    /// This device's registry.
+    pub(super) struct Live;
+
+    impl Live {
+        fn open(hive: Hive, key: &str) -> Option<OpenKey> {
+            let root = match hive {
+                Hive::User => HKEY_CURRENT_USER,
+                Hive::Machine => HKEY_LOCAL_MACHINE,
             };
-            let uninstall_path = format!("{uninstall_subpath}\\{product_code}");
-            let version = open_subkey_read(hive, &uninstall_path)
-                .and_then(|k| read_string_value(&k, "DisplayVersion"));
-            out.push(InstalledProduct {
-                flavour,
-                product_code,
-                version,
-            });
+            open_subkey_read(root, key)
         }
-        out
     }
 
-    pub(super) fn enumerate() -> Vec<InstalledProduct> {
-        let mut out = Vec::new();
-        if let Ok(packed) = pack_msi_guid(PERUSER_UPGRADE_CODE) {
-            out.extend(enumerate_one(
-                HKEY_CURRENT_USER,
-                r"Software\Microsoft\Installer\UpgradeCodes",
-                &packed,
-                r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
-                Flavour::PerUser,
-            ));
+    impl Registry for Live {
+        fn value_names(&self, hive: Hive, key: &str) -> Option<Vec<String>> {
+            Self::open(hive, key).map(|key| all_value_names(&key))
         }
-        if let Ok(packed) = pack_msi_guid(PERMACHINE_UPGRADE_CODE) {
-            out.extend(enumerate_one(
-                HKEY_LOCAL_MACHINE,
-                r"SOFTWARE\Classes\Installer\UpgradeCodes",
-                &packed,
-                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-                Flavour::PerMachine,
-            ));
+
+        fn string(&self, hive: Hive, key: &str, value: &str) -> Option<String> {
+            Self::open(hive, key).and_then(|key| read_string_value(&key, value))
         }
-        out
     }
 }
 
@@ -444,10 +442,12 @@ mod windows {
 mod tests {
     use super::*;
 
+    const LOCATION: &str = r"C:\Roomler";
+
     fn info(version: &str) -> InstallInfo {
         InstallInfo {
             version: Some(version.to_string()),
-            install_location: None,
+            install_location: Some(PathBuf::from(LOCATION)),
         }
     }
 
@@ -499,5 +499,168 @@ mod tests {
         // Default has version=None, install_location=None — still
         // counts as "installed" because the UpgradeCode key was found.
         assert_eq!(result, ExistingInstall::PerUser(InstallInfo::default()));
+    }
+
+    const THIS_ACCOUNT: &str = "S-1-5-21-1-2-3-1001";
+    const ANOTHER: &str = "S-1-5-21-1-2-3-1002";
+    const SYSTEM: &str = "S-1-5-18";
+    const OURS: &str = "{F354197C-5AED-42A2-85C7-19F9166E71B1}";
+    const THEIRS: &str = "{74ACDA13-44E3-4349-89CF-0486299EF751}";
+    const MACHINES: &str = "{2748FC27-5CBA-4AD1-BB5A-C2FB70A52894}";
+
+    /// A device's registry as Windows Installer leaves it.
+    #[derive(Default)]
+    struct Device(std::collections::HashMap<(Hive, String), Vec<(String, String)>>);
+
+    impl Device {
+        fn set(&mut self, hive: Hive, key: String, value: &str, data: &str) {
+            let values = self.0.entry((hive, key)).or_default();
+            values.push((value.to_string(), data.to_string()));
+        }
+
+        /// A per-user install by the account `sid`. What it writes to its own
+        /// hive is seen by that account alone; the rest is the machine's, its
+        /// entry in Apps too: read on Windows 11 and Server 2025 (#3331).
+        fn per_user(mut self, sid: &str, code: &str, version: &str) -> Self {
+            if sid == THIS_ACCOUNT {
+                self.upgrade_code(
+                    Hive::User,
+                    r"Software\Microsoft\Installer\UpgradeCodes",
+                    PERUSER_UPGRADE_CODE,
+                    code,
+                );
+            }
+            self.rest(sid, code, version);
+            self
+        }
+
+        fn per_machine(mut self, code: &str, version: &str) -> Self {
+            self.upgrade_code(
+                Hive::Machine,
+                r"SOFTWARE\Classes\Installer\UpgradeCodes",
+                PERMACHINE_UPGRADE_CODE,
+                code,
+            );
+            self.rest(SYSTEM, code, version);
+            self
+        }
+
+        fn upgrade_code(&mut self, hive: Hive, root: &str, upgrade: &str, code: &str) {
+            let key = format!("{root}\\{}", pack_msi_guid(upgrade).unwrap());
+            self.set(hive, key, &pack_msi_guid(code).unwrap(), "");
+        }
+
+        /// The Installer's record of the product, and its entry in Apps.
+        /// An empty version is one that is not there.
+        fn rest(&mut self, sid: &str, code: &str, version: &str) {
+            if version.is_empty() {
+                return;
+            }
+            let packed = pack_msi_guid(code).unwrap();
+            for key in [
+                format!(
+                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\{sid}\Products\{packed}\InstallProperties"
+                ),
+                format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{code}"),
+            ] {
+                self.set(Hive::Machine, key.clone(), "InstallLocation", LOCATION);
+                self.set(Hive::Machine, key, "DisplayVersion", version);
+            }
+        }
+    }
+
+    impl Registry for Device {
+        fn value_names(&self, hive: Hive, key: &str) -> Option<Vec<String>> {
+            let values = self.0.get(&(hive, key.to_string()))?;
+            Some(values.iter().map(|(name, _)| name.clone()).collect())
+        }
+
+        fn string(&self, hive: Hive, key: &str, value: &str) -> Option<String> {
+            let values = self.0.get(&(hive, key.to_string()))?;
+            let (_, data) = values.iter().find(|(name, _)| name == value)?;
+            Some(data.clone())
+        }
+    }
+
+    fn detected(device: &Device) -> ExistingInstall {
+        decide_from_probe(probe_in(device, Some(THIS_ACCOUNT)))
+    }
+
+    fn product(flavour: Flavour, code: &str, version: Option<&str>) -> InstalledProduct {
+        InstalledProduct {
+            flavour,
+            product_code: code.to_string(),
+            version: version.map(str::to_string),
+        }
+    }
+
+    /// #3331 — the per-user MSI's entry in Apps is under the machine's Uninstall
+    /// key, and this account's own holds nothing. The version was read from there
+    /// alone, so a healthy per-user install had none.
+    #[test]
+    fn a_per_user_install_has_its_version() {
+        let device = Device::default().per_user(THIS_ACCOUNT, OURS, "0.4.197");
+        assert_eq!(detected(&device), ExistingInstall::PerUser(info("0.4.197")));
+        assert_eq!(
+            enumerate_in(&device, Some(THIS_ACCOUNT)),
+            [product(Flavour::PerUser, OURS, Some("0.4.197"))]
+        );
+    }
+
+    /// #3331 — another account's per-user install is not this account's, and not
+    /// the machine's either, though its entry in Apps is under the machine's key.
+    #[test]
+    fn a_per_user_install_of_another_account_is_nobodys_here() {
+        let device = Device::default().per_user(ANOTHER, THEIRS, "0.4.197");
+        assert_eq!(detected(&device), ExistingInstall::Clean);
+        assert_eq!(enumerate_in(&device, Some(THIS_ACCOUNT)), []);
+
+        // Two accounts that took the same release share its ProductCode, and so
+        // the entry in Apps. Each has a record of its own.
+        let device = device.per_user(THIS_ACCOUNT, THEIRS, "0.4.200");
+        assert_eq!(detected(&device), ExistingInstall::PerUser(info("0.4.200")));
+    }
+
+    #[test]
+    fn both_flavours_are_read_each_with_its_own_version() {
+        let device = Device::default()
+            .per_user(THIS_ACCOUNT, OURS, "0.4.197")
+            .per_user(ANOTHER, THEIRS, "0.4.190")
+            .per_machine(MACHINES, "0.4.256");
+        assert_eq!(
+            enumerate_in(&device, Some(THIS_ACCOUNT)),
+            [
+                product(Flavour::PerUser, OURS, Some("0.4.197")),
+                product(Flavour::PerMachine, MACHINES, Some("0.4.256")),
+            ]
+        );
+        // The Installer's own record has both, with no entry in Apps.
+        let mut records = device;
+        records.0.retain(|(_, key), _| !key.contains("Uninstall"));
+        let found = enumerate_in(&records, Some(THIS_ACCOUNT));
+        let versions: Vec<_> = found.iter().map(|p| p.version.as_deref()).collect();
+        assert_eq!(versions, [Some("0.4.197"), Some("0.4.256")]);
+
+        // One whose record is gone is still installed.
+        let device = Device::default()
+            .per_user(THIS_ACCOUNT, OURS, "")
+            .per_machine(MACHINES, "");
+        assert_eq!(
+            enumerate_in(&device, Some(THIS_ACCOUNT)),
+            [
+                product(Flavour::PerUser, OURS, None),
+                product(Flavour::PerMachine, MACHINES, None),
+            ]
+        );
+    }
+
+    /// A build that cannot read its own SID reads the versions where it did.
+    #[test]
+    fn without_a_sid_the_entry_in_apps_is_read() {
+        let device = Device::default()
+            .per_user(THIS_ACCOUNT, OURS, "0.4.197")
+            .per_machine(MACHINES, "0.4.256");
+        let found = enumerate_in(&device, None);
+        assert_eq!(found[1].version.as_deref(), Some("0.4.256"));
     }
 }

@@ -458,6 +458,12 @@ impl PtyProcess {
         code
     }
 
+    /// End the session. Its job holds every process of it, so `all`, which the
+    /// Unix half tells apart, changes nothing here.
+    pub async fn end(&mut self, _all: bool) {
+        self.kill_group();
+    }
+
     /// Kill the shell and everything it started.
     ///
     /// `TerminateJobObject` rather than closing the handle: it is idempotent,

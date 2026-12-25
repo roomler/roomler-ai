@@ -662,6 +662,13 @@ function renderWelcome() {
   const limitText = ROLE_LIMIT_NOTE[a.roleLimit] ?? null;
   limitNote.hidden = limitText === null;
   limitNote.textContent = limitText ?? "";
+  // #3660 — "this user only" is closed while Roomler is installed for the whole
+  // computer (Rust's words). Its card is not in daemonRoles, and pairing start
+  // and the install refuse with the same words.
+  const closedForUser = noteOf(a.perUserClosed);
+  const closedForUserNote = document.getElementById("per-user-closed-note");
+  closedForUserNote.hidden = closedForUser === null;
+  closedForUserNote.textContent = closedForUser ?? "";
   // FR-141 P3 — a Mac that is one row already: its root daemon said so, and
   // Rust worded it (AgentDetect.oneRowStop). No device install goes on from
   // here; the tunnel client still can. Pairing start and the install refuse
@@ -842,12 +849,8 @@ function crossFlavourWarning(agentDetect, flavour) {
   // mix-up: the install step says so (a warning, not a gate).
   if (isUnix()) return null;
   const wantsPerMachine = flavour.startsWith("permachine");
-  const wantsPerUser = flavour === "peruser";
   if (agentDetect.kind === "peruser" && wantsPerMachine) {
     return "Switching from an install for this user only to one for the whole computer. Your existing enrollment will be lost; you'll need a fresh enrollment token from your administrator.";
-  }
-  if (agentDetect.kind === "permachine" && wantsPerUser) {
-    return "Switching from an install for the whole computer to one for this user only. Your existing enrollment will be lost; you'll need a fresh enrollment token from your administrator.";
   }
   if (agentDetect.kind === "ambiguous") {
     return "Roomler is installed twice here, for this user only and for the whole computer. The install removes the one you did not pick.";
@@ -1040,6 +1043,8 @@ function wireToken() {
     clearTimeout(rootDebounce);
     rootDebounce = setTimeout(validateRootToken, 350);
   });
+  // #3683 — the footer's Install is the pasted token's (renderToken).
+  document.getElementById("paste-wrap").addEventListener("toggle", renderToken);
   wirePairing();
 }
 
@@ -1149,6 +1154,10 @@ function renderToken() {
   const warnClock = document.getElementById("token-warn-clock");
   const warnParse = document.getElementById("token-warn-parse");
   const continueBtn = document.getElementById("token-continue");
+  // #3683 — one Install on the page. This one goes on with a pasted token, so it
+  // is here while that section is open; after an approval the prompt has its own.
+  const paste = document.getElementById("paste-wrap");
+  continueBtn.hidden = paste.hidden || !paste.open;
 
   // Reset.
   info.hidden = true;
@@ -1530,6 +1539,8 @@ function renderPairing() {
     ? "I already have a token"
     : "Enrollment token";
   if (!available) paste.open = true;
+  // #3683 — an approval waits for a yes or a no: Cancel brings the paste back.
+  paste.hidden = p.phase === "approved";
 
   const idle = p.phase === "idle" || p.phase === "starting";
   document.getElementById("pair-idle").hidden = !idle;
@@ -1838,6 +1849,7 @@ const ROW_CLASS = {
   running: "running",
   done: "ok",
   failed: "error",
+  later: "later",
   not_reached: "not-reached",
   warning: "warning",
 };

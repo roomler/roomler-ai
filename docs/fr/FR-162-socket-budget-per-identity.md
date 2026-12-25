@@ -1,6 +1,15 @@
 # FR-162: An identity holds a bounded number of sockets on a pod, and its newest one is always let in
 
-**Issue:** [#4686](https://github.com/gjovanov/roomler-ai/issues/4686) · **Status:** P0 is built and on master (2026-11-29,
+**CLOSED 2026-12-24** (#4686), field-verified on `hosted-20261223-94f0d03`. Production has run every role at `act` with
+its number since 2026-12-09. Over the 352 hours read on 2026-12-24, on each of two pods and across 14 server promotes, no
+seat and no socket was ended for its number, and the two relay sockets that a wait ended had done no work. Two limits of
+that read: no tunnel client connected in those 15 days, and "registered again after a roll" is shown by equal counts, not
+device by device. D2 and D5 were built as recommended, and no ruling on either is recorded.
+
+**Anchors:** master `3796907e83` (closed 2026-12-24): this spec is the record of the work. Its line anchors read at
+master `e1af06ec4` (2026-11-29), in the tree, and a section that names another commit reads at that one.
+
+**Issue:** [#4686](https://github.com/gjovanov/roomler-ai/issues/4686) · **Status before the close:** P0 is built and on master (2026-11-29,
 #4693), at level `shadow`: it counts, and ends no socket. P1 is built (2026-11-30): a build can run at `act`, where a
 device's oldest waiting socket over its number is ended (#4713). Production stayed at `shadow` until AC1's day for
 devices was read, on 2026-12-01. No budget acts on a role before that role's counts are read. P2 and P3 are built too (2026-11-30), ahead of P0's
@@ -16,15 +25,14 @@ budget ends none of their sockets. Their week was read on 2026-12-06, over 166 h
 have ended. A person held at most 6 sockets and 6 seats, a tunnel client 1, and the relay 4, with at most 1 that
 had no work yet. On 2026-12-07 the operator ruled that those 166 hours are the week, so AC1 and AC2 are met, and
 set the other roles' numbers from those peaks by D1's rule: a person 12 seats, a tunnel client 8, the relay's
-waiting sockets 4, and a wait of 30 s for each of the last two (D1, D3, D6, D7). A tunnel client's and the relay's
-settings go on production after AC7's lab read, and a person's ahead of AC6's day at `act`.
+waiting sockets 4, and a wait of 30 s for each of the last two (D1, D3, D6, D7). AC7's lab read with the released
+client passed on 2026-12-09 ([the read](https://github.com/roomler/roomler-ai/issues/4686#issuecomment-7545789431)), and the settings of
+all three roles went on production the same day at 09:08Z ([the roll](https://github.com/roomler/roomler-ai/issues/4686#issuecomment-7546140968)).
 **Builds on:** [FR-69](FR-69-modular-monolith.md) (one mechanism in the core, a policy with each role's owner)
 **Related:** [FR-22](FR-22-time-to-first-frame.md) Part 5 (a daemon's second socket at a network change),
 [FR-138](FR-138-the-session-outlives-its-control-socket.md) (what a device's hello claims back),
 [#4659](https://github.com/gjovanov/roomler-ai/pull/4659) (a person's socket has a bounded queue, a send deadline and
 the server's ping)
-
-**Anchors:** read on master `e1af06ec4` (2026-11-29), in the tree.
 
 ## Goal
 
@@ -479,8 +487,8 @@ each item and its file, and the line numbers are in
 - **The status and the hour's record carry the seats** (`local.sockets.person_seats`, `roles.person.seats`): the
   most seats one person held, the replaced sockets, the sockets that named no page, and what was told and ended at
   the ceiling. The record's version is unchanged, and a pod that counts no seats writes none.
-- **Production's level and number are not P2's to change.** The setting stays `shadow` and the number unset until
-  a week of a person's counts is read (AC1), and AC6's day at `act` follows that.
+- **Production's level and number were not P2's to change.** The number stayed unset until a week of a person's
+  counts was read (AC1). It is 12 on production since 2026-12-09, and AC6's days at `act` followed.
 
 ### What P3 built
 
@@ -541,7 +549,7 @@ As above, this section names each item and its file, and the line numbers are in
   version is unchanged, and its reader prints them as one line for each role (`scripts/socket-budget-read.cjs`).
   `waited_out_then_worked` above 0 says the wait is shorter than a real client's start, as `would_end_then_worked`
   says it of a number.
-- **D6 and D7 are built as recommended, and both stay open.** A tunnel client has a number and a wait, and the
+- **D6 and D7 are built as recommended** (answered 2026-12-07). A tunnel client has a number and a wait, and the
   relay has a wait for the registration frame and a number on its waiting sockets only. A socket whose registration
   a newer one replaced is not ended by the budget.
 - **What the cells hold of AC7, and what is left for the lab.** Five cells go through the real server at `act`
@@ -554,9 +562,9 @@ As above, this section names each item and its file, and the line numbers are in
   deciding step: a socket ended there enters no session, and on the relay it writes no registration. No cell runs
   the released client's own loop through a drop, as that loop lives in the client's binary and ends its process on
   an answer that ends it for good. That clause of AC7, the client that dials again, gets its session and does not
-  exit, is read in the lab with the released client at `act`, ahead of any number or wait on production.
-- **Production's settings are not P3's to change.** All four stay unset until a week of each role's counts is read
-  (AC1), so a pod counts both roles and ends no socket of either, and AC7's day at `act` follows that read.
+  exit, was read in the lab with the released client at `act` on 2026-12-09, ahead of any number or wait on production.
+- **Production's settings were not P3's to change.** All four stayed unset until a week of each role's counts was read
+  (AC1). They are set on production since 2026-12-09, and AC7's days at `act` followed.
 
 ### What must not break
 
@@ -675,7 +683,7 @@ As above, this section names each item and its file, and the line numbers are in
   before each one was back, counted against the server's own list, and the budget ended no socket in any of them.
   The lab read with a released client, `0.4.243` against production at `act`, passed both of its cells. The field
   log has the counts.)*
-- [ ] **AC6 (P2).** Written for D3's answer, (a). Its number is written with P0's numbers. Through the real server at
+- [x] **AC6 (P2).** Written for D3's answer, (a). Its number is written with P0's numbers. Through the real server at
   `act`, on one pod: a page that dials again is let in at any count, and no other page's socket ends. The socket it
   replaced shares its seat and is not counted again. The budget ends it only when 90 s have passed since it was
   replaced, or when its seat keeps sixteen replaced sockets and its page replaces one more. A seat with a call or a
@@ -690,8 +698,11 @@ As above, this section names each item and its file, and the line numbers are in
   hour's record counts each of these cases. Then production runs at `act` for a day that spans a roll. The field log
   has, by count alone, the largest number of seats one person held, the seats ended at the ceiling and the newest
   sockets answered there. A count above zero in the last two is read before P2 is called done: the number is raised
-  and the day is run again, or the field log says why the ceiling was right.
-- [ ] **AC7 (P3).** Written after the code read of 2026-11-30. Through the real server at `act`: a tunnel client's
+  and the day is run again, or the field log says why the ceiling was right. *(Met 2026-12-24: over 352 hours at
+  `act` on each of two pods, with 14 server promotes inside, one person held at most 7 seats, 0 seats were ended at
+  the ceiling of 12 and 0 newest sockets were answered there; the cells are green on master `e7245c86f4`, integration
+  run 51459522497.)*
+- [x] **AC7 (P3).** Written after the code read of 2026-11-30. Through the real server at `act`: a tunnel client's
   socket that holds a session is never ended, however many newer sockets its client opens. Neither is one that joined
   the overlay, and its node stays in its peers' maps when another socket of its client ends. Over the number the
   oldest socket that carries no work is dropped, and the newest gets its session. The released client whose socket
@@ -704,7 +715,11 @@ As above, this section names each item and its file, and the line numbers are in
   online after the roll and was registered on the relay ahead of it is registered again. For each of the two roles
   the hours' records show how many sockets the budget ended, and how many of those had sent their open or their
   registration. The second count is a sign that the number is too low: it reads 0, or the number is raised and the
-  day is run again.
+  day is run again. *(Met 2026-12-24: over the same hours the budget ended 2 relay sockets, both at the 30 s wait, and
+  0 of them had sent a registration; it ended 0 sockets of a tunnel client, but none connected in those days, so that
+  role rests on the cells and on [the lab read of 2026-12-09](https://github.com/roomler/roomler-ai/issues/4686#issuecomment-7545789431)
+  with the released client. "Registered again" is by equal counts, 24 on the relay before and after the promote of
+  2026-12-09, not device by device.)*
 - [x] **AC8 (P4). Docs.** The docs of P4 are in, in house style, with a `docs/README.md` row. *(Each phase wrote its
   part in its own PR: `docs/real-time.md`, `docs/deployment.md` and `docs/production-mongo-reads.md` §11. The two
   `docs/README.md` rows came with #4731.)*
@@ -796,3 +811,4 @@ As above, this section names each item and its file, and the line numbers are in
 | 2026-12-04, 2026-12-05 | production | **The fourth and fifth rolls at `act`, and `0.4.245`'s agent push.** The promotes of `hosted-20261204-12242e2` (pods new at 18:06:14Z and 18:06:26Z on 2026-12-04) and `hosted-20261205-43debf4` (22:01:37Z and 22:01:50Z on 2026-12-05). Each pod's own totals were read before and after each roll, and three more times around the agent push of 2026-12-05 (20:54Z to 21:16Z). Every would-end, ended and waited-out total was 0 in every read, for every role, and after each roll both pods were new processes, at `act`. Device sockets were 23 before and after the fourth roll. Around the push they were 22, 23 and 23, and 24 and 23 ahead of the fifth roll, and 22 after it. The one fewer is a device that came back on the new pods at 22:01:39Z and went to sleep at 22:04:03Z, by its own last-seen time (the reads: [the fourth roll](https://github.com/gjovanov/roomler-ai/issues/4686#issuecomment-7465760122), [the push and the fifth roll](https://github.com/gjovanov/roomler-ai/issues/4686#issuecomment-7465704274)) |
 | 2026-12-06 | production | **The week of persons, tunnel clients and the relay** (AC1), read at 21:50Z. It covers the 166 hours from 2026-11-29 23:00Z, P0's first hour, to 2026-12-06 21:00Z: every day of a week, and every roll since P0's. 358 records from 2 pods and 29 processes, with 166 of 166 hours on each pod and none missing. 158 records are at `shadow`, and 200 at `act` for devices. No other role has a number in force. Identity-hours by the most sockets held at once (1, 2, 3 to 4, 5 to 8, 9 to 16, over 16): device 4,701 (4,458, 240, 3, 0, 0, 0), the most 3; with no work yet the most 2, in 3 identity-hours. Person 416 (229, 19, 147, 21, 0, 0), the most 6; a person's sockets carry work from their first frame. Tunnel client 4 (4, 0, 0, 0, 0, 0), the most 1, and 1 with no work yet. Relay 3,771 (3,677, 87, 7, 0, 0, 0), the most 4; with no work yet the most 1, in 671 identity-hours. A person's seats were counted in 198 of 220 records: 206, 16, 130 and 16 person-hours in the first four buckets, the most 6, and 16 person-hours over a ceiling of 4 seats and none over 8. One socket named no page. None was held past its time or its count, nobody was told and nobody was answered at the ceiling. Would end 0 and ended 0 for every role, and the wait's three counts are 0 in every record that carries them ([the read](https://github.com/gjovanov/roomler-ai/issues/4686#issuecomment-7465704274)) |
 | 2026-12-07 | the operator's ruling on the week of 2026-12-06; CI | **AC1 and AC2 are met, and every role has its number.** The operator ruled that the 166 hours read on 2026-12-06 are the other roles' week, and set their numbers by D1's rule: a person's seats 12, a tunnel client 8 (the code's floor, above twice its most), the relay's waiting sockets 4, and a wait of 30 s for a tunnel client's socket and for a relay socket (D1, D3, D6, D7). AC2's cells read `ok` on master `b4b103eda` (CI run 47931642701, integration run 47931642671). Production is unchanged: devices at `act` with their number, and the other roles still counted only until their settings are rolled |
+| 2026-12-09 to 2026-12-24 | production | **AC6 and AC7: the days at `act` that span a roll**, read at 02:16Z on 2026-12-24. It covers 2026-12-09 10:00Z to 2026-12-24 02:00Z: 352 hours on each of 2 pods and none missing, 736 records from 34 processes, every one at `act`, with 14 server promotes inside. The numbers of 2026-12-07 were in force from 09:08Z on 2026-12-09 ([the roll](https://github.com/roomler/roomler-ai/issues/4686#issuecomment-7546140968)). **Person:** 872 identity-hours, the most sockets 7 and the most seats 7 under the ceiling of 12; 0 seats ended at the ceiling, 0 newest sockets answered there, and no socket that named no page. **Relay:** 8,014 identity-hours, the most sockets 4 and the most waiting 1 under the number 4; 0 ended over the number, 2 ended at the 30 s wait (2026-12-13, in the hours of 11:00Z and 17:00Z), and 0 of them had sent a registration. **Tunnel client:** 0 ended, and 0 that had sent an open. None connected in those 15 days, so these zeros prove little: the role rests on the lab read of 2026-12-09 ([the read](https://github.com/roomler/roomler-ai/issues/4686#issuecomment-7545789431)) and on the cells. **Device:** 13,665 identity-hours, the most sockets 3 and the most waiting 2 under the number 4; 0 ended. **Registered again after a roll:** 30 devices online and 24 on the relay at 11:33Z, and 30 and 24 at 11:43Z, around the promote of 11:38Z on 2026-12-09 ([the read](https://github.com/roomler/roomler-ai/issues/4686#issuecomment-7550737074)). These are equal counts, not a read device by device: the records hold no identity |
