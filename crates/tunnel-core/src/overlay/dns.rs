@@ -1093,7 +1093,12 @@ pub fn purge_exit_dns_before_exit(wait: Duration, say_look: bool) -> bool {
 /// waits for its own. Returns their pids.
 ///
 /// #5236 — a DNS change that outlived its process counts as well, for
-/// [`handoff::CHANGE_WAIT`] at most.
+/// [`handoff::CHANGE_WAIT`] at most. It may have added a rule after this start's own
+/// look at the store, one that nothing of this start knows of. So once it has
+/// ended, [`purge_exit_dns`] looks again. That is still in flight: every DNS change
+/// of this start comes after it, so it can only find what an earlier start left. A
+/// stop in between does not call it off: the exit's own look may have come too early
+/// as well, and a purge started here is on the next start's record too.
 ///
 /// An entry whose process has ended, or whose pid now names a process created
 /// at another time, is dropped from the record. The live ones stay in it, so an
@@ -1105,13 +1110,7 @@ pub fn adopt_handed_over_purges() -> Vec<u32> {
             .into_iter()
             .map(|(entry, process)| {
                 EXIT_DNS_PURGES.run_within(Duration::ZERO, move || {
-                    if !process.wait(entry.bound()) {
-                        warn!(
-                            pid = entry.pid,
-                            "dns: a DNS change of the start before has not ended; this start's go \
-                             on without it (#5236)"
-                        );
-                    }
+                    handoff::see_out(entry, &process, entry.bound(), purge_exit_dns);
                 });
                 entry.pid
             })
@@ -1293,6 +1292,28 @@ mod handoff {
         let live = live();
         store_entries(&live.iter().map(|(e, _)| *e).collect::<Vec<_>>());
         live
+    }
+
+    /// #5236 — wait for `entry`'s program, for `bound` at most. `look` then sees to what
+    /// it left, if it was a DNS change's.
+    ///
+    /// ⚠️ Not where the bound came first: this start's own DNS changes go on then, and
+    /// a purge beside them would take their rules out.
+    pub(super) fn see_out(
+        entry: Entry,
+        process: &Process,
+        bound: Option<Duration>,
+        look: impl FnOnce(),
+    ) {
+        if !process.wait(bound) {
+            tracing::warn!(
+                pid = entry.pid,
+                "dns: a DNS change of the start before has not ended; this start's go on \
+                 without it (#5236)"
+            );
+        } else if entry.change {
+            look();
+        }
     }
 
     /// The entries to record: those still running, then `own`, the newest
@@ -1500,31 +1521,57 @@ mod handoff {
             );
         }
 
+        /// #5236 — what a DNS change of the start before left is looked for once it has
+        /// ended, and this start's changes wait for that as well. A purge leaves nothing.
+        #[test]
+        fn a_look_follows_a_change_that_has_ended_and_holds_the_gate() {
+            static GATES: [PurgeGate; 2] = [PurgeGate::new(), PurgeGate::new()];
+            for (gate, change) in GATES.iter().zip([true, false]) {
+                let mut child = sleeper(2);
+                let entry = Entry {
+                    change,
+                    ..entry_of(&child)
+                };
+                let process = open_running(entry).expect("the live child");
+                let (looked_tx, looked) = std::sync::mpsc::channel();
+                gate.run_within(Duration::ZERO, move || {
+                    see_out(entry, &process, entry.bound(), || {
+                        let ended = open_running(entry).is_none();
+                        std::thread::sleep(Duration::from_millis(500));
+                        let _ = looked_tx.send(ended);
+                    });
+                });
+                gate.wait_idle().expect("in flight");
+                assert_eq!(looked.try_recv().ok(), change.then_some(true), "{change}");
+                let _ = child.wait();
+            }
+        }
+
         /// #5236 — a purge is waited for to its end, a DNS change for a bound: one
-        /// that never ends holds the next start's changes no longer than that.
+        /// that never ends holds the next start's changes no longer than that, and no
+        /// look follows it.
         #[test]
         fn a_change_that_does_not_end_holds_the_gate_for_its_bound_alone() {
             static GATE: PurgeGate = PurgeGate::new();
             let mut child = sleeper(30);
             let purge = entry_of(&child);
             assert_eq!(purge.bound(), None);
-            assert_eq!(
-                Entry {
-                    change: true,
-                    ..purge
-                }
-                .bound(),
-                Some(CHANGE_WAIT)
-            );
-            let process = open_running(purge).expect("the live child");
+            let change = Entry {
+                change: true,
+                ..purge
+            };
+            assert_eq!(change.bound(), Some(CHANGE_WAIT));
+            let process = open_running(change).expect("the live child");
             let bound = Some(Duration::from_millis(500));
-            let (ended_tx, ended) = std::sync::mpsc::channel();
+            let (looked_tx, looked) = std::sync::mpsc::channel();
             assert!(!GATE.run_within(Duration::ZERO, move || {
-                let _ = ended_tx.send(process.wait(bound));
+                see_out(change, &process, bound, || {
+                    let _ = looked_tx.send(());
+                });
             }));
             let waited = GATE.wait_idle().expect("in flight");
             assert!(waited < Duration::from_secs(20), "{waited:?}");
-            assert_eq!(ended.recv(), Ok(false), "the bound came first");
+            assert!(looked.recv().is_err(), "this start's changes go on now");
             assert!(
                 child.try_wait().expect("try_wait").is_none(),
                 "it still runs"
