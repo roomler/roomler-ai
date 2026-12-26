@@ -1372,8 +1372,7 @@ impl VerdictsByPerson {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *kept
-            .entry(person)
+        kept.entry(person)
             .or_insert_with(|| Box::leak(Box::new(EnsureVerdicts::new())))
     }
 }
