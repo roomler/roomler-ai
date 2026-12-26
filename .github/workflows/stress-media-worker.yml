@@ -1,0 +1,24 @@
+# Throwaway (#5302): how long the media worker takes to answer a join's requests.
+name: stress-media-worker
+on:
+  push:
+    branches: [stress/media-worker-answers]
+permissions:
+  contents: read
+jobs:
+  stress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - run: sudo apt-get update -q && sudo apt-get install -y -q cmake libclang-dev clang ninja-build python3-pip
+      - run: cargo build --release -p roomler-ai-mod-conference --example join_stress
+      - name: The runs
+        run: |
+          uname -r; nproc
+          B=target/release/examples/join_stress
+          for load in 0 8; do for ring in "" "--no-liburing"; do
+            timeout 1200 $B --load $load $ring --video-kbps 1000 --serial-s 480 --burst-s 240 --at-once 20 | tee -a out.txt || echo "RUN ENDED rc=$?" | tee -a out.txt
+          done; done
+          echo ----; grep -E "RESULT|SLOW|liburing|RUN ENDED|FAILED" out.txt | head -200
