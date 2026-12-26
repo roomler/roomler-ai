@@ -424,12 +424,12 @@ fn purge_at_exit(dns_wait: Option<std::time::Duration>, say_look: bool) -> bool 
         if dns_wait.is_none() || say_look {
             say_late_dns_changes(&late);
         }
-        // Multi-org v2 — the purges are per-adapter now; this exit path
-        // heals the LEGACY/PRIMARY adapter (per-org adapters are Phase
-        // 2c, whose reconciler will walk the configured set).
+        // Multi-org v2 — the purges are per-adapter now; this exit path heals the LEGACY/PRIMARY
+        // adapter (per-org adapters are Phase 2c, whose reconciler will walk the configured set).
         tunnel_core::overlay::tun::purge_split_default(tunnel_core::overlay::tun::IF_NAME);
         purge_peer_routes_at_exit();
         runtime_exit::ended("the routes");
+        clear_hosts_file_at_exit(dns_wait.is_none() || say_look);
         // S4b — also drop any leftover exit-node DNS steer. On Windows the `.`-root
         // NRPT rule is machine-global and PERSISTS across a crash/reboot, so a stale
         // rule pointing at a dead resolver would blackhole ALL DNS until removed —
@@ -668,6 +668,29 @@ pub fn note_stopping() {
     }
 }
 
+/// #5247 — the names of the overlay's devices go out of the hosts file with the daemon
+/// (`tunnel_core::overlay::hosts::at_exit`), however it ends: here, for no end lets the
+/// overlay's own teardown run. Behind the routes, which a host needs back first, and
+/// ahead of the DNS purge, which can take longer than a service has. `say`: never for a
+/// watchdog, whose exit may wait on no log line.
+#[cfg(feature = "overlay-l3")]
+fn clear_hosts_file_at_exit(say: bool) {
+    use tunnel_core::overlay::hosts::{AtExit, at_exit};
+    match at_exit() {
+        AtExit::Cleared if say => {
+            tracing::info!("exit: the hosts file has none of our names any more (#5247)");
+        }
+        AtExit::Left(why) if say => {
+            tracing::warn!(
+                %why,
+                "exit: our names are still in the hosts file; the next start takes them out (#5247)"
+            );
+        }
+        _ => {}
+    }
+    runtime_exit::ended("the hosts file");
+}
+
 // Here, not in the list above, so that no line the docs anchor in this file moves.
 /// #3429 — what a restart would cut or wedge, now: the one model the periodic
 /// update check and the replaced-binary restart both read.
@@ -688,12 +711,12 @@ mod daemon_text_tests;
 /// FR-151 — the Mac's root update helper waits for live work: the pure
 /// decision its macOS arm (`updater::run_update_helper`) runs.
 pub mod helper_gate;
-/// FR-148 P4b-3 — the agent's half of the deadline-limited video channel:
-/// the pick per carrier class, the switch at a key frame, the drain rule, D.
-pub mod media_deadline;
 /// #5247 — a daemon that ends leaves no block of ours in the hosts file, on a real host.
 #[cfg(all(test, feature = "overlay-l3", any(windows, target_os = "linux")))]
 mod hosts_stop_tests;
+/// FR-148 P4b-3 — the agent's half of the deadline-limited video channel:
+/// the pick per carrier class, the switch at a key frame, the drain rule, D.
+pub mod media_deadline;
 /// FR-133 — every needs-attention notice, rendered and read back whole.
 #[cfg(test)]
 mod notice_text_tests;

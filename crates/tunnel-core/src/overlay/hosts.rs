@@ -24,16 +24,20 @@
 //! recycled, so a line left behind by a hard exit can silently send traffic to
 //! a different machine — the same class of bug as pooling an overlay address
 //! before its tombstone. The block is therefore cleared when the ladder climbs
-//! back to DNS, cleared on runtime teardown, and cleared at runtime start
-//! before anything else (the boot reconciler: whatever a previous process left
-//! is not trusted, it is removed and re-derived).
+//! back to DNS, cleared on runtime teardown, cleared as the process ends
+//! ([`at_exit`], #5247), and cleared at runtime start before anything else (the
+//! boot reconciler: whatever a previous process left is not trusted, it is
+//! removed and re-derived).
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+mod exit;
 mod file;
+
+pub use exit::{AtExit, at_exit};
 
 /// Markers delimiting a block this module owns. Anything between them is
 /// ours to rewrite; anything outside is never touched.
@@ -358,12 +362,30 @@ fn write_block(
     let original =
         file::read(path).map_err(|e| because("it could not be read, so nothing was written", e))?;
     let next = with_block(&original, domain, lives, entries)?;
+    let ours = take_apart(&next).iter().any(|piece| piece.ours.is_some());
     if next == original {
+        exit::holds(path, ours);
         return Ok(None);
     }
-    file::write(path, &original, &next)
-        .map(Some)
-        .map_err(|e| because("it could not be written", e))
+    if !exit::may_write(path, ours) {
+        return Ok(None);
+    }
+    let way =
+        file::write(path, &original, &next).map_err(|e| because("it could not be written", e))?;
+    exit::holds(path, ours);
+    Ok(Some(way))
+}
+
+/// Take every block of ours out of the hosts file at `path`: the process ends, and no
+/// organisation wants one any more. For [`exit`], which holds [`LADDERS`].
+fn take_out_all(path: &Path) -> io::Result<()> {
+    let original = file::read(path)?;
+    let next = with_block(&original, "", |_| false, &[])?;
+    if next != original {
+        file::write(path, &original, &next)?;
+    }
+    exit::holds(path, false);
+    Ok(())
 }
 
 /// A name a hosts file takes: letters, digits, `-` and `_`, in parts of 1 to 63
@@ -640,16 +662,18 @@ impl Ladder {
         }
     }
 
-    /// Runtime teardown. ⚠️ Must run on every exit path: a block that outlives
-    /// the daemon points names at addresses nothing is serving, and a recycled
-    /// overlay address makes that actively wrong rather than merely dead.
+    /// Runtime teardown, in a daemon that runs on. The end of the daemon itself
+    /// drops the runtime's task and never comes here: that is [`at_exit`]'s. ⚠️ One
+    /// of the two on every path: a block that outlives the daemon points names at
+    /// addresses nothing is serving, and a recycled overlay address makes that
+    /// actively wrong rather than merely dead.
     pub fn shutdown(&mut self) {
         self.clear("runtime shutting down");
     }
 }
 
 /// A block this ladder could not clear is a dead run's from here on, and the
-/// next pass of another one takes it out.
+/// next pass of another one takes it out, or the end of the process ([`at_exit`]).
 impl Drop for Ladder {
     fn drop(&mut self) {
         ladders().retain(|l| l.id != self.id);
@@ -660,6 +684,7 @@ impl Drop for Ladder {
 mod tests {
     use super::*;
 
+    mod at_exit;
     mod on_disk;
 
     /// The organisation of the cells with one, in the shape the code takes now.
