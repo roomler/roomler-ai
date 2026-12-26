@@ -3226,7 +3226,7 @@ describe('routeKeyEvent / applyKeyRoute — one owner per key (#2888)', () => {
       expect(route(document.body, { key: 'Dead', code: 'Quote' })).toMatchObject({ kind: 'key', code: 0x34 })
     })
 
-    it('Enter, Tab, Escape, the arrows, Backspace, Delete, Home, F2, a modifier: one HID frame, default prevented, propagation stopped', () => {
+    it('Enter, Tab, Escape, the arrows, Backspace, Delete, Home, F2, a modifier: one HID frame, default prevented, propagation stopped, let go at once but for the modifier', () => {
       const { soft } = page()
       const expected: [KeyboardEventInit, number][] = [
         [K.enter, 0x28],
@@ -3240,12 +3240,14 @@ describe('routeKeyEvent / applyKeyRoute — one owner per key (#2888)', () => {
         [K.shift, 0xe1],
       ]
       for (const [init, code] of expected) {
+        const modifier = code >= 0xe0
         for (const down of [true, false]) {
           const r = route(soft, init, down)
-          expect(r, `${init.code} ${down ? 'down' : 'up'}`).toEqual({
+          expect(r, `${init.code} ${down ? 'down' : 'up'}`).toEqual(!down && !modifier ? { kind: 'untouched', why: 'drop' } : {
             kind: 'key',
             code,
             down,
+            ...(modifier ? {} : { tap: true }),
             mods: 0,
             preventDefault: true,
             stopPropagation: true,
@@ -3261,12 +3263,13 @@ describe('routeKeyEvent / applyKeyRoute — one owner per key (#2888)', () => {
         kind: 'key',
         code: 0x06,
         down: true,
+        tap: true,
         mods: 1,
         preventDefault: true,
         stopPropagation: true,
         mirrorClipboard: true,
       })
-      expect(route(soft, K.ctrlC, false, { hostHolds: () => true })).toMatchObject({ kind: 'key', down: false, mirrorClipboard: false })
+      expect(route(soft, K.ctrlC, false)).toEqual({ kind: 'untouched', why: 'drop' })
     })
 
     it('Ctrl+V is the deferral\'s — never preventDefault (the paste event must fire), propagation stopped, the up swallowed', () => {
@@ -3527,13 +3530,22 @@ describe('routeKeyEvent / applyKeyRoute — one owner per key (#2888)', () => {
         }
       })
 
-      it('a key held on purpose is one press for each repeat of the browser, and stops with them', () => {
-        const k = keyboard()
-        k.key(BACKSPACE, true, 'soft')
-        k.key({ ...BACKSPACE, repeat: true }, true, 'soft')
-        k.key({ ...BACKSPACE, repeat: true }, true, 'soft')
-        expect(k.sent).toEqual([...tap(0x2a), ...tap(0x2a), ...tap(0x2a)])
-        nothingDown(k)
+      // Chrome for Android calls none of a held key's keydowns a repeat: 33 in
+      // two seconds, all with `repeat` false. Other browsers say `repeat`.
+      it('a key held on purpose is one press for each keydown, whether the browser calls it a repeat or not, and stops with them', () => {
+        const times = (n: number, frames: unknown[]) => Array.from({ length: n }, () => frames).flat()
+        for (const repeat of [false, true]) {
+          const k = keyboard()
+          for (let i = 0; i < 33; i++) k.key({ ...BACKSPACE, repeat: repeat && i > 0 }, true, 'soft')
+          expect(k.sent, String(repeat)).toEqual(times(33, tap(0x2a)))
+          nothingDown(k)
+          // Delete's one release at the end adds nothing.
+          const d = keyboard()
+          for (let i = 0; i < 33; i++) d.key({ key: 'Delete', code: 'Delete', repeat: repeat && i > 0 }, true, 'soft')
+          d.key({ key: 'Delete', code: 'Delete' }, false, 'soft')
+          expect(d.sent, String(repeat)).toEqual(times(33, tap(0x4c)))
+          nothingDown(d)
+        }
       })
 
       it("the phone's own Backspace held, 32 pairs of press and release, stays 32 presses", () => {

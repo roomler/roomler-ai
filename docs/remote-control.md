@@ -3774,7 +3774,7 @@ depends on the key.
 
 | the listener… | the textarea's own path carries |
 |---|---|
-| **forwards a HID frame** (a named key, a chord, a modifier): default prevented, propagation stopped | nothing — no `input` event, and `onKeyDown` never runs |
+| **forwards a HID frame** (a named key, a chord, a modifier): default prevented, propagation stopped, and any key but a modifier let go at its press | nothing — no `input` event, and `onKeyDown` never runs |
 | **leaves a printable character** (no chord) **or a dead key** untouched — `untouched / soft-keyboard` | the character, through `input` — with the toolbar's sticky Ctrl / Alt / Win applied (`consumeModBits`); a dead key composes with the next, and `compositionend` carries the composed character |
 | **drops** (IME, `keyCode` 229, a `code` it cannot map): untouched | the typed text, the composition, the code-less Enter / Tab / Backspace / Delete (#2909) |
 | **defers Ctrl+V**: default NOT prevented (the paste event must fire), propagation stopped | nothing — `routeDeferredPaste` consumes the paste event for `onPaste` (`useRemoteControl.ts:13512`) |
@@ -3785,7 +3785,7 @@ flowchart TD
     R -->|"paused · viewer-own"| U["untouched"]
     R -->|"IME · keyCode 229 · unmapped code"| D["untouched → the textarea's own path<br/>input · compositionend · onKeyDown"]
     R -->|"printable, no chord · dead key"| T["untouched → the browser inserts or composes it →<br/>input / compositionend → keyText, sticky modifiers applied"]
-    R -->|"named key · chord · modifier"| F["forward HID frame<br/>preventDefault + stopPropagation"]
+    R -->|"named key · chord · modifier"| F["forward HID frame, let go at once unless a modifier<br/>preventDefault + stopPropagation"]
     R -->|"Ctrl+V"| V["defer: no preventDefault<br/>stopPropagation"]
     V --> P["paste event → routeDeferredPaste<br/>preventDefault · mirror · flush Ctrl+V"]
     F --> H["host: once"]
@@ -3830,6 +3830,26 @@ the host holds that key (`hostHolds`), ahead of the reserved chord, the paste,
 the IME and the character. Under Cmd on macOS and iPadOS no browser reports the
 letter's up at all, so there the viewer sends press and release at once
 (`cmdHidesKeyUp`), and a second Cmd+Z is a second press.
+
+⚠️ **A key aimed at the soft keyboard's field is let go at its press.** The OS
+keyboard sits between that key and the page, and may keep the release to itself.
+Measured in Chrome for Android 149 with Gboard and a hardware keyboard: a
+Backspace gave the page a `keydown` and no `keyup`, 10 of 10. The viewer
+waited for the release, the host repeated the key, and ten presses took 632
+characters out of a text field. So in that field every HID key but a modifier
+goes out as down and up at its `keydown` (`tap`). Which releases an OS keyboard
+keeps is its own affair, so the rule names no key. A key held on purpose repeats
+through the browser's own `keydown`s and stops with them: 33 in two seconds in
+the same Chrome, each with `repeat` false, so nothing here may ask for `repeat`.
+Modifiers stay down until their own release, so Ctrl+Backspace has Ctrl down
+around it.
+
+⚠️ **A release goes out only for what the host holds.** `routeKeyEvent` sees
+where a key is let go, not where it was pressed: the keyboard may have opened or
+closed in between. The held-input record (`createHeldInputTracker`) knows. A key
+pressed over the stage and let go in the field comes up once; one that was let go
+at its press sends nothing more, wherever its release arrives. Over the stage a
+key stays what it was: down at its press, up at its release.
 
 ⚠️ **A code-less Backspace or Delete is the component's** (#2909). The
 listener maps by `code`, so a keydown with `key` "Backspace" and an empty
@@ -3887,7 +3907,7 @@ keydown, then the insertion), the toolbar's sticky Ctrl followed by a hardware
 `c`, a dead key followed by its composition, a CDP IME composition, a real
 paste, the SAS chord, Ctrl→Cmd, the toolbar,
 the closed states and the path field, a code-less Backspace and Delete
-(#2909), and a files paste with the drawer open and shut, behind the drawer's
+(#2909), a Backspace that is held or whose release never comes, and a files paste with the drawer open and shut, behind the drawer's
 own listener registered first as the viewer registers it (#2910) — recording
 each frame, and each upload, with WHO sent it. With either fix removed the
 harness fails exactly there: the code-less keys reach nobody, and the drawer
