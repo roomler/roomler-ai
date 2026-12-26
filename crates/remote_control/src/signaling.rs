@@ -1200,6 +1200,20 @@ pub enum ClientMsg {
         host_locked: bool,
     },
 
+    /// #3962 — nothing on the device could show this consent question, so
+    /// nobody there sees it: no panel, no app, no notification. Sent once,
+    /// as soon as the device knows, and never while a surface is only slow.
+    /// It is no answer and moves no timer: the question keeps its window, and
+    /// someone at the device can still approve it with `roomlerd consent`.
+    /// An older server drops it, and the viewer hears it when the window
+    /// ends, as before. No cause: a busy panel's would tell a viewer that
+    /// someone else is asking.
+    #[serde(rename = "rc:consent.no_surface")]
+    ConsentNoSurface {
+        #[serde(with = "oid_hex")]
+        session_id: ObjectId,
+    },
+
     // ─── controller → server ─────────────────────────────────────────
     /// Controller initiates a session. Server creates the RemoteSession,
     /// notifies the agent, and waits for consent.
@@ -2125,6 +2139,7 @@ impl ClientMsg {
             ClientMsg::SdpAnswer { .. } => "rc:sdp.answer",
             ClientMsg::Consent { .. } => "rc:consent",
             ClientMsg::ConsentPending { .. } => "rc:consent.pending",
+            ClientMsg::ConsentNoSurface { .. } => "rc:consent.no_surface",
             ClientMsg::SessionRequest { .. } => "rc:session.request",
             ClientMsg::SdpOffer { .. } => "rc:sdp.offer",
             ClientMsg::SessionRejoin { .. } => "rc:session.rejoin",
@@ -2179,6 +2194,7 @@ impl ClientMsg {
             | ClientMsg::ConfigStatus { .. }
             | ClientMsg::Consent { .. }
             | ClientMsg::ConsentPending { .. }
+            | ClientMsg::ConsentNoSurface { .. }
             | ClientMsg::Ping { .. } => Owner::Fleet,
             ClientMsg::SessionRequest { .. }
             | ClientMsg::SdpOffer { .. }
@@ -2264,6 +2280,7 @@ pub const CLIENT_MSG_OWNERS: &[(&str, Owner)] = &[
     ("rc:sdp.answer", Owner::Remote),
     ("rc:consent", Owner::Fleet),
     ("rc:consent.pending", Owner::Fleet),
+    ("rc:consent.no_surface", Owner::Fleet),
     ("rc:session.request", Owner::Remote),
     ("rc:sdp.offer", Owner::Remote),
     ("rc:session.rejoin", Owner::Remote),
@@ -2441,6 +2458,7 @@ mod namespace_tests {
     fn the_prefix_is_not_the_owner() {
         assert_eq!(owner_of("rc:consent"), Some(Owner::Fleet));
         assert_eq!(owner_of("rc:consent.pending"), Some(Owner::Fleet));
+        assert_eq!(owner_of("rc:consent.no_surface"), Some(Owner::Fleet));
         assert_eq!(owner_of("rc:relay.probe_report"), Some(Owner::Network));
         assert_eq!(owner_of("rc:agent.key_rotated"), Some(Owner::Network));
         // FR-121 — agent-sent and `rc:agent.*`, yet only a remote session
@@ -2759,6 +2777,17 @@ pub enum ServerMsg {
         #[serde(with = "oid_hex")]
         session_id: ObjectId,
         host_locked: bool,
+    },
+
+    /// #3962 — relayed from the agent's [`ClientMsg::ConsentNoSurface`] to the
+    /// viewer whose question it is, once a session: nothing on the device
+    /// could show the question. The wait goes on, and what ends it is the
+    /// answer or the window, as before. An older viewer has no handler and
+    /// drops it.
+    #[serde(rename = "rc:consent.no_surface")]
+    ConsentNoSurface {
+        #[serde(with = "oid_hex")]
+        session_id: ObjectId,
     },
 
     #[serde(rename = "rc:ready")]
@@ -10163,5 +10192,40 @@ mod fr163_flow_end_wire_tests {
             } => assert_eq!((back, read), (session_id, flows)),
             other => panic!("wrong variant: {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod consent_no_surface_tests {
+    use super::*;
+
+    /// #3962 — the notice that nothing on the device could show a consent
+    /// question, from the device to the server and from the server to that
+    /// viewer: one tag, the session, and nothing else. No cause: a busy
+    /// panel's would say that someone else is asking.
+    #[test]
+    fn the_notice_names_its_session_and_nothing_else_both_ways() {
+        let wire = serde_json::json!({
+            "t": "rc:consent.no_surface",
+            "session_id": "64b1f0aa12cd34ef56ab78cd",
+        });
+        let up: ClientMsg = serde_json::from_value(wire.clone()).expect("the server reads it");
+        assert_eq!(up.wire_tag(), "rc:consent.no_surface");
+        assert_eq!(up.namespace(), Owner::Fleet);
+        assert_eq!(serde_json::to_value(&up).unwrap(), wire);
+        let down: ServerMsg = serde_json::from_value(wire.clone()).expect("the viewer is told");
+        assert_eq!(serde_json::to_value(&down).unwrap(), wire);
+    }
+
+    /// An older end does not know the tag, and its parse says so: the server's
+    /// device loop then drops the frame and reads on
+    /// (`crates/modules/fleet/src/socket.rs`, "ignoring non-rc:* message on
+    /// agent socket"). A tag no build knows stands in for it.
+    #[test]
+    fn a_tag_an_end_does_not_know_is_a_parse_error_and_nothing_else() {
+        let newer =
+            r#"{"t":"rc:consent.from_a_newer_device","session_id":"64b1f0aa12cd34ef56ab78cd"}"#;
+        assert!(serde_json::from_str::<ClientMsg>(newer).is_err());
+        assert!(serde_json::from_str::<ServerMsg>(newer).is_err());
     }
 }

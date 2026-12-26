@@ -6238,6 +6238,18 @@ export function useRemoteControl(
    *  `consent_asks`): `host`, `owner` or `both`. `null` = an `auto` grant or
    *  an older server, and the viewer keeps its host-prompt wording. */
   const consentAsks = ref<ConsentAsks | null>(null)
+  /** #3962 — the session whose consent question nothing on the device could
+   *  show (`rc:consent.no_surface`), as the device said it. */
+  const noSurfaceFor = ref<string | null>(null)
+  /** #3962 — the wait is for a question nobody at the device sees. Only while
+   *  it waits, and only this session's: an answer, or the end, takes it away.
+   *  It is no end. Someone there can still approve from the command line. */
+  const consentNoSurface = computed(
+    () =>
+      phase.value === 'awaiting_consent' &&
+      noSurfaceFor.value !== null &&
+      noSurfaceFor.value === sessionId.value,
+  )
   /** FR-97 P3b — what the host says its lock screen does with input: a Linux
    *  lock screen TAKES it (captured and typed into like any other screen), so
    *  the chip must not say input is suppressed; a Mac's is `unknown` (P2d-1).
@@ -9994,6 +10006,12 @@ export function useRemoteControl(
       ) {
         hostLocked.value = true
       }
+    })
+    // #3962 — nothing on the device could show the question. Noted by its
+    // session, whatever the phase: the page reads it through
+    // `consentNoSurface`. No timer and no phase moves here.
+    on('rc:consent.no_surface', (msg) => {
+      if (typeof msg.session_id === 'string') noSurfaceFor.value = msg.session_id
     })
     // FR-52 P4e — the server refused the external session ask itself: the
     // login was already spent or expired, the device went away or is busy, or
@@ -15224,6 +15242,8 @@ export function useRemoteControl(
     hostLocked,
     /** #2810 — who this session's consent asks; `null` = host wording. */
     consentAsks,
+    /** #3962 — nothing on the device could show the question it waits on. */
+    consentNoSurface,
     /** FR-97 P3b — what the lock screen does with input: the chip says it. */
     hostLockedInput,
     keepBusy,

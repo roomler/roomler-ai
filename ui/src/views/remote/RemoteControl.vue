@@ -1302,6 +1302,14 @@
       >
         <v-progress-circular indeterminate size="64" />
         <p class="text-body-1 mt-4">{{ phaseLabel }}</p>
+        <!-- #3962 — nobody at the device sees the question, and it still waits. -->
+        <p
+          v-if="rc.consentNoSurface.value"
+          class="text-body-2 mt-2"
+          data-testid="rc-consent-no-surface"
+        >
+          {{ t('remote.session.consentNoSurface') }}
+        </p>
       </div>
 
       <!-- S3 — previously the 'reconnecting' and 'error' phases fell
