@@ -3366,7 +3366,7 @@ Key design choices:
 - **Normalized coordinates** (0..1 per monitor index), not pixels. The browser doesn't know the agent's resolution, and the agent's resolution can change mid-session (laptop docking, etc.). The agent maps to absolute pixels using its current monitor geometry. An app that captures the pointer needs movement instead of a position: that is relative mode, `mouse_rel` and `mouse_press` under Pointer Lock ([relative-mouse.md](relative-mouse.md), FR-109). A finger on a touch screen is the mouse too, and the stage keeps every touch so the browser cannot cancel a drag halfway through and leave the host's button down ([touch-controls.md](touch-controls.md), FR-111). Its on-screen controls (rows of keys, a d-pad, a mouse stick) send the frames a keyboard and a mouse would, so they work with every deployed agent. ⚠️ The agent turns a pixel wheel into 100 px steps and rounds every frame on its own (`enigo_backend.rs` `wheel_to_steps`). So the viewer gathers pixel-mode wheel events and sends whole steps, carrying the rest and dropping the carry after a 400 ms pause (`useRemoteControl.ts` `onWheel`, #2367). Before that, a precision trackpad's or a high-resolution wheel's frames under 50 px scrolled nothing.
 - **HID usage codes**, not browser key codes or X11 keysyms. Browser keyboard events expose `KeyboardEvent.code` which maps cleanly to HID; the agent maps HID → OS-native scan codes. This is the only way to get layout-independent behavior (a German controller pressing the physical "Z" key sends "Y" on a US-layout host *correctly*, because the host's layout interprets the scan code).
 - **Motion is unreliable: ordered=false, maxRetransmits=0** — a dropped move event is replaced by the next one a few ms later. Latency >> reliability. A key or a button is not replaced by anything, so it has a channel that loses nothing (§6.5).
-- **A chord only `mods` names is tapped whole, on its `down`** (#3046). `mods` says what the viewer believes is down with a key. A physical keyboard's modifiers arrive as frames of their own and stay held, so for those it adds nothing. The soft keyboard's sticky Ctrl, Alt and Win, a controller's one-key chord, and a Ctrl+V flushed after its Ctrl came up have only `mods`. For those the arbiter, ahead of every backend (`chord_tap`, `agents/roomlerd/src/input/arbiter.rs:79`), presses what `mods` names and the session does not hold, then the key, then lets go of the key and those modifiers, all on that one frame. Nothing stays down and nothing is tracked, so the viewer's own up frame has nothing to let go of.
+- **A chord only `mods` names is tapped whole, on its `down`** (#3046). `mods` says what the viewer believes is down with a key. A physical keyboard's modifiers arrive as frames of their own and stay held, so for those it adds nothing. The soft keyboard's sticky Ctrl, Alt and Win, a controller's one-key chord, and a Ctrl+V flushed after its Ctrl came up have only `mods`. For those the arbiter, ahead of every backend (`chord_tap`, `agents/roomlerd/src/input/arbiter.rs:80`), presses what `mods` names and the session does not hold, then the key, then lets go of the key and those modifiers, all on that one frame. Nothing stays down and nothing is tracked, so the viewer's own up frame has nothing to let go of.
   ⚠️ That is why the viewer sends no explicit modifier frames for these, and why the release doesn't wait for the up frame: on the one channel of an older viewer a lost Ctrl-up would be a stuck Ctrl on the host, which is worse than the bare letter it replaces.
   ⚠️ A viewer turns Ctrl into Cmd for a Mac host in the key's code and not in `mods` (FR-13), so on a Mac a held Cmd answers the Ctrl bit. Without that rule every Ctrl+C from a viewer would press a second, literal Ctrl.
 
@@ -3587,7 +3587,7 @@ The arbiter opens the OS injector at the first event, then keeps it. If no backe
 | macOS | the Accessibility grant, read live with `AXIsProcessTrusted` | once a second |
 | Elsewhere | nothing to ask: only opening one tells (a Linux daemon before its display or `/dev/uinput` exists) | after 1 s, doubling to once a minute |
 
-A new session's first event looks at once, from the shortest wait again (`Regrant`, `agents/roomlerd/src/input/arbiter.rs:1680`; `os_grants_input`, `agents/roomlerd/src/input/mod.rs:668`).
+A new session's first event looks at once, from the shortest wait again (`Regrant`, `agents/roomlerd/src/input/arbiter.rs:1830`; `os_grants_input`, `agents/roomlerd/src/input/mod.rs:669`).
 
 ⚠️ A root daemon with no `DISPLAY` can never open enigo, so since #3787 its open is not tried. With no `DISPLAY`, x11rb answers `DisplayNotSet` before any I/O, and enigo printed that and `no successful connection` at ERROR on every try. `agents/roomlerd/src/input/no_display.rs` says why instead, once a session:
 
@@ -3643,7 +3643,7 @@ desktop's generation (`x_follow::opened_under`,
 `x_generation`); an injector that is no X client of the desktop records none.
 Before each of the arbiter's three lazy opens (the warm-up, an event's
 injection and a keep-busy move), and as the last step before it,
-`follow_the_desktop` (`agents/roomlerd/src/input/arbiter.rs:1767`) asks the
+`follow_the_desktop` (`agents/roomlerd/src/input/arbiter.rs:1917`) asks the
 gate (`x_follow::gate_at`, `x_follow.rs:130`):
 
 | The desktop | The cached injector | What happens |
@@ -3676,7 +3676,7 @@ server.
   (`sessions_told_via`, `agents/roomlerd/src/virtual_desktop.rs:513`). FR-80's
   notice also marks the session it tells, when its reason is this daemon's
   virtual desktop being down (`input::told_no_picture`,
-  `agents/roomlerd/src/input/mod.rs:94`): a session whose open was refused
+  `agents/roomlerd/src/input/mod.rs:95`): a session whose open was refused
   while the desktop was down, the followers of a shared pipeline when its owner
   tells them, and a later joiner told the same. A session opened while the
   desktop was down whose capture opens only once it is back was told nothing,
@@ -3687,13 +3687,13 @@ server.
   input would reach the desktop's X server is left behind, and any other marked
   session is taken back. Again at the injection point, on the OS injector's
   branch and only for an injector that is an X client of the desktop
-  (`arbiter.rs:1886`), because the regrant can swap the injector and a route
+  (`arbiter.rs:2045`), because the regrant can swap the injector and a route
   can come or go inside one command. And at a shared pipeline's join (§5.1a).
 - **What a mark never touches.** Input that goes elsewhere: a portal or
   compositor route into a person's real desktop, and uinput. That is decided
   again before every command.
 - **A session left behind** is a session without input (`leave_behind`,
-  `arbiter.rs:419`): its events are dropped before any injector, and said once
+  `arbiter.rs:439`): its events are dropped before any injector, and said once
   for the session at `INFO` until it closes. Its floor requests and grants,
   its mode, keep busy and layout switches are refused as for a session without
   an INPUT grant. What it holds is forgotten, releasing nothing: its presses
@@ -4052,9 +4052,9 @@ On a channel that resends nothing, a lost key-up leaves the key down on the host
 | `input`, the first | `ordered: false, maxRetransmits: 0` | `mouse_move`, `mouse_rel`, `mouse_wheel`, and a bench probe |
 | `input`, the second | `ordered: true`, reliable | `key`, `key_text`, `sas`, `mouse_button`, `mouse_press`, `mouse_release` |
 
-Both have the same label. A device tells them apart by their kind, as negotiated (`is_keys_channel`, `agents/roomlerd/src/input/mod.rs:555`), so the one check of the INPUT right, which reads the label, covers both: nothing from a view-only session's channels is injected, whichever they are.
+Both have the same label. A device tells them apart by their kind, as negotiated (`is_keys_channel`, `agents/roomlerd/src/input/mod.rs:556`), so the one check of the INPUT right, which reads the label, covers both: nothing from a view-only session's channels is injected, whichever they are.
 
-**Who opens the second one.** A viewer does, and only for a device whose `AgentCaps.input` says `reliable-keys` (`agents/roomlerd/src/input/mod.rs:543`, matched by equality in `ui/src/composables/inputChannels.ts:15`). It never guesses by version, and it decides once a session.
+**Who opens the second one.** A viewer does, and only for a device whose `AgentCaps.input` says `reliable-keys` (`agents/roomlerd/src/input/mod.rs:544`, matched by equality in `ui/src/composables/inputChannels.ts:15`). It never guesses by version, and it decides once a session.
 
 | Viewer | Device | What runs |
 |---|---|---|
@@ -4106,7 +4106,7 @@ The door injects the named counts that did not come, as one `mouse_rel` right ah
 
 Keys and motion are not ordered against each other: a Ctrl that is sent again can come after the wheel step it was meant for.
 
-**One held set.** Both channels feed one session of the arbiter. The motion's channel closing releases nothing while the other lives: what is down is still down in the person's hand. The keys' channel closing releases all of it, and lets the motion go on that waited for a click of that channel. The session's end releases all of it too, once (`channel_closed`, `agents/roomlerd/src/input/arbiter.rs:1156`).
+**One held set.** Both channels feed one session of the arbiter. The motion's channel closing releases nothing while the other lives: what is down is still down in the person's hand. The keys' channel closing releases all of it, and lets the motion go on that waited for a click of that channel. The session's end releases all of it too, once (`channel_closed`, `agents/roomlerd/src/input/arbiter.rs:1179`).
 
 ⚠️ **What reliable costs.** On a lossy relay one lost key holds up the keys and clicks behind it until it is sent again: a round trip at the least, and longer when nothing follows it, since only a timer then tells that it is lost. After an outage that the session survives, what was typed and clicked during it arrives at once, where it used to be lost. Motion does not wait, except for a click as above.
 
@@ -10399,7 +10399,7 @@ to drop straight to VK_PACKET (which conhost ignores). Now
 - **FR-97 P3e, on both platforms:** `rc:layout.set` goes through the input
   arbiter, which refuses a session that may not type, and in exclusive mode
   anyone but the floor holder, as keep busy's switch does
-  (`agents/roomlerd/src/input/arbiter.rs:1230`). Before, a view-only session
+  (`agents/roomlerd/src/input/arbiter.rs:1367`). Before, a view-only session
   could switch the host's layout. And the current snapshot goes out once when
   the control DC opens (`once_control_opens`, `agents/roomlerd/src/peer.rs`): the emitter
   starts before the channel does, so the snapshot it starts with found no
@@ -10409,7 +10409,7 @@ to drop straight to VK_PACKET (which conhost ignores). Now
 
 The same chip and picker on an X11 desktop, through the same two messages. On
 Linux `input::layout` *is* `input::layout_x11`
-(`agents/roomlerd/src/input/mod.rs:159`), so the peer's emitter
+(`agents/roomlerd/src/input/mod.rs:160`), so the peer's emitter
 (`agents/roomlerd/src/peer.rs:1653`) and its `rc:layout.set` arm
 (`agents/roomlerd/src/peer.rs:12193`) serve both platforms.
 
@@ -10479,7 +10479,7 @@ there is no control to grey, so the chip does not appear, as before P3e.
 ### 18.3.3 The keyboard layout on a Mac (FR-97 P2d-2a)
 
 The same chip and picker again. On macOS `input::layout` *is*
-`input::layout_mac` (`agents/roomlerd/src/input/mod.rs:166`), behind the same
+`input::layout_mac` (`agents/roomlerd/src/input/mod.rs:167`), behind the same
 peer emitter and `rc:layout.set` arm, now built for all three platforms.
 
 The constraint that shapes it is the thread. Text Input Sources (Carbon's
