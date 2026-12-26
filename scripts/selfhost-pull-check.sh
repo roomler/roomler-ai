@@ -63,7 +63,7 @@ DC=(docker compose -f "$FILE" --env-file "$ENVF")
 
 # ── the document's pull + up ─────────────────────────────────────────────────
 T0=$(date +%s)
-if ! "${DC[@]}" pull --quiet; then
+if ! bash scripts/three-tries.sh "${DC[@]}" pull --quiet; then
   bad "docker compose pull failed: an image the compose file names cannot be pulled anonymously"
   exit 1
 fi
@@ -154,10 +154,13 @@ browser_spec() {
   shift
   docker run --rm --network host -v "$PW_DIR:/work" -w /work -e CI=1 \
     -e E2E_BASE_URL=http://localhost:8080 -e E2E_API_URL=http://localhost:8080 "$@" \
-    "mcr.microsoft.com/playwright:v${PW_VER}-jammy" bash -lc \
+    "$PW_IMAGE" bash -lc \
     "npm i --no-audit --no-fund >/tmp/npm.log 2>&1 || { tail -20 /tmp/npm.log; exit 1; }
      npx playwright test $spec --reporter=line --retries=0"
 }
+
+PW_IMAGE="mcr.microsoft.com/playwright:v${PW_VER}-jammy"
+bash scripts/three-tries.sh docker pull -q "$PW_IMAGE" || bad "the browser image cannot be pulled"
 
 say "a two-party call on the direct path"
 server_settings || bad "the server did not come back with the browser rate limits"

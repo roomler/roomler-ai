@@ -6439,7 +6439,7 @@ keeps them in memory only. The scripts that strip the codes with `sed`
 README's grep of the relay's log (`scripts/relay-pop/README.md:285`) matches message
 text, which was never coloured. `scripts/install-sh-output-check.sh` counts every
 control byte but newline and tab in the script's output
-(`scripts/install-sh-output-check.sh:475`) against a stand-in daemon (`:315`), so it
+(`scripts/install-sh-output-check.sh:478`) against a stand-in daemon (`:318`), so it
 never saw the real daemon's codes.
 
 Each place has a test that writes one event with a field through the function its
