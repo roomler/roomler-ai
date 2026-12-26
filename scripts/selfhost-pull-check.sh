@@ -24,6 +24,64 @@ bad() {
   FAIL=1
 }
 
+# The ports the compose file publishes that lie where Linux takes an outgoing
+# connection's port from (32768-60999): the media ports and the relay's.
+MEDIA=40000-40031
+RELAY=49152-49252
+SUDO=""
+[ "$(id -u)" = 0 ] || SUDO=sudo
+CROWD=()
+trap '[ ${#CROWD[@]} = 0 ] || kill "${CROWD[@]}" 2>/dev/null' EXIT
+
+# holders: every socket of this machine that sits on one of those ports.
+holders() {
+  $SUDO ss -Htuanp "( sport >= :${MEDIA%-*} and sport <= :${MEDIA#*-} ) or ( sport >= :${RELAY%-*} and sport <= :${RELAY#*-} )"
+}
+
+# crowd <tcp|udp> <first> <last>: 30 outgoing connections, held until the end, that
+# took their ports from first-last. A busy host's connections land there by chance; 30
+# out of 64 ports, half of them published, land there every time.
+crowd() {
+  local was out ports hit p
+  was="$(cat /proc/sys/net/ipv4/ip_local_port_range)"
+  out="$(mktemp)"
+  $SUDO sysctl -qw "net.ipv4.ip_local_port_range=$2 $3"
+  python3 -c '
+import socket, sys, time
+kind = socket.SOCK_STREAM if sys.argv[1] == "tcp" else socket.SOCK_DGRAM
+far = socket.socket(socket.AF_INET, kind)
+far.bind(("127.0.0.1", 20999))
+if sys.argv[1] == "tcp":
+    far.listen(64)
+near = []
+for _ in range(30):
+    s = socket.socket(socket.AF_INET, kind)
+    s.connect(("127.0.0.1", 20999))
+    near.append(s)
+print(*sorted(s.getsockname()[1] for s in near), flush=True)
+time.sleep(3600)' "$1" > "$out" &
+  CROWD+=($!)
+  for _ in $(seq 1 50); do
+    [ -s "$out" ] && break
+    sleep 0.2
+  done
+  $SUDO sysctl -qw "net.ipv4.ip_local_port_range=$was"
+  ports="$(cat "$out")"
+  rm -f "$out"
+  [ -n "$ports" ] || { bad "the $1 connections that make this host a busy one did not open"; return; }
+  hit=""
+  for p in $ports; do
+    { [ "$p" -ge "${MEDIA%-*}" ] && [ "$p" -le "${MEDIA#*-}" ]; } ||
+      { [ "$p" -ge "${RELAY%-*}" ] && [ "$p" -le "${RELAY#*-}" ]; } || continue
+    hit+=" $p"
+  done
+  if [ -n "$hit" ]; then
+    bad "outgoing $1 connections took ports the compose file publishes:$hit"
+  else
+    say "30 outgoing $1 connections, none on a published port: $ports"
+  fi
+}
+
 # ── every image is pinned ────────────────────────────────────────────────────
 # A digest, in both compose files. The one exception is the Roomler image, whose
 # default is a tag we publish ourselves: a digest there breaks `up -d --build`,
@@ -45,6 +103,9 @@ done
 # is the stack's (#3405).
 VOLS_BEFORE="$(mktemp)"
 docker volume ls -q | sort > "$VOLS_BEFORE"
+
+say "CENSUS at start: $($SUDO ss -Htan | awk '{n=split($4,a,":"); p=a[n]; if (p>=32768 && p<=60999) c[$1]++} END {for (s in c) printf "%s %d  ", s, c[s]}')"
+holders
 
 # ── a stranger's machine: no login, nothing cached ───────────────────────────
 DOCKER_CONFIG="$(mktemp -d)"
@@ -68,8 +129,17 @@ if ! "${DC[@]}" pull --quiet; then
   exit 1
 fi
 say "pull took $(($(date +%s) - T0)) s"
+say "CENSUS before up: $($SUDO ss -Htan | awk '{n=split($4,a,":"); p=a[n]; if (p>=32768 && p<=60999) c[$1]++} END {for (s in c) printf "%s %d  ", s, c[s]}')"
+holders
+crowd tcp 40000 40063
+crowd udp 49221 49284
 if ! "${DC[@]}" up -d; then
   bad "docker compose up -d failed"
+  echo "who holds a published port:"
+  holders
+  echo "RED ONLY: the same with the TCP connections gone"
+  kill "${CROWD[0]}"; sleep 2
+  "${DC[@]}" up -d 2>&1 | grep -i error
   "${DC[@]}" ps -a
   "${DC[@]}" logs --tail 40
   exit 1
