@@ -1975,6 +1975,8 @@ condition names `REBOOTPROMPT` beside UILevel 2, and the property is `Secure`, o
 server's half of a run that no administrator started. `msiexec /f` does not hand it on, and in the
 package a `/passive` repair looks like a `/qb` one, so a repair with a basic UI counts as well.
 A `REBOOT` on the command line, `/forcerestart` among them, still counts.
+Both the 3010 and the question stay only where a file waits for the restart
+([#5216](#a-restart-is-asked-for-only-where-a-file-waits-for-it-5216)).
 
 **The worker, netd and the tray.** Our own stop ends all of the service: the host asks its worker to
 leave, waits up to 8 s and then ends it, ends netd, and exits, and the step waits for that exit
@@ -1997,9 +1999,9 @@ The updater and its watcher read 3010 as an install that went through and say th
 restart was asked for (`agents/roomlerd/src/post_install.rs:2151`); the wizard shows it as a
 restart that is needed. `scripts/install.ps1` goes on after a 3010 and says at its end that Windows
 needs a restart, also where the enrollment failed. Run once more, it replaces nothing, because its
-release is the installed one by then: it compares `roomlerd.exe --version` with the MSI's and says so. An install, an upgrade or an uninstall with a UI other than `/passive` asks the person
-"You must restart your system", Yes or No, as Windows Installer does for every package. A repair with
-`/qb` no longer does: it ends 3010.
+release is the installed one by then: it compares `roomlerd.exe --version` with the MSI's and says so. Where a file waits for the restart, an install, an upgrade or an uninstall with a UI other than
+`/passive` asks the person "You must restart your system", Yes or No, as Windows Installer does for every
+package. A repair with `/qb` does not ask: it ends 3010.
 
 #### A program that holds our file through the update (#5122)
 
@@ -2526,7 +2528,8 @@ sequenceDiagram
     M->>M: InstallFiles puts roomlerd.exe there, or keeps it
     M->>D: SpareInstalledFiles, deferred, as LocalSystem
     D->>P: the delete of a file that stays taken out
-    M-->>M: exit 3010, the restart still asked for
+    M->>D: DropNeedlessRestart, after InstallFinalize
+    D-->>M: nothing waits, so no restart is asked for (#5216), exit 0
     B->>P: runs what is left, and roomlerd.exe stays
 ```
 
@@ -2586,8 +2589,9 @@ another program changed it in between, it plans again, three times at most. A
 value with no operation left is deleted, as the session manager deletes it after
 a boot.
 
-The run still ends 3010 when Windows Installer scheduled anything: it did ask for
-a restart, and the restart no longer takes the daemon with it. Neither action
+Windows Installer goes on asking for a restart once it scheduled anything, and
+since #5216 that is taken back where nothing waits
+([below](#a-restart-is-asked-for-only-where-a-file-waits-for-it-5216)). Neither action
 can fail an install: both are `Return="ignore"` and return success after a
 logged miss, like the carry, and a DLL that cannot load spares nothing, as before
 #4196. The spare keeps every replacement (a delete that a rename onto the same path
@@ -2613,6 +2617,82 @@ built-MSI step checks the two actions' order, their `Return="ignore"`, the
 spare's deferred LocalSystem type and the DLL's exports
 (`installer-smoke.yml:1152`). The parsing and the plan are unit-tested on every
 platform (`pending_ops.rs:654`), on the value as Windows 11 writes it.
+
+### A restart is asked for only where a file waits for it (#5216)
+
+Windows Installer makes a note that Windows has to restart as it leaves a file to the next
+boot, and it never looks again. The spare above takes that delete out later in the same run.
+So something that had `roomlerd.exe` open for 76 ms, on a Windows 11 lab guest, was enough:
+nothing waited for the boot, both processes ran the new file, and a person who had started the
+package with a double click was asked "You must restart your system … Click Yes to restart now
+or No if you plan to manually restart later". The same upgrade without windows ended 3010.
+
+One step more, at the very end, looks at what waits instead of at how the run went:
+
+| In the MSI | Runs | Does |
+|---|---|---|
+| `ListInstalledFiles` | immediate, before anything of the run is scheduled | also keeps what waits for the boot then, in the private property `RoomlerBootListBefore`: a number for each operation, no path (`agents/roomler-msi-ca/src/restart.rs`, `remember`) |
+| `DropNeedlessRestart` (`agents/roomler-msi-ca/src/msi/needless_restart.rs`) | immediate, right after `InstallFinalize`; every run but an uninstall and an old product's removal | reads both lists again, and where nothing waits takes the note back (`MsiSetMode` with `MSIRUNMODE_REBOOTATEND`) |
+
+```mermaid
+flowchart TD
+    N["Windows Installer noted a restart"] --> F{"REBOOT=Force?"}
+    F -->|yes| K["the note stays:<br/>Windows asks, a silent run ends 3010"]
+    F -->|no| R{"both lists read,<br/>before and after?"}
+    R -->|no| K
+    R -->|yes| O{"does a file of the package wait,<br/>whoever left it?"}
+    O -->|yes| K
+    O -->|no| C{"did anything else<br/>come during the run?"}
+    C -->|"yes: a file moved to Config.Msi,<br/>or another program's"| K
+    C -->|no| T["the note goes:<br/>no question, exit 0"]
+```
+
+| Start of the package | A file open for a moment, before and since #5216 | Held to the end |
+|---|---|---|
+| a double click, `/i` with windows, `/qb` | the question and 3010; now neither, exit 0 | the question, 3010 |
+| `/qn`, `/passive`, `/norestart`: the updater, `install.ps1`, a management tool | 3010; now 0 | 3010 |
+| a repair | the same rule | the question or 3010, as [above](#only-our-own-service-is-stopped-5122) |
+| an uninstall | a file is left that is to go: the question or 3010, unchanged | the same |
+| the per-User package | Windows Installer leaves nothing to the boot there | the same |
+
+- **What came during the run counts, whosever it is.** A file that Windows Installer moved to
+  `C:\Config.Msi` waits there for its delete, and a program can still run from it: that restart
+  is a right one. Another program's entry that came in those seconds is not ours to judge. One
+  thing is known to need no restart, the delete of a copy that an EARLIER install left, which
+  the actions of [#5113](#an-older-replacement-never-goes-over-a-newer-file-5113) and #5133 write.
+- **A restart another product waited for before the run** is neither hidden nor claimed. Windows
+  Installer never asked for it, its entry stays in the list, and the step leaves it alone.
+- **The package has no other reason for a restart**: no `ForceReboot`, no `ScheduleReboot`, no merge
+  module, no row of the `ServiceInstall` table. The step could not tell such a reason apart, so a
+  test holds that (`the_per_machine_msi_asks_for_a_restart_only_where_a_file_waits`,
+  `agents/roomlerd/src/app.rs`).
+- The step fails no install: `Return="ignore"`, and any doubt leaves the note. It writes one line
+  into the MSI log each way, `roomler_msi_ca: restart: no file waits for the next start: no restart
+  is asked for`, or `… 1 file waits for the next start (roomlerd.exe): Windows asks, …`. It names
+  files of the package and of Windows Installer's own, and only counts anybody else's.
+- It counts from the first update TO a release that has it, because it is the new package's step.
+
+**Our look at who holds a file cannot spare this.** Right before the removal the old product's stop
+step waits up to 30 s, as LocalSystem, for whoever has a file of ours open
+([above](#a-program-that-holds-our-file-through-the-update-5122)), whoever started the package. The
+moment comes after that look, in the last hundredths of a second before the delete.
+
+**How it is tested.** `scripts/installer-smoke/restart-question.ps1` opens the file in just that moment,
+and answers Windows Installer's question. In one run on a hosted runner ([51917324355](https://github.com/roomler/roomler-ai/actions/runs/51917324355)):
+
+| Case, on the same package | Runs | Question | Exit |
+|---|---|---|---|
+| without the step, open for a moment, with windows | 1 | yes | 3010 |
+| without the step, open for a moment, `/qn` | 1 | – | 3010 |
+| with the step, open for a moment: windows twice, `/qb`, `/qn`, `/passive` | 5 | none | 0 |
+| with the step, held to the end: windows, `/qb` | 2 | yes | 3010 |
+| with the step, held to the end: `/qn` | 1 | – | 3010 |
+| the next update after a held one | 1 | none | 0 |
+| a repair while the old program still runs | 1 | – | 3010 |
+| an uninstall with a held file, `/qb` | 1 | yes | 3010 |
+
+A hosted runner cannot start again, so the cells read the list the next start works through. A real
+restart is not in them.
 
 ### An older replacement never goes over a newer file (#5113)
 

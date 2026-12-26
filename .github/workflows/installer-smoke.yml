@@ -2186,7 +2186,8 @@ jobs:
               -Arguments "/i `"$(Join-Path $out 'pm-7.msi')`" /qn /norestart /l*v! `"$log`"" -Log $log -NoAnnotation
           } catch {
             # The delete it had to schedule is a restart Windows Installer
-            # asks for, with the fix as without it. Any other end fails here.
+            # asks for. Since #5216 that is taken back, and this ends 0, but where
+            # a file it moved aside waits as well. Any other end fails here.
             if ($_.Exception.Message -notlike '*exited 3010*') { throw }
             $exit = 3010
           } finally {
