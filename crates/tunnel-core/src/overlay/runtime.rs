@@ -565,6 +565,11 @@ const DERP_FOLLOW_COOLDOWN: Duration = Duration::from_secs(5);
 /// peer's in-flight relay frames in the same second, and each round books a
 /// strike that escalates the hold-down toward 15 minutes.
 pub(crate) const PROMOTE_FOLLOW_GRACE: Duration = Duration::from_secs(15);
+
+/// #3618 — a relay that has not shaken hands for this long carries nothing: no address
+/// that lost data waits on it. Before that it may only be new. A walk, one each 30 s,
+/// comes between this and the 45 s after which the sweep replaces such a relay.
+const MUTE_RELAY_AFTER: Duration = Duration::from_secs(15);
 /// #28 — how soon after the `/derp` WS returns to pull the establish walk in.
 /// Short but not zero: the WS is registered by the time `mark_up` fires, and a
 /// small delay lets a burst of reconnects (central + regional muxes coming back

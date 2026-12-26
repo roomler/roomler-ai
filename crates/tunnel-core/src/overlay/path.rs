@@ -3031,6 +3031,21 @@ mod tests {
     /// promotion into a flap — without costing the pair its hearing.
     #[test]
     fn a_followed_peer_is_still_answered_when_accepting_costs_nothing() {
+        // This test binary once more: the cell sets the switch, the environment is one for
+        // all the cells of a process, and some of them need it as it is (#3618).
+        const ALONE: &str = "ANSWER_WHILE_FOLLOWED_CELL_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = "overlay::path::tests::\
+                        a_followed_peer_is_still_answered_when_accepting_costs_nothing";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
         let key = "ROOMLERD_OVERLAY_ANSWER_WHILE_FOLLOWED";
         let restore = std::env::var(key).ok();
         let t0 = Instant::now();
@@ -3496,20 +3511,22 @@ mod tests {
             for other in DIRECT.iter().filter(|t| **t != tier) {
                 assert_eq!(free_in(&m, *other, 1, Relay, t2), 0, "{other:?}");
             }
+            // Another peer at the same address, which has a list of its own.
+            m.on_lost_data(&oid(2), tier, ip(9), true, t2);
             assert!(!m.passes_by(&oid(2), tier, ip(1), Relay, t2));
         }
     }
 
-    /// Below a path that works an address waits for the whole hour, from its first loss
-    /// on. A path of the same tier or of a higher one is not below it, and with no carrier
-    /// at all there is nothing to lose.
+    /// In place of a path that works an address is no candidate for 15 minutes after each
+    /// loss, the first one too. A path of the same tier or of a higher one is no such path,
+    /// and with no carrier at all there is nothing to lose.
     #[test]
     fn what_a_dial_would_replace_decides_how_long_an_address_waits() {
         let (mut m, t0) = (PathMonitor::default(), Instant::now());
         for (loss, held) in [(1, 0), (2, 900)] {
             assert_eq!(loses(&mut m, DirectTier::Public, 1, t0), loss == 2);
             let wait = |inc| free_in(&m, DirectTier::Public, 1, inc, t0);
-            assert_eq!(wait(Direct(SRFLX)), 3_601, "loss {loss}");
+            assert_eq!(wait(Direct(SRFLX)), 900, "loss {loss}");
             for inc in [Direct(DirectTier::Public), Direct(LAN), Relay] {
                 assert_eq!(wait(inc), held, "loss {loss}, {inc:?}");
             }
@@ -3589,22 +3606,26 @@ mod tests {
             ("resume", |m| m.on_resume()),
             ("rebuild", |m| m.on_local_rebuild()),
         ];
-        for (what, change) in ours {
+        let each = |tier| ours.map(|(what, change)| (what, change, tier));
+        for (what, change, tier) in DIRECT.into_iter().flat_map(each) {
             let mut m = PathMonitor::default();
-            loses(&mut m, LAN, 1, t);
-            loses(&mut m, LAN, 2, t);
+            loses(&mut m, tier, 1, t);
+            loses(&mut m, tier, 2, t);
             change(&mut m);
             for n in [1, 2] {
-                assert_eq!(free_in(&m, LAN, n, Relay, t), 0, "{what}: {n}");
+                assert_eq!(free_in(&m, tier, n, Relay, t), 0, "{what}: {n} {tier:?}");
+                if tier == SRFLX {
+                    continue; // no direct path is lower
+                }
                 let up = Direct(SRFLX);
-                assert_eq!(free_in(&m, LAN, n, up, t), 0, "{what}: {n}, the upgrade");
-                let answer = m.inbound_init(&a, LAN, ip(n), up, true, t);
-                assert_eq!(answer, Some(PathAction::Install(LAN)), "{what}: {n}");
+                assert_eq!(free_in(&m, tier, n, up, t), 0, "{what}: {n}, the upgrade");
+                let answer = m.inbound_init(&a, tier, ip(n), up, true, t);
+                assert_eq!(answer, Some(PathAction::Install(tier)), "{what}: {n}");
             }
             let t1 = after(t, 90);
-            assert!(loses(&mut m, LAN, 1, t1), "{what}: held at once");
-            assert_eq!(free_in(&m, LAN, 1, Relay, t1), 900, "{what}");
-            assert_eq!(free_in(&m, LAN, 2, Relay, t1), 0, "{what}: the other");
+            assert!(loses(&mut m, tier, 1, t1), "{what}: held at once");
+            assert_eq!(free_in(&m, tier, 1, Relay, t1), 900, "{what}");
+            assert_eq!(free_in(&m, tier, 2, Relay, t1), 0, "{what}: the other");
         }
         let mut m = PathMonitor::default();
         loses(&mut m, LAN, 1, t);
@@ -3669,6 +3690,10 @@ mod tests {
             }
             let up = Direct(SRFLX);
             assert_eq!(m.inbound_init(&a, LAN, ip(1), up, true, t), None);
+            let held = m.inbound_init(&a, LAN, ip(1), up, true, after(t0, 899));
+            assert_eq!(held, None, "{losses}: 899 s");
+            let free = m.inbound_init(&a, LAN, ip(1), up, true, after(t0, 900));
+            assert_eq!(free, Some(PathAction::Install(LAN)), "{losses}: 900 s");
             let other = m.inbound_init(&a, LAN, ip(2), up, true, t);
             assert_eq!(other, Some(PathAction::Install(LAN)), "another address");
             let relay = m.inbound_init(&a, LAN, ip(1), Relay, true, t);
@@ -3802,7 +3827,7 @@ mod tests {
             ([40, 800, 0], [5, 100, 0]),
             ([80, 1_600, 0], [10, 200, 0]),
             ([40, 800, 0], [3, 40, 3_420]),
-            ([61, 620, 2_670], [2, 20, 3_570]),
+            ([61, 620, 2_670], [8, 80, 3_480]),
         ];
         assert_eq!(hours, want);
     }
