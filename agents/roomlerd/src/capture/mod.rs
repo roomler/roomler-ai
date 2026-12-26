@@ -3242,9 +3242,9 @@ pub(crate) fn x_connect_local(
     use x11rb::reexports::x11rb_protocol::xauth::get_auth;
     use x11rb::rust_connection::{DefaultStream, RustConnection};
 
-    let by_name = |path: &str| UnixStream::connect_addr(&SocketAddr::from_abstract_name(path)?);
-    let by_file = |path: &str| UnixStream::connect(path);
-    let ways: [&dyn Fn(&str) -> std::io::Result<UnixStream>; 2] = [&by_name, &by_file];
+    type Way = fn(&str) -> std::io::Result<UnixStream>;
+    let by_name: Way = |path| UnixStream::connect_addr(&SocketAddr::from_abstract_name(path)?);
+    let by_file: Way = |path| UnixStream::connect(path);
 
     let failed = |e: &dyn std::fmt::Display| NoXServer::Failed(e.to_string());
     let parsed = parse_display(Some(display)).map_err(|e| failed(&e))?;
@@ -3253,7 +3253,7 @@ pub(crate) fn x_connect_local(
         let ConnectAddress::Socket(path) = &addr else {
             continue;
         };
-        for connect in ways {
+        for connect in [by_name, by_file] {
             let stream = match connect(path) {
                 Ok(stream) => stream,
                 Err(e) => {
