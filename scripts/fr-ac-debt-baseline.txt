@@ -91,6 +91,9 @@ FR-146=8   # E.14 #3768 closed 2026-12-23 not planned, by the operator's ruling 
 FR-153=8   # E.15 #4337 closed 2026-12-23 not planned, by the operator's ruling of that day: no production Windows device is ephemeral (Linux and macOS were not counted). Only P6 was built (#4357, 2026-11-24): a stop removes only the row its run started as, and a standard token over a live ephemeral row gets 409. docs/ephemeral-nodes.md says what a stop does today.
 FR-160=5   # E.16 #4528 closed 2026-12-23 not planned, by the operator's ruling of that day: one Mac, once. Nothing built.
 FR-47=3   # #1071 closed 2026-12-23: multi_block_enabled stays off. Not proven: a second block on a deployment (AC4), an old agent in such an organization (AC5). AC8 has its log lines and no page.
+FR-91=5   # #1880 closed 2026-12-26 by the operator's ruling of that day: the blog lane is live since 2026-10-09 and stays; the reads still owed are dropped. Partly read: AC4, AC8, AC9. Never tried: the kill switch (AC5) and an outage of the bucket (AC6).
+FR-161=8   # #4573 closed 2026-12-26 by the operator's ruling of that day: the installed tools stay, the rest is not worth more work. AC12 missed its weekly bar at D+14; AC11 was accepted as not met on 2026-12-23.
+FR-166=1   # #4928 closed 2026-12-26 by the operator's ruling of that day: about 15 min for a warm run are accepted (median 14.8 on 2026-12-23), P5 is not built. AC4 missed its bar by a second.
 FR-68=3   # #1272 closed 2026-12-23: AC2, an old subnet router in an organization with two blocks, waits on the flag; AC13 and AC14, one subnet in two organizations, are not built.
 
 # ── nodocs: bound by the docs-before-close rule, and no docs criterion ───────

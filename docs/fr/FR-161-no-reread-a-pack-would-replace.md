@@ -1,6 +1,13 @@
 # FR-161: A cold resume or a login change never re-reads a context that a pack would replace
 
-**Issue:** [#4573](https://github.com/gjovanov/roomler-ai/issues/4573) · **Status:** claimed 2026-11-28 on the
+**CLOSED 2026-12-26, not planned** (#4573), by the operator's ruling of that day: what is installed stays, and the rest
+is not worth more work. AC2, AC4, AC5 and AC9 are met. AC12 missed its weekly bar at D+14, and AC11 was accepted as not
+met on 2026-12-23. AC1 (a login change made while contexts are warm), AC3, AC6, AC7, AC8 and AC10 were not read to their
+end.
+
+**Anchors:** master `ab62f7a2ce` (closed 2026-12-26).
+
+**Issue:** [#4573](https://github.com/gjovanov/roomler-ai/issues/4573) · **Status before the close:** claimed 2026-11-28 on the
 operator's word of that morning, which also decided D1. D2 and D3 are taken as recommended. Installed on 2026-11-28:
 P1 and P2 (Cache Keeper 0.5.0, then 0.5.1), P7, P8's parts in acct-sync and hub-handoff, and P10's waits rule.
 Installed on 2026-11-30 at 18:40Z, after FR-152 closed: hub-guard 0.7.0 (P3, P4) and the hub skill (the hub's halves

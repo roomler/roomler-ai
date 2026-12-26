@@ -1,6 +1,9 @@
 # FR-166: A warm CI run takes at most 12 minutes, its long lanes split over the organisation's runners
 
-**Issue:** [#4928](https://github.com/roomler/roomler-ai/issues/4928) · **Status:** open; P0 to P4 and P6 are merged. AC1, AC2, AC3 and AC5 are met. AC4 missed its bar by a second, and on 2026-12-23 the median master run took 14.8 min (field log), so P5 is next. Claimed 2026-12-10, on the operator's
+**CLOSED 2026-12-26** (#4928), by the operator's ruling of that day: about 15 minutes for a warm run are accepted, where
+12 was the goal. AC1, AC2, AC3 and AC5 are met, AC4 missed its bar by a second, and P5 is not built.
+
+**Issue:** [#4928](https://github.com/roomler/roomler-ai/issues/4928) · **Status before the close:** P0 to P4 and P6 are merged. AC1, AC2, AC3 and AC5 are met. AC4 missed its bar by a second, and on 2026-12-23 the median master run took 14.8 min (field log), so P5 is next. Claimed 2026-12-10, on the operator's
 word that evening ("do A"), after #4927 had moved the integration suite onto the organisation's runner pool. P0, the
 claim, is merged (#4929), and P1 (#4930): the shard planner and its runner, `fallback-family` on the cache restore, and
 the Linux agent lane as three shards beside a job of its other steps. P2 (#4938) is merged: the Windows agent lane
