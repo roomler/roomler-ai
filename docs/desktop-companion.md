@@ -2407,7 +2407,7 @@ sequenceDiagram
 
   | Host | The wait before the window starts (#3888) |
   |---|---|
-  | a Mac's root daemon: one row, or a two-row Mac's root half | at most 4.5 s: the panel's 0.5 s (on one row FR-149's ask of the screen worker's panel, §10.8.3, which takes the place of #4063's probe of the root daemon's own panel, never adds to it), the start's 3 s budget, then the road's 1 s. In practice 3.5 s, since a start that works answers within its own 2.5 s. All are under the 5 s that the hub gives the agent's verdict past the window (`CONSENT_VERDICT_GRACE`, `crates/remote_control/src/consent.rs:149`), and a compile-time assertion keeps the panel's wait, the budget and the road under it ([`companion.rs:1387`](../agents/roomlerd/src/companion.rs#L1387)) |
+  | a Mac's root daemon: one row, or a two-row Mac's root half | at most 4.5 s: the panel's 0.5 s (on one row FR-149's ask of the screen worker's panel, §10.8.3, which takes the place of #4063's probe of the root daemon's own panel, never adds to it), the start's 3 s budget, then the road's 1 s. In practice 3.5 s, since a start that works answers within its own 2.5 s. All are under the 5 s that the hub gives the agent's verdict past the window (`CONSENT_VERDICT_GRACE`, `crates/remote_control/src/consent.rs:149`), and a compile-time assertion keeps the panel's wait, the budget and the road under it ([`companion.rs:1398`](../agents/roomlerd/src/companion.rs#L1398)) |
   | Linux, Windows, a Mac's per-user daemon | the start's alone, as before: the road is `Direct` there and answers at once |
 
   An exec question waits for neither: its surfaces go up beside its window, and
@@ -2516,8 +2516,8 @@ PR named this gap.
 
 Now the per-user half relays the root half's questions as a one-row Mac's worker does (§10.8), and
 says so to the root half. The root half counts the app only while that announcement is live. FR-149 P1's session
-panel (§10.8.3) is a one-row Mac's: a two-row Mac's root half keeps this road and its own panel, and its per-user half
-hosts the panel in FR-149 P2.
+panel (§10.8.3) is a one-row Mac's: a two-row Mac's root half keeps this road and its own panel. FR-149 P2, a panel
+for it in the per-user half, was dropped on 2026-12-23 and is not built.
 
 | Part | What it does | Where |
 |---|---|---|
@@ -2780,8 +2780,8 @@ nothing after a log-out, for the rest of the process's life. On a one-row Mac th
 --unenrolled`) is started as the person at each login, in the person's own GUI session, where the window server serves
 it. Since FR-149 P1 the root daemon asks that worker to draw its questions on the worker's panel, the **session
 panel**. The root daemon keeps each question and its broker. The worker shows the question, and the person's answer
-comes back over the app's road (§10.8), through the same gates. A two-row Mac is unchanged by P1: its per-user half
-hosts the panel in FR-149 P2.
+comes back over the app's road (§10.8), through the same gates. A two-row Mac is unchanged: FR-149 P2, a panel for its
+root half's questions in the per-user half, was dropped on 2026-12-23 and is not built.
 
 | Part | What it does | Where |
 |---|---|---|
@@ -2789,11 +2789,11 @@ hosts the panel in FR-149 P2.
 | the word and the frames | the worker says `consent-panel` in its caps frames, beside `relay-consent`, only with no enrollment, in a build with the macOS panel, and with the switch on. The daemon keeps the word by equality, and it goes with the channel. `PanelAsk { id, question }` carries the question's 24-hex id, the panel's text and the time left in milliseconds; `PanelTold { id, state }` says `shown`, `busy` or `not_up` with a reason, and, unasked, `not_up` says the panel no longer shows a question it showed (the click's row); `PanelHide { id }` takes it down. A reader skips a frame it does not know (a debug line), so they are additive both ways | `hosts_the_panel`, [`session_panel.rs:831`](../agents/roomlerd/src/indicator/session_panel.rs#L831); `worker_features`, [`delegate.rs:269`](../agents/roomlerd/src/delegate.rs#L269); the frames, [`:231`](../agents/roomlerd/src/delegate.rs#L231), [`:245`](../agents/roomlerd/src/delegate.rs#L245), [`:251`](../agents/roomlerd/src/delegate.rs#L251); `ask_panel`, [`:1491`](../agents/roomlerd/src/delegate.rs#L1491); `panel_told`, [`:1542`](../agents/roomlerd/src/delegate.rs#L1542) |
 | the worker's gate and its panel | `/dev/console`'s owner is the worker's own account (the root's read, made again), its panel shows no other question, the id is 24 hex, and time is left. Then ONE main-thread job puts the panel up and reads its window number: above 0 is `shown`; 0 or less takes it down and is `not_up`. The job is answered within 400 ms (`SHOW_WITHIN`): one not begun by then never runs, and one running then takes its panel down again at its end. The window is built with no lock held, and the slot is read before and filled after it, so a window server that stalls the build stalls the main thread alone. The question sits in the one slot every question shares | `worker_gate`, [`session_panel.rs:564`](../agents/roomlerd/src/indicator/session_panel.rs#L564); `show_root_question`, [`indicator/mac.rs:304`](../agents/roomlerd/src/indicator/mac.rs#L304); `put_up`, [`:335`](../agents/roomlerd/src/indicator/mac.rs#L335); `put_up_within`, [`:400`](../agents/roomlerd/src/indicator/mac.rs#L400) |
 | the worker's frame loop (review F5) | the loop never waits for the panel's main thread. Its desk shows a `PanelAsk` on a task of its own, and the loop writes the answer as it writes a delegated session's replies; a `PanelHide` is one take-down that waits for nothing. While a show waits for a stalled main thread, the delegated sessions' frames, the liveness ping and the next `PanelHide` pass. A `shown` the root daemon no longer waits for gets a `PanelHide`, and a show that ends after its attach finds nobody to hear it and takes itself down, so a late show never stays on the panel | `Desk`, [`session_panel.rs:724`](../agents/roomlerd/src/indicator/session_panel.rs#L724); `Desk::ask`, [`:762`](../agents/roomlerd/src/indicator/session_panel.rs#L762); the panel it drives, `ThePanel`, [`:661`](../agents/roomlerd/src/indicator/session_panel.rs#L661); the desk in the loop, [`delegate_worker.rs:440`](../agents/roomlerd/src/delegate_worker.rs#L440), its arms [`:560`](../agents/roomlerd/src/delegate_worker.rs#L560) and [`:608`](../agents/roomlerd/src/delegate_worker.rs#L608) |
-| the click | a click on a question the worker's own broker is not asking takes the app's road: `consent_decide_view` on the worker's LocalAPI state, to the root half over the root's person socket, which asks the seat again before its broker takes it, 5 s at most (`DECIDE_WITHIN`). On a task, so the worker's signalling loop reads on. The panel cleared its slot at the click, so a click the root half did not take leaves the question on no panel: the worker says so, unasked (`PanelTold` with `not_up`, `why=the_answer_was_not_taken`), and the root daemon moves the question to the app as at a channel's end, only while its broker asks it and it is on the panel's books; anything else it drops with a debug line. The question is never put back on the panel: the refusal may mean it ended, was answered elsewhere or the seat moved, which the root half knows (review F1) | `panel_road`, [`consent_relay.rs:494`](../agents/roomlerd/src/consent_relay.rs#L494); `panel_clicked`, [`:511`](../agents/roomlerd/src/consent_relay.rs#L511); `panel_answered`, [`:545`](../agents/roomlerd/src/consent_relay.rs#L545); registered by `register_panel_road`, [`:487`](../agents/roomlerd/src/consent_relay.rs#L487); the consent arm, [`signaling.rs:3715`](../agents/roomlerd/src/signaling.rs#L3715); `tell_the_root`, [`session_panel.rs:701`](../agents/roomlerd/src/indicator/session_panel.rs#L701); `panel_let_go`, [`delegate.rs:1588`](../agents/roomlerd/src/delegate.rs#L1588) |
+| the click | a click on a question the worker's own broker is not asking takes the app's road: `consent_decide_view` on the worker's LocalAPI state, to the root half over the root's person socket, which asks the seat again before its broker takes it, 5 s at most (`DECIDE_WITHIN`). On a task, so the worker's signalling loop reads on. The panel cleared its slot at the click, so a click the root half did not take leaves the question on no panel: the worker says so, unasked (`PanelTold` with `not_up`, `why=the_answer_was_not_taken`), and the root daemon moves the question to the app as at a channel's end, only while its broker asks it and it is on the panel's books; anything else it drops with a debug line. The question is never put back on the panel: the refusal may mean it ended, was answered elsewhere or the seat moved, which the root half knows (review F1) | `panel_road`, [`consent_relay.rs:494`](../agents/roomlerd/src/consent_relay.rs#L494); `panel_clicked`, [`:511`](../agents/roomlerd/src/consent_relay.rs#L511); `panel_answered`, [`:545`](../agents/roomlerd/src/consent_relay.rs#L545); registered by `register_panel_road`, [`:487`](../agents/roomlerd/src/consent_relay.rs#L487); the consent arm, [`signaling.rs:3777`](../agents/roomlerd/src/signaling.rs#L3777); `tell_the_root`, [`session_panel.rs:701`](../agents/roomlerd/src/indicator/session_panel.rs#L701); `panel_let_go`, [`delegate.rs:1588`](../agents/roomlerd/src/delegate.rs#L1588) |
 | the take-down | the root's `hide_prompt` sends `PanelHide` for a question on the session panel. The worker's pump takes a root question down at its time's end, and the worker's desk takes it down when its channel ends. A `shown` after its wait gets a `PanelHide` | `hide_prompt`, [`indicator/mod.rs:344`](../agents/roomlerd/src/indicator/mod.rs#L344); `hide_panel`, [`delegate.rs:1677`](../agents/roomlerd/src/delegate.rs#L1677); the time's end, [`indicator/mac.rs:726`](../agents/roomlerd/src/indicator/mac.rs#L726); the desk's end, [`session_panel.rs:807`](../agents/roomlerd/src/indicator/session_panel.rs#L807) |
 | the channel's end (D4), and every move to the app | a question the worker said `shown` for, whose channel then ends (the worker crashed, the person logged out, the seat moved), is marked for the app for the rest of its window: its marker says `companion` with the deadline it had, rewritten while the broker asks it, as #4000 rewrites one for a notification. Each move, this one and the click's, also starts the app, by the start a question whose surface is the app makes from the outset (`companion::start_for_prompt`), detached, best-effort and with no lock held (review F2); a marker that is the app's already is not moved again, so a question starts it once. A channel that ends between `shown` and the caller's first write of the marker finds no marker to rewrite; that write reads the panel's books after it and moves the question then, so the question ends with the app in either order (review F3). Every caller writes its marker that way | `panel_channel_ended`, [`delegate.rs:1710`](../agents/roomlerd/src/delegate.rs#L1710); `to_the_app`, [`:1615`](../agents/roomlerd/src/delegate.rs#L1615); `start_the_app`, [`:1636`](../agents/roomlerd/src/delegate.rs#L1636); `to_the_companion_while_asking`, [`consent.rs:1165`](../agents/roomlerd/src/consent.rs#L1165); `write_marker`, [`session_panel.rs:296`](../agents/roomlerd/src/indicator/session_panel.rs#L296) |
-| the main loop's promise (P0's C2) | `main` promises the AppKit loop before it starts the daemon's thread, so a panel built before the loop pumps is kept; the loop's first pass opens it to questions. A worker whose loop started late had no panel for its life on 0.4.228 | `promise_main_loop`, [`indicator/mac.rs:190`](../agents/roomlerd/src/indicator/mac.rs#L190), called at [`app.rs:1368`](../agents/roomlerd/src/app.rs#L1368); `MainLoop`, [`panel_gate.rs:473`](../agents/roomlerd/src/indicator/panel_gate.rs#L473); the first pass, [`indicator/mac.rs:677`](../agents/roomlerd/src/indicator/mac.rs#L677) |
-| the switch | `ROOMLERD_SESSION_PANEL=0` (or `false`, `off`, `no`) on the root daemon: the session panel is never asked, and the chain is master's with #4063's gate. The supervisor forwards it to the worker, which then does not say the word | `enabled_by_env`, [`session_panel.rs:78`](../agents/roomlerd/src/indicator/session_panel.rs#L78); `WORKER_ENV_FORWARD`, [`macos_supervisor.rs:463`](../agents/roomlerd/src/macos_supervisor.rs#L463) |
+| the main loop's promise (P0's C2) | `main` promises the AppKit loop before it starts the daemon's thread, so a panel built before the loop pumps is kept; the loop's first pass opens it to questions. A worker whose loop started late had no panel for its life on 0.4.228 | `promise_main_loop`, [`indicator/mac.rs:190`](../agents/roomlerd/src/indicator/mac.rs#L190), called at [`app.rs:1374`](../agents/roomlerd/src/app.rs#L1374); `MainLoop`, [`panel_gate.rs:473`](../agents/roomlerd/src/indicator/panel_gate.rs#L473); the first pass, [`indicator/mac.rs:677`](../agents/roomlerd/src/indicator/mac.rs#L677) |
+| the switch | `ROOMLERD_SESSION_PANEL=0` (or `false`, `off`, `no`) on the root daemon: the session panel is never asked, and the chain is master's with #4063's gate. The supervisor forwards it to the worker, which then does not say the word | `enabled_by_env`, [`session_panel.rs:78`](../agents/roomlerd/src/indicator/session_panel.rs#L78); `WORKER_ENV_FORWARD`, [`macos_supervisor.rs:477`](../agents/roomlerd/src/macos_supervisor.rs#L477) |
 | the person socket's read | whom the root's person socket serves now, while its listener holds | `serves`, [`person_socket.rs:781`](../agents/roomlerd/src/person_socket.rs#L781) |
 
 ```mermaid
@@ -2837,7 +2837,7 @@ sequenceDiagram
   question waits as long as on 0.4.228. It stays in `show_prompt`: each caller writes the question's marker once
   `native` is known, and an ask moved off that path would mark it before the panel's word. The compile-time assertion
   that keeps an SSH or a recording question's wait under the hub's grace counts `PANEL_WITHIN` too
-  ([`companion.rs:1387`](../agents/roomlerd/src/companion.rs#L1387)).
+  ([`companion.rs:1398`](../agents/roomlerd/src/companion.rs#L1398)).
 - **Old and new together.** The worker is the root daemon's own binary, started by it, and an update restarts both. A
   worker that never says `consent-panel` is never asked, and an older root daemon drops the word: either way master's
   chain.
@@ -2865,8 +2865,8 @@ sequenceDiagram
     root daemon is told (`consent panel: the root daemon is told that this panel no longer shows its question`, with
     `told`).
 - **Tested**, with stood-in readers and the real delegation channel, so on every lane:
-  - in `indicator::session_panel::tests`: `native_comes_only_from_the_session_processs_word` (red first, on master),
-    `only_the_person_at_the_console_is_asked`, `a_busy_or_silent_session_panel_never_leads_to_a_second_panel`,
+  - in `indicator::session_panel::tests`: `native_comes_only_from_the_session_processs_word` (red first, on a
+    stand-in that keeps the chain from before FR-149), `only_the_person_at_the_console_is_asked`, `a_busy_or_silent_session_panel_never_leads_to_a_second_panel`,
     `a_late_shown_is_taken_down`, `a_session_processs_word_never_decides_a_question`,
     `a_channel_ended_after_shown_sends_the_question_to_the_app`, `an_answer_for_a_decided_question_is_refused`,
     `a_question_crosses_with_its_time_left`, `the_workers_gate` and `the_switch_reads_an_explicit_off_only`; and the
@@ -2880,7 +2880,7 @@ sequenceDiagram
   - in `delegate::tests`: `a_panel_question_is_read_on_the_attached_channel_only` and
     `the_panel_word_is_kept_by_equality`;
   - in `localapi_state::tests`: `a_session_panel_click_on_the_roots_question_takes_the_apps_road` (red first, on
-    master; it clicks through `panel_road`, and a refused click tells the root daemon), and
+    the same stand-in; it clicks through `panel_road`, and a refused click tells the root daemon), and
     `another_accounts_per_user_half_gets_no_root_questions`, unchanged;
   - the main loop's promise: `indicator::panel_gate::tests::a_panel_built_before_the_main_loop_pumps_takes_questions_once_it_does`,
     which pins `MainLoop`'s order; the real order on AppKit's main thread is the lab's to read (C5, C6);
@@ -2896,13 +2896,35 @@ sequenceDiagram
   They run in rust-agent's "Test agent under vp9-444", in windows-agent-sessions' "Agent unit tests on Windows (the
   whole --lib suite)", and in the macOS job's "cargo test the agent's Mac-only units". The worker's AppKit side
   compiles in the macOS job's "cargo check agent (viewer-indicator-macos — the AppKit panel + the main-thread swap)".
-- **Field cells**, on a one-row Mac, from the spec (C4–C10): after a reboot and after a log-out, a question on the
-  session panel (`native=true panel=session`), Approve and Deny, with the root daemon's pid unchanged; over a
-  full-screen app; a fast user switch (the first question `session_panel=not_asked`, then the new person's panel); a
-  locked screen; a second viewer while the panel is busy (`session_panel=busy`, the app); a worker ended and replaced
-  (`why=no_worker`, never `native=true`); a click the root half cannot take in time (C9b: the worker says so, the
-  waited click is dropped unread, and the app gets the question to answer again); and `ROOMLERD_SESSION_PANEL=0`
-  (master's chain), then `ROOMLERD_PERSON_SOCKET=0` alone (`why=person_socket`). No lab cell stalls the panel.
+- **Field cells**, on a one-row Mac, from the spec (C4–C10, C17, C18), each on the published release it names. The
+  Macs were virtual machines, and no lab cell stalls the panel:
+
+  | A question asked | What was read | Last read on |
+  |---|---|---|
+  | after a reboot, and after a log-out and a log-in (C4, C5) | `native=true panel=session`, Approve and Deny, the root daemon's pid unchanged | 0.4.260 |
+  | over a full-screen app (C4b) | the same | 0.4.234 |
+  | after a fast user switch, before the new person's worker is attached (C6) | `session_panel=not_asked why=no_worker`, on no panel | 0.4.260 |
+  | the next one, and one back at the first person (C6) | on the panel of the person at the console, answered there; the same after the root daemon was started again | 0.4.260 |
+  | on a locked screen (C7) | `native=true panel=session`, answered on the panel after the unlock | 0.4.260 |
+  | by a second viewer while the panel is busy (C8) | `session_panel=busy`, in the app; both answered | 0.4.239 |
+  | after the worker was ended, and again after its replacement (C9) | `why=no_worker`, in the app, never `native=true`; then on the panel | 0.4.239 |
+  | with a click the root half cannot take in time (C9b) | the worker says so, the waited click is dropped unread, and the app gets the question to answer again | 0.4.236 |
+  | with `ROOMLERD_PERSON_SOCKET=0` alone (C10) | `why=person_socket`, and no surface, as before FR-149 | 0.4.239 |
+  | with `ROOMLERD_SESSION_PANEL=0`, the root daemon started again with someone signed in (C17) | `native=true panel=root`, answered there; `panel=session` again once the switch is removed; one panel each time | 0.4.260 |
+  | with `ROOMLERD_SESSION_PANEL=0` after a reboot that refused the root daemon's panel, after a log-out and a log-in, back from a user switch, and on a locked screen (C18) | `why=switch_off`, in the app, answered there | 0.4.260 |
+  | with `ROOMLERD_SESSION_PANEL=0`, switched away to the second person (C18) | `companion=Some(true)`, and on **no screen**: the next point | 0.4.260 |
+
+- ⚠️ **With two people signed in, the app of the one in the background counts as the other's (#4054).** Whether the app
+  runs is asked for any account (`pgrep -x roomler-desktop`, `pgrep_running`,
+  [`companion.rs:5414`](../agents/roomlerd/src/companion.rs#L5414), the macOS step at
+  [`:2144`](../agents/roomlerd/src/companion.rs#L2144)), where Linux asks for the account at the screen
+  (`companion_running_for_uid`, [`:5039`](../agents/roomlerd/src/companion.rs#L5039)). So after a fast user switch the
+  first person's app makes the log say `companion=Some(true)`, no app is started for the person at the console, and the
+  question is on no screen until its window ends.
+  - Read with the session panel switched off: C18's row above.
+  - Not read, by the code: with the session panel on, a question that goes to the app takes the same check (the panel
+    is busy, or gives no answer in time, or its channel ends after `shown`). A question the session panel shows is
+    not touched by it.
 
 ### 10.9 A click on the prompt is acted on, or logged (#3873)
 
