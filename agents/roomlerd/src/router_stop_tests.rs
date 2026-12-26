@@ -27,7 +27,7 @@ const AMID_THE_REVERT: &str = "amid-the-revert";
 /// takes to start its PowerShell, and shorter than a PowerShell takes to load.
 const REVERT_BEGUN: Duration = Duration::from_millis(500);
 /// One of these tests at a time: there is one host.
-static HOST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static HOST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// How long the overlay's task spends on its MagicDNS revert before it drops
 /// its router. Past the runtime's budget, as on the laptop the issue was read
 /// on (3.5 s for a device in two orgs).

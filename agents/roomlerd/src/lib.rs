@@ -691,6 +691,9 @@ pub mod helper_gate;
 /// FR-148 P4b-3 — the agent's half of the deadline-limited video channel:
 /// the pick per carrier class, the switch at a key frame, the drain rule, D.
 pub mod media_deadline;
+/// #5247 — a daemon that ends leaves no block of ours in the hosts file, on a real host.
+#[cfg(all(test, feature = "overlay-l3", any(windows, target_os = "linux")))]
+mod hosts_stop_tests;
 /// FR-133 — every needs-attention notice, rendered and read back whole.
 #[cfg(test)]
 mod notice_text_tests;
