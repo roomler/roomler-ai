@@ -41,7 +41,7 @@ use webrtc::ice_transport::ice_gathering_state::RTCIceGatheringState;
 use webrtc::peer_connection::RTCPeerConnection;
 
 use crate::rc_overlay::RankMode;
-use crate::session_carrier::{OverlayPath, PairView};
+use crate::session_carrier::{OverlayPath, PairView, RelayBy, ViewerWord};
 
 /// What switch `1` appends to a ranked-last candidate's line: Chrome's
 /// `network-cost` extension attribute at its costliest, which Chrome weighs
@@ -261,12 +261,14 @@ where
 /// ADDRESSES, not just the types: a "direct" Srflx↔Prflx pair whose remote is
 /// the router's WAN IP is a NAT hairpin, while a 192.168.x remote is the true
 /// LAN path. FR-148 P4 adds how long the opening waited, and why it stopped.
+/// #5290 adds what shows the relay, last (`relay_by`, [`RelayBy`]).
 pub fn path_detected(
     session_id: ObjectId,
     relay: bool,
     local: &RTCIceCandidate,
     remote: &RTCIceCandidate,
     opening: Opening,
+    by: RelayBy,
 ) {
     tracing::info!(
         %session_id,
@@ -279,6 +281,7 @@ pub fn path_detected(
         remote_addr = %format!("{}:{}", remote.address, remote.port),
         waited_ms = opening.waited.as_millis() as u64,
         opening = %opening.exit,
+        relay_by = %by.as_str(),
         "per-session ICE path detected (adaptive bitrate)"
     );
 }
@@ -349,7 +352,8 @@ pub fn path_route(
 /// [`path_detected`] under `route`: the same fields, then the route, how long
 /// the agent's hold held (from its checks' start to its stop) and why it
 /// stopped (`none` when it never applied or never stopped). A callsite of its
-/// own, so the line under every other value stays byte for byte as it was.
+/// own, so the line under every other value carries none of the three.
+#[allow(clippy::too_many_arguments)]
 pub fn path_detected_on_route(
     session_id: ObjectId,
     relay: bool,
@@ -358,6 +362,7 @@ pub fn path_detected_on_route(
     opening: Opening,
     route: PathRoute,
     read: RouteRead,
+    by: RelayBy,
 ) {
     let hold_exit = read
         .hold_exit
@@ -377,6 +382,7 @@ pub fn path_detected_on_route(
         route = %route,
         hold_ms = read.held.as_millis() as u64,
         hold_exit = %hold_exit,
+        relay_by = %by.as_str(),
         "per-session ICE path detected (adaptive bitrate)"
     );
 }
@@ -395,8 +401,13 @@ pub async fn log_path(
     remote: &RTCIceCandidate,
     opening: Opening,
 ) {
+    // As the opening read it, without the viewer's word. `none` is also what an
+    // opening says that could not read the held candidates in time.
+    let by = view
+        .relay_by(ViewerWord::Unheard)
+        .unwrap_or(RelayBy::Nothing);
     let Some(read) = opening.route else {
-        path_detected(session_id, relay, local, remote, opening);
+        path_detected(session_id, relay, local, remote, opening, by);
         return;
     };
     let overlay = if read.rides_the_mesh {
@@ -405,7 +416,7 @@ pub async fn log_path(
         None
     };
     let route = path_route(read.rides_the_mesh, view.has_a_relay(), overlay.as_ref());
-    path_detected_on_route(session_id, relay, local, remote, opening, route, read);
+    path_detected_on_route(session_id, relay, local, remote, opening, route, read, by);
 }
 
 #[cfg(test)]
@@ -593,7 +604,7 @@ mod tests {
             exit: OpeningExit::Moved,
             route: None,
         };
-        let out = logged(|| path_detected(sid(), true, &local, &remote, opening));
+        let out = logged(|| path_detected(sid(), true, &local, &remote, opening, RelayBy::Own));
         in_order(
             &out,
             &[
@@ -609,6 +620,7 @@ mod tests {
                 "remote_addr=198.51.100.4:50000",
                 "waited_ms=412",
                 "opening=moved",
+                "relay_by=own",
             ],
         );
         for (exit, word) in [
@@ -621,7 +633,8 @@ mod tests {
                 exit,
                 route: None,
             };
-            let out = logged(|| path_detected(sid(), false, &local, &remote, opening));
+            let out =
+                logged(|| path_detected(sid(), false, &local, &remote, opening, RelayBy::Nothing));
             assert!(out.contains(word) && out.contains("waited_ms=0"), "{out:?}");
         }
     }
@@ -641,7 +654,16 @@ mod tests {
         };
         let opening = Opening::on_route(read);
         let out = logged(|| {
-            path_detected_on_route(sid(), true, &local, &remote, opening, PathRoute::Turn, read)
+            path_detected_on_route(
+                sid(),
+                true,
+                &local,
+                &remote,
+                opening,
+                PathRoute::Turn,
+                read,
+                RelayBy::Own,
+            )
         });
         in_order(
             &out,
@@ -661,6 +683,7 @@ mod tests {
                 "route=turn",
                 "hold_ms=266",
                 "hold_exit=real-selected",
+                "relay_by=own",
             ],
         );
         for (route, exit, words) in [
@@ -681,7 +704,16 @@ mod tests {
                 ..read
             };
             let out = logged(|| {
-                path_detected_on_route(sid(), false, &local, &remote, opening, route, read)
+                path_detected_on_route(
+                    sid(),
+                    false,
+                    &local,
+                    &remote,
+                    opening,
+                    route,
+                    read,
+                    RelayBy::Nothing,
+                )
             });
             in_order(&out, &["opening=route", words[0], words[1]]);
         }
@@ -707,14 +739,18 @@ mod tests {
                 true,
                 &local,
                 &remote,
-                legacy
+                legacy,
+                RelayBy::Own
             ))),
             "byte for byte"
         );
         for field in ["route=", "hold_ms=", "hold_exit="] {
             assert!(!out.contains(field), "{field} under 0, prio and 1: {out:?}");
         }
-        assert!(out.trim_end().ends_with("opening=moved"), "{out:?}");
+        assert!(
+            out.trim_end().ends_with("opening=moved relay_by=own"),
+            "{out:?}"
+        );
         // Under `route`, off the mesh, no lookup either.
         let out = logged(|| rt.block_on(log_path(sid(), true, &view, &local, &remote, opening)));
         in_order(
@@ -724,6 +760,7 @@ mod tests {
                 "route=turn",
                 "hold_ms=266",
                 "hold_exit=real-selected",
+                "relay_by=own",
             ],
         );
     }

@@ -603,7 +603,7 @@ fn wheel_to_steps(dx: f32, dy: f32, mode: WheelMode) -> (i32, i32) {
 /// (0x39 CapsLock == VK_9 → `9`). Every usage the browser's `kbdCodeToHid`
 /// can emit must therefore have an arm here or be a documented per-platform
 /// drop — locked by `browser_emitted_hid_usages_map_or_are_documented_drops`.
-fn hid_to_key(code: u32) -> Option<Key> {
+pub(super) fn hid_to_key(code: u32) -> Option<Key> {
     // HID usage codes from "Keyboard/Keypad" Page (0x07).
     match code {
         // Letters: HID 0x04..=0x1d → 'a'..='z'.
