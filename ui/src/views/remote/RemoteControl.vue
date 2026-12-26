@@ -2126,6 +2126,15 @@
           >
             {{ clipboardRefusal }}
           </div>
+          <!-- #2947: on a phone the denial is said here, not in a notice. -->
+          <div
+            v-if="rc.clipboardGranted.value && !clipboardRefusal && clipboardAutoSyncOn && coarsePointer && rc.clipboardSyncBlocked.value"
+            class="text-caption text-medium-emphasis mt-n1 mb-2 ml-1"
+            data-testid="rc-clipboard-autosync-blocked"
+          >
+            The browser does not let this page read your clipboard, so what you copy here is not sent to the device by
+            itself. To allow it in Chrome: menu, Site controls, Permissions, Clipboard.
+          </div>
           <!-- FR-13 (#789): mac hosts only — Ctrl chords translate to Cmd
                (copy/paste work); switch OFF to send literal Ctrl for
                terminal work (SIGINT etc). -->
@@ -3983,10 +3992,13 @@ function toggleClipboardAutoSync() {
 // One-shot hint when Chrome denies clipboard-read for the auto-sync
 // engine (the latch only fires on a REAL permission denial, not focus
 // races). Manual buttons keep working — their reads are gesture-anchored.
+// Not on a phone (#2947): a notice lies over the picture and the on-screen
+// controls there, and Android's Chrome has no such icon. Settings says it,
+// under the switch.
 watch(
   () => rc.clipboardSyncBlocked.value,
   (blocked) => {
-    if (blocked) {
+    if (blocked && !coarsePointer) {
       showError(
         'Clipboard auto-sync needs clipboard permission — click the clipboard icon in Chrome\'s address bar, or use the manual toolbar buttons.',
       )

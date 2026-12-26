@@ -11,6 +11,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { api } from '@/api/client'
 import { useWsStore } from '@/stores/ws'
 import { useRemoteControl } from '@/composables/useRemoteControl'
+import { withUsableIceServers } from '@/utils/iceServers'
 
 vi.mock('@/api/client', () => ({ api: { get: vi.fn() } }))
 
@@ -189,6 +190,26 @@ describe('#5275 — an ICE server the browser refuses', () => {
     })
     v.rc.disconnect()
     expect(records()).toMatchObject([{ ice_refused: 'turns?transport=tcp,turn?transport=tcp' }])
+  })
+
+  it('and the next attempt starts its record anew', async () => {
+    browser.refuses = (url) => url.startsWith('turns:')
+    const v = viewer()
+    await v.dial()
+    v.rc.disconnect()
+    browser.refuses = () => false
+    await v.dial()
+    v.rc.disconnect()
+    expect(records().map((f) => f.ice_refused)).toEqual(['turns?transport=tcp', undefined])
+  })
+
+  it('a list that is refused for another reason than its addresses is not tried without them', () => {
+    const use = vi.fn(() => {
+      throw new Error('not about an address')
+    })
+    const refused = vi.fn()
+    expect(() => withUsableIceServers(SERVERS, use, refused)).toThrow('not about an address')
+    expect([use.mock.calls.length, refused.mock.calls.length]).toEqual([1, 0])
   })
 
   it('costs a browser that takes them all no peer more', async () => {

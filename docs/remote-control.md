@@ -3870,6 +3870,21 @@ flowchart TD
     OP -->|"pending, text"| CT["mirror · flush Ctrl+V"]
 ```
 
+⚠️ **The pointer entering the picture leaves the soft keyboard open** (#5277).
+`onPointerEnter` takes the focus from whatever has it, so that Enter or Space over
+the picture presses no button of the page. It took it from the keyboard's field as
+well, and the keyboard closed at each touch on the picture, and under a mouse at
+rest where the opening keyboard had moved the picture. Now it leaves that field
+alone. So a person taps a field on the host, types, and taps the next one; the
+keyboard button, the toolbar's ▾ and the phone's own key close the keyboard. The
+browser moves no focus here: the picture prevents the default of each press. With
+the keyboard open and the pointer inside, a key has one owner as in the table above.
+
+**No key but a modifier can be held on the host from that field.** Each is let go at its press
+(#2888), so a held arrow is a row of presses at the browser's rate. For moving a cursor or
+scrolling that is the same; a game would notice. With the soft keyboard closed a key is held as
+before.
+
 The soft keyboard's **own** paths are unchanged and locked beside the fix: text
 through `input`, a composition through `compositionend`, a code-less Enter,
 Backspace or Delete through `onKeyDown`, the toolbar's keys through `sendKey`.
@@ -8458,6 +8473,22 @@ path); `stall` `decode` with `dc_kf` 1 or more had a key frame the decoder did n
 #5043's attempts 4 and 5 from a codec failure. v4 grows a line by about 70 to 90 bytes, and
 by 106 at the largest values; the upload's rate cap is unchanged.
 
+**What v5 adds (`rc.connect` v5, #5275).** A browser refuses its whole list of ICE servers over
+one address it does not like: `new RTCPeerConnection` and `setConfiguration` throw. Playwright's
+WebKit 26.5 does so for every `?transport=` address, and until #5275 the page then stood at
+"Requesting session" for good. `withUsableIceServers` (`ui/src/utils/iceServers.ts`) now tries
+the addresses one by one after such a throw, leaves out those the browser refuses, and goes on
+with the others. It serves the viewer's peer, the relay a session hands over, and the call's two
+transports (`ui/src/stores/conference.ts`). A browser that takes the list makes no peer more.
+
+| Field | Values |
+|---|---|
+| `ice_refused` | the forms of the addresses left out, comma-separated: `stun`, `turn`, `turns`, each alone or with `?transport=udp`, `?transport=tcp` or `?other`, and `other`. By shape, so never a host or a credential; absent when the browser took them all |
+
+Where no peer can be made at all, the first attempt ends in the page's error with "Try again", its
+record `closed` with `error_code` `connect_failed`: the page's own word, as in `recreate`, not an
+`rc:error`. A redial goes on trying, as after any other failure.
+
 ### 11.24 A candidate's reader reads on past an error about an earlier datagram (#4945)
 
 A session's direct path ([§4.3](#43-why-p2p-not-always-sfu)) rides one of the agent's local ICE candidates, and every local candidate has one reader: a task that receives on the candidate's conn and hands each datagram to the agent (`recv_loop`, `crates/vendored/webrtc-ice/src/agent/agent_internal.rs:1482`). Upstream's ended on the first receive error of any kind, and the task that ran it dropped the reason unlogged (`start_candidate`, `:1407-1414`). On Windows that first error is often not about the socket. An unconnected UDP socket reports an ICMP port-unreachable, drawn by one of its own earlier datagrams, as WSAECONNRESET (10054) on its next receive, an ICMP time-exceeded as WSAENETRESET (10052), and a datagram larger than the buffer as WSAEMSGSIZE (10040). The candidate then stayed advertised and paired, still sending, with nothing reading it, and a browser on the same LAN fell to the relay (roomler/roomler-ai#4945). The overlay's carrier socket and its MagicDNS resolver had died the same way, and read on since (`recv_error_is_transient`, `crates/tunnel-core/src/overlay/udp_recv.rs:54`). The ICE readers take the same rule (`ReadPast`, `agent_internal.rs:1706`):
@@ -9870,7 +9901,10 @@ to-activate, so the browser never sees a bait-and-switch.
   actually enforced (deny → `clipboard:error` stub handler). The
   browser's local→remote triggers are focus/visibility/2 s-focused
   poll/paste-intent; Settings → Session has the persisted
-  "Clipboard auto-sync" toggle (default ON).
+  "Clipboard auto-sync" toggle (default ON). Where the browser denies
+  the read, a notice says so; on a phone or tablet the line stands under
+  that toggle instead (#2947), because a notice there lies over the
+  picture and the on-screen controls.
 - **Clipboard v2.1 — html lane** (0.3.0-rc.229, caps += `"html"`):
   formatted text survives the round-trip. `clipboard:html-begin
   {id, html_bytes, text_bytes}` + binary frames (html UTF-8 then the
