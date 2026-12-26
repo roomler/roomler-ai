@@ -145,20 +145,22 @@ impl DnsHandOver {
     ///
     /// * The resolver's answer from [`HANDED_PORT`] leaves from port 53, to
     ///   whomever it goes. This comes first: a client may itself have asked
-    ///   from port 53, and its answer is not another query.
+    ///   from port 53, and its answer is not another query. An answer longer
+    ///   than the utun's MTU comes in fragments, and only the first has the
+    ///   port and the checksum, which is the whole datagram's.
     /// * A query to port 53 of our own address goes to [`HANDED_PORT`].
     pub fn from_mac(&self, packet: &mut [u8]) -> bool {
         if self.state.load(Ordering::Acquire) != HANDS_53 {
             return false;
         }
-        let Some(udp) = whole_udp4(packet) else {
+        let Some(udp) = first_udp4(packet) else {
             return false;
         };
         if addr_at(packet, 12) == self.own && port_at(packet, udp) == HANDED_PORT {
             set_port(packet, udp, udp, DNS_PORT);
             return true;
         }
-        self.hand_over(packet, udp)
+        whole_udp4(packet).is_some() && self.hand_over(packet, udp)
     }
 
     /// A packet of a peer, on its way into the utun. The ACL has judged it as
@@ -226,6 +228,13 @@ fn whole_udp4(packet: &[u8]) -> Option<usize> {
         return None;
     }
     (usize::from(u16_at(packet, udp + 4)) == total - udp).then_some(udp)
+}
+
+/// Where the UDP header of `packet` starts, if `packet` is the start of a UDP
+/// datagram over IPv4 with that header in it: a whole one or a first fragment.
+fn first_udp4(packet: &[u8]) -> Option<usize> {
+    let udp = udp4_header(packet)?;
+    (u16_at(packet, 6) & 0x1fff == 0 && packet.len() >= udp + 8).then_some(udp)
 }
 
 /// The UDP destination port of a packet to `own` that starts a datagram: a
@@ -412,6 +421,32 @@ mod tests {
         assert!(h.from_mac(&mut none));
         assert_eq!(none[26..28], [0, 0], "no checksum stays no checksum");
         assert_eq!(none[22..24], HANDED_PORT.to_be_bytes());
+    }
+
+    /// An answer longer than the utun's MTU: put together again, its fragments
+    /// are the datagram a resolver on port 53 would have sent.
+    #[test]
+    fn a_long_answer_leaves_from_53_in_its_fragments_too() {
+        let (h, _up) = up();
+        let long = vec![7u8; 1400];
+        let whole = udp4((OWN, HANDED_PORT), (PEER, 50123), &long);
+        let mut first = whole[..20 + 1256].to_vec();
+        first[2..4].copy_from_slice(&(20 + 1256u16).to_be_bytes());
+        first[6] = 0x20;
+        let mut last = whole[..20].to_vec();
+        last.extend_from_slice(&whole[20 + 1256..]);
+        let len = last.len() as u16;
+        last[2..4].copy_from_slice(&len.to_be_bytes());
+        last[6..8].copy_from_slice(&(1256u16 / 8).to_be_bytes());
+
+        assert!(h.from_mac(&mut first));
+        let came = last.clone();
+        assert!(!h.from_mac(&mut last));
+        assert_eq!(last, came, "the last one has no port");
+        let mut together = whole[..20].to_vec();
+        together.extend_from_slice(&first[20..]);
+        together.extend_from_slice(&last[20..]);
+        assert_eq!(together, udp4((OWN, 53), (PEER, 50123), &long));
     }
 
     /// A datagram that was damaged on its way is still a damaged one, so the

@@ -12626,10 +12626,18 @@ mod macos_kernel_tests {
     /// The daemon's resolver on `tun`, as the runtime starts it, and whether it
     /// was bound within a few seconds.
     async fn resolver_on(tun: &SystemTun, own: Ipv4Addr) -> (tokio::task::JoinHandle<()>, bool) {
+        resolver_with(tun, own, "127.0.0.1:9".parse().unwrap()).await
+    }
+
+    /// [`resolver_on`], with a name server of the organisation behind it.
+    async fn resolver_with(
+        tun: &SystemTun,
+        own: Ipv4Addr,
+        upstream: std::net::SocketAddr,
+    ) -> (tokio::task::JoinHandle<()>, bool) {
         let names = crate::overlay::dns::NameMap::default();
         let peer = Ipv4Addr::new(100, 65, 0, 9);
         names.write().await.insert("peer".to_string(), peer);
-        let upstream = "127.0.0.1:9".parse().unwrap();
         let (bind, hand_over) =
             crate::overlay::dns::resolver_at(own, upstream, tun.dns_hand_over());
         let (bound_tx, mut bound_rx) = tokio::sync::watch::channel(false);
@@ -12830,6 +12838,52 @@ mod macos_kernel_tests {
         assert!(a.ends_with(&peer.octets()));
         assert_eq!(with_udp_checksum(&a), a, "its checksum");
         assert_eq!(hand_over.counts(), (1, 2), "one handed over, two refused");
+    }
+
+    /// An answer longer than the utun's MTU arrives, and from the port that was
+    /// asked: port 53, which the utun puts back, as port 953, which it leaves.
+    #[tokio::test]
+    async fn an_answer_longer_than_the_utuns_mtu_arrives_from_port_53() {
+        if !cfg!(target_os = "macos") {
+            eprintln!("skipping: macOS-only (utun)");
+            return;
+        }
+        if std::env::var("ROOMLER_TUN_KERNEL_TEST").as_deref() != Ok("1") {
+            eprintln!("skipping: set ROOMLER_TUN_KERNEL_TEST=1 (needs root)");
+            return;
+        }
+        let own = Ipv4Addr::new(100, 65, 0, 5);
+        let tun = std::sync::Arc::new(SystemTun::up(own, MASK_22, 1280).expect("utun bring-up"));
+        let _reads = read_utun(tun.clone());
+        let server = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let upstream = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = server.recv_from(&mut buf).await {
+                let mut long = buf[..n].to_vec();
+                long.resize(1400, 7);
+                let _ = server.send_to(&long, from).await;
+            }
+        });
+        let (_resolver, bound) = resolver_with(&tun, own, upstream).await;
+        assert!(bound, "the resolver binds");
+        for port in [953, 53] {
+            let client = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+                .await
+                .unwrap();
+            client
+                .send_to(&dns_query("a-long-one.example"), (own, port))
+                .await
+                .expect("send");
+            let mut buf = [0u8; 2000];
+            let (n, from) = tokio::time::timeout(WAIT, client.recv_from(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("no answer from port {port}"))
+                .unwrap();
+            assert_eq!((n, from), (1400, (own, port).into()));
+        }
     }
 
     /// Where the utun cannot hand port 53 over, or is told not to, the

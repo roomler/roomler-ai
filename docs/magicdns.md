@@ -169,9 +169,11 @@ flowchart LR
   whoever reads that file asks port 53. Every packet for the utun's own address
   passes the daemon (#4125), so the utun changes its port in passing.
 - **What is changed:** one whole UDP datagram over IPv4 to port 53 of our own
-  address, and an answer from our own port 954. A fragment, a length that does
-  not fit, TCP and IPv6 pass as they came. The checksum is updated from the old
-  one, so a damaged datagram stays damaged, and "no checksum" stays that.
+  address, and an answer from our own port 954. A query in fragments, a length
+  that does not fit, TCP and IPv6 pass as they came. An answer longer than the
+  utun's MTU leaves in fragments, and the first, which alone has the port, is
+  changed. The checksum is updated from the old one, so a damaged datagram stays
+  damaged, and "no checksum" stays that.
 - **When:** only while both sockets are there (`resolver_up`). With MagicDNS
   off, port 53 of the overlay address is whoever's it was.
 - **Who can ask:** the ACL judges a peer's packet as port 53, before the utun
@@ -205,9 +207,10 @@ What holds it (a macOS runner, as root, in CI's `macOS overlay against a real ut
 |---|---|
 | `names_resolve_beside_macos_own_port_53_in_either_order` (`runtime.rs:10273`) | the whole runtime on a real utun: macOS resolves a peer's name through the key, is told port 953, and `dig @<self>` answers, with another program on `*:53` before or after it |
 | `the_exits_catch_all_names_the_resolvers_own_port` (`runtime.rs:10357`) | the exit's key carries 953 too |
-| `macos_and_the_resolver_have_port_53_in_either_order` (`tun.rs:12705`) | port 53 is answered from port 53, a second copy of the resolver is refused, `[<self v6>]:53` is still whoever's it was |
-| `a_peer_is_answered_on_port_53_and_on_neither_port_of_the_resolver` (`tun.rs:12796`) | a peer's query to 53 is answered with a good checksum, to 953 and 954 it is lost |
-| `the_switches_leave_the_resolver_on_port_53` (`tun.rs:12840`) | each switch of the table above, and the refusal macOS then gets |
+| `macos_and_the_resolver_have_port_53_in_either_order` (`tun.rs:12713`) | port 53 is answered from port 53, a second copy of the resolver is refused, `[<self v6>]:53` is still whoever's it was |
+| `a_peer_is_answered_on_port_53_and_on_neither_port_of_the_resolver` (`tun.rs:12804`) | a peer's query to 53 is answered with a good checksum, to 953 and 954 it is lost |
+| `an_answer_longer_than_the_utuns_mtu_arrives_from_port_53` (`tun.rs:12846`) | an answer of 1,400 bytes, which the utun carries in fragments, arrives from the port that was asked |
+| `the_switches_leave_the_resolver_on_port_53` (`tun.rs:12894`) | each switch of the table above, and the refusal macOS then gets |
 
 ⚠️ **A guests' network that is silent stays silent**, also after the daemon was
 updated or stopped. Stop every virtual machine once, all of them at a time: the
