@@ -134,7 +134,6 @@ concurrency:
 
 jobs:
   windows-msi-install-uninstall:
-    if: false
     name: per-User MSI install + uninstall (windows-latest)
     runs-on: windows-latest
     # 40, not 30: FR-133 P1's upgrade cells add three released-MSI installs and
@@ -3287,19 +3286,17 @@ jobs:
   # itself: re-run this job alone. The cells are in scripts/installer-smoke/.
   windows-held-files:
     name: A held file, and the update the fleet makes next (windows-latest)
+    needs: windows-msi-install-uninstall
     runs-on: windows-latest
     timeout-minutes: 45
     permissions:
       contents: read
-      actions: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           pattern: installer-smoke-held-files*
           merge-multiple: true
-          run-id: 51912099387
-          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/held
       - name: Put the main job's helpers in place, and opt out of the live update channel
         shell: pwsh
@@ -3312,30 +3309,25 @@ jobs:
           'INSTALLER_RUN=' + (Join-Path $env:RUNNER_TEMP 'installer-run.ps1') | Out-File -FilePath $env:GITHUB_ENV -Append
           # As in the main job (#3810): in place before the service first starts.
           [Environment]::SetEnvironmentVariable('ROOMLERD_AUTO_UPDATE', '0', 'Machine')
-      - if: false
-        name: "A held roomlerd.exe: one update, then the updater waits, and finishes by itself (#5122)"
+      - name: "A held roomlerd.exe: one update, then the updater waits, and finishes by itself (#5122)"
         timeout-minutes: 15
         shell: pwsh
         run: ./scripts/installer-smoke/held-file.ps1
-      - if: false
-        name: "A run that fails while the new roomlerd.exe is held costs no roomlerd.exe at the next boot (#5128)"
+      - name: "A run that fails while the new roomlerd.exe is held costs no roomlerd.exe at the next boot (#5128)"
         timeout-minutes: 8
         shell: pwsh
         run: ./scripts/installer-smoke/held-undo.ps1
       # Six waits for the service's host, which looks twice, a minute apart, before it
       # takes a copy: about two minutes each, and to their end where it does not.
-      - if: false
-        name: "A held update that fails leaves no copy of roomlerd.exe behind that nothing waits for (#5131)"
+      - name: "A held update that fails leaves no copy of roomlerd.exe behind that nothing waits for (#5131)"
         timeout-minutes: 25
         shell: pwsh
         run: ./scripts/installer-smoke/held-copies.ps1
-      - if: false
-        name: "A release that fails to install is tried twice, then left alone, and the next one installs (#5125)"
+      - name: "A release that fails to install is tried twice, then left alone, and the next one installs (#5125)"
         timeout-minutes: 10
         shell: pwsh
         run: ./scripts/installer-smoke/failed-release.ps1
-      - if: false
-        name: "The service stops before Windows Installer looks for files in use, and starts again whatever the run's end (#5196)"
+      - name: "The service stops before Windows Installer looks for files in use, and starts again whatever the run's end (#5196)"
         timeout-minutes: 8
         shell: pwsh
         run: ./scripts/installer-smoke/stop-first.ps1
@@ -3343,8 +3335,7 @@ jobs:
         timeout-minutes: 10
         shell: pwsh
         run: ./scripts/installer-smoke/restart-question.ps1
-      - if: false
-        name: "The newest release updates itself to this build, and this build to the next (#5122)"
+      - name: "The newest release updates itself to this build, and this build to the next (#5122)"
         timeout-minutes: 10
         shell: pwsh
         env:
@@ -3380,7 +3371,6 @@ jobs:
   # every step that runs the bundle's `roomlerd` first checks its `--version`
   # against the build. The marker comes off only for the job's last install.
   macos-pkg-install:
-    if: false
     name: macOS pkg install smoke
     # Pinned to the image release-agent.yml builds the shipped .pkg on (GitHub
     # retires macos-14 by 2026-11-02).
