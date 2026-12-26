@@ -101,7 +101,7 @@ same address.
 ```mermaid
 flowchart TD
     Q["query arrives on &lt;self overlay ip&gt;:53"] --> Z{"name ends in<br/>&lt;magic domain&gt;?"}
-    Z -- no --> U["forward to upstream<br/>(network's resolver, default 1.1.1.1:53)"]
+    Z -- no --> U["forward to upstream<br/>(the organisation's nameserver, never<br/>this resolver; default 1.1.1.1:53)"]
     Z -- yes --> M{"label in the<br/>name map?"}
     M -- no --> NX["NXDOMAIN"]
     M -- yes --> A["A = peer's overlay v4"]
@@ -119,6 +119,31 @@ The name map is re-synced from the peer set whenever the netmap changes
 not own its derived overlay v6, so v6 traffic to it blackholes; happy-eyeballs
 clients fall back, strictly-sequential ones hang. `ROOMLERD_DNS_AAAA=0` reverts
 to A-only without a rebuild.
+
+### Which nameserver is asked (#5315)
+
+The organisation's list holds IPv4 and IPv6 addresses (until 0.4.261 an IPv6 one
+got no query), each with a port or without one (53). A device asks the first of
+them, and `1.1.1.1` where the list is empty. It reads the list as its overlay
+starts (`crates/tunnel-core/src/overlay/dns/upstream.rs`).
+
+An organisation may name one of its own devices. On that device port 53 of the
+address is the resolver itself, and until 0.4.261 a query it forwarded there came
+back to it as a new one, without end.
+
+| The first of the list is | The device asks |
+|---|---|
+| another server, or another device | that one |
+| its own overlay address, port 53 | the next one of the list, and `1.1.1.1` where there is none. Other devices of the organisation on port 53 are passed over too: their resolvers ask the first of the list, so the query would go round between the two |
+| that address, on a Mac that hands port 53 over ([below](#macos-port-53-is-the-virtual-machines-5308)) | that one: the resolver is on two ports of its own there, and port 53 is left to the organisation's DNS server |
+| its own overlay address on another port, or its overlay IPv6 | that one: it is a server beside the resolver, which has one IPv4 socket on port 53 |
+
+⚠️ So the device that is the first nameserver sends its own names outside, past a
+second device of the organisation. One WARN names every address left out and the
+one that is asked instead. An administrator who wants a filter for that device
+too names an address outside the overlay, or its own on another port.
+
+With MagicDNS off nothing is left out: no resolver of ours has the port.
 
 ## The OS steer, per platform
 
