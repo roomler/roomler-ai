@@ -82,8 +82,9 @@ describe('FR-22 part 4 — the connect record', () => {
     const f = buildConnectTimingUpload(painted, ctx(), 0)!.lines[0].fields
     expect(f.v).toBe(RC_CONNECT_RECORD_VERSION)
     // 3 since FR-135 R13 (`painted_by`, `pick`, `rank`, `decodes`, `ua`, `mobile`);
-    // 4 since #5043 (`stall`, `recreate`, `dc_bytes`, `dc_kf`).
-    expect(RC_CONNECT_RECORD_VERSION).toBe(4)
+    // 4 since #5043 (`stall`, `recreate`, `dc_bytes`, `dc_kf`);
+    // 5 since #5275 (`ice_refused`).
+    expect(RC_CONNECT_RECORD_VERSION).toBe(5)
     expect(f.outcome).toBe('first_frame')
     expect(f.attempt).toBe(1)
     expect(f.after_drop).toBe(false)
@@ -456,17 +457,13 @@ describe('#5043 — v4: why an attempt ended, and what its data channel carried'
     },
   }
 
-  it('is version 4', () => {
-    expect(RC_CONNECT_RECORD_VERSION).toBe(4)
-  })
-
   it('carries the stall class, the re-create reason, and the bytes and whole key frames the data channel delivered', () => {
     const f = buildConnectTimingUpload(
       retried,
       ctx({ outcome: 'retried', stallClass: 'transport', recreate: 'stall', dcBytes: 79_835, dcKf: 0 }),
       0,
     )!.lines[0].fields
-    expect([f.v, f.stalled_at, f.stall, f.recreate, f.dc_bytes, f.dc_kf]).toEqual([4, 'first_frame', 'transport', 'stall', 79_835, 0])
+    expect([f.v, f.stalled_at, f.stall, f.recreate, f.dc_bytes, f.dc_kf]).toEqual([5, 'first_frame', 'transport', 'stall', 79_835, 0])
   })
 
   it('a painted attempt carries what reached the decoder before its first frame, and no stall or reason', () => {
@@ -514,5 +511,23 @@ describe('#5043 — v4: why an attempt ended, and what its data channel carried'
     const { stall, recreate, dc_bytes, dc_kf, ...rest } = v4
     expect([stall, recreate, dc_bytes, dc_kf]).toEqual(['transport', 'stall', 1, 0])
     expect(rest).toEqual(v3)
+  })
+})
+
+// #5275 — the ICE addresses this browser refused, by their form.
+describe('#5275 — v5: what the browser refused of the relay addresses', () => {
+  const fieldsWith = (refused: { iceRefused: string | null }): object =>
+    buildConnectTimingUpload(painted, { ...ctx(), ...refused }, 0)!.lines[0].fields
+
+  it('carries the forms, and nothing where it refused none', () => {
+    const forms = 'turn?transport=udp,turns?transport=tcp'
+    expect(fieldsWith({ iceRefused: forms })).toMatchObject({ ice_refused: forms })
+    expect('ice_refused' in fieldsWith({ iceRefused: null })).toBe(false)
+  })
+
+  it('takes them by shape: a host or a credential cannot ride in', () => {
+    for (const iceRefused of ['turn:relay.example:3478', 'turn?transport=udp&credential=x', 'turn,relay.example']) {
+      expect(fieldsWith({ iceRefused })).toMatchObject({ ice_refused: 'other' })
+    }
   })
 })
