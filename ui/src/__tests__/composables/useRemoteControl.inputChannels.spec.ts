@@ -544,6 +544,118 @@ describe('#3316 — a press or a release in relative mode, on the shipped stage'
   })
 })
 
+describe('#5272 — in relative mode each count of the mouse goes out once, on the shipped stage', () => {
+  /** One event of the browser: the counts it carries, and when the newest motion
+   *  in it was made. */
+  type Told = { kind: 'raw' | 'move'; at: number; dx: number; dy: number }
+  const raw = (at: number, dx: number, dy = 0): Told => ({ kind: 'raw', at, dx, dy })
+  const move = (at: number, dx: number, dy = 0): Told => ({ kind: 'move', at, dx, dy })
+
+  /** A viewer in a browser that has `pointerrawupdate`, or not. */
+  const inBrowser = async (hasRaw = true) => {
+    if (hasRaw) Object.defineProperty(HTMLElement.prototype, 'onpointerrawupdate', { configurable: true, value: null })
+    const v = await viewer([...FIXTURE.device_words.new, 'mouse-rel'])
+    v.rc.setRelativeMouseAllowed(true)
+    const one = (e: Told, more: object = {}) =>
+      v.pointer(e.kind === 'raw' ? 'pointerrawupdate' : 'pointermove', 50, 50, {
+        movementX: e.dx, movementY: e.dy, timeStamp: e.at, ...more,
+      })
+    /** Each event past the send gap, so each count shows where it went out. */
+    const tell = async (events: Told[], more?: object) => {
+      for (const e of events) {
+        one(e, more)
+        await vi.advanceTimersByTimeAsync(20)
+      }
+    }
+    const counts = () => v.sent().map(([, f]) => f as Frame).filter((f) => f.t === 'mouse_rel').map((f) => [f.dx, f.dy])
+    return { v, one, tell, counts }
+  }
+  afterEach(() => void Reflect.deleteProperty(HTMLElement.prototype, 'onpointerrawupdate'))
+
+  // What each browser makes of a motion, as measured with a kernel mouse on a
+  // headed browser on 2026-12-26.
+  it.each<[string, boolean, Told[], number[][]]>([
+    ['Chrome, where a raw event can come after the move that holds it', true,
+      [raw(1, 3, 1), move(1, 3, 1), raw(2, 4), move(3, 9, -1), raw(3, 5, -1), raw(4, 6, 2), move(4, 6, 2), move(5, 2), raw(5, 2)],
+      [[3, 1], [4, 0], [5, -1], [6, 2], [2, 0]]],
+    ['Firefox from 148', true,
+      [raw(1, 3, 1), raw(2, 4), move(2, 7, 1), raw(3, 5, -1), raw(4, 6, 2), move(4, 11, 1)],
+      [[3, 1], [4, 0], [5, -1], [6, 2]]],
+    ['Firefox 140 to 147, whose raw event carries nothing', true,
+      [raw(1, 0), raw(2, 0), move(2, 7, 1), raw(3, 0), raw(4, 0), move(4, 11, 1)],
+      [[7, 1], [11, 1]]],
+    ['a browser without the raw event', false,
+      [move(2, 7, 1), move(4, 11, 1)],
+      [[7, 1], [11, 1]]],
+  ])('%s', async (_browser, hasRaw, events, out) => {
+    const { v, tell, counts } = await inBrowser(hasRaw)
+    v.lock(true)
+    await tell(events)
+    expect(counts()).toEqual(out)
+  })
+
+  it('takes nothing twice as the raw event begins to carry the motion', async () => {
+    const { v, tell, counts } = await inBrowser()
+    v.lock(true)
+    // The first raw event is as old as the move that went out already.
+    await tell([raw(1, 0), move(1, 3), move(2, 4), raw(2, 4), raw(3, 5), move(3, 5)])
+    expect(counts()).toEqual([[3, 0], [4, 0], [5, 0]])
+  })
+
+  it('goes back to the moves when the raw events fall silent, and loses and repeats nothing', async () => {
+    const { v, tell, counts } = await inBrowser()
+    v.lock(true)
+    // The first move holds the 5 that went out, and 4 no raw event tells.
+    await tell([raw(1, 5), raw(2, 0), move(2, 9), raw(3, 0), move(3, 6), raw(4, 0), move(4, 7), raw(5, 0), move(5, 8)])
+    expect(counts()).toEqual([[5, 0], [17, 0], [8, 0]])
+    await tell([raw(6, 3), move(6, 3), raw(7, 2), move(7, 2)])
+    expect(counts()).toEqual([[3, 0], [2, 0]])
+  })
+
+  it('counts no motion from before the lock, and what it knew before does not hold the next lock back', async () => {
+    const { v, tell, counts } = await inBrowser()
+    // The mouse is moving as the browser gives the lock.
+    await tell([raw(1, 4)])
+    v.lock(true)
+    await tell([move(1, 4), raw(2, 5), move(2, 5)])
+    expect(counts()).toEqual([[5, 0]])
+    v.lock(false)
+    v.lock(true)
+    await tell([raw(3, 0), move(3, 4), raw(4, 0), move(4, 6), raw(5, 0), move(5, 7)])
+    expect(counts()).toEqual([[17, 0]])
+  })
+
+  it('a press in the middle comes after exactly the motion before it', async () => {
+    const { v, one, tell } = await inBrowser()
+    v.lock(true)
+    await tell([raw(1, 5), move(1, 5)])
+    v.sent()
+    for (const e of [raw(2, 2), raw(3, 7), move(3, 9)]) one(e)
+    v.pointer('pointerdown', 50, 50)
+    expect(v.sent()).toMatchObject([
+      ['motion', { t: 'mouse_rel', dx: 2 }],
+      ['motion', { t: 'mouse_rel', dx: 7 }],
+      ['keys', { t: 'mouse_press' }],
+    ])
+  })
+
+  it('a finger goes once too, whose first step no raw event tells', async () => {
+    const { v, tell, counts } = await inBrowser()
+    v.lock(true)
+    await tell([raw(1, 5), move(1, 5)])
+    await tell([raw(2, 0), move(2, 4), raw(3, 3), move(3, 3)], { pointerId: 2, pointerType: 'touch' })
+    await tell([raw(4, 6), move(4, 6)])
+    expect(counts()).toEqual([[5, 0], [4, 0], [3, 0], [6, 0]])
+  })
+
+  it('outside relative mode the pointer still goes where the raw event says, at once', async () => {
+    const { v } = await inBrowser()
+    await vi.advanceTimersByTimeAsync(20)
+    v.pointer('pointerrawupdate', 100, 50, { movementX: 50, movementY: 0 })
+    expect(v.sent()).toMatchObject([['motion', { t: 'mouse_move', x: 0.5, y: 0.5 }]])
+  })
+})
+
 /** `code` with v for a press and ^ for a release. */
 const keys = (v: Rig) =>
   v.frames().map((f) => (f.t === 'key' ? `${Number(f.code).toString(16)}${f.down ? 'v' : '^'}` : String(f.t)))
