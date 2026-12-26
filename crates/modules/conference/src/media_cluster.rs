@@ -33,6 +33,7 @@ use bson::oid::ObjectId;
 use tracing::{debug, info, warn};
 
 use crate::ConferenceState;
+use crate::ws_media::send_media_error;
 use roomler_core::cluster::bus::BusError;
 use roomler_core::cluster::directory::{ClaimOutcome, MEDIA_TTL_SECS, OwnerRecord, media_key};
 
@@ -199,9 +200,10 @@ pub async fn forward_media_cmd(
     data: Option<&serde_json::Value>,
 ) -> bool {
     let Some(bus) = state.cluster_bus.clone() else {
-        media_error(
+        send_media_error(
             state,
             connection_id,
+            msg_type,
             "Conference is hosted on another server",
         )
         .await;
@@ -213,8 +215,18 @@ pub async fn forward_media_cmd(
         "msg_type": msg_type,
         "data": data,
     });
-    // Router/transport-creating ops get the long deadline.
-    let deadline = if msg_type == "media:join" {
+    // The commands the owner asks its media worker for get the long deadline.
+    // It gives the worker `ANSWER_WITHIN` (3 s) and then answers here whatever
+    // came of it (#5302), so a live owner with a slow worker is not taken for
+    // a dead one below, which would throw everyone out of the call.
+    let deadline = if matches!(
+        msg_type,
+        "media:join"
+            | "media:connect_transport"
+            | "media:produce"
+            | "media:consume"
+            | "media:producer_pause"
+    ) {
         std::time::Duration::from_secs(5)
     } else {
         roomler_core::cluster::bus::RPC_DEADLINE
@@ -240,7 +252,13 @@ pub async fn forward_media_cmd(
                     debug!(%owner_pod, "media:view forward: owner moved, report dropped");
                     return false;
                 }
-                media_error(state, connection_id, "Conference moved — please rejoin").await;
+                send_media_error(
+                    state,
+                    connection_id,
+                    msg_type,
+                    "Conference moved — please rejoin",
+                )
+                .await;
                 return false;
             }
             match bus
@@ -255,7 +273,7 @@ pub async fn forward_media_cmd(
                             BusError::Redis(_) => NO_ANSWER,
                             _ => "Conference moved — please rejoin",
                         };
-                        media_error(state, connection_id, why).await;
+                        send_media_error(state, connection_id, msg_type, why).await;
                     }
                     false
                 }
@@ -266,7 +284,13 @@ pub async fn forward_media_cmd(
                 debug!(%owner_pod, %reason, "media:view forward refused, report dropped");
                 return false;
             }
-            media_error(state, connection_id, &format!("Conference error: {reason}")).await;
+            send_media_error(
+                state,
+                connection_id,
+                msg_type,
+                &format!("Conference error: {reason}"),
+            )
+            .await;
             false
         }
         // Deadline — the owner is presumed dead: prune the record
@@ -282,7 +306,7 @@ pub async fn forward_media_cmd(
         }
         Err(e @ BusError::Redis(_)) => {
             warn!(%owner_pod, %e, "media.cmd not relayed: Redis did not answer; the owner's claim stays");
-            media_error(state, connection_id, NO_ANSWER).await;
+            send_media_error(state, connection_id, msg_type, NO_ANSWER).await;
             false
         }
         Err(e) => {
@@ -331,27 +355,14 @@ async fn prune_owner_record(
             }
         }
     }
-    media_error(
+    send_media_error(
         state,
         connection_id,
+        msg_type,
         "Conference owner unreachable — please rejoin",
     )
     .await;
     false
-}
-
-async fn media_error(state: &ConferenceState, connection_id: &str, message: &str) {
-    let msg = serde_json::json!({
-        "type": "media:error",
-        "data": { "message": message }
-    });
-    roomler_core::ws::dispatcher::send_to_connection_routed(
-        &state.ws_storage,
-        &state.redis_pubsub,
-        connection_id,
-        &msg,
-    )
-    .await;
 }
 
 /// Why a room's media closes, which decides who tells its people what.

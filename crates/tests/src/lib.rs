@@ -44,6 +44,10 @@ mod channel_tests;
 /// row that never carried `deleted_at` is live.
 #[cfg(test)]
 mod chat_tombstone_tests;
+/// #5302 — a media worker that does not answer: the page is told, the leave
+/// behind it is acted on, the call stays on its pod.
+#[cfg(test)]
+mod conference_answer_tests;
 /// The `media:*` socket namespace admits only a live participant of the
 /// room's call: org, room visibility and call session for `media:join`, the
 /// connection's seat for every other command, on both sides of the socket.

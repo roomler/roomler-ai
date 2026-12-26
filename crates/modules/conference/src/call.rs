@@ -18,6 +18,7 @@ use serde::Deserialize;
 use roomler_core::{ApiError, extractors::auth::AuthUser};
 
 use crate::ConferenceState;
+use crate::media::answer::NotAnswered;
 
 // ── Call endpoints ──────────────────────────────────────────────
 
@@ -56,10 +57,13 @@ pub async fn call_start(
     let rtp_capabilities = match crate::media_cluster::resolve_media_route(&state, &rid, true).await
     {
         crate::media_cluster::MediaRoute::Local { .. } => {
-            let caps =
-                state.room_manager.create_room(rid).await.map_err(|e| {
-                    ApiError::Internal(format!("Failed to create media room: {}", e))
-                })?;
+            let caps = state.room_manager.create_room(rid).await.map_err(|e| {
+                match e.downcast::<NotAnswered>() {
+                    // #5302 — it has its own warning, and its own words.
+                    Ok(late) => ApiError::ServiceUnavailable(late.to_string()),
+                    Err(e) => ApiError::Internal(format!("Failed to create media room: {}", e)),
+                }
+            })?;
             // The room may have been deleted while this start was on its way,
             // after its delete looked for a call to end, and the router built
             // here would outlive it. Look again now that it exists, as a join

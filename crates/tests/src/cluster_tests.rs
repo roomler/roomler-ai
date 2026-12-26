@@ -964,7 +964,7 @@ pub(crate) async fn next_frame_of(ws: &mut UserWs, kind: &str) -> serde_json::Va
 /// A call owned by app1 with the org's admin in its media on app1, and the
 /// org's member in it from a socket on app2: the member's seat lives on app1,
 /// its socket on app2. Returns the two sockets and the member's connection.
-async fn call_across_pods(
+pub(crate) async fn call_across_pods(
     app1: &TestApp,
     app2: &TestApp,
 ) -> (

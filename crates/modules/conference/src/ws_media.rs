@@ -38,10 +38,14 @@ use tracing::{debug, info, warn};
 
 use crate::ConferenceState;
 use crate::frame_limit;
+use crate::media::{answer::NotAnswered, room_manager::ViewOutcome};
 use crate::media_gate::{self, JoinPass, Seat};
 
 /// The one command a connection may send before it holds a seat.
 const JOIN: &str = "media:join";
+/// The two whose answer a page waits for once it is seated.
+const PRODUCE: &str = "media:produce";
+const CONSUME: &str = "media:consume";
 
 /// The namespace handler the module registers for `Role::User` / `media`.
 pub struct Media {
@@ -306,10 +310,10 @@ async fn dispatch_seated(
         "media:connect_transport" => {
             handle_media_connect_transport(state, seat, data).await;
         }
-        "media:produce" => {
+        PRODUCE => {
             handle_media_produce(state, seat, data).await;
         }
-        "media:consume" => {
+        CONSUME => {
             handle_media_consume(state, seat, data).await;
         }
         "media:producer_close" => {
@@ -362,8 +366,8 @@ async fn refuse(
     why: &str,
 ) {
     debug!(?user_id, %connection_id, msg_type, why, "media command not run");
-    if matches!(msg_type, JOIN | "media:produce" | "media:consume") {
-        send_media_error(state, connection_id, why).await;
+    if matches!(msg_type, JOIN | PRODUCE | CONSUME) {
+        send_media_error(state, connection_id, msg_type, why).await;
     }
 }
 
@@ -376,14 +380,54 @@ pub(crate) async fn refuse_join(
     refusal: &media_gate::Refusal,
 ) {
     info!(?user_id, %connection_id, room = %rid, %refusal, "media:join refused");
-    send_media_error(state, connection_id, media_gate::NOT_A_PARTICIPANT).await;
+    send_media_error(state, connection_id, JOIN, media_gate::NOT_A_PARTICIPANT).await;
 }
 
-async fn send_media_error(state: &ConferenceState, connection_id: &str, message: &str) {
-    let msg = serde_json::json!({
-        "type": "media:error",
-        "data": { "message": message }
-    });
+/// Tell the connection that its command did not run, and why.
+///
+/// #5302 — `request` names the command, and a page that finds it there stops
+/// waiting for that command's answer. A join that was refused goes without it:
+/// a page asks a join once more when its wait ends, by which time a room that
+/// moves between pods is there, and a name would cut that wait short.
+pub(crate) async fn send_media_error(
+    state: &ConferenceState,
+    connection_id: &str,
+    msg_type: &str,
+    message: &str,
+) {
+    let mut data = serde_json::json!({ "message": message });
+    if msg_type != JOIN {
+        data["request"] = msg_type.into();
+    }
+    send_error_frame(state, connection_id, data).await;
+}
+
+/// #5302 — tell the connection that the media worker did not answer its
+/// command in time. It names the command always, a join too: the page asks
+/// that one once more now, and not after a wait of its own.
+async fn send_not_answered(state: &ConferenceState, connection_id: &str, msg_type: &str) {
+    let data = serde_json::json!({ "message": NotAnswered.to_string(), "request": msg_type });
+    send_error_frame(state, connection_id, data).await;
+}
+
+/// Tell the connection why its command failed: the worker's silence in its
+/// own words, anything else after `what` failed.
+async fn send_failure(
+    state: &ConferenceState,
+    connection_id: &str,
+    msg_type: &str,
+    what: &str,
+    e: &anyhow::Error,
+) {
+    if e.is::<NotAnswered>() {
+        send_not_answered(state, connection_id, msg_type).await;
+    } else {
+        send_media_error(state, connection_id, msg_type, &format!("{what}: {e}")).await;
+    }
+}
+
+async fn send_error_frame(state: &ConferenceState, connection_id: &str, data: serde_json::Value) {
+    let msg = serde_json::json!({ "type": "media:error", "data": data });
     // Conn-addressed + routed: an error raised while executing a
     // forwarded command must reach the viewer's pod.
     roomler_core::ws::dispatcher::send_to_connection_routed(
@@ -418,13 +462,17 @@ pub(crate) async fn handle_media_join(
                 info!(?rid, "media:join materialized conference room on this pod");
                 room_exists = true;
             }
+            Err(e) if e.is::<NotAnswered>() => {
+                send_not_answered(state, connection_id, JOIN).await;
+                return;
+            }
             Err(e) => {
                 warn!(?rid, %e, "media:join room create failed");
             }
         }
     }
     if !room_exists {
-        send_media_error(state, connection_id, "Room does not exist").await;
+        send_media_error(state, connection_id, JOIN, "Room does not exist").await;
         return;
     }
 
@@ -452,7 +500,7 @@ pub(crate) async fn handle_media_join(
                 present.len() as u64,
             )
         {
-            send_media_error(state, connection_id, &d.message()).await;
+            send_media_error(state, connection_id, JOIN, &d.message()).await;
             return;
         }
     }
@@ -478,10 +526,12 @@ pub(crate) async fn handle_media_join(
     {
         Ok(tp) => tp,
         Err(e) => {
-            send_media_error(
+            send_failure(
                 state,
                 connection_id,
-                &format!("Failed to create transports: {}", e),
+                JOIN,
+                "Failed to create transports",
+                &e,
             )
             .await;
             return;
@@ -715,7 +765,13 @@ async fn handle_media_connect_transport(
         .connect_transport(&rid, connection_id, transport_id, dtls_parameters)
         .await
     {
-        warn!(%connection_id, %e, "connect_transport failed");
+        // #5302 — the worker's silence is told and has its own warning. The
+        // other failures stay between the server and its log, as before.
+        if e.is::<NotAnswered>() {
+            send_not_answered(state, connection_id, "media:connect_transport").await;
+        } else {
+            warn!(%connection_id, %e, "connect_transport failed");
+        }
     }
 }
 
@@ -727,7 +783,7 @@ async fn handle_media_produce(state: &ConferenceState, seat: &Seat, data: &serde
     {
         Some(k) => k,
         None => {
-            send_media_error(state, connection_id, "Invalid kind").await;
+            send_media_error(state, connection_id, PRODUCE, "Invalid kind").await;
             return;
         }
     };
@@ -737,7 +793,7 @@ async fn handle_media_produce(state: &ConferenceState, seat: &Seat, data: &serde
     {
         Some(p) => p,
         None => {
-            send_media_error(state, connection_id, "Invalid rtp_parameters").await;
+            send_media_error(state, connection_id, PRODUCE, "Invalid rtp_parameters").await;
             return;
         }
     };
@@ -795,7 +851,7 @@ async fn handle_media_produce(state: &ConferenceState, seat: &Seat, data: &serde
             }
         }
         Err(e) => {
-            send_media_error(state, connection_id, &format!("produce failed: {}", e)).await;
+            send_failure(state, connection_id, PRODUCE, "produce failed", &e).await;
         }
     }
 }
@@ -805,7 +861,7 @@ async fn handle_media_consume(state: &ConferenceState, seat: &Seat, data: &serde
     let producer_id_str = match data.get("producer_id").and_then(|v| v.as_str()) {
         Some(s) => s,
         None => {
-            send_media_error(state, connection_id, "Missing producer_id").await;
+            send_media_error(state, connection_id, CONSUME, "Missing producer_id").await;
             return;
         }
     };
@@ -815,7 +871,7 @@ async fn handle_media_consume(state: &ConferenceState, seat: &Seat, data: &serde
     {
         Some(c) => c,
         None => {
-            send_media_error(state, connection_id, "Invalid rtp_capabilities").await;
+            send_media_error(state, connection_id, CONSUME, "Invalid rtp_capabilities").await;
             return;
         }
     };
@@ -823,7 +879,7 @@ async fn handle_media_consume(state: &ConferenceState, seat: &Seat, data: &serde
     let producer_id = match producer_id_str.parse::<ProducerId>() {
         Ok(id) => id,
         Err(_) => {
-            send_media_error(state, connection_id, "Invalid producer_id").await;
+            send_media_error(state, connection_id, CONSUME, "Invalid producer_id").await;
             return;
         }
     };
@@ -857,7 +913,7 @@ async fn handle_media_consume(state: &ConferenceState, seat: &Seat, data: &serde
             .await;
         }
         Err(e) => {
-            send_media_error(state, connection_id, &format!("consume failed: {}", e)).await;
+            send_failure(state, connection_id, CONSUME, "consume failed", &e).await;
         }
     }
 }
@@ -928,6 +984,9 @@ async fn handle_media_view(state: &ConferenceState, seat: &Seat, data: &serde_js
         )
         .await;
     debug!(?user_id, %connection_id, ?rid, seq, ?outcome, "media:view");
+    if outcome == ViewOutcome::NotAnswered {
+        send_not_answered(state, connection_id, "media:view").await;
+    }
 }
 
 /// FR-30 — relay "my camera/mic just went off (or back on)" to the room.
@@ -958,15 +1017,21 @@ async fn handle_media_producer_pause(
         return;
     };
 
-    if !state
+    match state
         .room_manager
         .set_producer_paused(&rid, connection_id, &producer_id, paused)
         .await
     {
+        Ok(true) => {}
         // The producer is not ours, or is already gone. Say nothing: fanning
         // out an unverified claim would let one participant blank another's
         // tile for everybody.
-        return;
+        Ok(false) => return,
+        // #5302 — it is ours, and the worker is asked. What the room is told is
+        // what the person did, and that does not wait for the worker.
+        Err(NotAnswered) => {
+            send_not_answered(state, connection_id, "media:producer_pause").await;
+        }
     }
 
     let other_conns = state

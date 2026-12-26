@@ -120,7 +120,7 @@ async fn join(peer: &mut Peer, room_id: &str, caps: Option<&[&str]>) -> (Value, 
 /// Parameters the worker accepts for a producer on a transport that never
 /// DTLS-connects: the router's VP8 and Opus, one SSRC each. `channels`,
 /// `headerExtensions` and `rtcp.reducedSize` have no serde default.
-fn producer_params(kind: &str, ssrc: u32) -> Value {
+pub(crate) fn producer_params(kind: &str, ssrc: u32) -> Value {
     let codec = match kind {
         "audio" => json!({
             "mimeType": "audio/opus", "payloadType": 111, "clockRate": 48000, "channels": 2,
