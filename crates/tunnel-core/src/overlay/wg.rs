@@ -572,6 +572,12 @@ impl Carrier {
 pub struct PeerStats {
     tx: AtomicU64,
     rx: AtomicU64,
+    /// #3618 — latched by the first WireGuard data packet (type 4) of the peer's on this
+    /// session, an empty one included. boringtun sends an empty one within about 10 s
+    /// of data that nothing went back for, and one every 25 s in any case, below the
+    /// peer's firewall, its ACL and its OS. So a carrier in use that never brought one
+    /// loses data one way or the other.
+    brought_data: AtomicBool,
     /// rc.206 — count of authenticated inbound packets from this peer since the
     /// health sweep last drained it (`peer_take_rx_any`): data, a handshake step,
     /// OR a content-free persistent-keepalive. A keepalive decapsulates to
@@ -2552,6 +2558,14 @@ impl WgDevice {
         ))
     }
 
+    /// #3618 — did `peer_public`'s session ever bring a data packet, an empty one
+    /// included ([`PeerStats::brought_data`])? `false` for an unknown peer.
+    pub fn peer_brought_data(&self, peer_public: &[u8; 32]) -> bool {
+        self.peers
+            .get(peer_public)
+            .is_some_and(|p| p.stats.brought_data.load(Ordering::Relaxed))
+    }
+
     /// rc.206 — consume and return how many authenticated inbound packets we've
     /// heard from this peer since the last call (see `PeerStats::rx_any`),
     /// resetting the counter to 0. The health sweep calls this once per peer per
@@ -2999,6 +3013,9 @@ pub(crate) async fn process_inbound(
         // cannot bump this.
         if n >= 4 && buf[0] == 1 && buf[1..4] == [0, 0, 0] {
             stats.reinit_seen.fetch_add(1, Ordering::Relaxed);
+        }
+        if n >= 4 && buf[0] == 4 && buf[1..4] == [0, 0, 0] {
+            stats.brought_data.store(true, Ordering::Relaxed);
         }
         // Stage 2 — a HANDSHAKE RESPONSE (type 2) that decapsulated without
         // error means a handshake WE initiated just completed: boringtun only

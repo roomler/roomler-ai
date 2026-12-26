@@ -393,6 +393,9 @@ struct Installed {
     /// whose answer is believed, and the packets it had brought by then
     /// (`follow::stay_was_wrong`).
     follow_asked: Option<(Instant, u64)>,
+    /// #3618 — when the sweep asked whether THIS carrier, which never brought a data
+    /// packet, passes handshakes (`follow::only_handshakes_pass`).
+    data_asked: Option<Instant>,
     /// FR-139 — a `/derp` frame of the peer's came while a direct probe had the
     /// slot a follow needs (`start_owed_follows`).
     follow_owed: bool,
@@ -502,6 +505,7 @@ impl Installed {
             reinit_window_from: now,
             follow_stayed: None,
             follow_asked: None,
+            data_asked: None,
             follow_owed: false,
             tier,
         }
@@ -1364,6 +1368,10 @@ pub struct OverlayRuntime {
     /// ([`follow_mbb_enabled`](crate::overlay::direct::follow_mbb_enabled), read
     /// once at construction).
     follow_mbb: bool,
+    /// #3618 — the sweep asks before it gives a carrier up that never brought data
+    /// ([`data_proof_enabled`](crate::overlay::direct::data_proof_enabled), read once
+    /// at construction).
+    data_proof: bool,
     /// P1 (S6) test hook — when non-zero, the Netmap arm sleeps this long at its
     /// top (async — the arm is genuinely busy on the loop for the duration).
     /// Lets `control_stall_does_not_delay_outbound` prove a fat control arm can
@@ -1591,6 +1599,7 @@ impl OverlayRuntime {
             disco_paths: std::sync::Mutex::new(Vec::new()),
             tick_late_ms: std::sync::atomic::AtomicU64::new(0),
             follow_mbb: crate::overlay::direct::follow_mbb_enabled(),
+            data_proof: crate::overlay::direct::data_proof_enabled(),
             #[cfg(test)]
             test_netmap_stall_ms: Arc::default(),
         }
@@ -1632,6 +1641,7 @@ impl OverlayRuntime {
             disco_paths: std::sync::Mutex::new(Vec::new()),
             tick_late_ms: std::sync::atomic::AtomicU64::new(0),
             follow_mbb: crate::overlay::direct::follow_mbb_enabled(),
+            data_proof: crate::overlay::direct::data_proof_enabled(),
             #[cfg(test)]
             test_netmap_stall_ms: Arc::default(),
         }
@@ -1989,6 +1999,8 @@ impl OverlayRuntime {
                                 penalty: t.penalty,
                                 score: t.score,
                                 fails: t.fails,
+                                lost_data_s: t.lost_data.map(|(_, s)| s),
+                                lost_data_ip: t.lost_data.map(|(ip, _)| ip.to_string()),
                             })
                             .collect(),
                         relayed_instead_s: e.relayed_instead_s,
@@ -2077,9 +2089,11 @@ impl OverlayRuntime {
             // ends advertise this.
             supports_server_relay_strategy: crate::overlay::direct::server_relay_strategy_enabled(),
             supports_derp_floor: crate::overlay::direct::derp_floor_enabled(),
-            // Data-probe — this build's engine answers the overlay-native
-            // echo inline (wired in `process_inbound`), so advertise it.
-            supports_overlay_echo: true,
+            // The overlay-native echo has had no responder since #425 took the
+            // in-tunnel data-probe out. rc.346 and rc.347 still send it to a peer that
+            // claims one, and give a carrier up when no answer comes; without the claim
+            // they send an ICMP echo, which the OS answers. Nothing else reads this.
+            supports_overlay_echo: false,
             // FR-19 P4b — advertised only with `overlay_org_relay` on: the
             // server pushes `relay_session` frames only to a node that says it
             // can act on them, and a session on a build that cannot is a black
