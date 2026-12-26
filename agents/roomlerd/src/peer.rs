@@ -4602,45 +4602,43 @@ async fn media_pump_vp9_444_dc(
             last_transport_check = std::time::Instant::now();
             delivery.on_pair_check(&pc, &mut governor).await; // FR-148 D46, P3-1
             lanes.read(&pc).await; // FR-148 P4b-3: the class, under every override
-            if !crate::encode::transport_is_constrained() {
-                let relay_now =
+            if !crate::encode::transport_is_constrained()
+                && let Some(relay) =
                     current_pair_is_relay(&pc, session_id, constrained_transport, &viewer_report)
-                        .await;
-                if let Some(relay) = relay_now
-                    && relay != constrained_transport
-                {
-                    constrained_transport = relay;
-                    bitrate_cap = if relay {
-                        crate::encode::relay_max_bps()
+                        .await
+                && relay != constrained_transport
+            {
+                constrained_transport = relay;
+                bitrate_cap = if relay {
+                    crate::encode::relay_max_bps()
+                } else {
+                    u32::MAX
+                };
+                dc_buffered_high = if relay {
+                    256 * 1024
+                } else {
+                    DC_BUFFERED_HIGH_BYTES
+                };
+                // FR-74 P3 — the worst-quality cap follows the transport:
+                // uncapped on a relay (the rate cap rules there), capped
+                // on a direct path.
+                if let Some(h) = encoder.as_mut() {
+                    let q = if relay {
+                        crate::encode::libvpx::VP9_MAX_Q_UNCAPPED
                     } else {
-                        u32::MAX
+                        vp9_direct_max_q
                     };
-                    dc_buffered_high = if relay {
-                        256 * 1024
-                    } else {
-                        DC_BUFFERED_HIGH_BYTES
-                    };
-                    // FR-74 P3 — the worst-quality cap follows the transport:
-                    // uncapped on a relay (the rate cap rules there), capped
-                    // on a direct path.
-                    if let Some(h) = encoder.as_mut() {
-                        let q = if relay {
-                            crate::encode::libvpx::VP9_MAX_Q_UNCAPPED
-                        } else {
-                            vp9_direct_max_q
-                        };
-                        h.with(move |e| e.set_max_quantizer(q)).await;
-                        info!(
-                            %session_id,
-                            relay,
-                            max_q = q,
-                            "FR-74 P3: VP9-444 worst-quality cap re-applied after a transport flip"
-                        );
-                    }
-                    // Badge-truth: refresh the browser badge with the new
-                    // transport via the retry block below.
-                    video_info_sent = false;
+                    h.with(move |e| e.set_max_quantizer(q)).await;
+                    info!(
+                        %session_id,
+                        relay,
+                        max_q = q,
+                        "FR-74 P3: VP9-444 worst-quality cap re-applied after a transport flip"
+                    );
                 }
+                // Badge-truth: refresh the browser badge with the new
+                // transport via the retry block below.
+                video_info_sent = false;
             }
         }
 
@@ -8335,10 +8333,9 @@ async fn media_pump_ffmpeg_dc(
             delivery.on_pair_check(&pc, &mut governor).await; // FR-148 D46, P3-1
             lanes.read(&pc).await; // FR-148 P4b-3: the class, under every override
             if !crate::encode::transport_is_constrained() {
-                // FR-65 — a stats read, not a free predicate: it walks the
-                // stats graph under locks the ICE agent and SCTP association
-                // also take, so it is slowest exactly when the session is
-                // busiest. Timed so it stops hiding in `other_ms`.
+                // FR-65 — not a free predicate: it takes the ICE gatherer's lock,
+                // and for a remote on the mesh it asks the LocalAPI, 400 ms at
+                // most. Timed so it stops hiding in `other_ms`.
                 let stats_start = watch.start();
                 let relay_now =
                     current_pair_is_relay(&pc, session_id, constrained, &viewer_report).await;
