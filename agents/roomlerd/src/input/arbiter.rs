@@ -50,7 +50,8 @@ use bson::oid::ObjectId;
 use webrtc::data_channel::RTCDataChannel;
 
 use super::door::Door;
-use super::held_back::HeldBack;
+use super::front::{self, Front};
+use super::held_back::{self, HeldBack};
 use super::{Button, Frame, InputMsg};
 use crate::lock_state::Observed;
 
@@ -138,7 +139,7 @@ pub(super) enum Held {
 }
 
 impl Held {
-    fn release_msg(&self) -> InputMsg {
+    pub(super) fn release_msg(&self) -> InputMsg {
         match *self {
             Held::Key(code) => InputMsg::Key {
                 code,
@@ -407,6 +408,11 @@ impl ArbiterState {
                 r
             })
             .unwrap_or_default()
+    }
+
+    /// #3316 — whether a session has `held` down, and so lets go of it itself.
+    pub(super) fn holds(&self, held: Held) -> bool {
+        self.sessions.values().any(|c| c.held.contains(&held))
     }
 
     /// #3316 — a release of `session`'s that cannot be injected now: what lets
@@ -838,6 +844,9 @@ enum Cmd {
         /// Whether the host was held when the watch for that began.
         held: bool,
     },
+    /// #3316 — a moment after a release: what is in front now, and what did the
+    /// window that was refuse?
+    Look,
     RequestFloor {
         session: ObjectId,
     },
@@ -949,6 +958,7 @@ impl Cmd {
                 | Cmd::LockRow { .. }
                 | Cmd::LockMoved { .. }
                 | Cmd::HoldOver { .. }
+                | Cmd::Look
         )
     }
 }
@@ -1033,7 +1043,8 @@ pub fn global() -> &'static Arbiter {
     static ARBITER: OnceLock<Arbiter> = OnceLock::new();
     ARBITER.get_or_init(|| {
         let handle = tokio::runtime::Handle::current();
-        let (arbiter, rx, held_back) = wired(&handle, a_monitor_of_its_own);
+        let (arbiter, rx, held_back) =
+            wired(&handle, a_monitor_of_its_own, front::of_this_worker());
         std::thread::Builder::new()
             .name("input-arbiter".into())
             .spawn(move || worker(rx, handle, held_back))
@@ -1050,20 +1061,32 @@ pub fn global() -> &'static Arbiter {
 /// #3316 — the arbiter's two ends, and what the worker keeps of a hold, whose
 /// end a task on `handle` waits for. A test's worker has the same.
 /// `monitor` starts a reading of the host's lock, which lasts as long as its
-/// second half is kept.
+/// second half is kept. `front` reads the window in front, where one can
+/// refuse this worker's input.
 fn wired<M, G>(
     handle: &tokio::runtime::Handle,
     monitor: impl Fn() -> M + Send + 'static,
+    front: Option<Arc<dyn Front>>,
 ) -> (Arbiter, CmdReceiver, HeldBack)
 where
     M: Future<Output = (tokio::sync::watch::Receiver<Observed>, G)> + Send + 'static,
     G: Send + 'static,
 {
     let (tx, rx) = queue(QUEUE);
-    let (to_worker, handle) = (tx.clone(), handle.clone());
-    let held_back = HeldBack::new(move || {
-        handle.spawn(tell_when_the_hold_is_over(to_worker.clone(), monitor()));
+    let (to_worker, runtime) = (tx.clone(), handle.clone());
+    let mut held_back = HeldBack::new(move || {
+        runtime.spawn(tell_when_the_hold_is_over(to_worker.clone(), monitor()));
     });
+    if let Some(front) = front {
+        let (to_worker, runtime) = (tx.clone(), handle.clone());
+        held_back = held_back.looking_at(front, move || {
+            let to_worker = to_worker.clone();
+            runtime.spawn(async move {
+                tokio::time::sleep(held_back::LOOK_AFTER).await;
+                to_worker.send(Cmd::Look);
+            });
+        });
+    }
     let doors = Arc::default();
     (Arbiter { tx, doors }, rx, held_back)
 }
@@ -1529,11 +1552,15 @@ fn run_command(
         Cmd::LockMoved { session } => {
             held_back.moved(session, Instant::now());
             let due = held_back.due(session);
-            make_up(injector, regrant, held_back, due);
+            make_up(injector, regrant, held_back, due, HOLD_OVER);
         }
         Cmd::HoldOver { held } => {
             let due = held_back.over(held);
-            make_up(injector, regrant, held_back, due);
+            make_up(injector, regrant, held_back, due, HOLD_OVER);
+        }
+        Cmd::Look => {
+            let due = held_back.looked(|held| state.holds(held));
+            make_up(injector, regrant, held_back, due, WINDOW_GONE);
         }
         Cmd::Event { session, msg } => 'event: {
             // #3918 — a session left behind (marked as having no picture
@@ -1546,7 +1573,8 @@ fn run_command(
             }
             // #3316 — the host is held: nothing is injected, whenever the event
             // came, and a release is owed. Not held any more: what is owed goes
-            // ahead of this event, or it would land under a stuck modifier.
+            // ahead of this event, or it would land under a stuck modifier. So
+            // does what a window refused that is gone now.
             if held_back.on(session) {
                 let release = state.take_release(session, &msg);
                 if release.is_none()
@@ -1564,7 +1592,9 @@ fn run_command(
                 break 'event;
             }
             let due = held_back.due(session);
-            make_up(injector, regrant, held_back, due);
+            make_up(injector, regrant, held_back, due, HOLD_OVER);
+            let due = held_back.not_taken(|held| state.holds(held));
+            make_up(injector, regrant, held_back, due, WINDOW_GONE);
             // Ghost cursors ride on intent, not on the floor: even a
             // denied (non-holder) session's pointer shows to others.
             if let InputMsg::MouseMove { x, y, mon } = msg
@@ -1591,9 +1621,11 @@ fn run_command(
                             "input arbiter: modifier fence or chord"
                         );
                     }
+                    let parts = [&pre[..], std::slice::from_ref(&msg), &post[..]];
+                    let refused = held_back.refused(parts.into_iter().flatten());
                     inject_planned(injector, regrant, &pre, &fenced, &msg, &post, session);
-                    for part in [&pre[..], std::slice::from_ref(&msg), &post[..]] {
-                        held_back.injected(session, part, Instant::now());
+                    for part in parts {
+                        held_back.injected(session, part, refused, Instant::now());
                     }
                 }
             }
@@ -1932,29 +1964,37 @@ fn let_go(
         held_back.owe(by, releases);
         return;
     }
+    let refused = held_back.refused(&releases);
     inject_all_of(injector, regrant, &releases, Some(by));
-    held_back.injected(by, &releases, Instant::now());
+    held_back.injected(by, &releases, refused, Instant::now());
 }
 
-/// #3316 — inject what a hold kept back, now that it is over. Another hold may
-/// have begun unseen, so these are let go lately, as any other release.
+/// #3316 — why [`make_up`] injects releases that were owed.
+const HOLD_OVER: &str = "the host is no longer held";
+const WINDOW_GONE: &str = "the window that refused this agent's input is gone";
+
+/// #3316 — inject what a hold kept back, or a window refused, now that it is
+/// over (`why`). Another may have begun unseen, so these are let go lately, as
+/// any other release.
 fn make_up(
     injector: &mut Option<Box<dyn super::InputInjector + Send>>,
     regrant: &mut Regrant,
     held_back: &mut HeldBack,
     due: Vec<(ObjectId, InputMsg)>,
+    why: &'static str,
 ) {
     if due.is_empty() {
         return;
     }
     tracing::info!(
         released = due.len(),
-        "input arbiter: the host is no longer held — what was let go meanwhile is released (#3316)"
+        "input arbiter: {why} — what was let go meanwhile is released (#3316)"
     );
     for (by, release) in due {
         let release = [release];
+        let refused = held_back.refused(&release);
         inject_all_of(injector, regrant, &release, Some(by));
-        held_back.injected(by, &release, Instant::now());
+        held_back.injected(by, &release, refused, Instant::now());
     }
 }
 
@@ -2305,14 +2345,16 @@ impl WorkerHere {
             .expect("a test runtime");
         let free = Observed::user_desktop(crate::lock_state::LockState::Unlocked);
         let (host, row) = tokio::sync::watch::channel(free);
-        let (arbiter, rx, held_back) = wired(rt.handle(), move || {
+        let machine = Arc::<std::sync::Mutex<front_tests::Machine>>::default();
+        let front = Arc::new(front_tests::InFront(machine.clone()));
+        let monitor = move || {
             let row = row.clone();
             async move { (row, ()) }
-        });
+        };
+        let (arbiter, rx, held_back) = wired(rt.handle(), monitor, Some(front));
         let reached = Arc::new(std::sync::Mutex::new(Vec::new()));
         // One the worker opens again (another test's live capture makes this
         // one stale on Linux) keeps in the same list.
-        let machine = Arc::<std::sync::Mutex<front_tests::Machine>>::default();
         let (list, same) = (reached.clone(), machine.clone());
         let again = move || Keeps(list.clone(), same.clone());
         let injector = again();

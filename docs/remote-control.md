@@ -3396,13 +3396,14 @@ Key design choices:
   cannot run any code at all (a crash, `crash-mid-drag`).
 - **What is let go is let go on the host, whatever was in its way** (#3316). A
   release that never reaches the host leaves a key down there, and a held Ctrl
-  turns every later key into a chord. The arbiter used to lose one in three ways:
+  turns every later key into a chord. The arbiter used to lose one in four ways:
 
   | What was in the way | What happens |
   |---|---|
   | the lock screen or a UAC prompt, on a per-user Windows worker (§5.1d) | nothing is injected, not even by a session that ends, an input channel that closes or a floor taken over. Each release is owed, and injected when the hold is over, ahead of the next event. A button is let go where the pointer then is |
   | the same, not seen yet: the lock state is polled every 500 ms | the modifiers let go in the last second before the hold was seen are let go again when it is over. Letters and buttons are not: a second right-button-up would open a menu. When the last session ends in that time, the arbiter reads the lock itself, and lets them go again only if there was a hold |
   | a full queue: 512 commands wait for the injector | a press, a move, the wheel and text are dropped, as stale. The release of a key or a button that is down, the end of a channel and the end of a session always go in, in their place. The queue has one bound for every kind of input, and a session has at most 256 keys and buttons down |
+  | a window with more rights in front (Event Viewer, a program started as administrator), on a per-user Windows worker | every event is injected as ever, and Windows takes none of it. The key or button is let go of again once a normal window is in front, if it is still down (below) |
 
   The hold is read from the sessions' own lock rows, and its end also by a
   watch of the arbiter's (`agents/roomlerd/src/input/held_back.rs`), because the
@@ -3422,6 +3423,47 @@ Key design choices:
   and let go once it was seen, comes up alone after it, and a window there may
   open a menu. The agent cannot know whether the press landed, and a button that
   stays down is worse.
+
+  **A window with more rights.** Windows takes no input from a program for one
+  of a higher integrity level (UIPI), and `SendInput` does not say so. While
+  such a window is in front, everything a per-user worker injects is refused,
+  a click on a normal window beside it included. So a key that was down when the
+  window came up stayed down after the controller let go of it, and after the
+  session too. ⚠️ The key's state is no help there: a normal program reads that
+  nothing is down until a normal window is back in front. So the agent does this
+  (`input/front.rs` reads, `held_back.rs` decides):
+
+  1. Ahead of each release it reads which window is in front, and the integrity
+     level of its program. A program it may not ask about counts as one with more
+     rights. It looks again 250 ms after the release, because the window may
+     come up as the keys do (Ctrl+Shift+Esc).
+  2. If such a window was there, it looks every 250 ms, and ahead of each event,
+     until the window in front takes its input. That needs no session, so what a
+     session's end lets go of takes the same road.
+  3. Then it lets go of the key again, if Windows still holds it down, no session
+     does, and no person at the machine can be holding it: Windows has one state
+     for their key and the controller's. A held key repeats and a hand on a
+     button moves the mouse, so nobody may have touched the machine for 1.5 s,
+     or 10 s for a button. The controller's own input does not count as touching
+     it (`presence.rs`).
+
+  The agent logs `the window in front has more rights than this agent` once a
+  run, and `the window that refused this agent's input is gone` with
+  `released=`. `ROOMLERD_INPUT_RELEASE_AGAIN=0` switches the whole of it off. A
+  SystemContext worker has none of it: nothing stands above it.
+
+  What stays as it is:
+
+  - Presses, moves and clicks are refused while such a window is in front, and
+    the viewer is not told.
+  - A person at the machine who has held the same key for 1.5 s without its
+    repeating (they pressed another one after it), or whose input is hidden behind
+    the controller's, loses it once.
+  - The repeat is the key's release and nothing more. The Windows key's may open
+    Start and Alt's a window's menu, as the controller's own release would have.
+  - An agent that stops or updates before the window is gone forgets what it
+    owes, and the key stays down until somebody presses it again.
+  - Punctuation is not asked for. Left down, it changes no other key.
 - **Mouse coalescing on the controller**, not the agent. The browser fires `pointermove` at up to display refresh rate; we coalesce to one msg per RAF (~16 ms), preserving the *last* position but dropping intermediate samples. Click/key events are never coalesced.
 - **The viewer's own inputs keep their keys** (#2869). The key listener sits
   on the `window` in the **capture** phase (rc.18: a focused page button must

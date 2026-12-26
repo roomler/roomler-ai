@@ -376,10 +376,28 @@ fn sample(caller: crate::lock_state::Caller) -> crate::lock_state::LockedOrSecur
 #[cfg(target_os = "windows")]
 fn note(read: crate::lock_state::LockedOrSecure) {
     let mut t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
+    follow_clock(&mut t);
+    t.observe_lock(lock_seen(read), os_tick());
+}
+
+/// Windows: the idle clock as it stands now, into the tracker.
+#[cfg(target_os = "windows")]
+fn follow_clock(t: &mut Tracker) {
     if let Some((input, machine)) = clock_then_notes(last_input_tick, |_| machine_ticks()) {
         t.observe(input, &machine);
     }
-    t.observe_lock(lock_seen(read), os_tick());
+}
+
+/// #3316 — Windows: how long ago a person last touched the machine, read now.
+/// The idle clock alone, with no lock read, so it answers at once: the input
+/// arbiter asks on its own thread. The controllers' input and keep busy's
+/// moves are not a person's ([`Tracker`]). `None` where no person's input is
+/// known, which is never an empty chair.
+#[cfg(target_os = "windows")]
+pub fn person_idle() -> Option<Duration> {
+    let mut t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
+    follow_clock(&mut t);
+    t.person_ms_ago(os_tick()).map(Duration::from_millis)
 }
 
 /// FR-164 P2a — Windows: one reading from a lock read elsewhere, with no

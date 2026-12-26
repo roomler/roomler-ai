@@ -61,6 +61,27 @@ impl Machine {
     }
 }
 
+/// The worker's reads of that machine, with what Windows was read to answer.
+pub(super) struct InFront(pub(super) Arc<std::sync::Mutex<Machine>>);
+
+impl Front for InFront {
+    fn refuses(&self) -> Option<bool> {
+        Some(self.0.lock().unwrap().above)
+    }
+    /// ⚠️ Under such a window a normal program reads that nothing is down.
+    fn down(&self, held: Held) -> bool {
+        let machine = self.0.lock().unwrap();
+        !machine.above && machine.down.contains(&held)
+    }
+    fn person_idle(&self) -> Option<Duration> {
+        let mut machine = self.0.lock().unwrap();
+        machine.sample();
+        let now = machine.now;
+        let ago = machine.tracker.person_ms_ago(now);
+        ago.map(Duration::from_millis)
+    }
+}
+
 /// A worker with one viewer that may input, and a machine nobody has touched
 /// for a minute.
 fn one_viewer() -> (Arbiter, WorkerHere, ObjectId) {

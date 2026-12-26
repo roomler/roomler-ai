@@ -54,6 +54,10 @@ Design: `docs/remote-control.md` · encoders: `docs/encoders.md` + the `encoder-
   - Keep busy's moves do not pass it: they have a lock gate of their own (`keep_busy::host_win`, `session`).
   - ⚠️ A FAILED lock read holds its own session alone (`Observed::host_holds`). Counted for everyone, one viewer's slow probe drops every other viewer's input in silence.
   - `peer.rs` reaches the arbiter through `SessionInput::takes` alone, which hands an event on BEFORE it asks whether the host is held. The other order loses the release.
+- ⚠️ A window with more rights refuses a per-user Windows worker's input without a word (`input/front.rs`). Never hold input back for it: every event is injected, and a release it refused is repeated once a normal window is in front.
+  - **Don't read the key's state right after the release** to see whether it landed: under such a window Windows tells a normal program that nothing is down.
+  - The repeat needs all three: the key reads down, no session holds it, no person has touched the machine for a moment. Windows has one state for a person's key and the controller's.
+  - One read of one key we let go of, never a loop over the keyboard (EDR).
 - ⚠️ The arbiter's queue never merges, evicts or reorders, and a full one still takes a session's end (`Cmd::always_arrives`) and the release of what is down (`Door::pass`), and no other release. A new command that ends something goes there too.
 - ⚠️ Keys and buttons have a reliable, ordered channel of their own, motion the lossy one (`docs/remote-control.md` §6.5). Both are labelled `input`, so the INPUT check on the label covers both: never give one a label of its own.
   - The viewer opens it only for a device that says `reliable-keys`, by equality, and never sends a press on one and its release on the other.

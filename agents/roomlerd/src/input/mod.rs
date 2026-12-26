@@ -64,6 +64,7 @@ pub fn parse_virtual_screen_flag(value: Option<&str>) -> bool {
 // Compiles on every build (injection degrades to NoopInjector).
 pub mod arbiter;
 mod door;
+mod front;
 mod held_back;
 
 // FR-93 P1 — what a session's input can reach, told to the controller
