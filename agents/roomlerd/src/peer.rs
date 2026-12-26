@@ -16385,6 +16385,16 @@ mod control_open_tests;
 #[cfg(all(test, any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
 mod prflx_relay_tests;
 
+// #5081 — two sessions of one profile through the real VP9-444 dispatcher and
+// its pump, on a build with no screen to capture.
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "vp9-444",
+    not(feature = "scrap-capture")
+))]
+mod one_pump_tests;
+
 #[cfg(test)]
 mod tests {
     use super::quality::*;

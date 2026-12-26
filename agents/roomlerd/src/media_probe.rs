@@ -8963,7 +8963,7 @@ mod switch {
     /// C9, R34 and R19: each wrapper's one call into the helper, read from
     /// `peer.rs` as compiled, so this cell runs in every lane while the
     /// wrappers build only with their features. The FFmpeg wrapper calls it
-    /// where `try_join` hands it a guard, before the guard's wait, with
+    /// where `join_or_own` hands it a guard, before the guard's wait, with
     /// `follower` and the entry it tracks: `open` at the session's open, and
     /// `redispatch` once a pipeline it followed closed. The VP9-444 wrapper
     /// calls it once, before its loop, with `vp9_444` and `open`. The helper
@@ -8981,13 +8981,13 @@ mod switch {
             "the FFmpeg wrapper's one call"
         );
         let tracked = "letmutentry=crate::media_probe::EntryKind::Open;loop{";
-        let joined = "ifletSome(guard)=crate::media_share::try_join(";
+        let joined = "crate::media_share::Entered::Follower(guard)=>{";
         let waits = "matchguard.detached_for(&pc).await{";
         let [tracked, joined, called, waits] = [tracked, joined, follower, waits]
             .map(|text| ffmpeg.find(text).unwrap_or_else(|| panic!("{text}")));
         assert!(
             tracked < joined && joined < called && called < waits,
-            "the follower's call sits where try_join hands the guard, before its wait"
+            "the follower's call sits where join_or_own hands the guard, before its wait"
         );
         let closed = &ffmpeg[ffmpeg.find("DetachReason::PipelineClosed)=>{").unwrap()..];
         let closed = &closed[..closed.find("continue;").expect("the re-dispatch")];
