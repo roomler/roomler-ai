@@ -4514,7 +4514,7 @@ viewer was just told of. So the companion's verdict keeps "late" apart from "not
 |---|---|
 | no companion installed, nobody at the screen, or its start failed; and no panel and no notification | sent |
 | a Mac's daemon that runs as a person, with somebody else at the screen (#4054), and no panel | sent, though that person's app could show the question in a second session of theirs, such as Screen Sharing |
-| the companion's start ran out of its 2.5 s wait, or ended with no answer: it goes on, and the app may come up | none, and none from the verdict kept of it for 2 s |
+| the companion's start ran out of its 2.5 s wait, or ended with no answer: it goes on, and the app may come up; or another program had the app's file open (`EnsureOutcome::InUse`) | none, and none from the verdict kept of it for 2 s |
 | the companion is up, and a Mac's road to it is closed: a worker or a per-user half that starts opens it | none |
 | the question was answered or withdrawn, or its socket closed, meanwhile | none |
 | a panel, the companion or a notification shows it; or nobody is asked (an auto-grant) | none |
@@ -12128,6 +12128,10 @@ Crate: `windows-service = "0.7"` for the SCM lifecycle.
     refused for that is tried again every 2 s and is no failure of the worker
     (`note_failed_start`), and neither is a worker that left because its config
     was in use (`CONFIG_IN_USE_EXIT_CODE`).
+  - The host has `roomlerd.exe` and the package's libraries beside it open for
+    as long as it runs (`supervisor/our_program.rs`, over `no_wait::keep_open`),
+    and opens them again before each start. The opens share everything, so an
+    update, a repair and an uninstall can move, replace and delete the files.
   - `OwnedHandle` / `OwnedProcess` / `EnvBlock` RAII wrappers — no
     handle leaks even on `?` early returns.
   - `decide_spawn(active, current_worker_session) →
@@ -12189,9 +12193,10 @@ The fix is a per-worker **named stop event**
   dropped; 250 ms of latency is nothing against the 8 s budget.
 - On SCM Stop / Preshutdown the supervisor **signals the event, waits a bounded
   `WORKER_GRACEFUL_STOP_BUDGET` (8 s), then falls back to `TerminateProcess`**.
-  The service accepts `SERVICE_CONTROL_PRESHUTDOWN` (180 s budget), so 8 s is
-  comfortably inside the window while never letting a wedged worker hold up an OS
-  shutdown; the reaper stays the backstop.
+  A shutdown of Windows reaches the service as `SERVICE_CONTROL_PRESHUTDOWN`, and
+  Windows waits 10 s for it by default (180 s before Windows 10 1703). So 8 s is
+  inside the window while never letting a wedged worker hold up an OS shutdown; the
+  reaper stays the backstop.
 - **An update's own service stop never unenrolls.** The MSI stops the service
   while it replaces the binary; by then the worker that spawned `msiexec` has
   exited 0 and the host has respawned a fresh one (`decide_exit_reaction(0)` →
@@ -12240,7 +12245,7 @@ sequenceDiagram
     participant W as worker
     PS->>SCM: ControlService(STOP)
     SCM->>H: Stop
-    H->>SCM: STOP_PENDING (wait hint 20 s)
+    H->>SCM: STOP_PENDING (wait hint 28 s)
     H->>W: signal the stop event
     Note over PS: 2 s slice ends: STOP_PENDING,<br/>so keep waiting
     W-->>H: exits (graceful, bounded at 8 s)
@@ -12261,7 +12266,7 @@ sequenceDiagram
 - The wait hint is `supervisor::SHUTDOWN_BOUND` plus 10 s. The bound is one poll
   interval, plus the graceful budget, plus the terminate wait, so raising any of
   those raises the hint with it. What a pass asks for files that another program
-  has open (`PASS_ASKS`, 2 s) is in it too.
+  has open (`PASS_ASKS`, 3.5 s) is in it too.
 - ⚠️ Field case, CORPLAP-3 on 0.4.126: a stop took 2.31 s, and the SYSTEM task
   running `Restart-Service Roomler -Force` exited 1 that same second. The device
   was offline for 10 min 24 s. The same restart earlier that day took 1.74 s and

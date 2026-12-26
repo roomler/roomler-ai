@@ -167,6 +167,10 @@ pub const WATCHER_LIFETIME: Duration = Duration::from_secs(25 * 60);
 #[cfg(target_os = "windows")]
 pub(crate) const HELD_WAIT: Duration = Duration::from_secs(5);
 
+/// After each of the two `taskkill` runs that end a wedged installer.
+#[cfg(target_os = "windows")]
+const RECOVERY_PAUSE: Duration = Duration::from_secs(5);
+
 /// How long the installed binary gets for its `--version`: what comes after it is
 /// the look at the service, and that has to come.
 #[cfg(target_os = "windows")]
@@ -438,8 +442,20 @@ fn newest_record_path(paths: &[PathBuf]) -> Option<PathBuf> {
 /// The record in one file.
 fn read_outcome_at(path: &Path) -> Result<InstallOutcome> {
     let raw =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        crate::logging::read_text(path).with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))
+}
+
+/// Whether `e` says that another program has a record open. That is not "no
+/// record" and not "one that does not read": whoever asks has its own answer.
+fn is_in_use(e: &anyhow::Error) -> bool {
+    #[cfg(windows)]
+    return roomler_node_core::no_wait::comes_from_held(e);
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        false
+    }
 }
 
 /// The record most recently written among `paths`, with its file. The newest file
@@ -1134,9 +1150,9 @@ fn recover_wedged_install(
         "taskkill.exe",
         &["/F", "/T", "/PID", &wedged_pid.to_string()],
     );
-    std::thread::sleep(Duration::from_secs(5));
+    std::thread::sleep(RECOVERY_PAUSE);
     run_recovery_cmd("taskkill.exe", &["/F", "/IM", "msiexec.exe"]);
-    std::thread::sleep(Duration::from_secs(5));
+    std::thread::sleep(RECOVERY_PAUSE);
 
     // #2107 — the one log that names the action this attempt stopped in.
     let kept_note = crate::logging::log_dir()
@@ -1236,31 +1252,47 @@ fn keep_wedged_log(log: &std::path::Path, dir: &std::path::Path) -> Option<PathB
     if !log.is_file() {
         return None;
     }
-    let kept = dir.join("msi-wedged.log");
+    let (kept, before) = (dir.join("msi-wedged.log"), dir.join("msi-wedged.prev.log"));
     // FR-145 P2 — in a process that holds its `service-logs`, by handle: the
     // slot before by the file's own handle, the copy written whole.
+    // The retry waits behind this, so a log that another program has open is left.
     #[cfg(windows)]
-    if let Some((held, name)) = crate::logging::held_logs::held_file(&kept) {
-        let bytes = std::fs::read(log).ok()?;
-        let _ = held.rename_file(name, "msi-wedged.prev.log");
-        held.write_file(name, &bytes).ok()?;
-        return Some(kept);
+    {
+        let soon = || Deadline::after(LOG_ASKS);
+        let bytes = no_wait::read(log, soon()).ok()?;
+        if let Some((held, name)) = crate::logging::held_logs::held_file(&kept) {
+            let _ = held.rename_file(name, "msi-wedged.prev.log");
+            held.write_file(name, &bytes).ok()?;
+        } else {
+            let _ = no_wait::rename_by_path(&kept, &before, soon());
+            no_wait::write(&kept, &bytes, soon()).ok()?;
+        }
     }
-    let _ = std::fs::rename(&kept, dir.join("msi-wedged.prev.log"));
-    std::fs::copy(log, &kept).ok()?;
+    #[cfg(not(windows))]
+    {
+        let _ = std::fs::rename(&kept, before);
+        std::fs::copy(log, &kept).ok()?;
+    }
     Some(kept)
 }
 
+/// How long each step of [`keep_wedged_log`] asks for a log that another program has
+/// open: there are three.
+#[cfg(windows)]
+const LOG_ASKS: Duration = Duration::from_millis(500);
+
 /// The program a recovery step runs: the tool's full path in the system folder,
-/// like the daemon's other system tools (FR-129, `appdirs::system32_tool`).
+/// like the daemon's other system tools (FR-129, `no_wait::windows_tool`).
 #[cfg(target_os = "windows")]
 fn recovery_program(tool: &str) -> PathBuf {
-    crate::appdirs::system32_tool(tool)
+    no_wait::windows_tool(tool)
 }
 
 /// Spawn a recovery shell-out, log its exit code, never fail the
 /// watcher on it. taskkill exit codes are informational here (128 =
-/// no such process — already gone, which is fine).
+/// no such process — already gone, which is fine). There is one try of each, so
+/// a tool that another program has open is asked for as a file of ours is
+/// ([`HELD_WAIT`]).
 #[cfg(target_os = "windows")]
 fn run_recovery_cmd(cmd: &str, args: &[&str]) {
     use std::os::windows::process::CommandExt;
@@ -1268,11 +1300,9 @@ fn run_recovery_cmd(cmd: &str, args: &[&str]) {
     // watcher has (#4302 gives it one with no window; a tool started from a
     // process with none would open one on the signed-in person's screen).
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    match std::process::Command::new(recovery_program(cmd))
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    {
+    let mut tool = std::process::Command::new(recovery_program(cmd));
+    tool.args(args).creation_flags(CREATE_NO_WINDOW);
+    match no_wait::output_kept(&mut tool, Deadline::after(HELD_WAIT)) {
         Ok(out) => {
             tracing::info!(cmd, ?args, code = out.status.code(), "recovery command ran");
         }
@@ -1585,8 +1615,9 @@ fn relaunch_user_daemon(
 /// One verb of the installed binary, in a console of its own with no window (FR-169:
 /// a console program started from a process with none opens one on the signed-in
 /// person's screen), for at most `budget`: past it the child is ended. Where another
-/// program has `exe` open, it is asked for again first, for at most [`HELD_WAIT`] and
-/// no longer than `budget`: then nothing is started ([`NotDone::in_use`]). `Err` says
+/// program has `exe` or a library beside it open, it is asked for again first, for at
+/// most [`HELD_WAIT`] and no longer than `budget`: then nothing is started
+/// ([`NotDone::in_use`]). `Err` says
 /// why it did not start, how long it was given, or its exit code with the last line
 /// it wrote.
 #[cfg(target_os = "windows")]
@@ -1621,7 +1652,7 @@ impl std::fmt::Display for NotDone {
 
 /// [`run_bounded`], and what the child wrote on its stdout, when `stdout` is a
 /// pipe: also what it wrote before it was ended. It runs in the folder of its own
-/// exe.
+/// exe. This process has the libraries there open until the child has ended.
 #[cfg(target_os = "windows")]
 fn run_and_read(
     exe: &Path,
@@ -1640,11 +1671,12 @@ fn run_and_read(
     if let Some(dir) = exe.parent().filter(|dir| dir.is_absolute()) {
         cmd.current_dir(dir);
     }
-    let kept = match no_wait::keep(
-        exe,
-        no_wait::Use::Start,
-        Deadline::after(budget.min(HELD_WAIT)),
-    ) {
+    let until = Deadline::after(budget.min(HELD_WAIT));
+    let libraries = crate::held_files::LOADED_AT_ITS_START;
+    let folder = exe.parent().unwrap_or(exe);
+    let kept = no_wait::keep(exe, no_wait::Use::Start, until)
+        .and_then(|program| Ok((program, no_wait::keep_open(folder, &libraries, until)?)));
+    let (kept, _libraries) = match kept {
         Ok(kept) => kept,
         Err(e) => {
             let not = NotDone {
@@ -2413,15 +2445,54 @@ fn watcher_words(watcher: &InstallWatcher) -> String {
 
 /// #3302 — [`settle_unreported`] on the record on disk. Returns how long to wait
 /// before looking again, when a watcher could still be at work on it.
-pub fn settle_record(running_version: &str) -> Option<Duration> {
+pub fn settle_record(running_version: &str) -> Option<Again> {
     settle_record_in(&outcome_paths(), running_version, unix_now())
 }
 
+/// When a record that [`settle_record`] left as it was is looked at again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Again {
+    /// It is too young to be settled for this long.
+    After(Duration),
+    /// Another program has it open.
+    OnceFree,
+}
+
+/// How long before a record that another program had open is looked at again: each look
+/// that finds it so doubles the pause, up to the longest.
+const LOOK_AGAIN: Duration = Duration::from_secs(60);
+const LOOK_AGAIN_MOST: Duration = Duration::from_secs(60 * 60);
+
+/// Goes on with a settle until the record needs none: `first` is what
+/// [`settle_record`] answered, and `look` asks it again. A record that stays in use is
+/// never given up, for nothing else in this daemon's life settles it.
+pub async fn until_settled(first: Option<Again>, mut look: impl FnMut() -> Option<Again>) {
+    let (mut next, mut pause, mut said) = (first, LOOK_AGAIN, false);
+    while let Some(again) = next {
+        let wait = match again {
+            Again::After(wait) => wait,
+            Again::OnceFree => {
+                if !std::mem::replace(&mut said, true) {
+                    tracing::warn!(
+                        "another program has the install record open: it is not settled now, and \
+                         is looked at again until it is free"
+                    );
+                }
+                let longer = (pause * 2).min(LOOK_AGAIN_MOST);
+                std::mem::replace(&mut pause, longer)
+            }
+        };
+        tokio::time::sleep(wait).await;
+        next = look();
+    }
+}
+
 /// [`settle_record`] over given files, at a given time.
-fn settle_record_in(paths: &[PathBuf], running_version: &str, now_unix: u64) -> Option<Duration> {
+fn settle_record_in(paths: &[PathBuf], running_version: &str, now_unix: u64) -> Option<Again> {
     let (path, mut outcome) = match read_newest_outcome(paths) {
         Ok(Some(found)) => found,
         Ok(None) => return None,
+        Err(e) if is_in_use(&e) => return Some(Again::OnceFree),
         Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "could not read the install record");
             return None;
@@ -2429,7 +2500,7 @@ fn settle_record_in(paths: &[PathBuf], running_version: &str, now_unix: u64) -> 
     };
     match settle_unreported(&mut outcome, running_version, now_unix) {
         Settle::HasVerdict => None,
-        Settle::TooSoon(wait) => Some(wait),
+        Settle::TooSoon(wait) => Some(Again::After(wait)),
         Settle::Settled => {
             match write_outcome_at(&path, &outcome) {
                 Ok(_) => tracing::warn!(
@@ -2437,6 +2508,7 @@ fn settle_record_in(paths: &[PathBuf], running_version: &str, now_unix: u64) -> 
                     expected = %outcome.expected_version,
                     "the install's watcher left no verdict; settled its record"
                 ),
+                Err(e) if is_in_use(&e) => return Some(Again::OnceFree),
                 Err(e) => {
                     tracing::warn!(error = %format!("{e:#}"), "could not settle the install record")
                 }
@@ -2604,17 +2676,49 @@ impl InstallStatus {
 /// ([`outcome_paths`], #3302) and `path` names the file the record came from,
 /// or, with none, the first place it looked.
 pub fn last_install_status() -> LastInstallStatus {
-    last_install_status_in(&outcome_paths())
+    static LAST: std::sync::Mutex<Option<LastInstallStatus>> = std::sync::Mutex::new(None);
+    status_or_last(&outcome_paths(), &LAST)
+}
+
+/// What the record says, or `last`, what it said before, while another program
+/// has it open.
+fn status_or_last(
+    paths: &[PathBuf],
+    last: &std::sync::Mutex<Option<LastInstallStatus>>,
+) -> LastInstallStatus {
+    let (read, path) = read_for_status(paths);
+    let in_use = read.as_ref().is_err_and(is_in_use);
+    let mut last = last
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match &*last {
+        Some(said) if in_use => said.clone(),
+        _ => {
+            let says = summarize(read, path.as_deref());
+            if !in_use {
+                *last = Some(says.clone());
+            }
+            says
+        }
+    }
 }
 
 /// [`last_install_status`] over given record files.
+#[cfg(test)]
 fn last_install_status_in(paths: &[PathBuf]) -> LastInstallStatus {
+    let (read, path) = read_for_status(paths);
+    summarize(read, path.as_deref())
+}
+
+/// The newest record among `paths` and its file; with none, the first place
+/// looked at.
+fn read_for_status(paths: &[PathBuf]) -> (Result<Option<InstallOutcome>>, Option<PathBuf>) {
     let path = newest_record_path(paths).or_else(|| paths.first().cloned());
     let read = match &path {
         Some(p) if p.exists() => read_outcome_at(p).map(Some),
         _ => Ok(None),
     };
-    summarize(read, path.as_deref())
+    (read, path)
 }
 
 /// Pure half of [`last_install_status`]: one word from what the read
@@ -3124,13 +3228,17 @@ mod tests {
     #[test]
     fn the_watchers_life_covers_its_budgets() {
         // The version is asked for in one place, or in two (the renamed folder).
-        let verdict = INSTALLER_BUDGET * 2 + POST_INSTALL_SETTLE + (HELD_WAIT + VERSION_BUDGET) * 2;
+        let version = (HELD_WAIT + VERSION_BUDGET) * 2;
+        // Between the two installs `taskkill` twice, each with its pause, and
+        // the start of `msiexec`; and `taskkill` for one that wedges again.
+        let retry = (HELD_WAIT + RECOVERY_PAUSE) * 2 + LOG_ASKS * 3 + HELD_WAIT * 2;
+        let verdict = INSTALLER_BUDGET * 2 + retry + POST_INSTALL_SETTLE + version;
         let budgets = verdict + SERVICE_SETTLE_BUDGET;
-        assert_eq!(budgets, Duration::from_secs(1452));
+        assert_eq!(budgets, Duration::from_millis(1_483_500));
         assert!(budgets < WATCHER_LIFETIME, "{budgets:?}");
 
         let after = missing_service::longest_after_the_verdict();
-        assert_eq!(after, Duration::from_secs(1434));
+        assert_eq!(after, Duration::from_secs(1452));
         assert!(after < WATCHER_LIFETIME, "{after:?}");
         let whole = verdict + after;
         assert!(whole < crate::updater::STALE_STAGING_DIR_AGE, "{whole:?}");
@@ -3459,6 +3567,55 @@ mod tests {
         ] {
             assert_eq!(startup_level(&with(st), now), tracing::Level::WARN, "{st}");
         }
+    }
+
+    /// The wedged log, or the copy kept before it, is in use: the retry's way goes on
+    /// soon, nothing is said to be kept that is not, and the next one is kept.
+    #[cfg(windows)]
+    #[test]
+    fn a_wedged_log_in_use_holds_nothing_up() {
+        use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+        let tmp = tempfile::tempdir().unwrap();
+        let (log, dir) = (tmp.path().join("x.msi.log"), tmp.path().join("logs"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let slot = dir.join("msi-wedged.log");
+        let keep = || {
+            let (log, dir) = (log.clone(), dir.clone());
+            within(LOG_ASKS * 6, move || keep_wedged_log(&log, &dir)).expect("it waits")
+        };
+        std::fs::write(&log, "first").unwrap();
+        assert_eq!(keep().as_ref(), Some(&slot));
+        std::fs::write(&log, "second").unwrap();
+        for in_use in [&log, &slot] {
+            let holder = Holder::of(in_use, Kind::Batch);
+            assert_eq!(keep(), None, "{in_use:?}");
+            drop(holder);
+            assert_eq!(std::fs::read_to_string(&slot).unwrap(), "first");
+        }
+        assert_eq!(keep().as_ref(), Some(&slot));
+        assert_eq!(std::fs::read_to_string(&slot).unwrap(), "second");
+    }
+
+    /// The record is in use at look after look: it is asked for until it is free, ever
+    /// less often, and a record too young is waited out as it says.
+    #[tokio::test(start_paused = true)]
+    async fn a_record_is_looked_at_until_it_is_settled() {
+        let young = Again::After(Duration::from_secs(7));
+        let mut answers = [Some(Again::OnceFree); 8].to_vec();
+        answers.extend([Some(young), None]);
+        let mut answers = answers.into_iter();
+        let start = tokio::time::Instant::now();
+        let mut looks = Vec::new();
+        let first = answers.next().unwrap();
+        until_settled(first, || {
+            looks.push(start.elapsed().as_secs());
+            answers.next().expect("no look after it is settled")
+        })
+        .await;
+        let waits: Vec<u64> = std::iter::once(looks[0])
+            .chain(looks.windows(2).map(|w| w[1] - w[0]))
+            .collect();
+        assert_eq!(waits, [60, 120, 240, 480, 960, 1920, 3600, 3600, 7]);
     }
 
     /// #2107 — the copy is what outlives the staging sweep, and the slot before it
@@ -4788,10 +4945,10 @@ mod tests {
         let (answer, said) = run_and_read(
             &cmd_exe(),
             &["/c", "echo Service registered: x& ping -n 60 127.0.0.1 >&2"],
-            Duration::from_secs(1),
+            Duration::from_secs(5),
             std::process::Stdio::piped(),
         );
-        assert_eq!(answer, Err("no answer in 1 s".to_string().into()));
+        assert_eq!(answer, Err("no answer in 5 s".to_string().into()));
         assert!(said.starts_with("Service registered: x"), "{said:?}");
         assert!(began.elapsed() < Duration::from_secs(40));
 
@@ -4806,12 +4963,69 @@ mod tests {
     // ----- the installed binary while another program has it open -----
 
     #[cfg(target_os = "windows")]
-    use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+    use roomler_node_core::no_wait::test_support::{Holder, Kind, done_beside, within};
 
     /// What a step that must not wait for another program may take besides the
     /// time it asks for.
     #[cfg(target_os = "windows")]
     const AT_ONCE: Duration = Duration::from_secs(5);
+
+    /// While another program has the record open, a status answers at once what
+    /// it said before; with nothing said before, that the record did not read.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_status_says_what_it_said_while_the_record_is_in_use() {
+        for kind in Kind::STOP_A_READ {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = [dir.path().join(RECORD_FILE)];
+            write_outcome_at(&paths[0], &unreported("agent-v0.4.221", 1000)).unwrap();
+            let last = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let ask = |last: &std::sync::Arc<std::sync::Mutex<_>>| {
+                let (paths, last) = (paths.clone(), last.clone());
+                move || status_or_last(&paths, &last)
+            };
+            let before = ask(&last)();
+            assert_eq!(before.expected_version.as_deref(), Some("agent-v0.4.221"));
+
+            let holder = Holder::of(&paths[0], kind);
+            let said = done_beside(Some(&holder), AT_ONCE, ask(&last));
+            assert_eq!(said.as_ref(), Some(&before), "{kind:?}");
+            let nothing_yet = std::sync::Arc::default();
+            let said = done_beside(Some(&holder), AT_ONCE, ask(&nothing_yet))
+                .unwrap_or_else(|| panic!("{kind:?}: waited for the other program"));
+            assert_ne!(said.status, before.status, "{kind:?}");
+            assert!(nothing_yet.lock().unwrap().is_none(), "{kind:?}");
+
+            drop(holder);
+            write_outcome_at(&paths[0], &unreported("agent-v0.4.222", 2000)).unwrap();
+            let now = ask(&last)();
+            assert_eq!(now.expected_version.as_deref(), Some("agent-v0.4.222"));
+        }
+    }
+
+    /// A record that another program has open is not waited for. Whoever settles
+    /// it looks again.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_record_in_use_is_settled_at_a_later_look() {
+        for kind in Kind::STOP_A_READ {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(RECORD_FILE);
+            write_outcome_at(&path, &unreported("agent-v0.4.221", 1000)).unwrap();
+            let holder = Holder::of(&path, kind);
+            let settle = {
+                let paths = [path.clone()];
+                move || settle_record_in(&paths, "0.4.221", 1400)
+            };
+            let said = done_beside(Some(&holder), AT_ONCE, settle.clone())
+                .unwrap_or_else(|| panic!("{kind:?}: waited for the other program"));
+            assert_eq!(said, Some(Again::OnceFree), "{kind:?}");
+            drop(holder);
+            assert_eq!(settle(), None);
+            let settled = read_outcome_at(&path).unwrap();
+            assert_eq!(settled.status, InstallStatus::SucceededVerified, "{kind:?}");
+        }
+    }
 
     /// A new binary that another program has open cannot be asked for its version.
     /// The installer went through, so the verdict is "unverified", with the reason,
@@ -4898,6 +5112,31 @@ mod tests {
         assert!(not.in_use && not.why.contains("was not started"), "{not}");
         assert!(!ran.exists(), "it was started");
         drop(holder);
+        assert_eq!(run_bounded(&exe, &["x"], Duration::from_secs(60)), Ok(()));
+        assert!(ran.exists());
+    }
+
+    /// The same of each library beside it.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_verb_asks_for_the_libraries_of_its_binary_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("verb.cmd");
+        let ran = dir.path().join("ran");
+        std::fs::write(&exe, "@echo ran> ran\r\n").unwrap();
+        for library in crate::held_files::LOADED_AT_ITS_START {
+            let library = dir.path().join(library);
+            std::fs::write(&library, "a library").unwrap();
+            let holder = Holder::of(&library, Kind::Batch);
+            let verb = exe.clone();
+            let budget = Duration::from_millis(300);
+            let answer = within(HELD_WAIT, move || run_bounded(&verb, &["x"], budget));
+            let not = answer.expect("waited for the other program").unwrap_err();
+            assert!(not.in_use && not.why.contains("was not started"), "{not}");
+            assert!(not.why.contains(&library.display().to_string()), "{not}");
+            assert!(!ran.exists(), "it was started");
+            drop(holder);
+        }
         assert_eq!(run_bounded(&exe, &["x"], Duration::from_secs(60)), Ok(()));
         assert!(ran.exists());
     }

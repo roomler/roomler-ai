@@ -763,9 +763,10 @@ file is a *normal* answer for that caller.
 
 | Reader | For | When the file is absent or unreadable |
 |---|---|---|
-| `config::load` (`crates/agent-core/src/config.rs:3801`) | the config the process **runs on** | promotes `config.toml.prev` if it parses, without the copy's run marks (#4157) — ERROR *"…from the previous good copy"*, and the host carries on; with no usable previous copy, ERROR *"…the host must be enrolled (again)"* or *"…the host must be re-enrolled"* (`:3891`, `:3899`), and the load fails. Each line is worded for what happened to the live file (below) |
-| `config::read_if_present` (`crates/agent-core/src/config.rs:3930`) | a **probe** for a file that may legitimately not exist | `None`, and at most a `debug!` |
-| `config::load_without_restore` (`crates/agent-core/src/config.rs:6264`, #4379) | the config the macOS supervisor's **enrolled worker** runs on | the load fails as it is: no `config.toml.prev` is read and nothing is written, and that worker ends with exit 78 and its own line (below) |
+| `config::load` (`crates/agent-core/src/config.rs:3854`) | the config the process **runs on** | promotes `config.toml.prev` if it parses, without the copy's run marks (#4157) — ERROR *"…from the previous good copy"*, and the host carries on; with no usable previous copy, ERROR *"…the host must be enrolled (again)"* or *"…the host must be re-enrolled"* (`:3949`, `:3957`), and the load fails. Each line is worded for what happened to the live file (below). A file in use is neither ([below](#a-config-that-another-program-has-open-windows)) |
+| `config::read_if_free` | a probe whose answer is written, or kept for the process's life | absent: `None`. Another program has it open: an error of its own (`is_in_use`), never `None` |
+| `config::read_if_present` (`crates/agent-core/src/config.rs:3988`) | a **probe** for a file that may legitimately not exist | `None`, and at most a `debug!` |
+| `config::load_without_restore` (`crates/agent-core/src/config.rs:6388`, #4379) | the config the macOS supervisor's **enrolled worker** runs on | the load fails as it is: no `config.toml.prev` is read and nothing is written, and that worker ends with exit 78 and its own line (below) |
 
 A start restores a missing file too (#4157). An enrolled device's start whose `config.toml` is missing but whose `config.toml.prev`
 loads and holds an enrollment takes the single-instance lock, then `load` restores the copy with the *"config missing — RESTORED"*
@@ -799,6 +800,7 @@ flowchart TD
     A -->|"no — the config the<br/>process runs on"| L["load"]
     L --> T{"live file loads?"}
     T -->|"yes"| OK["the config"]
+    T -->|"another program has it open (Windows)"| U["the load fails: in use<br/>config.toml.prev is not read<br/>a start ends with exit 74 and is made again"]
     T -->|"no"| V{"config.toml.prev parses?"}
     V -->|"yes"| W{"was the live file there?<br/>(the read's own error)"}
     W -->|"no — NotFound"| RM["promoted to live, run marks cleared<br/>ERROR 'config missing — RESTORED'<br/>— no action needed"]
@@ -813,10 +815,10 @@ host now runs on an older config, and that must never look like a normal boot.
 
 | The live file | ERROR line | Where |
 |---|---|---|
-| **is not there**: the read's own `NotFound` | *"config missing — RESTORED from the previous good copy; the live file was not there"* | `crates/agent-core/src/config.rs:3844` |
-| **is there and does not load**: it may not be read (`PermissionDenied`), does not parse, or is all NUL | *"config unreadable — RECOVERED from the previous good copy; the live file was likely truncated by an unclean shutdown"* | `:3672` |
+| **is not there**: the read's own `NotFound` | *"config missing — RESTORED from the previous good copy; the live file was not there"* | `crates/agent-core/src/config.rs:3900` |
+| **is there and does not load**: it may not be read (`PermissionDenied`), does not parse, or is all NUL | *"config unreadable — RECOVERED from the previous good copy; the live file was likely truncated by an unclean shutdown"* | `:3908` |
 
-"Not there" is read off the read's own error (`not_found`, `:3919`), never off an `exists()`
+"Not there" is read off the read's own error (`not_found`, `:4310`), never off an `exists()`
 that could race the read, and a parse error is never read as missing. Before #4058 a live file
 that a person or a test had removed took the second line, which named a truncation that never
 happened.
@@ -829,16 +831,27 @@ copy could not be used).
 
 | The live file | ERROR line | Where |
 |---|---|---|
-| **is not there**: the read's own `NotFound` | *"config missing and no usable previous copy — the host must be enrolled (again)"* | `crates/agent-core/src/config.rs:3891` |
-| **is there and does not load**: it may not be read, does not parse, or is all NUL | *"config unreadable and no usable previous copy — the host must be re-enrolled"* | `:3719` |
+| **is not there**: the read's own `NotFound` | *"config missing and no usable previous copy — the host must be enrolled (again)"* | `crates/agent-core/src/config.rs:3949` |
+| **is there and does not load**: it may not be read, does not parse, or is all NUL | *"config unreadable and no usable previous copy — the host must be re-enrolled"* | `:3957` |
 
 Before #4102 both took the second line, so a device with no config at all, such as one never
 enrolled where `roomlerd org ls` ran, was told its config was unreadable.
 
+#### A config that another program has open (Windows)
+
+Our program never waits for another program that has a file open. A read of a config asks
+for it for 500 ms at most (`IN_USE_ASKS`, `crates/agent-core/src/config.rs`), and a start of
+the daemon for 5 s (`config_at_start::load`). A config in use is neither missing nor damaged:
+its `config.toml.prev`, which can hold an older enrollment, is not read, nothing is written,
+and no line says that the host must be enrolled. The start ends with exit 74
+(`CONFIG_IN_USE_EXIT_CODE`) and is made again: by the service host after 2 s, which counts no
+failure, and by the per-user launcher after its backoff. A caller that writes a config, or
+keeps what it read from one, asks again until it has an answer (`config::is_in_use`).
+
 Before FR-66, two callers that expect to find nothing went through `load` and
 printed the destructive remedy about perfectly healthy hosts: the Windows
 supervisor's `netd_enabled()` flag probe
-(`agents/roomlerd/src/win_service/supervisor.rs:1415`), on **every service
+(`agents/roomlerd/src/win_service/supervisor.rs:1615`), on **every service
 start** of every user-context install; and enrollment itself, reusing an
 existing `machine_id` — during the very operation that enrolls the machine.
 The noise also buried the genuine case, which prints the identical line.
@@ -1441,6 +1454,7 @@ flowchart TD
 | 78 | leaves | no enrollment yet: since P2 the task's `run` exits 78 for it, as the service host's worker does (#4028) |
 | 75 | leaves | an install in flight at the daemon's start (below) |
 | any code, while the session ends (`SM_SHUTTINGDOWN`) | leaves | a daemon is never started into a closing session |
+| 74 | starts it again, after the same backoff as a crash | another program [has the config open](#a-config-that-another-program-has-open-windows) |
 | anything else: 1, a stall's 2, a panic's 101, an exception code | starts it again after the service supervisor's backoff, 2 s doubling to 60 s, from 2 s again after a run of 5 minutes | a crash. The watchdog's stall exit counts on that restart |
 | a start that fails, e.g. an EDR holding the replaced file at logon | tries again with the same backoff | that only delays the start. Before P2 it left the device offline until the next sign-in, with `LastTaskResult` 127 its only trace. A session that ends while the launcher waits to try again leaves that start's code there, [with Windows' error number](#exit-127) |
 
@@ -1744,10 +1758,10 @@ apart (`lifecycle.rs:85`, pinned by the test
 
 | Bound | Value | What it covers |
 |---|---|---|
-| `HOST_STOP_BOUND` | 17.5 s | the supervisor's whole shutdown (`agents/roomlerd/src/win_service/supervisor.rs:693`: a 0.5 s poll tick, the 3 s crash sweep a start waits for (#3799), the worker's 8 s graceful budget at `:681`, the terminate and netd's reap at 1.5 s each), then the 3 s the host process gives its runtime after it reports STOPPED (`agents/roomlerd/src/runtime_exit.rs:35`) |
-| `STOP_WAIT_BOUND` | 35 s | twice that, for a loaded box. A retire waits this long for STOPPED **and** for the host process to exit (`lifecycle.rs:281`), and only then deletes |
+| `HOST_STOP_BOUND` | 21 s | the supervisor's whole shutdown (`agents/roomlerd/src/win_service/supervisor.rs:728`: a 0.5 s poll tick, the 3.5 s that a pass asks for files another program has open, the 3 s crash sweep a start waits for (#3799), the worker's 8 s graceful budget at `:708`, the terminate and netd's reap at 1.5 s each), then the 3 s the host process gives its runtime after it reports STOPPED (`agents/roomlerd/src/runtime_exit.rs:35`) |
+| `STOP_WAIT_BOUND` | 42 s | twice that, for a loaded box. A retire waits this long for STOPPED **and** for the host process to exit (`lifecycle.rs:281`), and only then deletes |
 | `GONE_WAIT_BOUND` | 10 s | after the delete, for the SCM to answer 1060. A handle held elsewhere (services.msc on the service's properties) outlasts it, and the retire says so |
-| `MARKED_WAIT_BOUND` | 45 s | how long an install waits for an entry that an earlier delete marked (1072) before it creates the service |
+| `MARKED_WAIT_BOUND` | 52 s | how long an install waits for an entry that an earlier delete marked (1072) before it creates the service |
 
 ⚠️ Up to 0.4.189, every run but an uninstall deleted the service and created it
 again, after waiting at most **5 s** for its stop. That is less than the
@@ -1805,15 +1819,15 @@ sequenceDiagram
     end
     alt the old product keeps the service
         M->>Old: StopServiceForUpgrade, the old product's removal
-        Old->>S: wait for STOPPED and the host's exit (up to 35 s), keep the entry
+        Old->>S: wait for STOPPED and the host's exit (up to 42 s), keep the entry
         M->>New: RegisterService
         New->>S: rewrite the entry in place
     else an older one
         M->>Old: UnregisterService, the old product's removal
-        Old->>S: wait for STOPPED (5 s up to 0.4.189, 35 s since), delete
+        Old->>S: wait for STOPPED (5 s up to 0.4.189, 42 s now), delete
         M->>New: RegisterService
         New->>S: open answers 1072 while the old host still stops
-        New->>S: wait for 1060 (up to 45 s), then create
+        New->>S: wait for 1060 (up to 52 s), then create
     end
     M->>New: EnableSystemContext writes the Environment and restarts it
     M->>S: StartServices
@@ -1835,7 +1849,7 @@ alone, and the old product's removal has two actions of its own, both on
 
 | Action | Runs | Does |
 |---|---|---|
-| `StopServiceForUpgrade` (`main.wxs:504`) | in the old product's removal, before `RemoveFiles`; since #5122 in a repair and a reinstall too | `service stop --as-service --for-upgrade`: stops the service, waits up to 35 s for it and its host process to be gone, and leaves it registered. Since #5122 it then waits up to 30 s for another program that has our files open ([below](#a-program-that-holds-our-file-through-the-update-5122)) (`lifecycle.rs:443`, `stop_and_keep`). Where Restart Manager is on, as in a release before #5122, it finds the service stopped |
+| `StopServiceForUpgrade` (`main.wxs:504`) | in the old product's removal, before `RemoveFiles`; since #5122 in a repair and a reinstall too | `service stop --as-service --for-upgrade`: stops the service, waits up to 42 s for it and its host process to be gone, and leaves it registered. Since #5122 it then waits up to 30 s for another program that has our files open ([below](#a-program-that-holds-our-file-through-the-update-5122)) (`lifecycle.rs:443`, `stop_and_keep`). Where Restart Manager is on, as in a release before #5122, it finds the service stopped |
 | `RestartServiceOnRollback` (`main.wxs:525`) | only in a rollback, once the old product's files are back | `restart-service --timeout-secs 60`: the service runs the old product's `roomlerd.exe` again. The bound is shorter than the verb's own 120 s, because the watcher of a self-update ends an installer that runs for 10 min |
 
 **It counts from the first update FROM a release that has it.** An upgrade runs
@@ -2126,7 +2140,7 @@ flowchart TD
 
 - **STOPPED is not enough.** The host and what it started have our files open until they are gone.
   In a run where Restart Manager had stopped the service 0.6 s before, the look still came. So the
-  step waits for the end of those processes, up to 35 s from the stop.
+  step waits for the end of those processes, up to 42 s from the stop.
 - **Who has a file open is asked of the file system** (`service.rs:243`, `using`): the same
   question Restart Manager puts, without its session. It names a plain handle, a loaded library and a
   running program by their pid, whatever they share. Ours is the service's host and what runs from a
@@ -3219,7 +3233,7 @@ Since FR-169 the per-Machine MSI ships the launcher the per-user MSI has run sin
 (`LauncherExe`, `agents/roomlerd/wix-perMachine/main.wxs:203`, in the feature at `:345`), and
 all seven of its EXE custom actions run it. `roomlerdw.exe` is a windows-subsystem program, so it
 gets no console; it starts its sibling `roomlerd.exe` with `CREATE_NO_WINDOW` and `NUL` for stdio
-(`agents/roomlerdw/src/main.rs:121-147`), waits for it once, and leaves with its exit code
+(`agents/roomlerdw/src/main.rs:167-199`), waits for it once, and leaves with its exit code
 (`wait_once`, `agents/roomlerdw/src/ends.rs:139-144`). The step is still `roomlerd.exe` with the
 same verb, so its role, its log, the service's image path (`current_exe`) and what it answers are
 as before. Each step's start line says whether its console has a window (`console_window`,
@@ -3237,7 +3251,7 @@ line in the installer log, never ran: the launcher could not start `roomlerd.exe
 |---|---|---|---|
 | 127000002 | 2 | file not found | no `roomlerd.exe` beside the launcher |
 | 127000005 | 5 | access denied | something on the host refused the start, or the file's permissions do |
-| 127000032 | 32 | in use by another process | another program holds the file |
+| 127000032 | 32 | in use by another process | a file that the start needs is open in another program. Run the step again |
 | 127000193, 127000216, 127001392 | 193, 216, 1392 | not a valid application, not one for this Windows, or corrupted | the file is damaged: a file cut short gave 193, a text file 216, one full of zeros 1392. No dialog ([which starts could show one](#damaged-daemon)) |
 | 127001260 | 1260 | blocked by group policy | a software restriction or AppLocker rule names it. Expect it from the per-user task: AppLocker does not check the installer's token |
 | 127 | none | | no number: a release before this (#5098), whatever the reason; or an error without one |
@@ -3266,7 +3280,7 @@ the launcher beside stand-in files, its installer steps in small MSIs of their o
 |---|---|---|
 | msiexec, a deferred step of either MSI | no dialog, in any release: msiexec starts the step with them off | no dialog; the step ends with 0xC0000135 (-1073741515 in the log) |
 | Task Scheduler, the per-user task | no dialog, in any release, for the same reason | no dialog; 0xC0000135 for a missing DLL, 0xC000012F for a damaged one |
-| Explorer: the per-user Start menu entry (`service start`) | none since the launcher turns them off for the start itself (`with_no_error_dialog`, `agents/roomlerdw/src/main.rs:181`); before that a dialog, and the launcher waited for it | a dialog that names the DLL, and the launcher waits for it |
+| Explorer: the per-user Start menu entry (`service start`) | none since the launcher turns them off for the start itself (`with_no_error_dialog`, `agents/roomlerdw/src/main.rs:233`); before that a dialog, and the launcher waited for it | a dialog that names the DLL, and the launcher waits for it |
 
 The last column is Windows' loader, which reports to the daemon that has already started, in the
 daemon's own mode. The launcher turns the dialogs off for its own thread only, so it does not
@@ -5293,7 +5307,9 @@ The rules that matter (`agents/roomlerd/src/companion/launch_once.rs`, `decide`)
 - **Whose config the SCM host reads** (#3803, `worker_config` in the same file): the machine's own `config.toml`. A SystemContext
   install counts it only when the service itself would run it (`rung_opens`, the question the host asks before it starts the SYSTEM
   worker). Until then, and while that file cannot be read, the host does as with no config at all: the launcher waits, the login start
-  is on, and the host looks again. The signed-in person's enrollment may run meanwhile, as that person (#3387), but it decides nothing
+  is on, and the host looks again. A config that another program has open is neither: the Run value stays as it is, the host looks each
+  5 s for a minute and then once a minute (`switch_looks_again`, `agents/roomlerd/src/companion.rs`), and the launcher and the later
+  refreshes do not wait for it. The signed-in person's enrollment may run meanwhile, as that person (#3387), but it decides nothing
   for the machine: neither *adopted* nor the machine-wide Run value, whatever an older per-user install left in it. A plain
   perMachine install has no config but the signed-in person's, and reads that one.
 - **Nobody signed in** (an RMM install, a headless box): no marker; the login start
@@ -5363,7 +5379,7 @@ flowchart TD
 | nothing | checks, and installs a newer release | `periodic_gate_with`, `agents/roomlerd/src/updater.rs:4268` |
 | a remote-control session, an SSH connection, a tunnel flow, a Fleet RPC run, a transfer or a recording | defers, and checks again in 1 h | `TRANSFER_DEFER_RECHECK`, `agents/roomlerd/src/updater.rs:77` |
 | only a move of the control path in the last 10 min ([what counts](#what-counts-as-a-network-move-fr-156-d6)), or an install of the daemon's own in flight (FR-156 P2b) | defers, and checks again in 2 min (R5b) | `NET_DEFER_RECHECK`, `agents/roomlerd/src/updater.rs:98` |
-| live work alone, after 7 defers in a row | installs anyway, and warns what it cuts: a device that is never idle still takes a release about 7 h after it was due | `MAX_CONSECUTIVE_DEFERS`, `agents/roomlerd/src/updater.rs:84` |
+| live work alone, after 7 defers in a row | installs anyway, and warns what it cuts: a device that is never idle still takes a release about 7 h after it was due. Where that install is put off, because another program has one of its files open, the count stays at 7, so the next look installs too ([update-outcome.md](update-outcome.md#on-windows-a-file-that-another-program-has-open)) | `MAX_CONSECUTIVE_DEFERS`, `agents/roomlerd/src/updater.rs:84` |
 | a move of the control path or an install in flight, after 7 defers in a row | defers again, and checks again in 2 min, live work counted or not; after a day of them, installs at the first look whose control path has been still for 2 min, with the warning (FR-156 P2b, D6's backstop, [below](#the-devices-half-a-push-waits-for-live-work-fr-156-p2b)) | `decide_defer`, `agents/roomlerd/src/updater.rs:187`; `WedgeClock::due`, `:4734` |
 | live work beside a move of the control path, at the recheck after a long outage, under the cap | holds once, counts no defer, and reads again in 10 min (#4407, below) | `OUTAGE_RECHECK_HOLD`, `agents/roomlerd/src/updater.rs:4322` |
 
@@ -5698,7 +5714,7 @@ The device's word for the push (`UpdateWaitWord`,
 
 | `state` | Means | The row's chip |
 |---|---|---|
-| `waiting` | live work holds the install: `waits_for` names it in `Busy`'s words, `until_unix` is when the deadline passes | `update waits until 14:05`, the work in its tooltip |
+| `waiting` | live work holds the install: `waits_for` names it in `Busy`'s words, `until_unix` is when the deadline passes. On Windows also an update that has not begun yet, with no `until_unix` ([update-outcome.md](update-outcome.md#on-windows-a-file-that-another-program-has-open)) | `update waits until 14:05`, the work in its tooltip |
 | `installing` | the device downloads, verifies and installs it, and restarts when it is done; a session that starts during the download sends it back to `waiting` | `installing 0.4.243` |
 | `up_to_date` | the device already runs the release | `up to date (0.4.243)`, for a push this page sent |
 | `done` | the device installed it | `updated to 0.4.243`, for a push this page sent |
@@ -5858,7 +5874,8 @@ what `Busy` reads at that look:
   fails answers `dropped`. Either ends the push. A check that failed on the
   network brings the timer's next check forward, as after any check (#1755).
   At every look a release that is installed and whose file waits, pinned or not,
-  ends it with `waits_for_restart` (#5132).
+  ends it with `waits_for_restart` (#5132). One whose update has not begun stays
+  `waiting`, and is looked at again (`waits_for_its_file`).
 - **The looks.** Every 60 s (`PUSH_LOOK`, `:4468`), beside the timer's own
   cycle. A push's looks leave the timer's next check and its defer count as
   they were, so neither budget spends the other's (W6). An install by either
@@ -6111,7 +6128,7 @@ sequenceDiagram
 
 - **Read at the decision.** The gate reads it once a cycle, with the rest of
   `Busy` (`busy::gate_now`, `agents/roomlerd/src/busy.rs:170`, read at
-  `agents/roomlerd/src/updater.rs:3761`): one health exchange, bounded at 5 s
+  `agents/roomlerd/src/updater.rs:4184`): one health exchange, bounded at 5 s
   (`RUNS_ASK_TIMEOUT`, `agents/roomlerd/src/exec_service.rs:886`). The
   service's answer stands over the worker's record: a service started again
   since a run was handed to it holds nothing and says 0, and nothing is

@@ -89,6 +89,19 @@ describe('FR-156 P2a (W14) — a row reads "sent, no answer yet" until a word na
     expect(pushChip({ push_id: 'p2', state: 'dropped' }, sent, 1_000)?.text).toContain('dropped')
   })
 
+  it('says it in one sentence that the update waits for a program with a file open, ours or msiexec.exe', () => {
+    // The device's own word (`ITS_FILE`, agents/roomlerd/src/updater.rs), the same for both.
+    const word = {
+      push_id: 'p2',
+      state: 'waiting',
+      waits_for: ['another program that has the program file open'],
+      version: '0.4.243',
+    }
+    expect(pushChip(word, sent, 1_000)?.tooltip).toBe(
+      'The update to 0.4.243 waits for another program that has the program file open to end.',
+    )
+  })
+
   it('says a device that installs at once does so, and stops saying it once that is long past', () => {
     const atOnce = { ...sent, waits: false }
     expect(pushChip(undefined, atOnce, 1_000)?.text).toContain('installs at once')

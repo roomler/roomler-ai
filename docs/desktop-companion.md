@@ -1677,7 +1677,7 @@ opens". The rules that matter here:
 - ⚠️ **No inherited handles.** A companion the daemon starts gets none of the daemon's
   handles: `CreateProcessW` with `bInheritHandles = FALSE`, detached, and outside the
   daemon's job object where that is allowed
-  (`agents/roomlerd/src/win_service/companion_spawn.rs:98`). Before this, a companion
+  (`agents/roomlerd/src/win_service/companion_spawn.rs:102`). Before this, a companion
   spawned by a daemon worker could outlive it holding the worker's handles — the #1035
   signature, tunnel ports held by a process whose parent was already gone. A route that
   cannot bind its port for two minutes now logs who holds it.
@@ -2102,7 +2102,8 @@ flowchart LR
 
 - **`Started` only when the process was created.** On Windows `started_outcome` (#3824) reads
   `start_desktop`'s answer: nobody signed in, or a refused `CreateProcessAsUserW`, is an error in its
-  own words. On macOS only a `launchctl` that exited 0 is a start.
+  own words. An app whose file another program has open is neither (`EnsureOutcome::InUse`): it may come
+  up yet, so the question reads as late. On macOS only a `launchctl` that exited 0 is a start.
 - A start's own failure keeps its words as before (`locating own exe: …`,
   `nobody is signed in at this computer's screen`, `resolving the console user: …`,
   `launchctl kickstart gui/<uid>/com.roomler.desktop failed: …`). `ensure_running` logs either kind
@@ -4205,6 +4206,7 @@ flowchart TD
 | the order | `swap`, `agents/roomlerd/src/companion.rs:5746`, over `SwapOps`, `:5611`; on disk `FsSwap`, `:6144` | NTFS renames a running image aside, while it refuses a delete of that file or a replace onto it (`a_running_program_is_found_by_its_started_from_path_and_stopped_by_pid`, `agents/roomlerd/src/win_service/companion_procs.rs:497`). So the rename aside and the promote both run while the tray runs, and the tray is stopped only after both worked. What refuses the rename is an ACL, a handle opened without `FILE_SHARE_DELETE` (a scanner's, #3005's err 32) or endpoint protection: each now leaves the tray running, and the retry tries again |
 | a tray that would not stop | `swap`'s branch, `companion.rs:5781` | it keeps the single-instance lock, so a new tray could not take over. The old EXE goes back over the new one, which nothing runs, what was stopped is started again, and the marker stays as it was, so the retry tries again |
 | a name for the copy | `free_aside_name`, `companion.rs:6116`; `ASIDE_NAMES`, `:6108`; the sweep, `FsSwap::remove_old`, `:6225`, with `is_aside_name`, `:6132` | a copy an earlier swap left that is still mapped (a tray that would not stop) or held (a scanner) refuses a delete and a replace onto it alike, and used to fail the next swap's rename. The copy now takes the first free name of `.exe.old`, `.exe.old.1` … `.exe.old.8`, and a swap that lands removes every one it can. The sweep takes nothing else: never the marker (`.exe.version`) or the staged `.exe.new` |
+| a file in use | `FsSwap::until`, `companion.rs`; `no_wait::{rename_by_path, remove_by_path}` | our program never waits for another program that has a file open. Each step asks for its files for at most 5 s (`HELD_WAIT`), and one that does not get them has failed: what moved is put back, and the retry tries again |
 | the line | `refresh_line`, `companion.rs:5982`, logged by `log_refresh`, `:5524` | one renderer, tested: "respawned" only after a start that worked, and a start that failed is a warning with its error. The prefixes are the ones the lab kits read |
 | the consent prompt's start | `started_outcome`, `companion.rs:2033` | FR-27's `ensure_running` was told the tray started even when its start had failed, so the prompt waited out its window for nobody. It now reports `no_prompt_surface` then |
 

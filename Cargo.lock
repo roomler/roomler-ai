@@ -8773,6 +8773,7 @@ version = "0.4.262"
 dependencies = [
  "embed-resource",
  "roomler-boot-ops",
+ "roomler-no-wait",
  "windows-sys 0.59.0",
 ]
 
@@ -8970,6 +8971,7 @@ name = "roomlerdw"
 version = "0.4.262"
 dependencies = [
  "embed-resource",
+ "roomler-no-wait",
  "windows-sys 0.59.0",
 ]
 

@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 
 use roomler_node_core::no_wait::{self, Deadline};
 
+use self::our_program::OurProgram;
 use super::stop_event::HostStopEvent;
 
 use windows_sys::Win32::Foundation::{
@@ -683,14 +684,22 @@ const TERMINATE_WAIT: Duration = Duration::from_millis(1500);
 ///
 /// The worker's graceful path is bounded by construction:
 /// `enrollment::self_unenroll` caps its HTTP call at 3 s, then a config save
-/// and task teardown. 8 s covers that with margin, and sits far inside the
-/// budget we actually have — the service accepts `SERVICE_CONTROL_PRESHUTDOWN`
-/// (`running_status`), whose timeout defaults to 180 s, and a manual `sc stop` /
-/// services.msc polls far longer than 8 s before it reports a timeout. We still
-/// cap it and hard-kill after: a wedged worker must never delay an OS shutdown,
-/// and the server-side reaper is the backstop for any exit that never reaches
-/// self-unenroll. The observed field case (#1683) was `virsh shutdown`, i.e. an
-/// OS shutdown, which is exactly the PRESHUTDOWN path.
+/// and task teardown. 8 s covers that with margin, and a manual `sc stop` /
+/// services.msc polls far longer than that before it reports a timeout. We
+/// still cap it and hard-kill after: a wedged worker must never delay an OS
+/// shutdown, and the server-side reaper is the backstop for any exit that never
+/// reaches self-unenroll. The observed field case (#1683) was `virsh shutdown`,
+/// i.e. an OS shutdown.
+///
+/// ⚠️ An OS shutdown waits less than that. It reaches us as
+/// `SERVICE_CONTROL_PRESHUTDOWN` (`running_status`; never as
+/// `SERVICE_CONTROL_SHUTDOWN`, whose limit is `WaitToKillServiceTimeout`), and
+/// we set no time-out of our own for it. Windows' default is 10 s from Windows
+/// 10 1703 (build 15063) on, and was 180 s before (Microsoft's page on
+/// `SERVICE_PRESHUTDOWN_INFO`). After it Windows goes on with its shutdown and
+/// we run beside that for as long as it lets us. So what a restart of Windows
+/// needs of this host comes first in a stop (`boot_ops.look()`). What comes
+/// later can be cut off, and the next start or the server makes up for it.
 ///
 /// ⚠️ #2010 — PowerShell does NOT poll that long unless the service says it is
 /// stopping: `Stop-Service`/`Restart-Service` give up on a service still
@@ -704,8 +713,11 @@ pub(super) const WORKER_GRACEFUL_STOP_BUDGET: Duration = Duration::from_secs(8);
 const NETD_REAP_WAIT: Duration = TERMINATE_WAIT;
 
 /// The longest one pass of the loop asks for files that another program has
-/// open: [`no_wait::START_WAIT`] for each group of them.
-const PASS_ASKS: Duration = no_wait::START_WAIT.saturating_mul(8);
+/// open: [`no_wait::START_WAIT`] for each group of them, and once
+/// [`no_wait::CHANGES_HAVE`].
+const PASS_ASKS: Duration = no_wait::START_WAIT
+    .saturating_mul(10)
+    .saturating_add(no_wait::CHANGES_HAVE);
 
 /// #2010 — the longest this supervisor's shutdown takes from the moment Stop or
 /// Preshutdown is posted: up to one [`POLL_INTERVAL`] before the loop sees it,
@@ -998,12 +1010,16 @@ pub(crate) fn want_system_worker(
 /// host and the worker cannot disagree.
 /// #3702 — the profile rung only for a config in the service account's own
 /// profile as the system names it, the rule the worker's ladder keeps.
-fn sc_config_opens() -> bool {
+///
+/// One that another program has open is not known to open. With no worker it is the
+/// config to go by ([`config_opens_in`]). A person's worker that runs (`person_runs`)
+/// is not ended for it: the next look, half a second later, decides.
+fn sc_config_opens(person_runs: bool) -> bool {
     use roomler_node_core::machine_tree::{MachineTree, Switches};
     let profile = crate::config::default_config_path()
         .ok()
         .filter(|p| crate::appdirs::in_windows_folder(p, &crate::appdirs::system_profile()));
-    config_opens_in(&MachineTree::here(), Switches::from_env(), profile)
+    config_opens_now(&MachineTree::here(), Switches::from_env(), profile).unwrap_or(!person_runs)
 }
 
 /// #3609 — the host's question over `tree`: does any rung open. #4176 — in
@@ -1011,14 +1027,32 @@ fn sc_config_opens() -> bool {
 /// the copy a start restores a missing machine config from
 /// ([`restorable_copy`]), which the worker's ladder reaches last, at the
 /// machine path it names when no rung opens.
+#[cfg(test)]
 pub(crate) fn config_opens_in(
     tree: &roomler_node_core::machine_tree::MachineTree,
     switches: roomler_node_core::machine_tree::Switches,
     profile: Option<PathBuf>,
 ) -> bool {
-    rung_opens(tree, switches, &tree.config())
-        || profile.is_some_and(|p| rung_opens(tree, switches, &p))
-        || restorable_copy(tree)
+    config_opens_now(tree, switches, profile).unwrap_or(true)
+}
+
+/// [`config_opens_in`], and `None` where the first config that is there is open in
+/// another program: whether a SYSTEM worker may run it is not known then, and no rung
+/// after it is asked.
+fn config_opens_now(
+    tree: &roomler_node_core::machine_tree::MachineTree,
+    switches: roomler_node_core::machine_tree::Switches,
+    profile: Option<PathBuf>,
+) -> Option<bool> {
+    use roomler_node_core::machine_tree::Refusal;
+    for path in std::iter::once(tree.config()).chain(profile) {
+        match rung(tree, switches, &path) {
+            Ok(()) => return Some(true),
+            Err(Refusal::Held(_)) => return None,
+            Err(_) => {}
+        }
+    }
+    Some(restorable_copy(tree))
 }
 
 /// #3609 — one rung of the SystemContext ladder, the ONE function the host
@@ -1037,13 +1071,22 @@ pub(crate) fn rung(
     switches: roomler_node_core::machine_tree::Switches,
     path: &std::path::Path,
 ) -> Result<(), roomler_node_core::machine_tree::Refusal> {
-    use roomler_node_core::machine_tree::{Refusal, private_machine_config};
+    use roomler_node_core::machine_tree::private_machine_config;
     if path == tree.config() {
-        private_machine_config(tree, switches)
-    } else if config_opens(std::iter::once(path.to_path_buf())) {
-        Ok(())
-    } else {
-        Err(Refusal::Absent)
+        return private_machine_config(tree, switches);
+    }
+    profile_config(path)
+}
+
+/// #3387 — the SYSTEM profile's config at `path` opens for reading. An open, not
+/// `exists()`: a file in a folder that refuses SYSTEM (#3073) lists, and does not open.
+/// One that another program has open is there.
+fn profile_config(path: &std::path::Path) -> Result<(), roomler_node_core::machine_tree::Refusal> {
+    use roomler_node_core::machine_tree::Refusal;
+    match no_wait::open_to_read(path, Deadline::after(no_wait::START_WAIT)) {
+        Ok(_) => Ok(()),
+        Err(e) if no_wait::is_held(&e) => Err(Refusal::Held(format!("{}: {e}", path.display()))),
+        Err(_) => Err(Refusal::Absent),
     }
 }
 
@@ -1071,17 +1114,13 @@ pub(crate) fn rung_opens(
     matches!(rung(tree, switches, path), Ok(()) | Err(Refusal::Held(_)))
 }
 
-/// #3387 — any of `paths` opens for reading. An open, not `exists()`: a file in
-/// a folder that refuses SYSTEM (#3073) lists, and does not open. One that
-/// another program has open is there, and is no reason to go on to the next.
+/// Any of `paths` is there, as [`profile_config`] reads it.
+#[cfg(test)]
 fn config_opens(paths: impl IntoIterator<Item = PathBuf>) -> bool {
-    let until = Deadline::after(no_wait::START_WAIT);
+    use roomler_node_core::machine_tree::Refusal;
     paths
         .into_iter()
-        .any(|p| match no_wait::open_to_read(&p, until) {
-            Ok(_) => true,
-            Err(e) => no_wait::is_held(&e),
-        })
+        .any(|p| !matches!(profile_config(&p), Err(Refusal::Absent)))
 }
 
 /// #3387 — whether the user-context arm spawns with the elevated linked token
@@ -1304,8 +1343,7 @@ fn note_failed_start(
     if !held {
         return Some(wait);
     }
-    if said.is_none_or(|at| at.elapsed() >= HELD_SAID_EVERY) {
-        *said = Some(Instant::now());
+    if held_is_said_now(said) {
         tracing::warn!(
             what,
             error = %format!("{e:#}"),
@@ -1315,6 +1353,48 @@ fn note_failed_start(
         );
     }
     None
+}
+
+/// Whether a file in use is said now: once in [`HELD_SAID_EVERY`], from `said` on.
+fn held_is_said_now(said: &mut Option<Instant>) -> bool {
+    let now = said.is_none_or(|at| at.elapsed() >= HELD_SAID_EVERY);
+    if now {
+        *said = Some(Instant::now());
+    }
+    now
+}
+
+/// The line for a worker that ended with `code` and comes back after `backoff`. One
+/// whose config was in use comes back every few seconds for as long as it is, so that is
+/// said as seldom as a start that is held back (`said`). Whether it was said.
+fn note_worker_backoff(
+    (pid, code): (u32, u32),
+    consecutive_failures: u32,
+    backoff: Duration,
+    said: &mut Option<Instant>,
+) -> bool {
+    let backoff_secs = backoff.as_secs();
+    if !config_was_in_use(code) {
+        tracing::warn!(
+            pid,
+            code,
+            consecutive_failures,
+            backoff_secs,
+            "supervisor: worker exited with non-zero code; backing off before respawn"
+        );
+        return true;
+    }
+    let now = held_is_said_now(said);
+    if now {
+        tracing::warn!(
+            pid,
+            code,
+            again_secs = backoff_secs,
+            "supervisor: the worker did not run: another program has its config open; it is \
+             started again until that program lets go, and that counts as no failure"
+        );
+    }
+    now
 }
 
 /// A start that `started` says was held back is the answer of its whole
@@ -1529,21 +1609,60 @@ fn netd_flag_truthy(v: &str) -> bool {
 /// `overlay_netd` (the supervisor is LocalSystem; per-user enrollments
 /// keep today's single-child topology until a later stage). Read ONCE at
 /// service start — changing it needs a service restart, by design: the
-/// two-child topology must never flip mid-run.
-fn netd_enabled() -> bool {
+/// two-child topology must never flip mid-run. `None` while another program has that
+/// config open, asked for `asks` at most: that says nothing of the flag, so it is asked
+/// again ([`NetdSwitch`]).
+fn netd_enabled(asks: Duration) -> Option<bool> {
     if let Some(v) = tunnel_core::env::node_env("OVERLAY_NETD") {
-        return netd_flag_truthy(&v);
+        return Some(netd_flag_truthy(&v));
     }
-    // FR-66: `read_if_present`, NOT `load`. This path is legitimately absent on
+    // FR-66: a probe's reader, NOT `load`. This path is legitimately absent on
     // every user-context install (the worker runs in session 1 and keeps its
     // config under `%APPDATA%`), and `load` announces a missing config at
     // ERROR, with advice to enroll (again) — so probing an optional flag
     // through it told every healthy host to re-enroll on every service start.
     // Behaviour here is unchanged: absent still means the flag is off.
-    let p = crate::config::machine_global_config_path();
-    crate::config::read_if_present(&p)
-        .and_then(|c| c.overlay_netd)
-        .unwrap_or(false)
+    netd_flag_in(&crate::config::machine_global_config_path(), asks)
+}
+
+/// [`netd_enabled`] by the config at `path`. The open comes first, so a look with no time
+/// to ask costs a pass of the loop nothing ([`PASS_ASKS`]).
+fn netd_flag_in(path: &PathBuf, asks: Duration) -> Option<bool> {
+    if let Err(e) = no_wait::open_to_read(path, Deadline::after(asks))
+        && no_wait::is_held(&e)
+    {
+        return None;
+    }
+    let flag = crate::config::read_if_free(path).ok()?;
+    Some(flag.and_then(|c| c.overlay_netd).unwrap_or(false))
+}
+
+/// Whether netd runs in this service's life: the first answer there is, for good.
+#[derive(Default)]
+struct NetdSwitch {
+    answer: Option<bool>,
+    next: Option<Instant>,
+}
+
+impl NetdSwitch {
+    /// How long before a config in use is asked again.
+    const AGAIN: Duration = Duration::from_secs(10);
+
+    fn on(&mut self, now: Instant, ask: impl FnOnce() -> Option<bool>) -> bool {
+        if self.answer.is_none() && self.next.is_none_or(|at| now >= at) {
+            self.answer = ask();
+            if self.answer.is_none() {
+                if self.next.is_none() {
+                    tracing::warn!(
+                        "supervisor: another program has the machine config open: whether netd \
+                         runs is looked at again until it is free"
+                    );
+                }
+                self.next = Some(now + Self::AGAIN);
+            }
+        }
+        self.answer == Some(true)
+    }
 }
 
 /// The netd child: session 0 (a plain std spawn inherits the supervisor's
@@ -1577,7 +1696,7 @@ impl NetdChild {
 
     /// One poll-loop tick: reap a dead netd (ladder, with the same
     /// healthy-uptime reset rule as the worker), (re)spawn when due.
-    fn tick(&mut self, exe: &Path) {
+    fn tick(&mut self, exe: &Path, ours: &mut OurProgram) {
         if let Some(c) = self.child.as_mut() {
             match c.try_wait() {
                 Ok(None) => return, // healthy
@@ -1617,12 +1736,16 @@ impl NetdChild {
         use std::os::windows::process::CommandExt;
         // #5098 — a console of its own with no window, as the worker's: this host
         // has none to share, and what netd starts shares netd's.
-        let started = keep_to_start(exe, Deadline::for_a_start()).and_then(|_kept| {
-            Ok(std::process::Command::new(exe)
-                .arg("netd")
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()?)
-        });
+        let until = Deadline::for_a_start();
+        let started = ours
+            .keep(until)
+            .and_then(|()| keep_to_start(exe, until))
+            .and_then(|_kept| {
+                Ok(std::process::Command::new(exe)
+                    .arg("netd")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()?)
+            });
         match started {
             Ok(c) => {
                 tracing::info!(
@@ -1706,13 +1829,23 @@ pub fn run(
             }
         );
     }
+    // What this host starts, open from here on. A file in use now is asked for
+    // again with the first start.
+    let mut ours = OurProgram::of(&worker_exe);
+    if let Err(e) = ours.keep(Deadline::one_ask()) {
+        tracing::info!(error = %format!("{e:#}"), "supervisor: a file of ours is in use");
+    }
     // rc.51: the worker handle + its session/context/spawn-time, one
     // Option so they can never desync (see `ActiveWorker`).
     let mut current: Option<ActiveWorker> = None;
     // Track A stage 1 — the OPTIONAL second child (`roomlerd netd`),
     // gated on `overlay_netd` at service start. `None` = today's
     // single-child topology, bit-for-bit.
-    let mut netd: Option<NetdChild> = netd_enabled().then(NetdChild::new);
+    let mut netd_switch = NetdSwitch::default();
+    let at_start = || netd_enabled(crate::post_install::HELD_WAIT);
+    let mut netd: Option<NetdChild> = netd_switch
+        .on(Instant::now(), at_start)
+        .then(NetdChild::new);
     if netd.is_some() {
         tracing::info!(
             "supervisor: Track A netd scaffold ENABLED — running the two-child topology"
@@ -1727,6 +1860,8 @@ pub fn run(
     let mut respawn_at: Option<Instant> = None;
     // When a worker's start held back by another program was last said.
     let mut held_said: Option<Instant> = None;
+    // And when a worker that ended because its config was in use was.
+    let mut config_said: Option<Instant> = None;
     // rc.51: throttle for the crash-loop alarm `error!` — emit at most
     // once per minute so a looping host surfaces in log aggregation
     // without flooding it.
@@ -1871,8 +2006,13 @@ pub fn run(
 
         // Track A stage 1 — the netd child's own reap/ladder/respawn,
         // fully independent of the session worker's.
+        let once_free = || netd_enabled(Duration::ZERO);
+        if netd.is_none() && netd_switch.on(Instant::now(), once_free) {
+            tracing::info!("supervisor: the machine config is free: the netd scaffold runs too");
+            netd = Some(NetdChild::new());
+        }
         if let Some(n) = netd.as_mut() {
-            n.tick(&worker_exe);
+            n.tick(&worker_exe, &mut ours);
         }
 
         // Reap a finished worker.
@@ -1977,12 +2117,12 @@ pub fn run(
                             }
                         }
                         ExitReaction::Backoff(backoff) => {
-                            tracing::warn!(
-                                pid = w.process.pid,
-                                code,
+                            let ended = (w.process.pid, code);
+                            note_worker_backoff(
+                                ended,
                                 consecutive_failures,
-                                backoff_secs = backoff.as_secs(),
-                                "supervisor: worker exited with non-zero code; backing off before respawn"
+                                backoff,
+                                &mut config_said,
                             );
                             respawn_at = Some(Instant::now() + backoff);
 
@@ -2110,8 +2250,9 @@ pub fn run(
         // own enrollment runs as that person (`want_system_worker`).
         let current_is_system_context = current.as_ref().is_some_and(|w| w.is_system_context);
         let sc_mode = peer_presence_is_signaled();
-        let keep_stream_alive =
-            want_system_worker(sc_mode, current_is_system_context, sc_config_opens);
+        let keep_stream_alive = want_system_worker(sc_mode, current_is_system_context, || {
+            sc_config_opens(current.is_some())
+        });
         let system_context_waiting = sc_mode && !keep_stream_alive;
         if last_logged_keep_stream_alive != Some(keep_stream_alive) {
             if system_context_waiting {
@@ -2258,20 +2399,22 @@ pub fn run(
                         // One deadline for the two: they start one file.
                         let (exe, args) = (&worker_exe, &spawn_args);
                         let until = Deadline::for_a_start();
-                        let spawned = tunnel_core::env::start_handing_on(
-                            &env,
-                            || {
-                                held_is_the_answer(unsafe {
-                                    spawn_in_session_env(spawn_handle, exe, args, &env, until)
-                                })
-                            },
-                            || {
-                                held_is_the_answer(unsafe {
-                                    spawn_in_session(spawn_handle, exe, args, until)
-                                })
-                            },
-                        )
-                        .and_then(|started| started);
+                        let spawned = ours.keep(until).and_then(|()| {
+                            tunnel_core::env::start_handing_on(
+                                &env,
+                                || {
+                                    held_is_the_answer(unsafe {
+                                        spawn_in_session_env(spawn_handle, exe, args, &env, until)
+                                    })
+                                },
+                                || {
+                                    held_is_the_answer(unsafe {
+                                        spawn_in_session(spawn_handle, exe, args, until)
+                                    })
+                                },
+                            )
+                            .and_then(|started| started)
+                        });
                         match spawned {
                             Ok(p) => {
                                 tracing::info!(
@@ -2440,11 +2583,13 @@ pub fn run(
                     };
                     let token = winlogon_token::open_winlogon_primary_token(pid, sid)
                         .context("open_winlogon_primary_token")?;
+                    let until = Deadline::for_a_start();
+                    ours.keep(until)?;
                     let child = winlogon_token::spawn_system_in_session(
                         &token,
                         &worker_exe,
                         &spawn_args,
-                        Deadline::for_a_start(),
+                        until,
                     )
                     .context("spawn_system_in_session")?;
                     let (process, thread, child_pid, _child_sid) = child.into_raw_parts();
@@ -3555,6 +3700,7 @@ pub(crate) fn merge_env_block(
 /// worker sent but may not delete, before every worker start and once a
 /// minute, on a thread of its own.
 mod crash_sweep;
+mod our_program;
 
 #[cfg(test)]
 mod tests {
@@ -5444,7 +5590,7 @@ mod tests {
             netd.respawn_at = None;
             let exe = exe.clone();
             netd = within(AT_ONCE, move || {
-                netd.tick(&exe);
+                netd.tick(&exe, &mut OurProgram::of(&exe));
                 netd
             })
             .expect("the tick waits for nobody");
@@ -5455,12 +5601,13 @@ mod tests {
         }
         drop(holder);
         netd.respawn_at = None;
-        netd.tick(&exe);
+        netd.tick(&exe, &mut OurProgram::of(&exe));
         assert!(netd.child.is_some());
         netd.shutdown();
         // A start that fails climbs its ladder, as before.
         netd.respawn_at = None;
-        netd.tick(&dir.path().join("missing.exe"));
+        let missing = dir.path().join("missing.exe");
+        netd.tick(&missing, &mut OurProgram::of(&missing));
         assert_eq!(netd.consecutive_failures, 4);
     }
 
@@ -5480,6 +5627,97 @@ mod tests {
             let arm = &arm[..arm.find("SpawnDecision::").unwrap()];
             assert!(arm.contains("note_failed_start("), "{spawn}");
         }
+    }
+
+    /// A machine config in use, with an enrollment of the SYSTEM profile's after it: a
+    /// person's worker that runs is not ended for it, no later rung is asked, and with no
+    /// worker it is the config to go by. The profile's own in use is no other answer.
+    #[test]
+    fn a_config_in_use_ends_no_persons_worker() {
+        use roomler_node_core::machine_tree::{MachineTree, Switches};
+        let by_its_open = Switches {
+            repair: false,
+            check: false,
+            held: true,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let tree = MachineTree::under(root.path());
+        std::fs::create_dir_all(tree.folder()).unwrap();
+        std::fs::write(tree.config(), "x").unwrap();
+        let profile = root.path().join("profile.toml");
+        std::fs::write(&profile, "x").unwrap();
+        let look = || {
+            let (tree, profile) = (tree.clone(), profile.clone());
+            within(AT_ONCE, move || {
+                (
+                    config_opens_now(&tree, by_its_open, Some(profile.clone())),
+                    config_opens_in(&tree, by_its_open, Some(profile)),
+                )
+            })
+            .expect("it waits for the other program")
+        };
+        assert_eq!(look(), (Some(true), true));
+        let holder = Holder::of(&tree.config(), Kind::Batch);
+        assert_eq!(look(), (None, true), "the machine config is in use");
+        drop(holder);
+        std::fs::remove_file(tree.config()).unwrap();
+        assert_eq!(look(), (Some(true), true));
+        let _holder = Holder::of(&profile, Kind::Batch);
+        assert_eq!(look(), (None, true), "the profile's is in use");
+    }
+
+    /// The loop asks with whether a person's worker runs. It cannot run in a test, so
+    /// this reads the source.
+    #[test]
+    fn the_loop_says_whether_a_worker_runs() {
+        let source = include_str!("supervisor.rs").replace("\r\n", "\n");
+        let source = &source[..source.find("\nmod tests {").unwrap()];
+        assert!(source.contains(concat!("sc_config_opens(", "current.is_some())")));
+        assert!(source.contains(concat!(".unwrap_or(", "!person_runs)")));
+    }
+
+    /// A worker that comes back every few seconds because its config stays in use is said
+    /// once a minute. Any other end is said each time.
+    #[test]
+    fn a_config_that_stays_in_use_is_said_once_a_minute() {
+        let in_use = crate::daemon_error::CONFIG_IN_USE_EXIT_CODE as u32;
+        let mut said = None;
+        let mut ends = |code| note_worker_backoff((1, code), 0, RESPAWN_BACKOFF_INITIAL, &mut said);
+        assert_eq!([in_use; 3].map(&mut ends), [true, false, false]);
+        assert_eq!([1, 1].map(&mut ends), [true, true]);
+        said = Instant::now().checked_sub(HELD_SAID_EVERY);
+        assert!(note_worker_backoff(
+            (1, in_use),
+            0,
+            RESPAWN_BACKOFF_INITIAL,
+            &mut said
+        ));
+    }
+
+    /// Whether netd runs is no "no" while the machine config is in use: it is asked again
+    /// until there is an answer, and that one stays.
+    #[test]
+    fn netd_is_not_off_because_its_config_is_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let config = "server_url = \"https://r\"\nws_url = \"wss://r/ws\"\nagent_token = \"t\"\n\
+            agent_id = \"a\"\ntenant_id = \"t\"\nmachine_id = \"m\"\nmachine_name = \"h\"\n\
+            overlay_netd = true\n";
+        std::fs::write(&path, config).unwrap();
+        let flag = || {
+            let path = path.clone();
+            within(AT_ONCE, move || netd_flag_in(&path, Duration::ZERO)).expect("it waits")
+        };
+        let holder = Holder::of(&path, Kind::Batch);
+        let (mut switch, start) = (NetdSwitch::default(), Instant::now());
+        assert!(!switch.on(start, flag));
+        drop(holder);
+        assert!(!switch.on(start, || panic!("asked again at once")));
+        assert!(switch.on(start + NetdSwitch::AGAIN, flag));
+        std::fs::write(&path, config.replace("true", "false")).unwrap();
+        assert!(switch.on(start + NetdSwitch::AGAIN * 2, flag), "for good");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(flag(), Some(false), "none is off");
     }
 
     /// A config that another program has open is there: the ladder never goes

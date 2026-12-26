@@ -1040,12 +1040,11 @@ fn plan_per_user_removal(
 /// way or in it is left in place, with a line that names the link.
 #[cfg(all(target_os = "windows", feature = "system-context"))]
 fn remove_per_user_trees(plan: PerUserPlan, report: &mut CleanupReport, dry_run: bool) {
-    use roomler_node_core::machine_tree::HeldPath;
     report.skipped.extend(plan.left);
     let Some(profile) = plan.profile else {
         return;
     };
-    let base = HeldPath::base(&profile);
+    let base = base_of_trees(&profile);
     for ((area, segment), tree) in PER_USER_TREES.into_iter().zip(per_user_trees(&profile)) {
         let removal = match &base {
             Ok(base) => base.walk(&["AppData", area, "roomler"]),
@@ -1057,6 +1056,18 @@ fn remove_per_user_trees(plan: PerUserPlan, report: &mut CleanupReport, dry_run:
         });
         report_removal("user data dir", &tree, removal, dry_run, report);
     }
+}
+
+/// `path` held as the base of the trees that one step removes: they have
+/// `A_TREE_HAS` together, for the installer waits for the step.
+#[cfg(target_os = "windows")]
+fn base_of_trees(
+    path: &Path,
+) -> Result<roomler_node_core::machine_tree::HeldPath, roomler_node_core::machine_tree::held::Refusal>
+{
+    use roomler_node_core::machine_tree::{HeldPath, held::A_TREE_HAS};
+    use roomler_node_core::no_wait::Deadline;
+    HeldPath::base(path).map(|base| base.asking_until(Deadline::after(A_TREE_HAS)))
 }
 
 /// One tree's report lines, from what its walk and `remove_tree` did:
@@ -1122,24 +1133,7 @@ fn cleanup_per_machine_artifacts(report: &mut CleanupReport, dry_run: bool) {
     //    reachable via operator CLI only — the MSI CA always exits
     //    through the same-flavour fast path (module docs).
     for service_name in ["RoomlerAgentService", "Roomler"] {
-        if service_exists(service_name) {
-            if dry_run {
-                report
-                    .removed
-                    .push(format!("[dry-run] sc stop + sc delete {service_name}"));
-            } else {
-                // stop is best-effort (service may already be stopped).
-                let _ = run_quiet("sc", &["stop", service_name]);
-                match run_quiet("sc", &["delete", service_name]) {
-                    Ok(()) => report.removed.push(format!("SCM service {service_name}")),
-                    Err(e) => report.errors.push(format!("sc delete {service_name}: {e}")),
-                }
-            }
-        } else {
-            report
-                .skipped
-                .push(format!("SCM service {service_name} not present"));
-        }
+        remove_service(service_name, report, dry_run, sc);
     }
 
     // 2. Service log dir at %PROGRAMDATA%\roomler\<segment>\service-logs\.
@@ -1165,8 +1159,7 @@ fn cleanup_per_machine_service_logs(
     report: &mut CleanupReport,
     dry_run: bool,
 ) {
-    use roomler_node_core::machine_tree::HeldPath;
-    let base = HeldPath::base(program_data);
+    let base = base_of_trees(program_data);
     for segment in SEGMENTS {
         let path = program_data
             .join("roomler")
@@ -1184,42 +1177,102 @@ fn cleanup_per_machine_service_logs(
     }
 }
 
+/// Stop and delete the service `name` through `sc`, where it is registered. A
+/// question that `sc` did not answer is an error, never "not present": another
+/// program can have its file open just then.
 #[cfg(target_os = "windows")]
-fn service_exists(name: &str) -> bool {
+fn remove_service(
+    name: &str,
+    report: &mut CleanupReport,
+    dry_run: bool,
+    sc: impl Fn(&[&str]) -> std::io::Result<Option<i32>>,
+) {
+    match sc(&["query", name]) {
+        Ok(Some(0)) if dry_run => report
+            .removed
+            .push(format!("[dry-run] sc stop + sc delete {name}")),
+        Ok(Some(0)) => {
+            // stop is best-effort (service may already be stopped).
+            let _ = sc(&["stop", name]);
+            match sc(&["delete", name]) {
+                Ok(Some(0)) => report.removed.push(format!("SCM service {name}")),
+                Ok(code) => report
+                    .errors
+                    .push(format!("sc delete {name}: exited {code:?}")),
+                Err(e) => report.errors.push(format!("sc delete {name}: {e}")),
+            }
+        }
+        Ok(_) => report
+            .skipped
+            .push(format!("SCM service {name} not present")),
+        Err(e) => report.errors.push(format!("sc query {name}: {e}")),
+    }
+}
+
+/// `sc.exe` with `args`: its exit code.
+#[cfg(target_os = "windows")]
+fn sc(args: &[&str]) -> std::io::Result<Option<i32>> {
+    use roomler_node_core::no_wait::{self, Deadline};
     use std::os::windows::process::CommandExt;
     // FR-169 — a console of its own with no window: run from a process with no
     // console, `sc` would open one on the signed-in person's screen.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    std::process::Command::new("sc")
-        .args(["query", name])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-#[cfg(target_os = "windows")]
-fn run_quiet(cmd: &str, args: &[&str]) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    // #5098 — as in `service_exists`: a console of its own with no window.
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let status = std::process::Command::new(cmd)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()?;
-    if !status.success() {
-        anyhow::bail!("{cmd} {:?} exited {:?}", args, status.code());
-    }
-    Ok(())
+    let mut sc = std::process::Command::new(no_wait::windows_tool("sc.exe"));
+    sc.args(args).creation_flags(CREATE_NO_WINDOW);
+    no_wait::output_kept(&mut sc, Deadline::for_a_start()).map(|out| out.status.code())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `sc` could not be asked is said, and nothing is taken for absent or
+    /// removed. The rest is as it was: a service that is there is stopped and
+    /// deleted, and a refused stop changes nothing.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_service_that_sc_cannot_be_asked_about_is_not_called_absent() {
+        use roomler_node_core::no_wait::Held;
+        type Answers = [std::io::Result<Option<i32>>; 3];
+        let run = |answers: Answers, dry_run: bool| {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let mut report = CleanupReport::default();
+            let answers = std::cell::RefCell::new(answers.into_iter());
+            remove_service("Roomler", &mut report, dry_run, |args| {
+                asked.borrow_mut().push(args[0].to_owned());
+                answers
+                    .borrow_mut()
+                    .next()
+                    .expect("three questions at most")
+            });
+            (asked.into_inner(), report)
+        };
+        let held = || Err(Held.into());
+
+        let (asked, report) = run([held(), Ok(Some(0)), Ok(Some(0))], false);
+        assert_eq!(asked, ["query"]);
+        assert!(report.skipped.is_empty() && report.removed.is_empty());
+        assert!(report.errors[0].contains("another program has it open"));
+
+        let (asked, report) = run([Ok(Some(0)), Ok(Some(5)), held()], false);
+        assert_eq!(asked, ["query", "stop", "delete"]);
+        assert!(report.skipped.is_empty() && report.removed.is_empty());
+        assert!(report.errors[0].contains("sc delete Roomler: another program"));
+
+        let (asked, report) = run([Ok(Some(0)), held(), Ok(Some(0))], false);
+        assert_eq!(asked, ["query", "stop", "delete"]);
+        assert_eq!(report.removed, ["SCM service Roomler"]);
+        assert!(report.errors.is_empty());
+
+        let (asked, report) = run([Ok(Some(1060)), held(), held()], false);
+        assert_eq!(asked, ["query"]);
+        assert_eq!(report.skipped, ["SCM service Roomler not present"]);
+        assert!(report.errors.is_empty());
+
+        let (asked, report) = run([Ok(Some(0)), held(), held()], true);
+        assert_eq!(asked, ["query"]);
+        assert_eq!(report.removed.len(), 1);
+    }
 
     #[test]
     fn target_flavour_parses_friendly_strings() {
@@ -1558,6 +1611,35 @@ mod tests {
             report.skipped.iter().any(|s| s.contains("link")),
             "{report:?}"
         );
+    }
+
+    /// The trees of one step have their time together, for the installer waits for the
+    /// step: with a log in use in each it ends when one tree's time is over.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_trees_of_one_step_share_their_time() {
+        use roomler_node_core::machine_tree::held::A_TREE_HAS;
+        use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+        let root = tempfile::tempdir().unwrap();
+        let program_data = root.path().join("ProgramData");
+        let holders = SEGMENTS.map(|segment| {
+            let logs = program_data
+                .join("roomler")
+                .join(segment)
+                .join("service-logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            std::fs::write(logs.join("a.log"), "x").unwrap();
+            Holder::of(&logs.join("a.log"), Kind::Batch)
+        });
+        let report = within(A_TREE_HAS * 3 / 2, move || {
+            let mut report = CleanupReport::default();
+            cleanup_per_machine_service_logs(&program_data, &mut report, false);
+            report
+        });
+        drop(holders);
+        let report = report.expect("each tree has a time of its own");
+        assert_eq!(report.errors.len(), 2, "{report:?}");
+        assert!(report.removed.is_empty(), "{report:?}");
     }
 
     /// FR-145 T13 — with no link on the way, both segments' `service-logs`
