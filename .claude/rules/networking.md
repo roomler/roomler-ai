@@ -76,9 +76,9 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 
 #### MagicDNS on a Mac (`docs/magicdns.md`, "macOS: port 53 is the virtual machines'")
 
-- ⚠️ **No socket of ours on UDP port 53, on any address** (#5308): macOS takes that port on every address for its virtual machines' names, is refused without a word, and never tries again. The guests then have no DNS while we run.
+- ⚠️ **No socket of ours on UDP port 53, on any address** (#5308): macOS takes that port on every address for its virtual machines' names, leaves no log line we found when it is refused, and never tries again. The guests then have no DNS while we run.
   - The resolver is on 953 (`ServerPort` in both store keys) and 954, and the utun hands port 53 of our address to 954 (`dns_hand_over.rs`). `/etc/resolv.conf` names an address and no port, so 53 has to stay answered.
-  - The hand-over sits inside `SystemTun`, below the ingress ACL on the way in, and a peer's packet to 953 or 954 is dropped there: a rule about those ports must never open the resolver.
+  - The hand-over sits inside `SystemTun`. A peer that sees this device may ask on port 53, as before: the ACL's port rules do not apply to the device itself. A peer's packet to 953 or 954 is dropped there, so there is one door.
   - A device around the utun forwards `TunIo::dns_hand_over` (`SplitTun`), or the resolver takes port 53 again.
 
 #### Multi-org (`docs/multi-org.md`)

@@ -6470,9 +6470,9 @@ mod system {
         }
 
         async fn write_packet(&self, packet: &[u8]) -> std::io::Result<()> {
-            // #5308 — a peer's packet, which the ingress ACL has judged as it
-            // came: its query to port 53 of our address goes to the resolver's
-            // second socket, and the resolver's own two ports take none.
+            // #5308 — a peer's query to port 53 of our address goes to the
+            // resolver's second socket. The resolver's own two ports take none:
+            // the ACL's port rules do not apply to a packet for the device itself.
             #[cfg(target_os = "macos")]
             let handed;
             #[cfg(target_os = "macos")]
@@ -8390,13 +8390,13 @@ mod system {
         if_name: &str,
         self_delivery: bool,
     ) -> Option<std::sync::Arc<crate::overlay::dns_hand_over::DnsHandOver>> {
-        let own_route = super::bsd_route_is_ours(
-            bsd_route_get_blocking(&["-n".into(), "get".into(), "-inet".into(), own.to_string()])
-                .as_ref(),
-            std::net::IpAddr::V4(own),
-            32,
-            if_name,
-        );
+        let args = ["-n".into(), "get".into(), "-inet".into(), own.to_string()];
+        // `None`: `route` did not run, or its answer did not parse. That says
+        // nothing about the route itself, so the INFO below has other words for it.
+        // It is the only look of the daemon's life.
+        let own_route = bsd_route_get_blocking(&args).map(|got| {
+            super::bsd_route_is_ours(Some(&got), std::net::IpAddr::V4(own), 32, if_name)
+        });
         let asked = crate::env::node_env("MACOS_DNS_PORT");
         match crate::overlay::dns_hand_over::gate(asked.as_deref(), self_delivery, own_route) {
             Ok(()) => Some(crate::overlay::dns_hand_over::DnsHandOver::new(own)),
@@ -12799,7 +12799,7 @@ mod macos_kernel_tests {
 
     /// A peer's query to port 53 of our address is answered from port 53, with
     /// good checksums, and its queries to the resolver's own two ports are not
-    /// answered at all. The utun is where the ingress ACL's packets arrive.
+    /// answered at all. The utun is where a peer's packets arrive.
     #[tokio::test]
     async fn a_peer_is_answered_on_port_53_and_on_neither_port_of_the_resolver() {
         if !cfg!(target_os = "macos") {

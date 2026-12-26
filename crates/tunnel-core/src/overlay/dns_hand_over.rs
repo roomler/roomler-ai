@@ -4,8 +4,8 @@
 //!
 //! macOS answers the DNS of its virtual machines' shared network from
 //! `mDNSResponder`, which takes UDP port 53 on EVERY address as that network
-//! starts. It sets no option that shares the port, says nothing when it is
-//! refused, and does not try again. A resolver of ours on
+//! starts. It sets no option that shares the port. Refused, it leaves no log
+//! line we found, and it does not try again. A resolver of ours on
 //! `<overlay address>:53` therefore left every guest without names for as long
 //! as its network lived, and with the guests' network first ours could not
 //! bind at all. No option on our socket helps while ours is first: the side
@@ -23,10 +23,10 @@
 //!   names an address and no port, so what reads that file under an exit
 //!   (`dig`, a program with a resolver of its own) needs this.
 //!
-//! What the change of port must not change is who may ask. The overlay's
-//! ingress ACL judges a peer's packet before the utun sees it, as port 53; and
-//! a peer's packet to one of the two ports themselves is dropped here, so a
-//! rule that opens, say, UDP 900-1000 opens no resolver.
+//! What the change of port must not change is who may ask. A peer that sees
+//! this device may ask on port 53, as before: the port rules of the overlay's
+//! ACL do not apply to the device itself. The resolver's own two ports are
+//! dropped here for peers, so there is one door.
 //!
 //! The packets are the business of `SystemTun` on a Mac alone. The rules live
 //! here, with no OS call in them, so every CI lane tests them.
@@ -58,18 +58,23 @@ pub const DNS_PORT: u16 = 53;
 /// * `self_delivery` — the utun hands a packet this Mac sent to its own
 ///   address back to macOS (`ROOMLERD_OVERLAY_UTUN_SELF_DELIVERY`, #4125).
 /// * `own_route` — such a packet enters the utun at all: the address has its
-///   host route there (`ROOMLERD_OVERLAY_UTUN_BLOCK_ROUTE`, #4117).
-pub fn gate(port: Option<&str>, self_delivery: bool, own_route: bool) -> Result<(), &'static str> {
+///   host route there (`…_UTUN_BLOCK_ROUTE`, #4117). `None`: it was not read.
+pub fn gate(
+    port: Option<&str>,
+    self_delivery: bool,
+    own_route: Option<bool>,
+) -> Result<(), &'static str> {
     if port.is_some_and(|p| p.trim() == "53") {
         return Err("ROOMLERD_MACOS_DNS_PORT=53");
     }
     if !self_delivery {
         return Err("ROOMLERD_OVERLAY_UTUN_SELF_DELIVERY=0");
     }
-    if !own_route {
-        return Err("a packet to the address does not pass the utun");
+    match own_route {
+        Some(true) => Ok(()),
+        Some(false) => Err("a packet to the address does not pass the utun"),
+        None => Err("the route to the address could not be read"),
     }
-    Ok(())
 }
 
 /// The resolver has no socket: every packet passes as it came.
@@ -98,7 +103,7 @@ pub enum FromMesh {
     AsItCame,
     /// A query to port 53, now for [`HANDED_PORT`]: written instead.
     Handed(Vec<u8>),
-    /// For one of the resolver's own two ports, which no peer is given: lost.
+    /// For one of the resolver's own two ports on this utun's address: lost.
     Refused,
 }
 
@@ -163,8 +168,9 @@ impl DnsHandOver {
         whole_udp4(packet).is_some() && self.hand_over(packet, udp)
     }
 
-    /// A packet of a peer, on its way into the utun. The ACL has judged it as
-    /// it came: this runs below it.
+    /// A packet of a peer, on its way into the utun, past the ingress checks.
+    /// Those judge the port of a packet that goes THROUGH this device, and of
+    /// none that is for the device itself.
     pub fn from_mesh(&self, packet: &[u8]) -> FromMesh {
         let state = self.state.load(Ordering::Acquire);
         if state == DOWN {
@@ -366,13 +372,16 @@ mod tests {
     #[test]
     fn the_resolver_stays_on_port_53_where_the_utun_cannot_hand_over() {
         for port in [None, Some("953"), Some(""), Some("5353")] {
-            assert_eq!(gate(port, true, true), Ok(()), "{port:?}");
+            assert_eq!(gate(port, true, Some(true)), Ok(()), "{port:?}");
         }
         for port in ["53", " 53 "] {
-            assert!(gate(Some(port), true, true).is_err(), "{port:?}");
+            assert!(gate(Some(port), true, Some(true)).is_err(), "{port:?}");
         }
-        assert!(gate(None, false, true).is_err(), "no hand-back");
-        assert!(gate(None, true, false).is_err(), "no route into the utun");
+        assert!(gate(None, false, Some(true)).is_err(), "no hand-back");
+        let elsewhere = gate(None, true, Some(false));
+        assert!(elsewhere.is_err(), "no route into the utun");
+        let unread = gate(None, true, None);
+        assert!(unread.is_err() && unread != elsewhere, "{unread:?}");
     }
 
     /// The whole road of a question and its answer, from the Mac and from a
@@ -542,8 +551,8 @@ mod tests {
         assert_eq!(answer, udp4((OWN, 53), (OWN, 53), b"an answer."));
     }
 
-    /// The two ports open nothing to a peer that 53 did not: whatever its ACL
-    /// says about them, a peer's packet to one is refused, and so is the first
+    /// The two ports are no second door for a peer, and no port rule of the ACL
+    /// would keep it from them: its packet to one is refused, and so is the first
     /// fragment of one. The Mac's own programs keep them, as they had 53.
     #[test]
     fn a_peer_reaches_neither_port_of_the_resolver() {

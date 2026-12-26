@@ -139,8 +139,8 @@ every zone's rule by its comment
 
 macOS answers the DNS of its virtual machines from `mDNSResponder`. As the
 guests' network starts, it takes UDP port 53 on **every** address. It sets no
-option that shares the port, logs nothing when it is refused, and does not try
-again. With our resolver on `<self overlay ip>:53`, one of the two lost:
+option that shares the port, leaves no log line we found when it is refused, and
+does not try again. With our resolver on `<self overlay ip>:53`, one of the two lost:
 
 | Order, until 0.4.261 | The guests' names | MagicDNS |
 |---|---|---|
@@ -160,7 +160,7 @@ flowchart LR
     M -- "the zone, or every name<br/>under an exit" --> R1
     M2 -- "ServerPort 953" --> R1["our resolver<br/>&lt;self&gt;:953"]
     DIG["dig @&lt;self&gt;, or a program<br/>that reads resolv.conf"] -- "&lt;self&gt;:53" --> U{"our utun"}
-    P["a peer, past the ACL"] -- "&lt;self&gt;:53" --> U
+    P["a peer that sees this Mac"] -- "&lt;self&gt;:53" --> U
     U -- "port 53 → 954" --> R2["our resolver<br/>&lt;self&gt;:954"]
     R2 -- "from 954 → from 53" --> U
 ```
@@ -176,22 +176,27 @@ flowchart LR
   damaged, and "no checksum" stays that.
 - **When:** only while both sockets are there (`resolver_up`). With MagicDNS
   off, port 53 of the overlay address is whoever's it was.
-- **Who can ask:** the ACL judges a peer's packet as port 53, before the utun
-  sees it. A peer's packet to 953 or 954 is dropped in the utun, whatever the
-  ACL says about those ports. The Mac's own programs, its guests and a host on
-  its LAN that sends to the overlay address reach the two ports as they reached
-  53 before.
+- **Who can ask:** a peer that sees this Mac may ask on port 53, as before: the
+  ACL's port rules do not apply to the device itself. A peer's packet to 953 or
+  954 is dropped in the utun, so there is one door. The Mac's own programs, its
+  guests and a host on its LAN that sends to the overlay address reach the two
+  ports as they reached 53 before. So does a peer of a second organisation on
+  this Mac: that one's utun drops only what is for its own address.
 - **What no longer answers there:** port 53 of the overlay address for a guest
   or a LAN host. Their packets reach the Mac on another interface and never
   pass the utun. A guest set by hand to that address as its DNS server goes
   back to its gateway, the address DHCP gave it: that one resolves the overlay's
-  names too.
+  names too. A program on the Mac that asks from another address of the Mac
+  (`dig -b <LAN address>`) gets no answer, and got none before: its query does not
+  pass the utun (measured on the three versions).
 - **Another DNS server on that Mac.** One that has port 53 on every address
   used to keep our resolver from starting. Now both run, and port 53 of the
   *overlay* address is ours while MagicDNS is on, as it is on Windows. If the
   org's nameserver is this very address, it is not handed over: that server
   keeps its clients, and what we forward to it does not come back to us
-  (`resolver_at`, `dns.rs:91`).
+  (`resolver_at`, `dns.rs:91`). The nameservers are read as the overlay starts,
+  so where an administrator names this Mac later, that holds from the daemon's
+  next start.
 
 | Switch | Then |
 |---|---|
@@ -199,7 +204,9 @@ flowchart LR
 | `ROOMLERD_OVERLAY_UTUN_SELF_DELIVERY=0` or `ROOMLERD_OVERLAY_UTUN_BLOCK_ROUTE=0` | the same: without them the utun does not see, or does not give back, what the Mac sends to its own address, and a port 53 nobody answers is worse |
 
 Each is read as the utun comes up, and one INFO then says `the MagicDNS resolver
-stays on port 53 of this address` and why (`gate`, `dns_hand_over.rs:62`).
+stays on port 53 of this address` and why (`gate`, `dns_hand_over.rs:62`). With
+no switch set, `the route to the address could not be read` means that this one
+look failed, and it is not repeated before the daemon's next start.
 
 What holds it (a macOS runner, as root, in CI's `macOS overlay against a real utun`):
 

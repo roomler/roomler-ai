@@ -1939,8 +1939,8 @@ never sees it.
 
 The utun's read path now hands such a packet back to the OS. It writes the
 packet back into the same utun, unchanged but for the checksum of an IPv6 TCP
-or UDP packet (below), and the kernel takes it as inbound and delivers it, as
-it delivers a peer's packet (`past_own_packets`,
+or UDP packet and the port of a DNS query (below). The kernel takes it as
+inbound and delivers it, as it delivers a peer's packet (`past_own_packets`,
 `crates/tunnel-core/src/overlay/tun.rs:8351`, called from `read_packet` at
 `tun.rs:6328`). A reply to it is a packet to the same address, so it takes the
 same way back:
@@ -1960,7 +1960,7 @@ flowchart TD
 | Rule | What the read path does |
 |---|---|
 | Which packets | those whose destination is the utun's own address (`utun_hands_back`, `tun.rs:9462`), read as `Router::dst_of_ip_packet` reads it (`crates/tunnel-core/src/overlay/router.rs:475`): an IPv4 destination, or the IPv4 a derived overlay IPv6 carries. So the node's derived IPv6 is handed back too, and no other IPv6 is |
-| As it came | no TTL or hop-limit change: the node is not routing it. The one change is the checksum of an IPv6 TCP or UDP packet, finished before the write (below) |
+| As it came | no TTL or hop-limit change: the node is not routing it. Two things change: the checksum of an IPv6 TCP or UDP packet, finished before the write (below), and, while MagicDNS runs, port 53 of a DNS query to this address and the port of its answer ([#5308](magicdns.md#macos-port-53-is-the-virtual-machines-5308)) |
 | Never forwarded | a handed-back packet never reaches the outbound path |
 | A failed write | drops the packet, and it is never written again. The write is the device's own non-blocking one, without the wait for writability that the write of a peer's packet has, so a write the kernel does not take at once fails as well, and a hand-back never holds up the read. A DEBUG line, at most once a minute, reads `overlay: a packet to this node's own overlay address could not be handed back to the OS; dropped`, with the count of failed writes |
 | Cost | one comparison per packet read, with no allocation and no lock. A handed-back IPv6 TCP or UDP packet is also summed once, for its checksum |

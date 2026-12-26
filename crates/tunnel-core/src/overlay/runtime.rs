@@ -10196,7 +10196,7 @@ mod tests {
         .unwrap();
         let bound = Duration::from_secs(10);
         let waits = tokio::time::timeout(bound, dns_change.recv()).await;
-        assert!(waits.is_ok_and(|w| w.is_some()), "the start's DNS change");
+        assert_eq!(waits, Ok("1.1.1.1:53".parse().ok()), "the start's target");
 
         let packet = synthetic_ipv4(IP_A, Ipv4Addr::new(203, 0, 113, 9), b"to the internet");
         let passes = tokio::time::timeout(bound, async {
