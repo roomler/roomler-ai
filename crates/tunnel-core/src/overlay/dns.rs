@@ -2213,6 +2213,9 @@ mod scdns {
     }
 }
 
+/// #5315 — which nameserver the resolver forwards to, and never itself.
+pub(super) mod upstream;
+
 #[cfg(test)]
 mod tests {
     use super::*;
