@@ -4331,6 +4331,167 @@ mod tray_start_tests {
         assert_eq!(mac.opened().len(), 1, "tried once");
     }
 
+    /// #4054 — the screen changes hands between the ask, which picks whose
+    /// verdict this is, and the start's own look at who is there. What the start
+    /// found is said of the second person, so nothing stands for the first:
+    /// back at the screen, their app is looked for, and started.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_switch_during_a_start_leaves_no_verdict_for_the_person_who_left() {
+        use on_mac::{ANA, BEN, TwoPeople};
+        let rt = runtime();
+        let mac = TwoPeople::with_the_app_of(BEN);
+        mac.at_the_screen(ANA);
+        let mut taken = mac.steps();
+        taken.installed = {
+            let (mac, switched) = (mac.clone(), AtomicBool::new(false));
+            Arc::new(move || {
+                if !switched.swap(true, SeqCst) {
+                    mac.at_the_screen(BEN);
+                }
+                true
+            })
+        };
+        let stood = StandIn::new(taken);
+        let up = || {
+            ensure_on_a_worker(&rt, &stood, RUNS_WITHIN)
+                .expect("a prompt is answered")
+                .0
+        };
+        assert!(up(), "ben's app runs");
+        assert_eq!(mac.asked_about(), [BEN], "the start looked at ben");
+        mac.at_the_screen(ANA);
+        assert!(up(), "ana's is started");
+        assert_eq!(mac.asked_about(), [BEN, ANA], "ana's app is looked for");
+        assert_eq!(mac.kickstarted(), ["gui/501/com.roomler.desktop"]);
+    }
+
+    /// #4054 — a start answers for the person who is at the screen when it ends.
+    /// Once somebody else has come meanwhile, whether the start had failed for
+    /// the one who left or had worked, it starts over for the one who is there,
+    /// and once only: a screen that changes hands again ends it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_start_goes_over_once_to_the_person_who_came_meanwhile() {
+        use on_mac::{ANA, BEN, TwoPeople};
+        let rt = runtime();
+        let ask = |mac: &TwoPeople, taken: TraySteps| {
+            mac.at_the_screen(BEN);
+            start_on_a_worker(&rt, &StandIn::new(taken), RUNS_WITHIN)
+                .expect("a start in time is answered")
+                .0
+        };
+        // The account step, at which the screen goes to `next`'s person.
+        let hands_over = |mac: &TwoPeople, next: fn(u32) -> u32| {
+            let mac = mac.clone();
+            Arc::new(move |uid: u32| -> Result<()> {
+                mac.at_the_screen(next(uid));
+                Ok(())
+            })
+        };
+
+        let mac = TwoPeople::with_the_app_of(ANA).only_with_a_launch_agent(ANA);
+        let mut left = mac.steps();
+        left.account = hands_over(&mac, |_| ANA);
+        assert_eq!(ask(&mac, left), Ok(EnsureOutcome::AlreadyRunning), "ana's");
+        assert_eq!(mac.asked_about(), [BEN, ANA]);
+        assert!(mac.opened().is_empty(), "nothing for ben, who left");
+
+        let mac = TwoPeople::with_the_app_of(ANA);
+        let mut left = mac.steps();
+        left.account = hands_over(&mac, |_| ANA);
+        assert_eq!(ask(&mac, left), Ok(EnsureOutcome::AlreadyRunning), "ana's");
+        assert_eq!(mac.asked_about(), [BEN, ANA], "ben's start is not ana's");
+
+        let mac = TwoPeople::with_the_app_of(0);
+        let mut back_and_forth = mac.steps();
+        back_and_forth.account = hands_over(&mac, |uid| if uid == BEN { ANA } else { BEN });
+        let _ = ask(&mac, back_and_forth);
+        assert_eq!(mac.asked_about(), [BEN, ANA], "over once, not for ever");
+    }
+
+    /// #4054 — a question that comes while the person signs in can be ahead of
+    /// launchd, which has not loaded their LaunchAgents yet. It is asked once
+    /// more, a moment later, and starts the app itself: opened by root too, the
+    /// app would be started twice, and the second start shows its window over
+    /// the question.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_launch_agent_loaded_a_moment_later_is_started_by_launchd() {
+        use on_mac::{ANA, TwoPeople};
+        let rt = runtime();
+        let mac = TwoPeople::with_the_app_of(0);
+        mac.at_the_screen(ANA);
+        let mut signing_in = mac.steps();
+        signing_in.launchctl = {
+            let (loaded, not_yet) = (mac.steps().launchctl, AtomicBool::new(true));
+            Arc::new(move |cmd: std::process::Command| {
+                if not_yet.swap(false, SeqCst) {
+                    return Ok(exited(113, "Could not find service\n"));
+                }
+                loaded(cmd)
+            })
+        };
+        let started = start_on_a_worker(&rt, &StandIn::new(signing_in), RUNS_WITHIN)
+            .expect("a start in time is answered")
+            .0;
+        assert_eq!(started, Ok(EnsureOutcome::Started));
+        assert!(mac.opened().is_empty(), "launchd has started it");
+        assert_eq!(mac.kickstarted(), ["gui/501/com.roomler.desktop"]);
+    }
+
+    /// #4054 — the app is opened only where it can show the question. On a
+    /// two-row Mac the app of a person with no per-user half has no daemon to
+    /// ask, so the root half opens none, and says that nothing is up. On one
+    /// row the same person gets it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_two_row_macs_root_half_opens_no_app() {
+        use crate::consent_relay::Worker;
+        use crate::consent_relay::stand_in::{Announced, Answers, Road};
+        use on_mac::{ANA, BEN, TwoPeople};
+        let rt = runtime();
+        let answers = Answers::Yes;
+        let start = |mac: &TwoPeople, stood: StandIn| {
+            mac.at_the_screen(BEN);
+            start_on_a_worker(&rt, &stood, RUNS_WITHIN)
+                .expect("a start in time is answered")
+                .0
+        };
+        let no_agent = || TwoPeople::with_the_app_of(ANA).only_with_a_launch_agent(ANA);
+
+        let mac = no_agent();
+        let two_rows = StandIn::new(mac.steps()).on_two_rows(Announced { uid: None, answers });
+        let why = start(&mac, two_rows).expect_err("no start");
+        assert!(why.contains("Could not find service"), "{why}");
+        assert!(mac.opened().is_empty(), "{:?}", mac.opened());
+
+        let mac = no_agent();
+        let worker = Worker {
+            relays: true,
+            uid: Some(BEN),
+        };
+        let one_row = StandIn::new(mac.steps()).on_one_row(Road { worker, answers });
+        assert_eq!(start(&mac, one_row), Ok(EnsureOutcome::Started));
+        assert_eq!(mac.opened().len(), 1);
+    }
+
+    /// #4054 — a command of the daemon's own start that hangs is stopped: there
+    /// is one start in flight for everybody, so it would hold the next person's
+    /// start for as long as it hung.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_command_of_the_start_that_hangs_is_stopped() {
+        let mut hangs = std::process::Command::new("/bin/sleep");
+        hangs.arg("30");
+        let asked = Instant::now();
+        let ended = (TraySteps::real().launchctl)(hangs);
+        let took = asked.elapsed();
+        let why = ended.expect_err("it did not end by itself");
+        assert_eq!(why.kind(), std::io::ErrorKind::TimedOut, "{why}");
+        assert!(took < Duration::from_secs(20), "stopped after {took:?}");
+    }
+
     /// #4054 — each person's verdicts are a store of their own, the same one at
     /// every ask, and so is nobody's, which is the one every daemon off a Mac
     /// keeps: a stand-in's there is nobody's too, whoever asks.
