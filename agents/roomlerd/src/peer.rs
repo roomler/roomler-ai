@@ -2193,6 +2193,11 @@ async fn nominated_remote_ip(pc: &Arc<RTCPeerConnection>) -> Option<String> {
 /// succeeds, or direct→relay on a path failure) updates the bitrate clamp
 /// LIVE instead of staying pinned to the guess made at pump start.
 /// `None` = no pair currently nominated (transient) — keep the last value.
+///
+/// #5290 — for a peer-reflexive remote that no signalled relay is exactly at,
+/// the viewer's newest report of its own end decides (`viewer`,
+/// [`crate::session_carrier::PairView::relay_by`]), and the line names what
+/// showed the relay (`relay_by`).
 #[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
 const TRANSPORT_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -2259,7 +2264,9 @@ async fn current_pair_is_relay(
     pc: &Arc<RTCPeerConnection>,
     session_id: bson::oid::ObjectId,
     previous: bool,
+    viewer: &crate::encode::viewer_rate::ViewerFeedback,
 ) -> Option<bool> {
+    use crate::session_carrier::{RelayBy, ViewerWord};
     let sctp = pc.sctp();
     let dtls = sctp.transport();
     let ice = dtls.ice_transport();
@@ -2272,16 +2279,27 @@ async fn current_pair_is_relay(
     // once (#5099). A flip on a read that knows nothing would lift a relayed
     // session's clamp for 5 s.
     let view = crate::session_carrier::view_on_a_pumps_path(ice, &pair, Duration::ZERO).await;
-    let relay = view.on_a_far_relay()?;
-    let relay = relay || overlay_remote_is_relay_tier(&remote.address, session_id).await;
+    let local_at = format!("{}:{}", local.address, local.port);
+    let remote_at = format!("{}:{}", remote.address, remote.port);
+    let word = if crate::session_carrier::relay_behind_nat() {
+        viewer.leg.about(&format!("{local_at} {remote_at}"))
+    } else {
+        ViewerWord::Unheard
+    };
+    let mut by = view.relay_by(word)?;
+    if !by.is_relay() && overlay_remote_is_relay_tier(&remote.address, session_id).await {
+        by = RelayBy::Mesh;
+    }
+    let relay = by.is_relay();
     if relay != previous {
         info!(
             %session_id,
             was_relay = previous,
             now_relay = relay,
-            local_addr = %format!("{}:{}", local.address, local.port),
+            local_addr = %local_at,
             remote_typ = ?remote.typ,
-            remote_addr = %format!("{}:{}", remote.address, remote.port),
+            remote_addr = %remote_at,
+            relay_by = %by.as_str(),
             "transport path changed mid-session — updating bitrate clamp (relay-escape)"
         );
     }
@@ -4585,7 +4603,9 @@ async fn media_pump_vp9_444_dc(
             delivery.on_pair_check(&pc, &mut governor).await; // FR-148 D46, P3-1
             lanes.read(&pc).await; // FR-148 P4b-3: the class, under every override
             if !crate::encode::transport_is_constrained() {
-                let relay_now = current_pair_is_relay(&pc, session_id, constrained_transport).await;
+                let relay_now =
+                    current_pair_is_relay(&pc, session_id, constrained_transport, &viewer_report)
+                        .await;
                 if let Some(relay) = relay_now
                     && relay != constrained_transport
                 {
@@ -8320,7 +8340,8 @@ async fn media_pump_ffmpeg_dc(
                 // also take, so it is slowest exactly when the session is
                 // busiest. Timed so it stops hiding in `other_ms`.
                 let stats_start = watch.start();
-                let relay_now = current_pair_is_relay(&pc, session_id, constrained).await;
+                let relay_now =
+                    current_pair_is_relay(&pc, session_id, constrained, &viewer_report).await;
                 PassWatch::stop(stats_start, &mut stats_us);
                 if let Some(relay) = relay_now {
                     if relay != constrained {
@@ -12052,10 +12073,12 @@ fn attach_control_handler(
                     // under `off`). A change of the session's carrier writes the
                     // reconciled line; then one `rc:session.stats` (FR-102 P9d's
                     // road), and `rc:carrier` back on this channel.
-                    if carrier.note(
-                        session_id,
-                        crate::media_deadline::ViewerRelay::of_decodestat(&val),
-                    ) {
+                    //
+                    // #5290 — and the pumps' own copy, for the 5 s look at their
+                    // transport: a report that names no relay is a word too.
+                    let own_relay = crate::media_deadline::ViewerRelay::of_decodestat(&val);
+                    viewer_report.leg.note(own_relay);
+                    if carrier.note(session_id, own_relay) {
                         let _ = stats_now.try_send(session_id);
                         if let Some(dc) = dc_for_reply.upgrade() {
                             send_carrier(&carrier, &dc).await;
