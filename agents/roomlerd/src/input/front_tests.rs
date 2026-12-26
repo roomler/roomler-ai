@@ -262,6 +262,30 @@ fn a_window_that_comes_up_with_the_release_is_seen_by_the_look_after_it() {
     assert!(worker.machine().down.is_empty());
 }
 
+/// The queue is full as the look comes: the injector is behind, and 512
+/// commands wait. A look that was dropped would never be asked for again, and
+/// the key would stay down until the next event of whoever comes next.
+#[test]
+fn a_full_queue_loses_no_look() {
+    let (arbiter, mut worker, a) = one_viewer();
+    arbiter.event(a, key(CTRL, true));
+    worker.run();
+    worker.machine().above = true;
+    arbiter.event(a, key(CTRL, false));
+    worker.run();
+    for _ in 0..QUEUE {
+        arbiter.event(a, moved(0.1));
+    }
+    arbiter.event(a, moved(0.9));
+    let soon = Duration::from_millis(SOON.into());
+    worker.rt.block_on(async { tokio::time::sleep(soon).await });
+    assert_eq!(worker.run(), vec![moved(0.1); QUEUE], "it was full");
+
+    worker.machine().above = false;
+    assert_eq!(passes(&mut worker, SOON), [key(CTRL, false)]);
+    assert!(worker.machine().down.is_empty());
+}
+
 /// Nothing is held back for such a window: whatever the controller sends goes
 /// in as before, so a window wrongly taken for one costs nobody any input. And
 /// a release that did land is not repeated: a second right-button-up would
