@@ -2443,9 +2443,10 @@ jobs:
         if: ${{ !cancelled() && matrix.part == 2 }}
         run: cargo test -p roomlerd --lib --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture,system-context -- capture::cpu_pool system_context::d3d12 system_context::gpu_cross system_context::cross_adapter system_context::copy_readback system_context::zero_copy_shared capture::pace::tests::a_stage_held_reopen_writes_its_own_ladder_entry capture::gpu_shared::tests::b_takes_at_once_every_frame_a_just_released capture::gpu_shared::tests::how_long_b_s_lock_waits_on_an_acquire_that_waits --nocapture --test-threads=1
       # #4870 — keep busy's Windows host (`keep_busy::host_win`: FR-92, and FR-164's wait on a lock or a secure desktop) compiles only with `enigo-input`, which no other Windows test lane builds: the features above and `enigo-input`, so roomlerd's tests build once more, with enigo and its `windows` crate.
-      - name: Keep busy's Windows host — its units, built with enigo-input (#4870)
+      # #3316 — and the read of the window in front (`input::front`): the key asked for is the one enigo sends, and a program's rights are read from its process.
+      - name: Keep busy's Windows host and the window in front — their units, built with enigo-input (#4870, #3316)
         if: ${{ !cancelled() && matrix.part == 3 }}
-        run: cargo test -p roomlerd --lib --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture,system-context,enigo-input -- keep_busy::host_win
+        run: cargo test -p roomlerd --lib --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture,system-context,enigo-input -- keep_busy::host_win input::front
       # #4858 — the layout thread's desktop-handle cell (`input::layout`) builds
       # only with `enigo-input` and `system-context`: of the Windows test lanes,
       # only the build above has both. It runs from that build's test binary
