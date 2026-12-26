@@ -3156,6 +3156,12 @@ jobs:
         shell: pwsh
         run: ./scripts/installer-smoke/standard-user.ps1
 
+      # #3331 — on pm-7.msi's product at versions of its own (folder-1.msi to -4.msi).
+      - name: "The per-Machine package has one folder, whatever the command line says (#3331)"
+        timeout-minutes: 8
+        shell: pwsh
+        run: ./scripts/installer-smoke/one-folder.ps1
+
       # #3810 — the seven per-Machine MSIs of this run, pm-1.msi to pm-7.msi:
       # the same binary at versions 0.0.1-smoke.1 to 0.0.7-smoke.1, built by
       # the hand-run upgrade step above. CI builds, unsigned: never ship them.
