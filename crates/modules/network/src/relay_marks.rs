@@ -14,41 +14,81 @@
 //!   as every address was before.
 //! - The recipient is not told that an address was left out, nor for whom it is.
 
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+
 use bson::oid::ObjectId;
 use roomler_ai_remote_control::{
     models::OverlayNode,
     signaling::{NetmapPeer, RelayFor},
 };
 
+/// An address as it is compared: never as text, since one address has several spellings.
+fn parsed(address: &str) -> Option<SocketAddr> {
+    let a: SocketAddr = address.parse().ok()?;
+    Some(SocketAddr::new(a.ip().to_canonical(), a.port()))
+}
+
 /// The marks of one message that are stored: each names an address of the same message and a
 /// node other than the sender, and there are at most as many as addresses.
 ///
 /// Whether the node is in the sender's network is asked at every read ([`LiveNodes`]) and not
 /// here: an answer from now would be wrong once a peer joins or leaves.
-pub fn kept(_sent: Vec<RelayFor>, _candidates: &[String], _sender: ObjectId) -> Vec<RelayFor> {
-    Vec::new()
+pub fn kept(sent: Vec<RelayFor>, candidates: &[String], sender: ObjectId) -> Vec<RelayFor> {
+    let known: HashSet<SocketAddr> = candidates.iter().filter_map(|c| parsed(c)).collect();
+    let mut seen = HashSet::new();
+    sent.into_iter()
+        .filter(|m| {
+            m.node_id != sender
+                && parsed(&m.endpoint)
+                    .is_some_and(|a| known.contains(&a) && seen.insert((a, m.node_id)))
+        })
+        .take(candidates.len())
+        .collect()
 }
 
 /// The nodes that are in a network now. A mark that names any other node counts for nothing:
 /// one of another organization, one that never was, or a peer that was removed or joined again
 /// as a new node, whose address would else stay hidden from everybody.
-pub struct LiveNodes;
+pub struct LiveNodes(Option<HashSet<ObjectId>>);
 
 impl LiveNodes {
     /// From the network's live rows.
-    pub fn of(_rows: &[OverlayNode]) -> Self {
-        Self
+    pub fn of(rows: &[OverlayNode]) -> Self {
+        Self(Some(rows.iter().filter_map(|n| n.id).collect()))
     }
 
     /// The network was not read: every mark counts.
     pub fn unread() -> Self {
-        Self
+        Self(None)
+    }
+
+    fn has(&self, node: &ObjectId) -> bool {
+        self.0.as_ref().is_none_or(|live| live.contains(node))
     }
 }
 
 /// Take out of `row`, which is `node`'s on its way to `recipient`, each relay address that is
 /// for other peers only. The LAN addresses of the join stay: they are nobody's allocation.
-pub fn narrow(_row: &mut NetmapPeer, _node: &OverlayNode, _recipient: ObjectId, _live: &LiveNodes) {
+pub fn narrow(row: &mut NetmapPeer, node: &OverlayNode, recipient: ObjectId, live: &LiveNodes) {
+    let mut is_for_it: HashMap<SocketAddr, bool> = HashMap::new();
+    for mark in node.relay_for.iter().filter(|m| live.has(&m.node_id)) {
+        if let Some(address) = parsed(&mark.endpoint) {
+            *is_for_it.entry(address).or_default() |= mark.node_id == recipient;
+        }
+    }
+    let shown = |e: &str| parsed(e).is_none_or(|a| is_for_it.get(&a) != Some(&false));
+    row.endpoints
+        .retain(|e| shown(e) || node.lan_endpoints.contains(e));
+    // The standing allocation is lent to one pair at a time, and a peer that finds no address
+    // of its own falls back to it.
+    if row
+        .warm_relay_endpoint
+        .as_deref()
+        .is_some_and(|w| !shown(w))
+    {
+        row.warm_relay_endpoint = None;
+    }
 }
 
 #[cfg(test)]

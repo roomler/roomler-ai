@@ -77,7 +77,7 @@ graph TB
 | Direction | Message | Purpose |
 |---|---|---|
 | node → server | `rc:overlay.join` | pubkey, LAN endpoints, MTU, capability flags; the routes it offers and, when it withholds them, why (FR-97 P0b, #3562); whether an exit serves IPv6 (`exit_serves_v6`, #3562) |
-| node → server | `rc:overlay.endpoints` | trickle current relay candidates |
+| node → server | `rc:overlay.endpoints` | trickle current relay candidates, and with them whom each was allocated for (`relay_for`, #5309) |
 | node → server | `rc:overlay.srflx` | trickle STUN-learned public mapping + NAT type |
 | node → server | `rc:overlay.relay_request` | ask for coturn credentials for a peer |
 | node → server | `rc:overlay.leave` | drop out of the mesh |
@@ -118,7 +118,7 @@ numbers. On `rc:overlay.join` the server looks the machine up by
   and of the release's compare-and-swap, so a node released since the lookup
   is answered `None`, nothing is written, and the join takes a fresh lease as
   below (`OverlayNodeDao::rehydrate`,
-  `crates/services/src/dao/overlay_node.rs:289`, #4674).
+  `crates/services/src/dao/overlay_node.rs:293`, #4674).
 - **no live node** → `allocate_host` pops the head of `free_hosts` (FIFO, so an
   address gets the longest possible cool-down before reuse) and falls back to
   bumping `next_host` when the pool is empty. Both branches are single atomic
@@ -175,8 +175,8 @@ together:
   node, and before it builds the netmap or fans the node, a join reads its
   owner's row (the agent's or the tunnel client's) and its org again, on the
   primary, and applies its start's two gates once more
-  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3680`,
-  called at `:647`). A removed or missing owner row, one that cannot be read,
+  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3738`,
+  called at `:654`). A removed or missing owner row, one that cannot be read,
   or an archived org releases the node through the one writer above, and the
   join sends nothing else. An org that cannot be read admits, as at the start.
 - **A device's removal releases the machine's node again after its row.**
@@ -186,7 +186,7 @@ together:
   then releases the device's live node on that machine again, through the same
   writer (`crates/modules/network/src/hooks.rs:85`). It reads the node on the
   primary (`release_overlay_node_for`,
-  `crates/modules/network/src/overlay.rs:1973`) and normally finds none. A
+  `crates/modules/network/src/overlay.rs:1993`) and normally finds none. A
   failure there is logged at `warn` and the removal goes on; its answer stays
   the first release's lease. A tunnel client's removal tombstones its row
   before it releases (`end_tunnel_client`), and an archive sets the org's flag
@@ -538,6 +538,35 @@ sequenceDiagram
 Single-relay **forces** the QUIC carrier: a raw relay carrier discards the recv
 source, so the anchor couldn't reply to a symmetric dialer's coturn-observed
 port — only quinn's server consumes the observed path.
+
+**An address reaches the peer it is for** (#5309). An anchor holds one allocation a
+peer, and nobody answers on it but that peer. Its list was flat, though: every peer got all of
+it, dialled one, and often reached another peer's allocation. So the message may say in
+`relay_for` whom each address was allocated for, and the server leaves the ones that are for
+others out of a peer's row (`crates/modules/network/src/relay_marks.rs`):
+
+```mermaid
+flowchart LR
+    A["anchor<br/>R1 is for B, R2 is for C"] -->|"candidates: R1, R2<br/>relay_for: R1→B, R2→C"| S["server"]
+    S -->|"R1"| B["peer B"]
+    S -->|"R2"| C["peer C"]
+    S -->|"neither"| D["peer D"]
+```
+
+| An address in the node's list | Who is shown it |
+|---|---|
+| marked for one peer or several | those peers |
+| unmarked: an older node, a LAN address, a standing (warm) allocation nobody was lent yet | every peer that may see the node, as before |
+| marked only for nodes that are not in the network now (removed, joined again as a new node, another organization's, never there) | every peer that may see the node |
+
+- It holds for the full netmap, for every delta and for the standing allocation's own field,
+  whatever the ACL's posture is.
+- A mark hides one of the sender's own addresses, and that is all it can do. The recipient is
+  not told that one was left out, nor for whom it is.
+- The marks are stored with the addresses in one write and go with them at a re-join. Whether a
+  marked node is in the network is asked when a row is made for a peer, not when the message comes.
+- An older server ignores the field. Agents send it from the release that carries their half of
+  #5309; until then nothing changes.
 
 The signal for "is my peer UDP-capable?" is beautifully cheap: **does it have
 `srflx_endpoints` in the netmap?** A successful STUN round-trip *is* proof that
@@ -1287,7 +1316,7 @@ them when the rule is compiled
 ([permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used)).
 Each compile (a node's netmap, a delta fan, the DERP allow table, an org-relay
 decision) reads the org's role ids once and reuses them for every node it resolves
-(`CompileRoles`, `crates/modules/network/src/overlay.rs:2775`), so a role the org
+(`CompileRoles`, `crates/modules/network/src/overlay.rs:2820`), so a role the org
 has deleted, or one of another org, never matches.
 
 When someone is given a role or loses one, or a role is deleted, the org's nodes are
