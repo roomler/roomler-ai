@@ -208,6 +208,11 @@ paths:
 - Read the values raw: their empty strings are the deletes, which `split_multi_sz` drops. The DLL and the host share that code as `crates/boot-ops`. The daemon never depends on `roomler-msi-ca` itself: cargo would build the DLL into the daemon's target folder without `+crt-static`.
 - The spare's name sorts after `RegisterService` on purpose (WiX numbers the actions after `InstallFiles` by name), and installer-smoke's held upgrade fails on any boot-time delete it leaves in the install folder.
 
+⚠️ **The per-Machine MSI asks for a restart only where a file waits for one: `DropNeedlessRestart` stays after `InstallFinalize`** (#5216, `docs/installation.md`).
+- Windows Installer's note outlives the delete the spare takes out: a file open for a moment made a double click ask for a restart, and a silent run end 3010.
+- The step compares the boot lists with those `ListInstalledFiles` kept, and any doubt leaves the note. A file moved to `C:\Config.Msi` is a doubt: a program can still run from it.
+- It cannot tell another reason apart. A new `ForceReboot`, `ScheduleReboot`, merge module or `ServiceInstall` row needs a way past it first.
+
 ⚠️ **`RegisterAutostart` stays the last action before `InstallFinalize`.** The task names the launcher, and a rollback onto a release without one would leave a task that starts nothing.
 
 ⚠️ **`AutostartBackOnRollback` and `DaemonBackOnRollback` stay ahead of `RemoveExistingProducts`.**

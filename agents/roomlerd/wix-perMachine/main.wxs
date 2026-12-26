@@ -1037,7 +1037,43 @@
             <Custom Action='RestartServiceOnRollback' Before='StopServiceForUpgrade'>
                 (REMOVE="ALL" AND UPGRADINGPRODUCTCODE) OR (Installed AND NOT (REMOVE="ALL"))
             </Custom>
+            <!-- #5216: once nothing more can come that waits for the next boot. -->
+            <Custom Action='DropNeedlessRestart' After='InstallFinalize'>
+                NOT (REMOVE="ALL")
+            </Custom>
         </InstallExecuteSequence>
+
+        <!--
+          #5216: a restart is asked for only where a file waits for it. Windows
+          Installer notes that Windows has to restart as it leaves the old
+          roomlerd.exe to the next boot, and keeps the note although
+          SpareInstalledFiles takes that delete out again: a run with windows asked
+          the person for a restart, and a silent one ended 3010, over a file that
+          somebody had open for a moment.
+
+          DropNeedlessRestart (immediate) takes the note back where nothing that waits
+          for the boot came during this run and no file of this package waits, whoever
+          left it. ListInstalledFiles keeps the lists from before in the property, as
+          numbers. What the step cannot place counts as waiting: a file moved to
+          C:\Config.Msi, which a program can still run from, and any other program's.
+          Then the note stays, and Windows asks in its own words or the run ends 3010.
+          So does everything else that asks for a restart: a REBOOT=Force on the
+          command line. This package has no other reason of its own: no ForceReboot,
+          no ScheduleReboot, no merge module, no service of the ServiceInstall table
+          (agents/roomlerd/src/app.rs holds that). One that is added needs a way
+          past this step.
+
+          Not in an uninstall, whose files wait for the boot because they are to go,
+          nor in the old product's removal inside an upgrade: the note goes up to the
+          run it is part of. Return="ignore", and success after a logged miss.
+        -->
+        <Property Id='RoomlerBootListBefore' Hidden='yes' />
+        <CustomAction
+            Id='DropNeedlessRestart'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='DropNeedlessRestart'
+            Execute='immediate'
+            Return='ignore' />
     </Product>
 </Wix>
 <!-- RETIRED-NAME-ANCHOR-END -->
