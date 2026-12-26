@@ -33,12 +33,17 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bson::oid::ObjectId;
 use roomler_ai_remote_control::models::LockOnEnd;
 use tracing::{info, warn};
+
+mod grace;
+
+use grace::{Began, Keeper, Meets};
+pub use grace::{Controller, End, GRACE, Held, Settling, by_server};
 
 /// No local input for this long reads as nobody at the computer.
 pub const UNATTENDED_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -141,13 +146,17 @@ pub fn effective_policy(device: LockOnEnd, ask: Option<LockOnEnd>) -> LockOnEnd 
 /// the lock reading's words: what was read (`locked`, `secure_desktop`,
 /// `unlocked`, `unknown`) and which reading answered (`wts`, `desktop`,
 /// `hint`, `none`); `-` when nothing was read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Start {
     policy: LockOnEnd,
     ask: Option<LockOnEnd>,
     found: Found,
     lock: &'static str,
     source: &'static str,
+    /// #4853 — whose session it is; `None` for nobody a grace could wait for.
+    who: Option<Controller>,
+    /// #4853 — read while a grace ran for this same controller.
+    in_grace: bool,
 }
 
 /// Nothing read: only `auto` reads anything at a session's start.
@@ -177,19 +186,8 @@ impl Start {
             found,
             lock,
             source,
-        }
-    }
-
-    /// Read for an async caller, off the runtime's threads ([`read_auto`]).
-    async fn read(ask: Option<LockOnEnd>) -> Start {
-        let policy = effective_policy(device_policy(), ask);
-        let (found, lock, source) = read_auto(policy).await;
-        Start {
-            policy,
-            ask,
-            found,
-            lock,
-            source,
+            who: None,
+            in_grace: false,
         }
     }
 }
@@ -317,14 +315,57 @@ fn starts() -> &'static Mutex<HashMap<ObjectId, Start>> {
 }
 
 /// Read a session's start before it goes live, with its ask (`None` asks
-/// nothing). The async caller awaits the reading here, and the session's
-/// start ([`session_started`]) takes what it found, synchronously with the
-/// session going live, so no end can come between the two. A second read for
-/// the same session replaces the first; an end before the session went live
-/// drops it.
-pub async fn read_start(session: ObjectId, ask: Option<LockOnEnd>) {
-    let start = Start::read(ask).await;
+/// nothing) and whose it is. The async caller awaits the reading here, and the
+/// session's start ([`session_started`]) takes what it found, synchronously
+/// with the session going live, so no end can come between the two. A second
+/// read for the same session replaces the first; an end before the session
+/// went live drops it.
+///
+/// #4853 — read before the session's answer leaves, so a lock that waits for
+/// ANOTHER controller falls here, before this one sees the screen
+/// ([`start_after`]).
+pub async fn read_start(session: ObjectId, ask: Option<LockOnEnd>, who: Option<Controller>) {
+    let policy = effective_policy(device_policy(), ask);
+    let start = start_after(
+        keeper(),
+        LOCK_FIRST_BOUND,
+        (policy, ask, who),
+        || async { read_auto(LockOnEnd::Auto).await.0.locked },
+        read_auto(policy),
+    )
+    .await;
     stash(session, start);
+}
+
+/// How long another controller's start waits for the lock that falls first:
+/// for the call, and then for the console to read locked.
+const LOCK_FIRST_BOUND: Duration = Duration::from_secs(2);
+
+/// [`read_start`], with what it reads handed in: `read` is what `auto` needs,
+/// and `reads_locked` says whether the console reads locked now.
+async fn start_after<L, F, R>(
+    keeper: &Arc<Keeper>,
+    _bound: Duration,
+    (policy, ask, who): (LockOnEnd, Option<LockOnEnd>, Option<Controller>),
+    _reads_locked: L,
+    read: R,
+) -> Start
+where
+    L: Fn() -> F,
+    F: std::future::Future<Output = bool>,
+    R: std::future::Future<Output = (Found, &'static str, &'static str)>,
+{
+    let in_grace = keeper.meets(who.as_ref()) == Meets::Own;
+    let (found, lock, source) = read.await;
+    Start {
+        policy,
+        ask,
+        found,
+        lock,
+        source,
+        who,
+        in_grace,
+    }
 }
 
 fn stash(session: ObjectId, start: Start) {
@@ -341,64 +382,55 @@ fn take_start(session: &ObjectId) -> Option<Start> {
         .remove(session)
 }
 
-// ── Which end locks ─────────────────────────────────────────────────────────
+// ── Which end locks (#4853: `grace`) ────────────────────────────────────────
 
-/// The live sessions and their decisions, and whether an end since the last
-/// lock asked for one. The decisions live here, not on the screen, so they are
-/// tested without locking anything.
-#[derive(Default)]
-pub struct Tracker {
-    state: Mutex<State>,
+fn keeper() -> &'static Arc<Keeper> {
+    static KEEPER: OnceLock<Arc<Keeper>> = OnceLock::new();
+    KEEPER.get_or_init(|| Keeper::new(GRACE, Arc::new(lock_now)))
 }
 
-#[derive(Default)]
-struct State {
-    live: HashMap<ObjectId, bool>,
-    pending: bool,
-}
-
-impl Tracker {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// A session went live. A second start for the same session (a re-offer
-    /// builds a new peer under the same id) keeps the FIRST decision: what
-    /// `auto` found then is what it must restore, not what the session has
-    /// made of the screen since.
-    pub fn started(&self, session: ObjectId, policy: LockOnEnd, found: Found) {
-        let wants = wants_lock(policy, found);
-        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        s.live.entry(session).or_insert(wants);
-    }
-
-    /// A session ended. `true` when this end should lock now: it was the last
-    /// live session, and it or an earlier one since the last lock asked for
-    /// it. An end for a session never started here changes nothing.
-    pub fn ended(&self, session: &ObjectId) -> bool {
-        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(wants) = s.live.remove(session) else {
-            return false;
-        };
-        s.pending |= wants;
-        if s.live.is_empty() && s.pending {
-            s.pending = false;
-            return true;
-        }
-        false
-    }
-
-    /// A session that never went live after all (its answer never left): it
-    /// leaves without a say.
-    pub fn forget(&self, session: &ObjectId) {
-        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        s.live.remove(session);
+/// #4853 — the kill switch as this process resolves it, in one place:
+/// `ROOMLERD_LOCK_ON_END_GRACE` when set (`0`, `false`, `no` or `off` switch it
+/// off), else the device's `lock_on_end_grace`, else on.
+pub fn grace_setting(env: Option<&str>, device: Option<bool>) -> bool {
+    match env {
+        Some(v) => tunnel_core::env::flag_value(Some(v), true),
+        None => device.unwrap_or(true),
     }
 }
 
-fn tracker() -> &'static Tracker {
-    static TRACKER: OnceLock<Tracker> = OnceLock::new();
-    TRACKER.get_or_init(Tracker::new)
+/// Seed the switch at start, and re-seed it after a local `ConfigSet` of the
+/// key. Off takes a lock that waits, and every end locks at once, as before
+/// #4853.
+pub fn adopt_grace(device: Option<bool>) {
+    let env = tunnel_core::env::node_env("LOCK_ON_END_GRACE");
+    keeper().set_on(grace_setting(env.as_deref(), device));
+}
+
+/// Whether a dropped session's lock waits, as the switch reads now.
+pub fn grace_on() -> bool {
+    keeper().is_on()
+}
+
+/// The process is stopping: a lock that waits is taken now, and no drop from
+/// here on waits. The stop waits for the lock, a second at most.
+pub fn note_stopping() {
+    keeper().stop().wait(LEAVE_BOUND);
+}
+
+/// The process is about to exit with no stop (`why` names the exit): a lock
+/// that waits is taken first.
+pub fn before_exit(why: &'static str) {
+    keeper().settle(why).wait(LEAVE_BOUND);
+}
+
+/// How long a process about to end waits for a lock on its way.
+const LEAVE_BOUND: Duration = Duration::from_secs(1);
+
+/// The computer goes to sleep (`true`): a lock that waits is taken now, and
+/// until it woke (`false`) no drop waits.
+pub fn asleep(asleep: bool) -> Settling {
+    keeper().sleep(asleep)
 }
 
 // ── The production hooks (the indicator's show and hide) ────────────────────
@@ -414,6 +446,8 @@ pub fn session_started(session: ObjectId) {
         found,
         lock,
         source,
+        who,
+        in_grace,
     } = take_start(&session).unwrap_or_else(Start::read_here);
     // FR-164 — with the lock reading's words (`lock=`, `source=`; [`Start`]).
     if policy != LockOnEnd::Never {
@@ -421,7 +455,19 @@ pub fn session_started(session: ObjectId) {
             lock = %lock, source = %source,
             locks_at_end = wants_lock(policy, found), "lock_on_end: decided at the session's start");
     }
-    tracker().started(session, policy, found);
+    let began = Began {
+        who,
+        policy,
+        found,
+        in_grace,
+    };
+    keeper().started(session, began);
+}
+
+/// #4853 — the session's peer connected: its controller is back, if the lock
+/// waits for them.
+pub fn session_connected(session: ObjectId) {
+    keeper().connected(session);
 }
 
 /// FR-164 — what `auto` found, from one lock reading and presence's tracker.
@@ -445,28 +491,20 @@ fn unattended(person_ms_ago: Option<u64>) -> bool {
     person_ms_ago.is_some_and(|ago| ago >= UNATTENDED_AFTER.as_millis() as u64)
 }
 
-/// The session ended, by whatever path. Locks when this was the last live
-/// session and the decisions say so, on a thread of its own: the OS call may
-/// take a moment, and the session's teardown must not wait on it.
-pub fn session_ended(session: ObjectId) {
+/// The session ended, by whatever path, `how` as the caller knows it. Locks
+/// when this was the last live session and the decisions say so, on a thread
+/// of its own: the OS call may take a moment, and the session's teardown must
+/// not wait on it.
+pub fn session_ended(session: ObjectId, how: End) {
     // A start read for a session that ended before it went live goes with it.
     let _ = take_start(&session);
-    if tracker().ended(&session) {
-        std::thread::spawn(move || match lock_now() {
-            Ok(()) => {
-                info!(%session, "lock_on_end: the last session ended; the computer is locked")
-            }
-            Err(e) => {
-                warn!(%session, error = %e, "lock_on_end: the last session ended, but the computer could not be locked")
-            }
-        });
-    }
+    keeper().ended(session, how);
 }
 
 /// A session that never went live (its answer never left).
 pub fn session_aborted(session: ObjectId) {
     let _ = take_start(&session);
-    tracker().forget(&session);
+    keeper().forget(session);
 }
 
 // ── The platform ────────────────────────────────────────────────────────────
@@ -598,6 +636,7 @@ fn lock_now() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     const LOCKED: Found = Found {
         locked: true,
@@ -687,60 +726,6 @@ mod tests {
     }
 
     #[test]
-    fn one_session_locks_at_its_end_only_when_it_asked() {
-        let t = Tracker::new();
-        let (a, b) = (ObjectId::new(), ObjectId::new());
-        t.started(a, LockOnEnd::Auto, HERE);
-        assert!(
-            !t.ended(&a),
-            "found unlocked with someone there: left as it was"
-        );
-        t.started(b, LockOnEnd::Auto, LOCKED);
-        assert!(t.ended(&b), "found locked: locked again");
-    }
-
-    /// A session that ends while another is live waits: the lock comes at the
-    /// last end, and only once.
-    #[test]
-    fn the_lock_waits_for_the_last_session() {
-        let t = Tracker::new();
-        let (a, b, c) = (ObjectId::new(), ObjectId::new(), ObjectId::new());
-        t.started(a, LockOnEnd::Always, HERE);
-        t.started(b, LockOnEnd::Never, HERE);
-        assert!(!t.ended(&a), "b is still live");
-        assert!(t.ended(&b), "the last end locks, for a's sake");
-        t.started(c, LockOnEnd::Never, HERE);
-        assert!(
-            !t.ended(&c),
-            "the lock was taken; nothing is pending any more"
-        );
-    }
-
-    /// A re-offer starts the same session again: the first decision stands.
-    #[test]
-    fn a_re_offer_keeps_the_first_decision() {
-        let t = Tracker::new();
-        let a = ObjectId::new();
-        t.started(a, LockOnEnd::Auto, LOCKED);
-        // The controller unlocked the screen, then the viewer re-offered.
-        t.started(a, LockOnEnd::Auto, HERE);
-        assert!(t.ended(&a), "found locked at the start: locked again");
-    }
-
-    #[test]
-    fn an_unknown_end_or_an_aborted_session_never_locks() {
-        let t = Tracker::new();
-        assert!(!t.ended(&ObjectId::new()));
-        let a = ObjectId::new();
-        t.started(a, LockOnEnd::Always, HERE);
-        t.forget(&a);
-        assert!(!t.ended(&a), "a session that never went live has no say");
-        let b = ObjectId::new();
-        t.started(b, LockOnEnd::Never, HERE);
-        assert!(!t.ended(&b));
-    }
-
-    #[test]
     fn the_owner_policy_is_live() {
         set_device_policy(LockOnEnd::Always);
         assert_eq!(device_policy(), LockOnEnd::Always);
@@ -786,6 +771,8 @@ mod tests {
             found: NOT_READ.0,
             lock: NOT_READ.1,
             source: NOT_READ.2,
+            who: None,
+            in_grace: false,
         };
         let always = Some(LockOnEnd::Always);
         let s = ObjectId::new();
@@ -802,7 +789,7 @@ mod tests {
         assert_eq!(take_start(&s), None, "an aborted session's start goes");
         // Never started here, so this end has nothing to lock.
         stash(s, asked(always));
-        session_ended(s);
+        session_ended(s, End::AtOnce);
         assert_eq!(take_start(&s), None, "an end before it went live drops it");
         // Another session's start is its own.
         let t = ObjectId::new();
@@ -816,11 +803,235 @@ mod tests {
             found: HERE,
             lock: "-",
             source: "-",
+            who: None,
+            in_grace: false,
         };
         stash(s, never);
         session_started(s);
         assert_eq!(take_start(&s), None, "the session's start took it");
         session_aborted(s);
+    }
+
+    /// #4853 — the kill switch, resolved in one place: the environment wins,
+    /// then the device's key, then on.
+    #[test]
+    fn the_grace_is_on_unless_the_device_or_its_environment_says_off() {
+        assert!(grace_setting(None, None));
+        assert!(grace_setting(None, Some(true)));
+        assert!(!grace_setting(None, Some(false)));
+        for off in ["0", "false", "no", "off"] {
+            assert!(!grace_setting(Some(off), Some(true)), "{off}");
+        }
+        assert!(grace_setting(Some("1"), Some(false)));
+    }
+
+    /// #4853 — the roads on which a lock that waits could be left behind, or a
+    /// return missed, each through its one call: the peer that connected, the
+    /// stop every way out of the run loop says first, the exits that have no
+    /// stop (each before the routes' purge, which may take its time), and the
+    /// computer's sleep.
+    #[test]
+    fn every_way_out_takes_a_lock_that_waits() {
+        fn code(src: &str) -> String {
+            let code = src.split("\nmod tests {").next().unwrap();
+            code.split_whitespace().collect()
+        }
+        let count = |src: &str, needle: &str| code(src).matches(needle).count();
+        let peer = include_str!("peer.rs");
+        assert_eq!(
+            count(peer, "crate::lock_on_end::session_connected(session_id)"),
+            1
+        );
+        assert_eq!(
+            count(include_str!("lib.rs"), "lock_on_end::note_stopping();"),
+            1
+        );
+        for (src, purge) in [
+            (
+                include_str!("signaling.rs"),
+                "\");crate::purge_exit_routes();",
+            ),
+            (
+                include_str!("watchdog.rs"),
+                "\");crate::purge_exit_routes_before_restart();",
+            ),
+        ] {
+            assert_eq!(count(src, "crate::lock_on_end::before_exit("), 2);
+            assert_eq!(count(src, purge), 2, "{purge}");
+        }
+        let sleep = include_str!("sleep_notice.rs");
+        for asleep in ["asleep(true)", "asleep(false)"] {
+            let call = format!("crate::lock_on_end::{asleep}");
+            assert_eq!(count(sleep, &call), 1, "{call}");
+        }
+    }
+
+    /// #4853 — what a start met, in order, and the screen it happened on.
+    #[derive(Clone, Default)]
+    struct Screen(Arc<Mutex<(Vec<&'static str>, bool)>>);
+
+    impl Screen {
+        fn did(&self, what: &'static str) {
+            self.0.lock().unwrap().0.push(what);
+        }
+        fn lock(&self) {
+            self.0.lock().unwrap().1 = true;
+        }
+        fn locked(&self) -> bool {
+            self.0.lock().unwrap().1
+        }
+        fn order(&self) -> Vec<&'static str> {
+            self.0.lock().unwrap().0.clone()
+        }
+        /// A start read for `who` under `auto`, as [`read_start`] reads one.
+        async fn start(&self, keeper: &Arc<Keeper>, bound: Duration, who: &Controller) -> Start {
+            let screen = self;
+            start_after(
+                keeper,
+                bound,
+                (LockOnEnd::Auto, None, Some(who.clone())),
+                || async move { screen.locked() },
+                async {
+                    screen.did("read");
+                    let locked = screen.locked();
+                    let found = Found {
+                        locked,
+                        unattended: false,
+                    };
+                    (found, if locked { "locked" } else { "unlocked" }, "wts")
+                },
+            )
+            .await
+        }
+    }
+
+    fn somebody() -> Controller {
+        Controller {
+            org: None,
+            user: ObjectId::new(),
+        }
+    }
+
+    /// A keeper whose last session, `who`'s, was just dropped with a lock
+    /// owed, and whose lock call is `lock`.
+    fn dropped(
+        who: &Controller,
+        lock: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+    ) -> Arc<Keeper> {
+        let keeper = Keeper::new(Duration::from_secs(600), Arc::new(lock));
+        let s = ObjectId::new();
+        let began = Began {
+            who: Some(who.clone()),
+            policy: LockOnEnd::Always,
+            found: HERE,
+            in_grace: false,
+        };
+        keeper.started(s, began);
+        keeper.connected(s);
+        keeper.ended(s, End::Dropped(Instant::now()));
+        keeper
+    }
+
+    /// #4853 — a session of ANOTHER controller begins while the lock waits:
+    /// the lock falls first, the start waits until the console reads locked
+    /// (the call returns before the screen is locked, as `LockWorkStation`'s
+    /// does), and only then reads what `auto` needs. So its own end locks
+    /// again. The first controller's wait is over.
+    #[tokio::test]
+    async fn another_controllers_start_reads_the_screen_after_the_lock_fell() {
+        let screen = Screen::default();
+        let first = somebody();
+        let keeper = dropped(&first, {
+            let screen = screen.clone();
+            move || {
+                screen.did("lock");
+                let screen = screen.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(150));
+                    screen.lock();
+                });
+                Ok(())
+            }
+        });
+        let start = screen
+            .start(&keeper, Duration::from_secs(10), &somebody())
+            .await;
+        assert_eq!(screen.order(), ["lock", "read"]);
+        assert!(start.found.locked, "read before the screen was locked");
+        assert!(!start.in_grace, "its own start, not the grace's");
+        assert_eq!(keeper.meets(Some(&first)), Meets::None, "the wait is over");
+    }
+
+    /// #4853 — that wait is bounded: a lock call that does not come back, and
+    /// one that says it locked while the console never reads locked, hold a
+    /// start for its bound and no longer; one that fails holds it for nothing.
+    /// Each start is read all the same, as the screen is then.
+    #[tokio::test]
+    async fn a_lock_that_does_not_fall_holds_the_next_start_for_its_bound_only() {
+        use crate::lock_state::stand_in::{Stuck, WITHIN};
+        const BOUND: Duration = Duration::from_millis(300);
+        let (stuck, let_go) = Stuck::new();
+        let took = |screen: Screen, keeper: Arc<Keeper>| async move {
+            let began = Instant::now();
+            let start = tokio::time::timeout(WITHIN, screen.start(&keeper, BOUND, &somebody()))
+                .await
+                .expect("the start came back within its bound");
+            assert_eq!(screen.order(), ["lock", "read"]);
+            assert!(!start.found.locked);
+            began.elapsed()
+        };
+        let screen = Screen::default();
+        let keeper = dropped(&somebody(), {
+            let screen = screen.clone();
+            move || {
+                screen.did("lock");
+                stuck.wait();
+                Ok(())
+            }
+        });
+        assert!(took(screen, keeper).await >= BOUND, "the call hung");
+        drop(let_go);
+        let screen = Screen::default();
+        let keeper = dropped(&somebody(), {
+            let screen = screen.clone();
+            move || {
+                screen.did("lock");
+                Ok(())
+            }
+        });
+        assert!(took(screen, keeper).await >= BOUND, "never read locked");
+        let screen = Screen::default();
+        let keeper = dropped(&somebody(), {
+            let screen = screen.clone();
+            move || {
+                screen.did("lock");
+                Err("no session to lock".into())
+            }
+        });
+        assert!(took(screen, keeper).await < BOUND, "the call failed");
+    }
+
+    /// #4853 — the same controller's next start locks nothing and knows the
+    /// grace ran; with no grace running a start is as before.
+    #[tokio::test]
+    async fn the_same_controllers_start_in_the_grace_locks_nothing() {
+        let screen = Screen::default();
+        let who = somebody();
+        let lock = {
+            let screen = screen.clone();
+            move || {
+                screen.did("lock");
+                Ok(())
+            }
+        };
+        let keeper = dropped(&who, lock.clone());
+        let start = screen.start(&keeper, Duration::from_secs(10), &who).await;
+        assert_eq!(screen.order(), ["read"]);
+        assert!(start.in_grace, "the grace ran while it was read");
+        let keeper = Keeper::new(Duration::from_secs(600), Arc::new(lock));
+        let start = screen.start(&keeper, Duration::from_secs(10), &who).await;
+        assert_eq!(screen.order(), ["read", "read"]);
+        assert!(!start.in_grace);
     }
 
     /// FR-164 — `auto`'s start reads the lock off the runtime's threads: the

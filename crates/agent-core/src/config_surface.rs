@@ -3532,6 +3532,9 @@ mod tests {
             // FR-164 P2a — re-seeded after a local set of the key; every lock
             // reading reads it.
             "lock_one_flight",
+            // #4853 — re-seeded after a local set of the key; every end reads
+            // it.
+            "lock_on_end_grace",
             "display_match",
             // FR-100 P1c — re-seeded by `adopt_local`; every offer reads it.
             "peer_auth",
@@ -4040,6 +4043,32 @@ mod tests {
         assert!(apply(&mut cfg, "lock_one_flight", Some("maybe")).is_err());
         assert_eq!(cfg.lock_one_flight, None, "a refused value changes nothing");
         assert_eq!(owner_for("lock_one_flight", ""), Owner::Session);
+    }
+
+    /// #4853 — `lock_on_end_grace` is a tribool as `lock_one_flight` is: set,
+    /// echoed, cleared to the built-in, anything else refused; a LIVE key the
+    /// person at the screen owns, never pushed. It is not `lock_on_end`, whose
+    /// name it begins with: a set of either leaves the other alone.
+    #[test]
+    fn lock_on_end_grace_set_echo_clear() {
+        let mut cfg = crate::config::test_fixture();
+        let reads = |cfg: &crate::config::AgentConfig, key: &str| {
+            let entry = entry_for(cfg, key).unwrap_or_else(|| panic!("no key {key}"));
+            assert!(!entry.restart_required, "{key} is LIVE");
+            (entry.kind, entry.value)
+        };
+        let tribool = |value: Option<&str>| ("tribool".to_string(), value.map(str::to_string));
+        assert_eq!(reads(&cfg, "lock_on_end_grace"), tribool(None));
+        apply(&mut cfg, "lock_on_end_grace", Some("false")).unwrap();
+        assert_eq!(reads(&cfg, "lock_on_end_grace"), tribool(Some("false")));
+        assert_eq!(reads(&cfg, "lock_on_end").1.as_deref(), Some("never"));
+        apply(&mut cfg, "lock_on_end", Some("always")).unwrap();
+        assert!(apply(&mut cfg, "lock_on_end_grace", Some("20")).is_err());
+        assert_eq!(reads(&cfg, "lock_on_end_grace"), tribool(Some("false")));
+        apply(&mut cfg, "lock_on_end_grace", None).unwrap();
+        assert_eq!(reads(&cfg, "lock_on_end_grace"), tribool(None));
+        assert_eq!(reads(&cfg, "lock_on_end").1.as_deref(), Some("always"));
+        assert_eq!(owner_for("lock_on_end_grace", ""), Owner::Session);
     }
 
     /// FR-99 P3 — `lock_on_end` takes its three words in any case, echoes them,
@@ -5143,6 +5172,7 @@ mod tests {
             "lock_on_end",
             "lock_from_session",
             "lock_one_flight",
+            "lock_on_end_grace",
             "display_match",
             "peer_auth",
             "rc_clipboard",

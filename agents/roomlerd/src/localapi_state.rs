@@ -5052,6 +5052,61 @@ pub(crate) mod tests {
         assert_eq!(crate::lock_state::one_flight(), reads(None));
     }
 
+    /// #4853 — `lock_on_end_grace` is live, and only a set OF it moves its
+    /// switch, by equality: `lock_on_end`, whose name it begins with, does
+    /// not. With `ROOMLERD_LOCK_ON_END_GRACE` unset (CI) each set of the key
+    /// moves it; a process that carries the variable reads its value through
+    /// every set.
+    #[tokio::test]
+    async fn config_set_lock_on_end_grace_is_live_and_no_other_set_moves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        crate::config::save(&path, &crate::config::test_fixture()).unwrap();
+        let (_tx, rx) = watch::channel(view());
+        let st = DaemonState::new(
+            "aid".into(),
+            "host".into(),
+            DaemonMode::Service,
+            None,
+            Arc::new(AtomicBool::new(true)),
+            rx,
+            consent_broker("lock-on-end-grace"),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            empty_rtt_cache(),
+        )
+        .with_config_persist(path.clone(), Arc::new(tokio::sync::Mutex::new(())));
+        let env = tunnel_core::env::node_env("LOCK_ON_END_GRACE");
+        let on = |device| crate::lock_on_end::grace_setting(env.as_deref(), device);
+        for (value, device) in [
+            (Some("false"), Some(false)),
+            (Some("true"), Some(true)),
+            (Some("false"), Some(false)),
+            (None, None),
+        ] {
+            match st.config_set("lock_on_end_grace", value).await {
+                Response::ConfigUpdated { entry } => {
+                    assert_eq!(entry.value.as_deref(), value);
+                    assert!(!entry.restart_required, "lock_on_end_grace is live");
+                }
+                other => panic!("expected ConfigUpdated, got {other:?}"),
+            }
+            assert_eq!(crate::lock_on_end::grace_on(), on(device), "{value:?}");
+        }
+        // The file changes under the daemon, and another key is set: the
+        // switch stays where the last set of ITS key left it.
+        let mut cfg = crate::config::load(&path).unwrap();
+        crate::config_surface::apply(&mut cfg, "lock_on_end_grace", Some("false")).unwrap();
+        crate::config::save(&path, &cfg).unwrap();
+        for (key, value) in [("local_restart_enabled", "true"), ("lock_on_end", "never")] {
+            match st.config_set(key, Some(value)).await {
+                Response::ConfigUpdated { .. } => {}
+                other => panic!("expected ConfigUpdated, got {other:?}"),
+            }
+            assert_eq!(crate::lock_on_end::grace_on(), on(None), "set of {key}");
+        }
+    }
+
     #[test]
     fn consent_decide_hex_guard_rejects_unsafe_session_ids() {
         // The guard fires BEFORE any filesystem write, so a bad id is a pure

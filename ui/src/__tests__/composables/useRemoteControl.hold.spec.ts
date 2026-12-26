@@ -12,7 +12,8 @@
 // The peer is a fake `RTCPeerConnection` and the socket the WS store with its
 // I/O stubbed; everything between them is the composable as it ships.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ref } from 'vue'
+import { mount } from '@vue/test-utils'
+import { defineComponent, ref } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 
 vi.mock('@/api/client', () => ({ api: { get: vi.fn(async () => ({ ice_servers: [] })) } }))
@@ -448,7 +449,7 @@ describe('FR-138 P1c — fall back', () => {
     expect(r.rc.phase.value).toBe('reconnecting')
     // The best-effort hangup went into a dead socket, as it does today.
     expect(r.dropped.filter((m) => m.t === 'rc:terminate')).toEqual([
-      { t: 'rc:terminate', session_id: S1, reason: 'controller_hangup' },
+      { t: 'rc:terminate', session_id: S1, reason: 'controller_hangup', limit: 'redial' },
     ])
     r.socket(true)
     const req = await nextRequest(r)
@@ -508,6 +509,8 @@ describe('FR-138 D5 — no hangup before the redial of a session the server says
   // AC4 cell (d)).
   const hangups = (r: Rig) => [...r.sent, ...r.dropped].filter((m) => m.t === 'rc:terminate')
   const HANGUP = { t: 'rc:terminate', session_id: S1, reason: 'controller_hangup' }
+  /** #4853 — the redial's own, which says that nobody hung up. */
+  const REDIAL = { ...HANGUP, limit: 'redial' }
 
   it('the device closes its kept peer at its deadline: no rc:terminate, and the redial names what it replaces', async () => {
     const r = makeRig()
@@ -574,16 +577,97 @@ describe('FR-138 D5 — no hangup before the redial of a session the server says
     await flush(1_000)
     r.deliver({ t: 'rc:session.resumed', session_id: S1 })
     r.pc().setState('failed')
-    expect(hangups(r)).toEqual([HANGUP])
+    expect(hangups(r)).toEqual([REDIAL])
   })
 
   it('a session the server never said is detached keeps today\'s hangup: its device is connected, and the hangup frees its place now', async () => {
     const r = makeRig()
     await live(r, { resume_secs: 60 })
     r.pc().setState('failed')
-    expect(hangups(r)).toEqual([HANGUP])
+    expect(hangups(r)).toEqual([REDIAL])
     const req = await nextRequest(r)
     expect(req.replaces).toBe(S1)
+  })
+})
+
+describe('#4853 — only the redial\'s hang-up says it is one', () => {
+  // A device whose lock waits for a lost controller must not take the redial's
+  // hang-up for the person's own, nor the person's own for a redial.
+  const hangups = (r: Rig) => [...r.sent, ...r.dropped].filter((m) => m.t === 'rc:terminate')
+  const HANGUP = { t: 'rc:terminate', session_id: S1, reason: 'controller_hangup' }
+  const REDIAL = { ...HANGUP, limit: 'redial' }
+
+  it('a peer that failed, a peer lost past its grace and a control channel that closed: each redial says so', async () => {
+    for (const lost of [
+      async (r: Rig) => r.pc().setState('failed'),
+      async (r: Rig) => {
+        r.pc().setState('disconnected')
+        await flush(RC_PC_DISCONNECTED_GRACE_MS + 10)
+      },
+      async (r: Rig) => r.control().close(),
+    ]) {
+      const r = makeRig()
+      await live(r)
+      await lost(r)
+      expect(r.rc.phase.value).toBe('reconnecting')
+      expect(hangups(r)).toEqual([REDIAL])
+    }
+  })
+
+  it('the person\'s Disconnect is a plain hang-up', async () => {
+    const r = makeRig()
+    await live(r)
+    r.rc.disconnect()
+    expect(hangups(r)).toEqual([HANGUP])
+  })
+
+  it('…and so is the one that ends a redial: the session it had asked for is hung up for good', async () => {
+    const r = makeRig()
+    await live(r)
+    r.pc().setState('failed')
+    await nextRequest(r)
+    r.deliver({ t: 'rc:session.created', session_id: S2, agent_id: AGENT })
+    r.deliver({ t: 'rc:ready', session_id: S2 })
+    await flush()
+    r.rc.disconnect()
+    expect(hangups(r)).toEqual([REDIAL, { ...HANGUP, session_id: S2 }])
+  })
+
+  it('leaving the page hangs up as the person\'s Disconnect does', async () => {
+    let r: Rig | null = null
+    const page = mount(
+      defineComponent({
+        setup() {
+          r = makeRig()
+          return () => null
+        },
+      }),
+    )
+    await live(r!)
+    page.unmount()
+    expect(hangups(r!)).toEqual([HANGUP])
+  })
+
+  it('a Connect the person pressed over a live session never says it redials', async () => {
+    const r = makeRig()
+    await live(r)
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    await flush(1_000)
+    // A session the server opened for the request before it is given back.
+    r.deliver({ t: 'rc:session.created', session_id: S2, agent_id: 'another-agent' })
+    await flush()
+    expect(hangups(r).filter((m) => m.limit !== undefined)).toEqual([])
+  })
+
+  it('an older device that passes the word on in rc:ended: the session closes as any hang-up, and no text names it', async () => {
+    const said = async (ended: Msg) => {
+      const r = makeRig()
+      await live(r, { resume_secs: 60 })
+      r.control().onmessage?.({ data: JSON.stringify({ t: 'rc:ended', reason: 'controller_hangup', ...ended }) })
+      await flush()
+      return [r.rc.phase.value, r.rc.endedBy.value, r.rc.error.value, r.rc.notice.value]
+    }
+    expect(await said({ limit: 'redial' })).toEqual(await said({}))
   })
 })
 

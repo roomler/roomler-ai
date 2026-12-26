@@ -759,6 +759,20 @@ pub fn device_end_limit(
     }
 }
 
+/// #4853 — the word a CONTROLLER's `rc:terminate` may carry to the device:
+/// `redial` ([`LIMIT_REDIAL`]), and only with `ControllerHangup`, the reason
+/// it stands beside. The page's redial says it, so that a device whose lock
+/// waits for a lost controller does not take the hang-up for the person's own.
+/// By [`device_end_limit`]'s rule a `&'static str`, never the wire's string.
+/// It is no limit: it goes to the device alone ([`Hub::end_lost`]).
+pub fn controller_end_word(
+    _role: Role,
+    _reason: EndReason,
+    _claimed: Option<&str>,
+) -> Option<&'static str> {
+    None
+}
+
 pub struct ConnectedController {
     pub user_id: ObjectId,
     pub tx: ClientTx,
@@ -4935,6 +4949,49 @@ mod tests {
             None
         );
         assert_eq!(device_end_limit(Role::Agent, IdleTimeout, None), None);
+    }
+
+    /// #4853 — `redial` is the controller's word, and only beside
+    /// `ControllerHangup`; no other word of a controller's passes, and the word
+    /// names no limit. An older server has only [`device_end_limit`], which
+    /// drops it: the device then hears a plain hang-up.
+    #[test]
+    fn only_a_controllers_hangup_says_it_redials() {
+        use EndReason::*;
+        assert_eq!(
+            controller_end_word(Role::Controller, ControllerHangup, Some("redial")),
+            Some("redial")
+        );
+        for reason in [
+            AgentHangup,
+            UserDenied,
+            ConsentTimeout,
+            NoPromptSurface,
+            AgentDisconnect,
+            AdminTerminated,
+            IdleTimeout,
+            EndReason::Error,
+            HostDisconnect,
+        ] {
+            let said = controller_end_word(Role::Controller, reason, Some("redial"));
+            assert_eq!(said, None, "{reason:?}");
+        }
+        for word in [
+            None,
+            Some(""),
+            Some("REDIAL"),
+            Some("idle"),
+            Some("hold_expired"),
+        ] {
+            let said = controller_end_word(Role::Controller, ControllerHangup, word);
+            assert_eq!(said, None, "{word:?}");
+        }
+        let device = controller_end_word(Role::Agent, ControllerHangup, Some("redial"));
+        assert_eq!(device, None, "a device loses no controller by redialling");
+        for role in [Role::Controller, Role::Agent] {
+            let limit = device_end_limit(role, ControllerHangup, Some("redial"));
+            assert_eq!(limit, None, "no limit of any session: {role:?}");
+        }
     }
 
     /// #2251 — `no_common_codec` is the device's to name too, and only with

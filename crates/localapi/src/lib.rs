@@ -10334,6 +10334,11 @@ mod tests {
                 "only the person at this device's screen can change how its lock readings wait",
             ),
             (
+                "lock_on_end_grace",
+                "only the person at this device's screen can change whether its lock waits for a \
+                 dropped session's controller",
+            ),
+            (
                 "display_match",
                 "only the person at this device's screen can change whether a remote session \
                  may switch this display",
@@ -11310,6 +11315,8 @@ mod tests {
             ("lock_from_session", "FR-164", false),
             // FR-164 P2a — likewise how its lock readings wait.
             ("lock_one_flight", "FR-164", false),
+            // #4853 — and whether its lock waits after a drop.
+            ("lock_on_end_grace", "FR-164", false),
             ("display_match", "FR-108", true),
             ("peer_auth", "FR-100 P1c", true),
             ("rc_clipboard", "FR-101 P2b", true),
@@ -13657,6 +13664,18 @@ mod tests {
             let r = ask(ClientPeer::UNKNOWN, line).await;
             assert!(
                 matches!(&r, Response::Error { message } if message.starts_with(AT_THE_SCREEN) && message.contains("how its lock readings wait")),
+                "{line} → {r:?}"
+            );
+        }
+        // #4853 — and whether its lock waits for a dropped session's
+        // controller: its own words, never `lock_on_end`'s.
+        for line in [
+            r#"{"t":"config_set","d":{"key":"lock_on_end_grace","value":"false"}}"#,
+            r#"{"t":"config_set","d":{"key":"lock_on_end_grace"}}"#,
+        ] {
+            let r = ask(ClientPeer::UNKNOWN, line).await;
+            assert!(
+                matches!(&r, Response::Error { message } if message.starts_with(AT_THE_SCREEN) && message.contains("dropped session's controller")),
                 "{line} → {r:?}"
             );
         }

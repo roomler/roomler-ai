@@ -466,6 +466,18 @@ mod tests {
         })
     }
 
+    /// #4853 — the end said for `sid`: its reason and its `limit`.
+    fn end_said(msgs: &[ServerMsg], sid: ObjectId) -> Option<(EndReason, Option<String>)> {
+        msgs.iter().find_map(|m| match m {
+            ServerMsg::Terminate {
+                session_id,
+                reason,
+                limit,
+            } if *session_id == sid => Some((*reason, limit.clone())),
+            _ => None,
+        })
+    }
+
     fn created_resume_secs(msgs: &[ServerMsg], sid: ObjectId) -> Option<Option<u32>> {
         msgs.iter().find_map(|m| match m {
             ServerMsg::SessionCreated {
@@ -547,6 +559,92 @@ mod tests {
             terminated(&drain(&mut to_other), pending),
             Some(EndReason::ControllerHangup)
         );
+    }
+
+    /// #4853 — the page's redial hangs up the session it lost and says so: the
+    /// DEVICE hears `redial` beside the hang-up, and the viewer hears the plain
+    /// end. The person's Disconnect, any other word and any other reason say
+    /// nothing more to the device than before.
+    #[tokio::test]
+    async fn a_redials_hangup_says_so_to_the_device_alone() {
+        use EndReason::{ControllerHangup, HostDisconnect};
+        let hub = hub().await;
+        let (agent, user) = (ObjectId::new(), ObjectId::new());
+        let mut to_agent = device(&hub, agent, 4, None);
+        let (tx, mut rx) = hub.register_controller(user);
+        for (reason, claimed, told) in [
+            (ControllerHangup, Some("redial"), Some("redial")),
+            (ControllerHangup, None, None),
+            (ControllerHangup, Some("hold_expired"), None),
+            (ControllerHangup, Some("anything else"), None),
+            // Recorded as the hang-up it is, and no redial either.
+            (HostDisconnect, Some("redial"), None),
+        ] {
+            let sid = ask(&hub, agent, user, &tx).unwrap();
+            live(&hub, sid).await;
+            let end = ClientMsg::Terminate {
+                session_id: sid,
+                reason,
+                limit: claimed.map(str::to_string),
+            };
+            hub.dispatch(&controller_ctx(user, &tx), end).unwrap();
+            let want = |limit: Option<&str>| Some((ControllerHangup, limit.map(str::to_string)));
+            let device = end_said(&drain(&mut to_agent), sid);
+            assert_eq!(device, want(told), "{reason:?} {claimed:?}: the device");
+            let viewer = end_said(&drain(&mut rx), sid);
+            assert_eq!(viewer, want(None), "{reason:?} {claimed:?}: the viewer");
+        }
+    }
+
+    /// #4853 — the ends this server decides because the viewer is gone read
+    /// `controller_hangup`, as before, and tell the device that nobody hung up:
+    /// the viewer's socket went, its redial names the session it gives up, the
+    /// same person asks for the device again, and an orphan's place is taken.
+    #[tokio::test]
+    async fn an_end_for_a_viewer_that_is_gone_says_so_to_the_device() {
+        let lost = Some((EndReason::ControllerHangup, Some("redial".to_string())));
+        let hub = hub().await;
+        let (agent, user) = (ObjectId::new(), ObjectId::new());
+        let mut to_agent = device(&hub, agent, 4, None);
+        let (tx, _rx) = hub.register_controller(user);
+        let sid = ask(&hub, agent, user, &tx).unwrap();
+        live(&hub, sid).await;
+        hub.unregister_controller(user, &tx);
+        assert_eq!(
+            end_said(&drain(&mut to_agent), sid),
+            lost,
+            "its socket went"
+        );
+
+        // An orphan: its connection is gone, and nobody unregistered it.
+        let (tx, rx) = hub.register_controller(user);
+        let sid = ask(&hub, agent, user, &tx).unwrap();
+        live(&hub, sid).await;
+        drop(rx);
+        let (next, _next_rx) = hub.register_controller(user);
+        ask(&hub, agent, user, &next).unwrap();
+        assert_eq!(
+            end_said(&drain(&mut to_agent), sid),
+            lost,
+            "the orphan reap"
+        );
+
+        let (agent, user) = (ObjectId::new(), ObjectId::new());
+        let mut to_agent = device(&hub, agent, 4, Some(60));
+        for replaces in [true, false] {
+            let (tx, _rx) = hub.register_controller(user);
+            let sid = ask(&hub, agent, user, &tx).unwrap();
+            live(&hub, sid).await;
+            hub.unregister_controller(user, &tx);
+            assert!(hub.session_snapshot(sid).is_some(), "held");
+            if replaces {
+                assert!(hub.end_replaced(sid, user, agent, &tx).is_some());
+            } else {
+                assert_eq!(hub.reap_held_for(user, agent).len(), 1);
+            }
+            let said = end_said(&drain(&mut to_agent), sid);
+            assert_eq!(said, lost, "replaces: {replaces}");
+        }
     }
 
     /// With no window on the device's connection, the viewer is told no

@@ -156,6 +156,27 @@ pub const LIMIT_NO_PATH: &str = "no_path";
 /// reason to ask again with a fresh request. Wire-stable, do not reword.
 pub const LIMIT_NO_REQUEST: &str = "no_request";
 
+/// #4853 (FR-164) — the `limit` of an `rc:terminate` whose session was LOST
+/// and hung up by nobody, with `reason` `ControllerHangup`: the page redials
+/// and gives up the session it lost, or the server saw the page's socket go.
+/// Without it the device cannot tell either from the person's Disconnect,
+/// which sends the same reason, and `lock_on_end` would lock under a
+/// controller who is coming back.
+///
+/// It goes from the page's redial to the server and from the server to the
+/// DEVICE, and nowhere else: no audit row, no viewer, no text. The hub honours
+/// it only from a controller and only with `ControllerHangup`
+/// (`controller_end_word`); an older server drops it, and an older device
+/// takes no meaning from it: the end is then a hang-up like any other.
+/// Wire-stable, do not reword.
+pub const LIMIT_REDIAL: &str = "redial";
+
+/// FR-138 — the `limit` a session held for its viewer ends with when its
+/// window ends with no rejoin, with `reason` `ControllerHangup`: on the
+/// device's `rc:terminate` and in the audit. #4853 — the device reads it as a
+/// lost session, as it reads [`LIMIT_REDIAL`]. Wire-stable, do not reword.
+pub const LIMIT_HOLD_EXPIRED: &str = "hold_expired";
+
 /// FR-100 P1a — the length of a device key on the wire: the standard, padded
 /// base64 of a 65-byte uncompressed P-256 point.
 pub const PEER_AUTH_KEY_B64_LEN: usize = 88;

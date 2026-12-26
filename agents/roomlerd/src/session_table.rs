@@ -383,9 +383,13 @@ impl TablePeer for AgentPeer {
 /// Which end a session met, for what follows it beyond the close.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RealEnd {
-    /// The server's end, a deadline, a terminal exit: a recording waits for
-    /// its controller (FR-85's grace).
+    /// The server's end, a terminal exit: a recording waits for its
+    /// controller (FR-85's grace).
     Ended,
+    /// #4853 — as [`Self::Ended`], where the session was lost and nobody
+    /// ended it, and since when this device knew: a lock its end owes waits
+    /// for its controller too (`lock_on_end`).
+    Dropped(std::time::Instant),
     /// The person at the device ended it (Disconnect, the idle limit): a
     /// recording stops now.
     HostEnded,
@@ -401,12 +405,16 @@ pub(crate) fn real_end_hook(indicator: crate::indicator::ViewerIndicator) -> End
     Arc::new(move |session_id, end| {
         #[cfg(feature = "recording")]
         match end {
-            RealEnd::Ended => crate::recording::remote::session_ended(session_id),
+            RealEnd::Ended | RealEnd::Dropped(_) => {
+                crate::recording::remote::session_ended(session_id)
+            }
             RealEnd::HostEnded => crate::recording::remote::host_ended(session_id),
         }
-        #[cfg(not(feature = "recording"))]
-        let _ = end;
-        indicator.hide_session(session_id.to_hex());
+        let how = match end {
+            RealEnd::Dropped(since) => crate::lock_on_end::End::Dropped(since),
+            RealEnd::Ended | RealEnd::HostEnded => crate::lock_on_end::End::AtOnce,
+        };
+        indicator.hide_session(session_id.to_hex(), how);
     })
 }
 
@@ -1534,6 +1542,13 @@ impl<P: TablePeer> SessionTable<P> {
         self.attached.len()
     }
 
+    /// #4853 — what this table knows of a session the server just ended, read
+    /// before [`Self::take`]: whether the end is a loss is weighed by it
+    /// ([`crate::lock_on_end::by_server`]).
+    pub(crate) fn held(&self, _session_id: &ObjectId) -> crate::lock_on_end::Held {
+        crate::lock_on_end::Held::default()
+    }
+
     pub(crate) fn holds(&self, session_id: &ObjectId) -> bool {
         self.attached.contains_key(session_id) || self.kept.contains_key(session_id)
     }
@@ -2201,7 +2216,20 @@ mod tests {
             let me = self.clone();
             Arc::new(move |s, e| me.0.lock().unwrap().push((s, e)))
         }
+        /// What ended, and who ended it: a drop reads as any end the person
+        /// at the device did not make. [`Self::kinds`] tells them apart.
         fn all(&self) -> Vec<(ObjectId, RealEnd)> {
+            let kind = |end| match end {
+                RealEnd::Dropped(_) => RealEnd::Ended,
+                end => end,
+            };
+            self.kinds()
+                .into_iter()
+                .map(|(s, e)| (s, kind(e)))
+                .collect()
+        }
+        /// #4853 — as the hook saw them.
+        fn kinds(&self) -> Vec<(ObjectId, RealEnd)> {
             self.0.lock().unwrap().clone()
         }
     }
@@ -3145,6 +3173,198 @@ mod tests {
             );
             assert!(!r.table.holds(&id));
         }
+    }
+
+    /// #4853 — `redial` is the server's word to this device alone: a viewer is
+    /// never told it. An end it stands on is said with its reason and no limit.
+    #[tokio::test(start_paused = true)]
+    async fn the_word_for_a_redial_never_reaches_a_viewer() {
+        let mut r = rig(true, Some(60), 1).await;
+        let id = r.sessions[0].id;
+        let taken = r.table.take(&id, "terminate").expect("the table holds it");
+        let hung_up = EndReason::ControllerHangup;
+        r.table
+            .close_terminated(taken, id, &hung_up, Some("redial"), Duration::ZERO)
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            r.sessions[0].peer.said(),
+            vec![serde_json::json!({"t": "rc:ended", "reason": "controller_hangup"})]
+        );
+    }
+
+    // ─── #4853 — a session that was lost, and one that was ended ────────────
+
+    /// The connection ended and its sessions close with it (the switch off, or
+    /// no window): lost with the socket, just now, at every exit that is a
+    /// loss. A stop, a sleep and a removal are ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_closed_with_its_socket_was_dropped_unless_the_exit_ends_it() {
+        for (survive, window) in [(false, Some(60)), (true, None)] {
+            for exit in ConnExit::ALL {
+                let mut r = rig(survive, window, 1).await;
+                let now = Instant::now().into_std();
+                r.table.end_connection(exit).await;
+                let end = match exit.kind() {
+                    ExitKind::Terminal => RealEnd::Ended,
+                    _ => RealEnd::Dropped(now),
+                };
+                assert_eq!(
+                    r.ends.kinds(),
+                    vec![(r.sessions[0].id, end)],
+                    "{exit:?}, survive {survive}, window {window:?}"
+                );
+            }
+        }
+    }
+
+    /// With a window: what cannot be kept (no link, dead, past the capacity,
+    /// off its path at a net change) was dropped just now.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_cannot_be_kept_was_dropped_at_the_exit() {
+        let mut r = rig_with(1, true, Some(60), 2).await;
+        let never = ObjectId::new();
+        r.table.insert(never, Fake::connected(), None).await;
+        let now = Instant::now().into_std();
+        r.table.end_connection(ConnExit::ReadError).await;
+        assert_eq!(r.table.kept_ids().len(), 1, "the capacity's one");
+        let mut ends = r.ends.kinds();
+        ends.retain(|(_, end)| *end == RealEnd::Dropped(now));
+        assert_eq!(ends.len(), 2, "{:?}", r.ends.kinds());
+        let mut r = rig(true, Some(60), 2).await;
+        r.sessions[0].peer.set_dead();
+        r.sessions[1].peer.set_connected(false);
+        r.table.end_connection(ConnExit::NetChangeProbe).await;
+        let ends: Vec<RealEnd> = r.ends.kinds().into_iter().map(|(_, end)| end).collect();
+        assert_eq!(ends, vec![RealEnd::Dropped(now); 2]);
+    }
+
+    /// A kept session that comes to nothing was dropped when its SOCKET went,
+    /// so its controller has had the time since: at its deadline, when its
+    /// peer fails or leaves its path, and at a claim answered too late or for
+    /// a peer that died.
+    #[tokio::test(start_paused = true)]
+    async fn a_kept_session_that_comes_to_nothing_was_dropped_when_its_socket_went() {
+        let kept = || async {
+            let mut r = rig(true, Some(60), 1).await;
+            let since = Instant::now().into_std();
+            r.table.end_connection(ConnExit::NetChangeProbe).await;
+            assert!(r.ends.kinds().is_empty(), "kept: no end yet");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            (r, since)
+        };
+        let dropped = |r: &Rig, since, what: &str| {
+            let end = RealEnd::Dropped(since);
+            assert_eq!(r.ends.kinds(), vec![(r.sessions[0].id, end)], "{what}");
+        };
+
+        let (mut r, since) = kept().await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        r.table.serve(TableEvent::Deadline).await;
+        dropped(&r, since, "the deadline");
+
+        let (mut r, since) = kept().await;
+        let id = r.sessions[0].id;
+        let failed = Box::new(terminate(id, EndReason::Error, None));
+        r.table.serve(TableEvent::Ended(id, failed)).await;
+        dropped(&r, since, "its peer failed");
+
+        let (mut r, since) = kept().await;
+        r.sessions[0].peer.set_connected(false);
+        r.table.serve(TableEvent::Look).await;
+        dropped(&r, since, "its peer left its path");
+
+        for dead in [true, false] {
+            let (mut r, since) = kept().await;
+            let id = r.sessions[0].id;
+            let (_, tx2, _conn2) = reconnect(&mut r.table).await;
+            if dead {
+                r.sessions[0].peer.set_dead();
+            } else {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            assert!(!r.table.resume(id, &tx2).await);
+            dropped(&r, since, "a claim refused here");
+        }
+    }
+
+    /// A kept session somebody ENDS is an end like any other: the person at
+    /// the device, a stop, and the owner's switch.
+    #[tokio::test]
+    async fn a_kept_session_somebody_ends_was_not_dropped() {
+        let mut r = rig(true, Some(60), 1).await;
+        let id = r.sessions[0].id;
+        r.table.end_connection(ConnExit::ReadError).await;
+        assert!(r.table.end_kept_by_device(
+            id,
+            terminate(id, EndReason::HostDisconnect, None),
+            "host_disconnect",
+            Duration::ZERO
+        ));
+        assert_eq!(r.ends.kinds(), vec![(id, RealEnd::HostEnded)]);
+        for switch_off in [true, false] {
+            let mut r = rig(true, Some(60), 1).await;
+            r.table.end_connection(ConnExit::ReadError).await;
+            if switch_off {
+                assert!(r.table.begin_connection(false).await.is_empty());
+            } else {
+                r.table.close_all("shutdown").await;
+            }
+            let ends = vec![(r.sessions[0].id, RealEnd::Ended)];
+            assert_eq!(r.ends.kinds(), ends, "switch_off={switch_off}");
+        }
+    }
+
+    /// What the table says of a session when the server ends it: whether its
+    /// peer reads connected, and since when it is kept.
+    #[tokio::test(start_paused = true)]
+    async fn the_table_says_what_it_knows_of_a_session_the_server_ends() {
+        use crate::lock_on_end::Held;
+        let mut r = rig(true, Some(60), 2).await;
+        let (a, b) = (r.sessions[0].id, r.sessions[1].id);
+        let up = Held {
+            connected: true,
+            kept_since: None,
+        };
+        assert_eq!(r.table.held(&a), up);
+        r.sessions[0].peer.set_connected(false);
+        assert_eq!(r.table.held(&a), Held::default());
+        let since = Instant::now().into_std();
+        r.table.end_connection(ConnExit::ReadError).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let kept_since = Some(since);
+        for (id, connected) in [(a, false), (b, true)] {
+            let held = Held {
+                connected,
+                kept_since,
+            };
+            assert_eq!(r.table.held(&id), held);
+        }
+        assert_eq!(r.table.held(&ObjectId::new()), Held::default(), "not held");
+    }
+
+    /// The signalling loop weighs the server's end BEFORE the table lets the
+    /// session go, and hands the lock what it found; and an answer that could
+    /// not leave is a socket lost.
+    #[test]
+    fn the_signalling_loop_tells_the_lock_how_a_session_ended() {
+        let code = signaling_code();
+        let one = |needle: &str| {
+            assert_eq!(code.matches(needle).count(), 1, "{needle}");
+            code.find(needle).unwrap()
+        };
+        let weighed = one("lethow=crate::lock_on_end::by_server(");
+        let taken = one("peers.take(&session_id,\"terminate\")");
+        assert!(weighed < taken, "weighed after the table let it go");
+        assert!(one("indicator.hide_session(session_id.to_hex(),how)") > taken);
+        let aborted = one("crate::lock_on_end::session_aborted(session_id);");
+        assert!(
+            code[aborted..].starts_with(
+                "crate::lock_on_end::session_aborted(session_id);indicator.hide_session(\
+                 session_id.to_hex(),crate::lock_on_end::End::Dropped("
+            ),
+            "the socket went while the answer was on its way"
+        );
     }
 
     /// C1, off is today: the server's end closes the peer at once and says
@@ -4275,7 +4495,8 @@ mod tests {
     /// and the claim is refused because of a kick in the gap: the daemon
     /// orders the worker to end the session, with the kick's reason, on the
     /// lane the worker serves while its own socket redials. The `Terminate`
-    /// that crosses beside it waits for that socket.
+    /// that crosses beside it waits for that socket. #4853 — a `limit` this
+    /// build does not know ends the session all the same, and crosses as said.
     #[tokio::test]
     async fn p2b_review_a_refused_claim_is_ordered_to_the_worker() {
         let mut r = record_rig(8, Some(60), 1).await;
@@ -4291,6 +4512,18 @@ mod tests {
             "the worker is ordered to end it, with the kick's reason"
         );
         assert!(!r.table.holds_record(&id));
+
+        let mut r = record_rig(8, Some(60), 1).await;
+        let id = r.ids[0];
+        let _ = sent(&mut r.frames);
+        let hung_up = EndReason::ControllerHangup;
+        r.table.drop_record(&id, &hung_up, Some("a_later_word"));
+        let said = Some("a_later_word".to_string());
+        assert_eq!(
+            endeds_of(&sent(&mut r.frames)),
+            vec![(id.to_hex(), hung_up, said)]
+        );
+        assert!(!r.table.holds_record(&id), "ended all the same");
     }
 
     /// FR-138 P2b (review HIGH-1, scenario B) — the daemon's socket is up and

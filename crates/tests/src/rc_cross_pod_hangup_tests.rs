@@ -388,6 +388,44 @@ async fn with_the_window_on_a_hangup_across_pods_keeps_todays_outcome() {
     drop(r.ctl);
 }
 
+/// #4853 — a redial's hang-up across pods, through the relay at window 0 and
+/// through the row's own event with the window on. The device is told
+/// `controller_hangup` with `redial` beside it, once, and the audit's ends of
+/// the session carry the reason alone: the word is the device's.
+#[tokio::test]
+async fn a_redials_hangup_across_pods_says_so_to_the_device_and_not_to_the_audit() {
+    // Kept to the cell's end, as [`Measure`] says why.
+    let mut kept = Vec::new();
+    for (window, caps) in [(0, &[][..]), (WINDOW, &[RESUME][..])] {
+        let (app1, app2) = pair(window).await;
+        let Some(mut r) = relayed(app1, app2, window, caps).await else {
+            return;
+        };
+        let mut redial = hangup(r.sid);
+        redial["limit"] = json!("redial");
+        send(&mut r.ctl, redial).await;
+        let told = terminate_for(&mut r.agent, r.sid, WITHIN)
+            .await
+            .expect("the device is told");
+        assert_eq!(told["reason"], "controller_hangup", "{told}");
+        assert_eq!(told["limit"], "redial", "window {window}: {told}");
+        assert!(
+            terminate_for(&mut r.agent, r.sid, QUIET).await.is_none(),
+            "window {window}: the device is told once"
+        );
+        let row = wait_row(&r.app1, r.sid, "the hang-up ends the row", ended).await;
+        assert_eq!(end_reason(&row), Some("controller_hangup"), "{row}");
+        let events = wait_audit(&r.app1, r.sid, "session_ended").await;
+        for end in events
+            .iter()
+            .filter(|e| e.get_str("kind") == Ok("session_ended"))
+        {
+            assert!(end.get_str("limit").is_err(), "window {window}: {end}");
+        }
+        kept.push(r);
+    }
+}
+
 /// AC3 — the party check holds across pods. Another member of the org, with
 /// a session of their own to the device through the relay (so their socket
 /// has its own route to pod 1), sends `rc:terminate` for the admin's session.
