@@ -6,8 +6,7 @@
 //! Windows service install is written with `auto`, FR-99 decision 3) is read at
 //! each session's START, together with what `auto` needs from that moment: was
 //! the screen locked, and was anybody at the computer. The decision is kept per
-//! session and applied when the LAST live session ends, whatever ended it (the
-//! viewer's hangup, the person's Disconnect, a limit, a dropped connection).
+//! session and applied when the LAST live session ends, whatever ended it.
 //! Locking under a second controller who is still working would be a fault,
 //! not a policy.
 //!
@@ -17,6 +16,12 @@
 //! | `auto` | on a locked screen, or with nobody at the computer | lock |
 //! | `auto` | unlocked, with someone at it | nothing |
 //! | `always` | — | lock |
+//!
+//! #4853 — WHEN it locks: at once after an end somebody or something made (the
+//! viewer's Disconnect, the person's, an admin's, a limit, a stop), and after a
+//! DROP (the peer, the socket or the picture was lost) only when its controller
+//! is not back within [`GRACE`]. Who comes back, what else ends that wait and
+//! how a drop is told from an end: [`grace`].
 //!
 //! `auto` restores what was found at the start. A person who unlocked the
 //! computer during the session is locked out at its end and signs in again:
@@ -345,9 +350,9 @@ const LOCK_FIRST_BOUND: Duration = Duration::from_secs(2);
 /// and `reads_locked` says whether the console reads locked now.
 async fn start_after<L, F, R>(
     keeper: &Arc<Keeper>,
-    _bound: Duration,
+    bound: Duration,
     (policy, ask, who): (LockOnEnd, Option<LockOnEnd>, Option<Controller>),
-    _reads_locked: L,
+    reads_locked: L,
     read: R,
 ) -> Start
 where
@@ -355,7 +360,14 @@ where
     F: std::future::Future<Output = bool>,
     R: std::future::Future<Output = (Found, &'static str, &'static str)>,
 {
-    let in_grace = keeper.meets(who.as_ref()) == Meets::Own;
+    let in_grace = match keeper.meets(who.as_ref()) {
+        Meets::None => false,
+        Meets::Own => true,
+        Meets::Other => {
+            lock_first(keeper, bound, reads_locked).await;
+            false
+        }
+    };
     let (found, lock, source) = read.await;
     Start {
         policy,
@@ -382,6 +394,37 @@ fn take_start(session: &ObjectId) -> Option<Start> {
         .remove(session)
 }
 
+/// #4853 — the lock another controller's grace held back, taken before this
+/// session goes on: the call, off the runtime's threads, and then the console
+/// reading locked, since `LockWorkStation` returns before the screen is. Both
+/// inside `bound`. A lock that is slower goes on by itself, and one that
+/// failed says so ([`Keeper::take`]): the session is not held up for either.
+async fn lock_first<L, F>(keeper: &Arc<Keeper>, bound: Duration, reads_locked: L)
+where
+    L: Fn() -> F,
+    F: std::future::Future<Output = bool>,
+{
+    let until = tokio::time::Instant::now() + bound;
+    let call = tokio::task::spawn_blocking({
+        let keeper = Arc::clone(keeper);
+        move || keeper.take(None, "another_controller")
+    });
+    let fell = async {
+        if !call.await.unwrap_or(false) {
+            return;
+        }
+        while !reads_locked().await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    if tokio::time::timeout_at(until, fell).await.is_err() {
+        warn!(
+            bound_ms = bound.as_millis() as u64,
+            "lock_on_end: the computer did not read locked within the bound; another controller's session goes on"
+        );
+    }
+}
+
 // ── Which end locks (#4853: `grace`) ────────────────────────────────────────
 
 fn keeper() -> &'static Arc<Keeper> {
@@ -401,10 +444,24 @@ pub fn grace_setting(env: Option<&str>, device: Option<bool>) -> bool {
 
 /// Seed the switch at start, and re-seed it after a local `ConfigSet` of the
 /// key. Off takes a lock that waits, and every end locks at once, as before
-/// #4853.
+/// #4853. The variable is read directly, as `lock_state::adopt_from_session`
+/// reads its own. A change is logged.
 pub fn adopt_grace(device: Option<bool>) {
     let env = tunnel_core::env::node_env("LOCK_ON_END_GRACE");
-    keeper().set_on(grace_setting(env.as_deref(), device));
+    let on = grace_setting(env.as_deref(), device);
+    if keeper().is_on() != on {
+        info!(
+            lock_on_end_grace = on,
+            from_env = env.is_some(),
+            "lock_on_end: {}",
+            if on {
+                "after a dropped session the lock waits for its controller"
+            } else {
+                "every end locks at once, as before #4853 (the kill switch)"
+            }
+        );
+    }
+    keeper().set_on(on);
 }
 
 /// Whether a dropped session's lock waits, as the switch reads now.
@@ -452,8 +509,8 @@ pub fn session_started(session: ObjectId) {
     // FR-164 — with the lock reading's words (`lock=`, `source=`; [`Start`]).
     if policy != LockOnEnd::Never {
         info!(%session, ?policy, ?ask, locked = found.locked, unattended = found.unattended,
-            lock = %lock, source = %source,
-            locks_at_end = wants_lock(policy, found), "lock_on_end: decided at the session's start");
+            lock = %lock, source = %source, in_grace,
+            locks_at_end = in_grace || wants_lock(policy, found), "lock_on_end: decided at the session's start");
     }
     let began = Began {
         who,

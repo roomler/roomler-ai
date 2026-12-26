@@ -1934,6 +1934,16 @@ const KEYS: &[KeyMeta] = &[
         description: "FR-164 - how this device's lock readings wait: each kind of reading shares one reading in flight, which every part that asks meanwhile joins and waits on for at most a few seconds (default on). Off is the kill switch: every reading is a reading of its own, as before P2a: on its caller's thread, or on the blocking pool. Only the person at this device's screen can change it. Device-only: set at the device, as lock_on_end is, never pushed. Env: ROOMLERD_LOCK_ONE_FLIGHT (wins when set).",
     },
     KeyMeta {
+        key: "lock_on_end_grace",
+        group: Group::RemoteDesktop,
+        tier: Tier::Advanced,
+        // LIVE: re-seeded after a local set of the key; every session's end
+        // reads it.
+        live: true,
+        kind: "tribool",
+        description: "FR-164 - whether the lock that lock_on_end owes waits up to 20 seconds when the last remote session was dropped (its connection was lost, nobody ended it), so that a controller who is back in time does not meet a locked screen (default on). A Disconnect on either side, an admin's end or a limit locks at once either way. Off is the kill switch: every end locks at once. Only the person at this device's screen can change it. Device-only: set at the device, as lock_on_end is, never pushed. Env: ROOMLERD_LOCK_ON_END_GRACE (wins when set).",
+    },
+    KeyMeta {
         key: "display_match",
         group: Group::RemoteDesktop,
         tier: Tier::Standard,
@@ -2288,6 +2298,7 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "lock_on_end" => Some(fmt_lock_on_end(cfg.lock_on_end)),
         "lock_from_session" => cfg.lock_from_session.map(fmt_bool),
         "lock_one_flight" => cfg.lock_one_flight.map(fmt_bool),
+        "lock_on_end_grace" => cfg.lock_on_end_grace.map(fmt_bool),
         "display_match" => Some(fmt_display_match(cfg.display_match)),
         "peer_auth" => Some(fmt_peer_auth(cfg.peer_auth)),
         "rc_clipboard" => Some(fmt_feature_policy(cfg.rc_clipboard)),
@@ -2347,6 +2358,7 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "lock_on_end" => cfg.lock_on_end = parse_lock_on_end(value)?,
         "lock_from_session" => cfg.lock_from_session = parse_tribool(value)?,
         "lock_one_flight" => cfg.lock_one_flight = parse_tribool(value)?,
+        "lock_on_end_grace" => cfg.lock_on_end_grace = parse_tribool(value)?,
         "display_match" => cfg.display_match = parse_display_match(value)?,
         "peer_auth" => cfg.peer_auth = parse_peer_auth(value)?,
         // FR-101 P2b — cleared means the default, `on`; a value is read

@@ -653,8 +653,12 @@ pub fn purge_exit_routes_unless_owned(daemon_running: bool) -> bool {
 /// what there is (`tunnel_core::overlay::dns::note_stopping`). Only a build whose
 /// exit has that purge says so. The exit's clock starts here too. One that still runs
 /// gets a purge of its own behind it (#5236).
+///
+/// #4853 — and a lock that waits for a dropped session's controller is taken,
+/// a second at most: nobody is left to wait for them.
 pub fn note_stopping() {
     runtime_exit::begin();
+    lock_on_end::note_stopping();
     #[cfg(feature = "overlay-l3")]
     say_late_dns_changes(&tunnel_core::overlay::dns::note_stopping());
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]

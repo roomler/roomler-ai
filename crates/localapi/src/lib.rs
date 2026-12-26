@@ -3957,6 +3957,18 @@ pub const CONSOLE_PERSON_KEYS: &[ConsoleKey] = &[
                                 part that reads the lock, not the person's own screen or \
                                 session: on a root-mode install it stays root's",
     },
+    // #4853 — whether the device's lock waits after a dropped session, and
+    // that wait's kill switch: set where `lock_one_flight` is, by whom it is.
+    ConsoleKey {
+        keys: KeyMatch::Exact("lock_on_end_grace"),
+        fr: "FR-164",
+        refusal: "only the person at this device's screen can change whether its lock waits for \
+                  a dropped session's controller",
+        person_socket: &[],
+        why_not_person_socket: "whether the device's lock waits after a drop, a kill switch and \
+                                not the policy: `lock_on_end` is the person's there, and on a \
+                                root-mode install this stays root's",
+    },
     // FR-108 — whether a controller's display match may switch this
     // console's display mode: it is the console person whose screen would
     // change.

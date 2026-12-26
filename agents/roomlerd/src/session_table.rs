@@ -55,7 +55,7 @@ use std::time::Duration;
 use bson::oid::ObjectId;
 use roomler_ai_remote_control::{
     models::{EndReason, RpcCap},
-    signaling::ClientMsg,
+    signaling::{ClientMsg, LIMIT_REDIAL},
 };
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -393,6 +393,29 @@ pub(crate) enum RealEnd {
     /// The person at the device ended it (Disconnect, the idle limit): a
     /// recording stops now.
     HostEnded,
+}
+
+/// #4853 — a session lost at `at`.
+fn dropped(at: Instant) -> RealEnd {
+    RealEnd::Dropped(at.into_std())
+}
+
+/// #4853 — why the table closes a session: somebody or something ended it, or
+/// it came to nothing after its socket was lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Closed {
+    Ended,
+    Lost,
+}
+
+impl Closed {
+    /// The real end of a session lost, if it was, at `at`.
+    fn at(self, at: Instant) -> RealEnd {
+        match self {
+            Closed::Ended => RealEnd::Ended,
+            Closed::Lost => dropped(at),
+        }
+    }
 }
 
 /// What a session's REAL end does beyond closing its peer: the recording's
@@ -929,7 +952,7 @@ impl<P: TablePeer> SessionTable<P> {
             self.next_look = Some(now + NETCHANGE_LOOK_EVERY);
         }
         for (session_id, peer, why, reason) in closing {
-            (self.on_end)(session_id, RealEnd::Ended);
+            (self.on_end)(session_id, dropped(now));
             info!(
                 session_id = %session_id,
                 why,
@@ -946,7 +969,7 @@ impl<P: TablePeer> SessionTable<P> {
     /// not hold changes nothing.
     pub(crate) async fn close_session(&mut self, session_id: ObjectId, why: &'static str) {
         if self.kept.contains_key(&session_id) {
-            return self.close_kept(session_id, why).await;
+            return self.close_kept(session_id, why, Closed::Ended).await;
         }
         let Some(live) = self.attached.remove(&session_id) else {
             debug!(session_id = %session_id, why, "rc: a close for a session this table does not hold (FR-138 P2b)");
@@ -1020,7 +1043,8 @@ impl<P: TablePeer> SessionTable<P> {
                 "rc session closed (delegated, kept): the channel to the daemon ended \
                  (FR-138 P2b)"
             );
-            self.close_kept(session_id, "channel_ended").await;
+            self.close_kept(session_id, "channel_ended", Closed::Ended)
+                .await;
             self.queue_end(gone(session_id, EndReason::AgentDisconnect));
         }
     }
@@ -1041,6 +1065,7 @@ impl<P: TablePeer> SessionTable<P> {
         limit: Option<&str>,
         grace: Duration,
     ) -> bool {
+        let held = self.held(&session_id);
         let Some(peer) = self.take(&session_id, "ended") else {
             debug!(
                 session_id = %session_id,
@@ -1048,7 +1073,13 @@ impl<P: TablePeer> SessionTable<P> {
             );
             return false;
         };
-        (self.on_end)(session_id, RealEnd::Ended);
+        // #4853 — weighed as the `Terminate` beside it would be.
+        let now = Instant::now().into_std();
+        let end = match crate::lock_on_end::by_server(*reason, limit, held, now) {
+            crate::lock_on_end::End::Dropped(since) => RealEnd::Dropped(since),
+            crate::lock_on_end::End::AtOnce => RealEnd::Ended,
+        };
+        (self.on_end)(session_id, end);
         if let Some(stats) = peer.final_stats(session_id).await {
             self.queue_end(stats);
         }
@@ -1359,7 +1390,8 @@ impl<P: TablePeer> SessionTable<P> {
         if !survive {
             let kept: Vec<ObjectId> = self.kept.keys().copied().collect();
             for session_id in kept {
-                self.close_kept(session_id, "switch_off").await;
+                self.close_kept(session_id, "switch_off", Closed::Ended)
+                    .await;
             }
             let kept: Vec<ObjectId> = self
                 .records
@@ -1517,7 +1549,9 @@ impl<P: TablePeer> SessionTable<P> {
             "rc: the server's end is said on the session's control channel; the peer closes \
              after the grace (FR-138)"
         );
-        let said = ended_json(reason, limit);
+        // #4853 — the server's word to this device about a redial is no limit,
+        // and no viewer's to hear.
+        let said = ended_json(reason, limit.filter(|l| *l != LIMIT_REDIAL));
         tokio::spawn(async move {
             peer.say_on_control(said).await;
             tokio::time::sleep(grace).await;
@@ -1545,8 +1579,15 @@ impl<P: TablePeer> SessionTable<P> {
     /// #4853 — what this table knows of a session the server just ended, read
     /// before [`Self::take`]: whether the end is a loss is weighed by it
     /// ([`crate::lock_on_end::by_server`]).
-    pub(crate) fn held(&self, _session_id: &ObjectId) -> crate::lock_on_end::Held {
-        crate::lock_on_end::Held::default()
+    pub(crate) fn held(&self, session_id: &ObjectId) -> crate::lock_on_end::Held {
+        let kept = self.kept.get(session_id);
+        let peer = kept
+            .map(|k| &k.peer)
+            .or_else(|| self.attached.get(session_id).map(|l| &l.peer));
+        crate::lock_on_end::Held {
+            connected: peer.is_some_and(|p| p.is_connected()),
+            kept_since: kept.map(|k| k.since.into_std()),
+        }
     }
 
     pub(crate) fn holds(&self, session_id: &ObjectId) -> bool {
@@ -1630,7 +1671,7 @@ impl<P: TablePeer> SessionTable<P> {
         };
         if let Some((why, reason)) = refused {
             self.kept.insert(session_id, kept);
-            self.close_kept(session_id, why).await;
+            self.close_kept(session_id, why, Closed::Lost).await;
             self.queue_end(gone(session_id, reason));
             return false;
         }
@@ -1670,8 +1711,13 @@ impl<P: TablePeer> SessionTable<P> {
             self.ended = Some((exit, Instant::now()));
         }
         let kind = exit.kind();
-        if kind == ExitKind::Terminal || !self.survive {
+        // #4853 — an exit that is no stop, no sleep and no removal loses what
+        // it closes: nobody ended it.
+        if kind == ExitKind::Terminal {
             return self.close_all(exit.label()).await;
+        }
+        if !self.survive {
+            return self.close_every(exit.label(), Closed::Lost).await;
         }
         let Some(window) = self.window else {
             // M3 — the window comes after the hello, so a connection can end
@@ -1684,7 +1730,7 @@ impl<P: TablePeer> SessionTable<P> {
                      sessions keep their deadlines (FR-138)"
                 );
             }
-            return self.close_attached().await;
+            return self.close_attached(Closed::Lost).await;
         };
         let now = Instant::now();
         let netchange = kind == ExitKind::NetChange;
@@ -1741,7 +1787,7 @@ impl<P: TablePeer> SessionTable<P> {
         // FR-138 P2b (A4) — and the delegated sessions the daemon will claim.
         self.detach_records(exit, window, now);
         for (session_id, peer, why) in closing {
-            (self.on_end)(session_id, RealEnd::Ended);
+            (self.on_end)(session_id, dropped(now));
             info!(
                 session_id = %session_id,
                 why,
@@ -1761,10 +1807,14 @@ impl<P: TablePeer> SessionTable<P> {
     /// the loop's end. The attached half is `close_all_peers` as it was, the same
     /// order, label and line.
     pub(crate) async fn close_all(&mut self, why: &'static str) {
-        self.close_attached().await;
+        self.close_every(why, Closed::Ended).await;
+    }
+
+    async fn close_every(&mut self, why: &'static str, end: Closed) {
+        self.close_attached(end).await;
         let kept: Vec<ObjectId> = self.kept.keys().copied().collect();
         for session_id in kept {
-            self.close_kept(session_id, why).await;
+            self.close_kept(session_id, why, end).await;
         }
         // FR-138 P2b — and every record: its worker closes the peer.
         let records: Vec<ObjectId> = self.records.keys().copied().collect();
@@ -1794,7 +1844,7 @@ impl<P: TablePeer> SessionTable<P> {
     /// and after a web deploy the "Being viewed by" frame stayed painted while
     /// the controller could not reconnect ("agent capacity exceeded"). A kept
     /// session's banner stays up, because its session is still live.
-    async fn close_attached(&mut self) {
+    async fn close_attached(&mut self, end: Closed) {
         // FR-138 P2b — a GUI worker's delegated table speaks up the delegation
         // channel, which no connection of its own ends.
         if !self.worker {
@@ -1805,9 +1855,10 @@ impl<P: TablePeer> SessionTable<P> {
             return;
         }
         let count = self.attached.len();
+        let now = Instant::now();
         let attached: Vec<(ObjectId, Live<P>)> = self.attached.drain().collect();
         for (session_id, live) in attached {
-            (self.on_end)(session_id, RealEnd::Ended);
+            (self.on_end)(session_id, end.at(now));
             close_within_budget(live.peer.close(), session_id, "ws_disconnect").await;
         }
         info!(
@@ -1967,7 +2018,7 @@ impl<P: TablePeer> SessionTable<P> {
                     self.close_record(session_id, "ended");
                     self.queue_end(*msg);
                 } else if self.kept.contains_key(&session_id) {
-                    self.close_kept(session_id, "failed").await;
+                    self.close_kept(session_id, "failed", Closed::Lost).await;
                     self.queue_end(*msg);
                 } else if self.worker
                     && let Some(live) = self.attached.remove(&session_id)
@@ -1975,7 +2026,7 @@ impl<P: TablePeer> SessionTable<P> {
                     // FR-138 P2b (B6) — a GUI worker's delegated peer that
                     // failed closes itself: after a roll the server that
                     // would echo its end no longer holds the session.
-                    (self.on_end)(session_id, RealEnd::Ended);
+                    (self.on_end)(session_id, dropped(Instant::now()));
                     info!(
                         session_id = %session_id,
                         "rc session closed (delegated): its peer ended itself; its end goes up the \
@@ -2008,7 +2059,7 @@ impl<P: TablePeer> SessionTable<P> {
                     .map(|(s, _)| *s)
                     .collect();
                 for session_id in left {
-                    self.close_kept(session_id, "netchange_left_connected")
+                    self.close_kept(session_id, "netchange_left_connected", Closed::Lost)
                         .await;
                     // FR-138 P2b — on a GUI worker's delegated table the
                     // daemon holds the claim: it hears the session is gone,
@@ -2035,7 +2086,7 @@ impl<P: TablePeer> SessionTable<P> {
             .map(|(s, _)| *s)
             .collect();
         for session_id in due {
-            self.close_kept(session_id, "deadline").await;
+            self.close_kept(session_id, "deadline", Closed::Lost).await;
             // FR-138 P2b (review LOW-2) — on a GUI worker's delegated table the
             // daemon holds the claim: it hears the session is gone, as at the
             // net change's look. Had its `Resumed` been lost to a full queue,
@@ -2057,11 +2108,13 @@ impl<P: TablePeer> SessionTable<P> {
         }
     }
 
-    async fn close_kept(&mut self, session_id: ObjectId, why: &'static str) {
+    /// A kept session closes. `Lost`: it was dropped when its socket went, not
+    /// now, so its controller has had the time since (#4853).
+    async fn close_kept(&mut self, session_id: ObjectId, why: &'static str, end: Closed) {
         let Some(kept) = self.kept.remove(&session_id) else {
             return;
         };
-        (self.on_end)(session_id, RealEnd::Ended);
+        (self.on_end)(session_id, end.at(kept.since));
         info!(
             session_id = %session_id,
             why,

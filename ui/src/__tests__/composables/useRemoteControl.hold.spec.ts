@@ -597,21 +597,17 @@ describe('#4853 — only the redial\'s hang-up says it is one', () => {
   const HANGUP = { t: 'rc:terminate', session_id: S1, reason: 'controller_hangup' }
   const REDIAL = { ...HANGUP, limit: 'redial' }
 
-  it('a peer that failed, a peer lost past its grace and a control channel that closed: each redial says so', async () => {
-    for (const lost of [
-      async (r: Rig) => r.pc().setState('failed'),
-      async (r: Rig) => {
-        r.pc().setState('disconnected')
-        await flush(RC_PC_DISCONNECTED_GRACE_MS + 10)
-      },
-      async (r: Rig) => r.control().close(),
-    ]) {
-      const r = makeRig()
-      await live(r)
-      await lost(r)
-      expect(r.rc.phase.value).toBe('reconnecting')
-      expect(hangups(r)).toEqual([REDIAL])
-    }
+  it.each<[string, (r: Rig) => void]>([
+    ['a peer that failed', (r) => r.pc().setState('failed')],
+    ['a peer lost past its grace', (r) => r.pc().setState('disconnected')],
+    ['a control channel that closed', (r) => r.control().close()],
+  ])('%s: the redial says so', async (_, lose) => {
+    const r = makeRig()
+    await live(r)
+    lose(r)
+    for (let ms = 0; ms <= RC_PC_DISCONNECTED_GRACE_MS && r.rc.phase.value !== 'reconnecting'; ms += 100) await flush(100)
+    expect(r.rc.phase.value).toBe('reconnecting')
+    expect(hangups(r)).toEqual([REDIAL])
   })
 
   it('the person\'s Disconnect is a plain hang-up', async () => {

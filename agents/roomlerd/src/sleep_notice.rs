@@ -418,6 +418,10 @@ impl Budget {
     allow(dead_code)
 )]
 fn will_sleep(runtime: &tokio::runtime::Handle, budget: Budget) {
+    // #4853 — before the goodbye, which ends the sessions: a lock that waits
+    // for a dropped session's controller is taken now, and no drop waits until
+    // the wake.
+    let settling = crate::lock_on_end::asleep(true);
     let (notice, announce) = (notice_enabled(), announce_enabled());
     if announce {
         // First: from here no connect attempt starts, and one already under
@@ -459,6 +463,9 @@ fn will_sleep(runtime: &tokio::runtime::Handle, budget: Budget) {
              letting it sleep anyway (FR-55 P4)"
         ),
     }
+    // It had the goodbye's time; a lock still on its way goes on by itself,
+    // after the wake if need be.
+    let _ = settling.wait(Duration::from_millis(100));
 }
 
 /// FR-55 P4 — the computer woke, or its sleep was cancelled or failed: the
@@ -472,6 +479,7 @@ fn will_sleep(runtime: &tokio::runtime::Handle, budget: Budget) {
     allow(dead_code)
 )]
 fn woke() {
+    let _ = crate::lock_on_end::asleep(false);
     if asleep().send_replace(None).is_some() {
         tracing::debug!("the announced sleep is over (FR-55 P4)");
     }

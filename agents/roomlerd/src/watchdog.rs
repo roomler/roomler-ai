@@ -758,6 +758,8 @@ fn force_exit_on_runtime_stall(wd: &Watchdog, stuck_for: Duration) {
     // restart reconciles it. First of all (#3018): the evidence below may
     // take its whole budget. #3440 — bounded: the supervisor's restart is
     // what this exit is for, and a slow DNS purge goes on in the replacement.
+    // #4853 — a lock that waits, before any of it.
+    crate::lock_on_end::before_exit("stalled");
     crate::purge_exit_routes_before_restart();
     let pumps = wd
         .pump_ages_now(Instant::now())
@@ -851,6 +853,8 @@ pub fn force_exit_on_stall(stalled: &[(&'static str, Duration)]) -> bool {
     // doesn't leave the host blackholed until the supervisor restarts it.
     // Before the evidence (#3018), which may take its whole budget. #3440 —
     // bounded, as the watchdog-of-watchdog's is.
+    // #4853 — a lock that waits, before any of it.
+    crate::lock_on_end::before_exit("stalled");
     crate::purge_exit_routes_before_restart();
 
     // Phase 1B (Task 9): emit a crash sidecar BEFORE process-exit

@@ -1735,6 +1735,9 @@ impl LocalApiState for DaemonState {
         // FR-164 P2a — and only a set OF `lock_one_flight` re-seeds how the
         // lock readings wait, by the same rule.
         let reseed_one_flight = key == "lock_one_flight";
+        // #4853 — and only a set OF `lock_on_end_grace` re-seeds whether a
+        // dropped session's lock waits, by the same rule.
+        let reseed_grace = key == "lock_on_end_grace";
         let key = key.to_string();
         let value = value.map(str::to_string);
         let reseed_files = files.is_some();
@@ -1806,6 +1809,11 @@ impl LocalApiState for DaemonState {
                 // that key only (`reseed_one_flight`).
                 if reseed_one_flight {
                     crate::lock_state::adopt_one_flight(cfg.lock_one_flight);
+                }
+                // #4853 — and whether a dropped session's lock waits: off takes
+                // one that waits now.
+                if reseed_grace {
+                    crate::lock_on_end::adopt_grace(cfg.lock_on_end_grace);
                 }
                 // FR-108 — and display match's: the next request reads it.
                 // The console gate on the key has already run.

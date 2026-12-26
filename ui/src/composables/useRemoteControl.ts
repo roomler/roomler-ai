@@ -10507,11 +10507,15 @@ export function useRemoteControl(
     // back before the request's gate. A hangup would free nothing the device
     // can hear, and wrote `controller_hangup` for a session nobody hung up
     // (#3604, AC4 cell (d)). A person's Disconnect still says it (`disconnect`).
+    // #4853 — and it says it is a redial's: the device's lock (`lock_on_end`)
+    // then waits for this page to be back, where a person's Disconnect locks
+    // at once. Only this hang-up says so, never `disconnect` or a release.
     if (opts.notifyServer !== false && sessionId.value && !hold.deviceDetached(sessionId.value)) {
       ws.sendRaw({
         t: 'rc:terminate',
         session_id: sessionId.value,
         reason: 'controller_hangup',
+        limit: 'redial',
       })
     }
     // FR-138 — a transport signal during a hold keeps today's meaning: the

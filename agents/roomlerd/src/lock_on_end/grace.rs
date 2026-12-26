@@ -31,6 +31,9 @@ use std::time::{Duration, Instant};
 
 use bson::oid::ObjectId;
 use roomler_ai_remote_control::models::{EndReason, LockOnEnd};
+use roomler_ai_remote_control::signaling::{
+    LIMIT_HOLD_EXPIRED, LIMIT_NO_PATH, LIMIT_NO_PATH_MESH_OFF, LIMIT_REDIAL,
+};
 use tracing::{info, warn};
 
 use super::{Found, wants_lock};
@@ -70,9 +73,36 @@ pub struct Held {
     pub kept_since: Option<Instant>,
 }
 
-/// How a session ended, from the server's `rc:terminate`.
-pub fn by_server(_reason: EndReason, _limit: Option<&str>, _held: Held, _now: Instant) -> End {
-    End::AtOnce
+/// How a session ended, from the server's `rc:terminate`. A drop only where
+/// something says so; every other word, and one this build does not know, is
+/// an end like any other.
+///
+/// | the server says | and | it is |
+/// |---|---|---|
+/// | `controller_hangup` | `redial`: the page gave up a session it lost, or its socket went | a drop |
+/// | `controller_hangup` | `hold_expired`: held for a viewer that never came back (FR-138) | a drop |
+/// | `error` | this device's own peer is not connected: the echo of its own report that it failed, or found no path | a drop |
+/// | `agent_disconnect` | this device kept the session through its socket's loss | a drop |
+/// | anything else | | an end |
+///
+/// A session kept through its socket's loss was dropped when the socket went,
+/// any other one now.
+pub fn by_server(reason: EndReason, limit: Option<&str>, held: Held, now: Instant) -> End {
+    let lost = match reason {
+        EndReason::ControllerHangup => {
+            matches!(limit, Some(LIMIT_REDIAL | LIMIT_HOLD_EXPIRED))
+        }
+        EndReason::Error => {
+            !held.connected && matches!(limit, None | Some(LIMIT_NO_PATH | LIMIT_NO_PATH_MESH_OFF))
+        }
+        EndReason::AgentDisconnect => held.kept_since.is_some(),
+        _ => false,
+    };
+    if lost {
+        End::Dropped(held.kept_since.unwrap_or(now))
+    } else {
+        End::AtOnce
+    }
 }
 
 /// What a session begins with, as the lock keeps it.
@@ -123,21 +153,48 @@ pub enum Meets {
 
 struct Live {
     wants: bool,
+    who: Option<Controller>,
+    /// Its peer has been connected: there was a controller to lose.
+    connected: bool,
 }
 
-/// The live sessions and their decisions, and whether a lock is owed since the
-/// last one was taken. The decisions live here, not on the screen, so they are
-/// tested without locking anything. It reads no clock: the time comes in.
+/// A lock that waits for `who`, until `until`.
+struct Grace {
+    who: Controller,
+    until: Instant,
+    turn: u64,
+}
+
+/// The live sessions and their decisions, whether a lock is owed since the
+/// last one was taken, and the grace it may wait in. The decisions live here,
+/// not on the screen, so they are tested without locking anything. It reads no
+/// clock: the time comes in.
+///
+/// One grace at a time, and only with a lock owed. It waits for the controller
+/// of the LAST session to end: when two were dropped together, the other one's
+/// return is another controller's.
 pub struct Tracker {
     live: HashMap<ObjectId, Live>,
     pending: bool,
+    length: Duration,
+    grace: Option<Grace>,
+    turns: u64,
+    on: bool,
+    stopping: bool,
+    asleep: bool,
 }
 
 impl Tracker {
-    pub fn new(_grace: Duration) -> Self {
+    pub fn new(length: Duration) -> Self {
         Self {
             live: HashMap::new(),
             pending: false,
+            length,
+            grace: None,
+            turns: 0,
+            on: true,
+            stopping: false,
+            asleep: false,
         }
     }
 
@@ -145,71 +202,165 @@ impl Tracker {
     /// builds a new peer under the same id) keeps the FIRST decision: what
     /// `auto` found then is what it must restore, not what the session has
     /// made of the screen since.
+    ///
+    /// One begun while a grace runs, or whose start was read in it, found the
+    /// screen the grace left open: it locks at its own end, unless its policy
+    /// is `never`. Where that grace is another controller's, the lock falls
+    /// here ([`Self::meets`] came first, unless the drop came between).
     pub fn started(&mut self, session: ObjectId, began: Began) -> Step {
-        let wants = wants_lock(began.policy, began.found);
-        self.live.entry(session).or_insert(Live { wants });
-        Step::Nothing
+        if self.live.contains_key(&session) {
+            return Step::Nothing;
+        }
+        let Began {
+            who,
+            policy,
+            found,
+            in_grace,
+        } = began;
+        let in_grace = in_grace || self.grace.is_some();
+        let meets = self.meets(who.as_ref());
+        self.live.insert(
+            session,
+            Live {
+                wants: wants_lock(policy, found) || (in_grace && policy != LockOnEnd::Never),
+                who,
+                connected: false,
+            },
+        );
+        match meets {
+            Meets::Other => Step::Lock,
+            Meets::None | Meets::Own => Step::Nothing,
+        }
     }
 
-    /// The session's peer connected.
-    pub fn connected(&mut self, _session: &ObjectId, _now: Instant) -> bool {
-        false
+    /// The session's peer connected. `true` when that is the return a grace
+    /// waited for: the lock waits no more, and is still owed.
+    pub fn connected(&mut self, session: &ObjectId, now: Instant) -> bool {
+        let Some(live) = self.live.get_mut(session) else {
+            return false;
+        };
+        live.connected = true;
+        let who = live.who.as_ref();
+        self.grace
+            .take_if(|g| Some(&g.who) == who && now < g.until)
+            .is_some()
     }
 
     /// A session ended. An end for a session never started here changes
-    /// nothing.
-    pub fn ended(&mut self, session: &ObjectId, _how: End, _now: Instant) -> Step {
+    /// nothing. The last live session's end locks, waits, or changes nothing;
+    /// an earlier one's leaves what it owes to the last.
+    pub fn ended(&mut self, session: &ObjectId, how: End, now: Instant) -> Step {
         let Some(was) = self.live.remove(session) else {
             return Step::Nothing;
         };
         self.pending |= was.wants;
-        if self.live.is_empty() && self.pending {
-            self.pending = false;
+        if !self.live.is_empty() || !self.pending {
+            return Step::Nothing;
+        }
+        if let (End::Dropped(since), Some(who)) = (how, was.who)
+            && self.may_wait()
+        {
+            // The same controller's redial that never connected: the first
+            // loss's time runs on.
+            if self.grace.as_ref().is_some_and(|g| g.who == who) && !was.connected {
+                return Step::Nothing;
+            }
+            let until = since + self.length;
+            if was.connected && now < until {
+                self.turns += 1;
+                let turn = self.turns;
+                self.grace = Some(Grace { who, until, turn });
+                return Step::Wait { until, turn };
+            }
+        }
+        self.take();
+        Step::Lock
+    }
+
+    /// A session whose answer never left. One that never went live leaves
+    /// without a say, and a lock an earlier end owed is then taken, or waits
+    /// on, with nobody live. One whose peer HAD connected (a re-offer's answer
+    /// failed) stays, for its end to decide.
+    pub fn forget(&mut self, session: &ObjectId) -> Step {
+        if self.live.get(session).is_some_and(|l| l.connected) {
+            return Step::Nothing;
+        }
+        let left = self.live.remove(session).is_some();
+        if left && self.live.is_empty() && self.pending && self.grace.is_none() {
+            self.take();
             return Step::Lock;
         }
         Step::Nothing
     }
 
-    /// A session that never went live after all (its answer never left): it
-    /// leaves without a say.
-    pub fn forget(&mut self, session: &ObjectId) -> Step {
-        self.live.remove(session);
-        Step::Nothing
-    }
-
-    /// `who` is about to begin a session.
-    pub fn meets(&mut self, _who: Option<&Controller>) -> Meets {
-        Meets::None
+    /// `who` is about to begin a session. Another controller's grace ends
+    /// here, and the caller locks.
+    pub fn meets(&mut self, who: Option<&Controller>) -> Meets {
+        match &self.grace {
+            None => Meets::None,
+            Some(g) if Some(&g.who) == who => Meets::Own,
+            Some(_) => {
+                self.take();
+                Meets::Other
+            }
+        }
     }
 
     /// The wait numbered `turn`, at `now`.
-    pub fn due(&mut self, _turn: u64, _now: Instant) -> Due {
-        Due::Gone
+    pub fn due(&mut self, turn: u64, now: Instant) -> Due {
+        match &self.grace {
+            Some(g) if g.turn == turn => {
+                let left = g.until.saturating_duration_since(now);
+                if left > Duration::ZERO {
+                    return Due::In(left);
+                }
+                self.take();
+                Due::Now
+            }
+            _ => Due::Gone,
+        }
     }
 
     /// Take the lock a grace holds back, whoever it waits for.
     pub fn settle(&mut self) -> bool {
-        false
+        let waits = self.grace.is_some();
+        if waits {
+            self.take();
+        }
+        waits
     }
 
     /// The switch `lock_on_end_grace`. Off takes a lock that waits.
-    pub fn set_on(&mut self, _on: bool) -> bool {
-        false
+    pub fn set_on(&mut self, on: bool) -> bool {
+        self.on = on;
+        !on && self.settle()
     }
 
     pub fn is_on(&self) -> bool {
-        true
+        self.on
     }
 
     /// The process is stopping: a lock that waits is taken, and no drop waits
     /// any more.
     pub fn stop(&mut self) -> bool {
-        false
+        self.stopping = true;
+        self.settle()
     }
 
     /// The computer goes to sleep (`true`), as [`Self::stop`] until it woke.
-    pub fn sleep(&mut self, _asleep: bool) -> bool {
-        false
+    pub fn sleep(&mut self, asleep: bool) -> bool {
+        self.asleep = asleep;
+        asleep && self.settle()
+    }
+
+    fn may_wait(&self) -> bool {
+        self.on && !self.stopping && !self.asleep
+    }
+
+    /// The lock is taken: nothing is owed, and nothing waits.
+    fn take(&mut self) {
+        self.pending = false;
+        self.grace = None;
     }
 }
 
@@ -257,6 +408,7 @@ impl Keeper {
     pub(super) fn connected(&self, session: ObjectId) {
         if self.tracker().connected(&session, Instant::now()) {
             self.changed.notify_all();
+            info!(%session, "lock_on_end: the controller of the dropped session is back; the lock waits for this session's end");
         }
     }
 
@@ -271,7 +423,11 @@ impl Keeper {
     }
 
     pub(super) fn meets(&self, who: Option<&Controller>) -> Meets {
-        self.tracker().meets(who)
+        let meets = self.tracker().meets(who);
+        if meets == Meets::Other {
+            self.changed.notify_all();
+        }
+        meets
     }
 
     /// Take a lock that waits, on a thread of its own, for a caller about to
@@ -315,26 +471,65 @@ impl Keeper {
 
     fn act(self: &Arc<Self>, step: Step, session: ObjectId, why: &'static str) {
         match step {
-            Step::Nothing | Step::Wait { .. } => {}
+            Step::Nothing => {}
             Step::Lock => {
                 self.changed.notify_all();
                 self.on_a_thread(move |keeper| {
                     keeper.take(Some(session), why);
                 });
             }
+            Step::Wait { until, turn } => {
+                let left = until.saturating_duration_since(Instant::now());
+                info!(%session, wait_ms = left.as_millis() as u64,
+                    "lock_on_end: the last session was dropped; the lock waits for its controller to come back");
+                self.on_a_thread(move |keeper| {
+                    if keeper.wait(turn) {
+                        keeper.take(Some(session), "nobody_back");
+                    }
+                });
+            }
         }
     }
 
-    /// Run `f` on a thread of its own: the OS call may take a moment, and a
-    /// session's teardown must not wait on it.
-    fn on_a_thread(self: &Arc<Self>, f: impl FnOnce(&Arc<Self>) + Send + 'static) {
-        let keeper = Arc::clone(self);
-        std::thread::spawn(move || f(&keeper));
+    /// Wait for the end of the wait numbered `turn`. `true` when its time is
+    /// up and nobody ended it: the lock is this thread's to take.
+    fn wait(&self, turn: u64) -> bool {
+        let mut tracker = self.tracker();
+        loop {
+            match tracker.due(turn, Instant::now()) {
+                Due::Gone => return false,
+                Due::Now => return true,
+                Due::In(left) => {
+                    tracker = self
+                        .changed
+                        .wait_timeout(tracker, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+            }
+        }
     }
 
-    /// Lock the computer, and say so. `false` when it could not be locked.
+    /// Run `f`, which ends in the lock or in the return it waited for, on a
+    /// thread of its own: the OS call may take a moment, and a session's
+    /// teardown must not wait on it. Where no thread starts, the lock is taken
+    /// here, now: slow for the caller, and never lost.
+    fn on_a_thread(self: &Arc<Self>, f: impl FnOnce(&Arc<Self>) + Send + 'static) {
+        let keeper = Arc::clone(self);
+        let started = std::thread::Builder::new()
+            .name("lock-on-end".into())
+            .spawn(move || f(&keeper));
+        if let Err(e) = started {
+            warn!(error = %e, "lock_on_end: no thread to lock the computer on; locking here");
+            let _ = self.tracker().settle();
+            self.take(None, "no_thread");
+        }
+    }
+
+    /// Lock the computer, and say so, with why now. `false` when it could not
+    /// be locked.
     pub(super) fn take(&self, session: Option<ObjectId>, why: &'static str) -> bool {
-        let session = session.map(|s| s.to_hex()).unwrap_or_else(|| "-".into());
+        let session = session.map_or_else(|| "-".into(), |s| s.to_hex());
         match (self.lock)() {
             Ok(()) => {
                 info!(%session, why, "lock_on_end: the last session ended; the computer is locked");
@@ -980,7 +1175,8 @@ mod tests {
         let (keeper, locks) = counting(secs(600));
         assert!(keeper.settle("test").wait(Duration::ZERO), "nothing waits");
         assert_eq!(locks.load(Ordering::SeqCst), 0);
-        let leaves: [(&str, fn(&Arc<Keeper>) -> Settling); 3] = [
+        type Leave = fn(&Arc<Keeper>) -> Settling;
+        let leaves: [(&str, Leave); 3] = [
             ("exit", |k| k.settle("test")),
             ("sleep", |k| k.sleep(true)),
             ("stop", |k| k.stop()),

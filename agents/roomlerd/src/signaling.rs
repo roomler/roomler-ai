@@ -1917,6 +1917,8 @@ pub async fn run(
                 // P5/A2 — a fatal goodbye is a PERMANENT stop (the row is gone);
                 // no restart will run the boot reconciler, so drop any exit-node
                 // split-default now or the host stays blackholed until reboot.
+                // #4853 — and a lock that waits is taken before any of it.
+                crate::lock_on_end::before_exit("removed");
                 crate::purge_exit_routes();
                 crate::run_end::exit_removed();
             }
@@ -1992,6 +1994,8 @@ pub async fn run(
                     write_replaced_sentinel(&message, displacements);
                     // P5/A2 — bypasses RAII; drop any exit-node split-default so
                     // a duel-losing instance doesn't leave the host blackholed.
+                    // #4853 — and a lock that waits is taken before it.
+                    crate::lock_on_end::before_exit("duel_lost");
                     crate::purge_exit_routes();
                     crate::run_end::exit_duel_lost();
                 }
@@ -6494,9 +6498,13 @@ async fn handle_server_msg(
                 // (dropping a WebRTC peer frees none of its sockets) and take
                 // down the banner just raised for it (found in review).
                 // FR-99 P3: a session that never went live has no say in
-                // locking the screen.
+                // locking the screen. #4853: a live one whose re-offer this
+                // answered lost its socket, which is a drop.
                 crate::lock_on_end::session_aborted(session_id);
-                indicator.hide_session(session_id.to_hex(), crate::lock_on_end::End::AtOnce);
+                indicator.hide_session(
+                    session_id.to_hex(),
+                    crate::lock_on_end::End::Dropped(std::time::Instant::now()),
+                );
                 close_within_budget(peer.close(), session_id, "answer_send_failed").await;
                 // #3468, from review — the session ends here, for a recording it held too.
                 #[cfg(feature = "recording")]
@@ -6581,6 +6589,14 @@ async fn handle_server_msg(
             // its recording lives — P1e-mac.)
             #[cfg(feature = "recording")]
             crate::recording::remote::session_ended(session_id);
+            // #4853 — whether the session was lost or ended, for the lock its
+            // end may owe: weighed while the table still holds it.
+            let how = crate::lock_on_end::by_server(
+                reason,
+                limit.as_deref(),
+                peers.held(&session_id),
+                std::time::Instant::now(),
+            );
             // FR-138 — a kept session too: the server refused its claim.
             if let Some(peer) = peers.take(&session_id, "terminate") {
                 // FR-101 P3 — the audit's last sample, before the close.
@@ -6611,7 +6627,7 @@ async fn handle_server_msg(
             // (FR-52 P4 — an external session's binding already ended ahead
             // of the delegation branch, which a delegated Terminate never
             // gets past.)
-            indicator.hide_session(session_id.to_hex(), crate::lock_on_end::End::AtOnce);
+            indicator.hide_session(session_id.to_hex(), how);
         }
 
         ServerMsg::Error {

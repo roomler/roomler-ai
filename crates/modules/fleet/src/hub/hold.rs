@@ -51,8 +51,9 @@ use super::{EndWrite, Hub, ptr_eq};
 /// this way (a cached page that never rejoins, a session re-attached on
 /// another pod) from a person's hangup, and AC7's read counts it
 /// (`scripts/fr138-roll-read.sh`). Not an `end_source`: the session's time is
-/// real, not inferred, so its hours count. The device only logs a limit.
-pub(super) const LIMIT_HOLD_EXPIRED: &str = "hold_expired";
+/// real, not inferred, so its hours count. The device reads it as a lost
+/// session (#4853).
+pub(super) use roomler_ai_remote_control::signaling::LIMIT_HOLD_EXPIRED;
 
 /// A session its viewer may hold through the loss of the viewer's own socket:
 /// its viewer was told `resume_secs` (or a device's claim rebuilt it), it is
@@ -131,7 +132,7 @@ impl Hub {
         }
         let Some(window) = window.filter(|_| held_for_viewer(&s)) else {
             drop(s);
-            let _ = self.end_own(session_id, EndReason::ControllerHangup, None);
+            let _ = self.end_lost(session_id, EndWrite::Own);
             return ViewerGone::Ended;
         };
         s.controller_tx = None;
@@ -321,12 +322,7 @@ impl Hub {
         // Out of the map first, so the end below does not give it back on a
         // task of its own: the caller waits for that.
         let lease = self.inner.slotted.remove(&session_id).map(|(_, l)| l);
-        let _ = self.end_session(
-            session_id,
-            EndReason::ControllerHangup,
-            None,
-            EndWrite::Asked,
-        );
+        let _ = self.end_lost(session_id, EndWrite::Asked);
         Some(lease)
     }
 
@@ -362,7 +358,7 @@ impl Hub {
                     "rc session held for its viewer: the same person asks for the device again — ending it"
                 );
                 let lease = self.inner.slotted.remove(&session_id).map(|(_, l)| l);
-                let _ = self.end_own(session_id, EndReason::ControllerHangup, None);
+                let _ = self.end_lost(session_id, EndWrite::Own);
                 lease
             })
             .collect()

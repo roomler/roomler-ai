@@ -1398,6 +1398,8 @@ pub enum ClientMsg {
         /// the agent and only with its reason, and names it on the
         /// `rc:terminate` it sends both ends. Absent otherwise; an older
         /// server ignores it and still ends the session on the reason.
+        /// #4853 — from a CONTROLLER one word, `redial` ([`LIMIT_REDIAL`], with
+        /// `ControllerHangup`): the page gave up a session it lost.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<String>,
     },
@@ -2804,7 +2806,9 @@ pub enum ServerMsg {
         /// the same way. #2781 — or `no_path_mesh_off` or `no_path`, likewise
         /// with `Error`: no network path from the device can carry it. Lets a
         /// viewer say which, not retry the first, and ask again within bounds
-        /// for the other two.
+        /// for the other two. #4853 — to the DEVICE alone also `redial`
+        /// ([`LIMIT_REDIAL`]) or `hold_expired` ([`LIMIT_HOLD_EXPIRED`]), with
+        /// `ControllerHangup`: the viewer was lost, and nobody hung up.
         /// Absent otherwise; older readers ignore it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<String>,
