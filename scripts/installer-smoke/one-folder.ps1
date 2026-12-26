@@ -10,6 +10,7 @@
 # administrator, with no Roomler product installed, and leaves none.
 . $env:INSTALLER_RUN
 . $env:PM_CELLS
+. "$PSScriptRoot\chance-3010.ps1"
 $ErrorActionPreference = 'Stop'
 $folder = "$env:ProgramFiles\Roomler"
 $elsewhere = "$env:SystemDrive\smoke-elsewhere\Roomler"
@@ -31,16 +32,22 @@ function Set-FolderToChoose([string]$path) {
   )
 }
 
-# A file of ours that somebody has open for a moment ends a run 3010 (#5216). Not what
-# this step is about: what it reads is read after that end too.
-$held = $false
-function Install([string]$label, [string]$msi, [string]$props) {
-  $script:held = $false
-  try { Invoke-Msi '/i' $msi (Join-Path $logDir "$label.log") $props -NoAnnotation } catch {
+# One run of msiexec, and its exit code in $ended. A 3010 is no end of this step: a file
+# that somebody had open for a moment can wait for the boot (#5216). What it reads is read
+# after that end too, and what waits has to be named.
+$ended = 0
+function Start-Msi([string]$verb, [string]$label, [string]$msi, [string]$props) {
+  $script:ended = 0
+  try { Invoke-Msi $verb $msi (Join-Path $logDir "$label.log") $props -NoAnnotation } catch {
     if ($_.Exception.Message -notlike '*exited 3010*') { throw }
-    $script:held = $true
-    Write-Host "${label}: msiexec exited 3010: a file was open for a moment"
+    $script:ended = 3010
+    Write-Host "${label}: msiexec exited 3010"
   }
+}
+# An install names it itself, in its last step's line: the rule of every other upgrade here.
+function Install([string]$label, [string]$msi, [string]$props) {
+  Start-Msi '/i' $label $msi $props
+  Get-StepFaults -Exit $ended -Log @(Get-Content -LiteralPath (Join-Path $logDir "$label.log")) | ForEach-Object { Add-Wrong "${label}: $_" }
 }
 
 # Where the program is, what the service starts and runs, and what PATH names.
@@ -93,14 +100,19 @@ Install 'folder-4-back' $f4 $put
 Test-Place 'folder-4-back' '0.4.9304' $folder
 $left = @(Get-ChildItem -LiteralPath $elsewhere -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
 Write-Host "folder-4-back: left in the other folder: $(if ($left) { $left -join ', ' } else { 'nothing' })"
-$ours = @($left -notlike 'roomler-desktop.exe*')
-if (-not $held -and $ours) { Add-Wrong "folder-4-back: the package left $($ours -join ', ') in the other folder" }
+$waits = @(Get-Pending $elsewhere)
+$waits | ForEach-Object { Write-Host "folder-4-back: waits for the boot: $_" }
+$ours = @($left | Where-Object { $name = $_; $name -notlike 'roomler-desktop.exe*' -and -not ($waits -like "*\$name -> (delete)") })
+if ($ours) { Add-Wrong "folder-4-back: the package left $($ours -join ', ') in the other folder" }
 if ($left -notcontains 'roomler-desktop.exe') { Add-Wrong 'folder-4-back: the companion in the other folder is gone, which no step of the package takes' }
 
-# 5. And it leaves.
-Invoke-Msi '/x' $f4 (Join-Path $logDir 'folder-5-uninstall.log') ''
+# 5. And it leaves. An uninstall has no such last step, so what waits is read from Windows'
+#    own list: a roomlerd.exe that is still there has to go at the boot.
+Start-Msi '/x' 'folder-5-uninstall' $f4 ''
 foreach ($where in $folder, $elsewhere) {
-  if (Test-Path -LiteralPath (Join-Path $where 'roomlerd.exe')) { Add-Wrong "folder-5-uninstall: roomlerd.exe is still in $where" }
+  if (-not (Test-Path -LiteralPath (Join-Path $where 'roomlerd.exe'))) { continue }
+  if ($ended -eq 3010 -and @(Get-Pending $where) -like '*\roomlerd.exe -> (delete)') { Write-Host "folder-5-uninstall: roomlerd.exe in $where goes at the boot" }
+  else { Add-Wrong "folder-5-uninstall: roomlerd.exe is still in $where" }
 }
 if (Get-Service Roomler -ErrorAction SilentlyContinue) { Add-Wrong 'folder-5-uninstall: the Roomler service survived' }
 Remove-Item -LiteralPath (Split-Path -Parent $elsewhere) -Recurse -Force -ErrorAction SilentlyContinue

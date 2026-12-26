@@ -984,8 +984,10 @@ Details worth knowing:
 - **Each of the two has one install folder**: `%LOCALAPPDATA%\Programs\Roomler` for the per-user MSI,
   `%ProgramFiles%\Roomler` for the per-machine one. From 0.4.262 a folder given on `msiexec`'s command line
   (`APPLICATIONFOLDER=…`) is not used. Up to 0.4.261 it was, and a per-machine install in another folder
-  never updated, because the daemon tells its package by its folder (#3331): install the per-machine MSI
-  once by hand to bring such a device back.
+  never updated, because the daemon tells its package by its folder (#3331). To bring such a device back,
+  install the per-machine MSI once by hand. Two things stay after it, because no package takes them:
+  the per-user package that the updates had fetched, so remove **Roomler** (without "(per-Machine)") in
+  Apps if it is listed there, and the old folder with the desktop companion in it, so delete that by hand.
 - **What Apps & Features lists** (FR-133 P1): the per-user MSI as **Roomler**
   and the per-machine one as **Roomler (per-Machine)**; the Start-menu entry of
   the per-user MSI is **Roomler** too, and a signed MSI's UAC prompt reads

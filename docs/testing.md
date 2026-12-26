@@ -822,6 +822,16 @@ each, with its task, although Windows lists a per-user product in Apps under `HK
 that it has none, and must leave the first one's alone. The machine's own install still asks for an
 administrator. Windows Installer's own record says whose an install is, and `install_detect` reads it too.
 
+**One install folder, whatever the command line says (#3331).** The next step of the same job runs
+`scripts/installer-smoke/one-folder.ps1`, about 20 s: the per-Machine package with
+`APPLICATIONFOLDER=<another folder>` on `msiexec`'s command line, and an update over it. After each the
+program, the service's path, the running process and `PATH` have to name `Program Files\Roomler`. The control
+is the same package with the old public Id put back, which has to go where the same command line says. Then
+this package comes over that one and has to be back in `Program Files\Roomler`, with nothing of its own left
+in the other folder. The per-user package is not run with the property. `neither_msi_takes_a_folder`
+(`agents/roomlerd/src/updater.rs`) reads both WiX files instead, and
+`a_folder_that_somebody_could_set_is_found` holds one wrong version for each way it refuses.
+
 ```mermaid
 sequenceDiagram
     participant W as Windows job

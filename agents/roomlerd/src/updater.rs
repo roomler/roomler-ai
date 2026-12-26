@@ -10298,32 +10298,142 @@ mod tests {
     /// update, stayed at its release and reported a verified update.
     #[test]
     fn neither_msi_takes_a_folder() {
-        for (msi, wxs) in [
-            ("per-user", include_str!("../wix/main.wxs")),
-            ("per-Machine", include_str!("../wix-perMachine/main.wxs")),
-        ] {
-            let folders: Vec<&str> = wxs
-                .split("<Directory ")
-                .skip(1)
-                .map(|rest| {
-                    let rest = rest.split_once("Id='").expect("a Directory has an Id").1;
-                    rest.split_once('\'').expect("a closing quote").0
-                })
-                .collect();
-            // The parse found them, the install folder among them.
-            assert!(folders.len() >= 3, "{msi}: {folders:?}");
-            let settable: Vec<_> = folders
-                .iter()
-                .filter(|id| **id != "TARGETDIR" && !id.contains(|c: char| c.is_lowercase()))
-                .collect();
-            assert!(
-                settable.is_empty(),
-                "{msi}: the command line can set {settable:?}"
-            );
-            assert!(
-                !wxs.contains("ConfigurableDirectory="),
-                "{msi}: a feature offers its folder"
-            );
+        for (msi, wxs) in BOTH_MSIS {
+            let ways = ways_to_another_folder(wxs);
+            assert!(ways.is_empty(), "{msi}: {ways:?}");
+        }
+    }
+
+    const BOTH_MSIS: [(&str, &str); 2] = [
+        ("per-user", include_str!("../wix/main.wxs")),
+        ("per-Machine", include_str!("../wix-perMachine/main.wxs")),
+    ];
+
+    /// What in a WiX file lets somebody put the install folder elsewhere.
+    fn ways_to_another_folder(wxs: &str) -> Vec<String> {
+        // Without its comments, then each element with its attributes, whichever
+        // quotes and however many lines they take.
+        let text: String = wxs
+            .split("<!--")
+            .enumerate()
+            .map(|(i, part)| match i {
+                0 => part,
+                _ => part.split_once("-->").expect("a comment ends").1,
+            })
+            .collect();
+        let elements: Vec<(&str, Vec<(&str, &str)>)> = text
+            .split('<')
+            .filter_map(|element| element.split_once(char::is_whitespace))
+            .map(|(tag, mut rest)| {
+                let mut attributes = Vec::new();
+                while let Some((name, value)) = rest.split_once('=') {
+                    let value = value.trim_start();
+                    let Some(quote) = value.chars().next().filter(|c| "'\"".contains(*c)) else {
+                        break;
+                    };
+                    let Some((value, next)) = value[1..].split_once(quote) else {
+                        break;
+                    };
+                    attributes.push((name.trim(), value));
+                    rest = next;
+                }
+                (tag, attributes)
+            })
+            .collect();
+        let get = |attributes: &[(&str, &str)], name: &str| {
+            let found = attributes.iter().find(|(n, _)| *n == name);
+            found.map_or(String::new(), |(_, value)| value.to_string())
+        };
+        let folders: Vec<String> = elements
+            .iter()
+            .filter(|(tag, _)| *tag == "Directory")
+            .map(|(_, attributes)| get(attributes, "Id"))
+            .collect();
+
+        let mut ways = Vec::new();
+        if !folders.iter().any(|id| id == "RoomlerFolder") {
+            ways.push(format!("RoomlerFolder is not among {folders:?}"));
+        }
+        for id in &folders {
+            // The Installer's own root, which no folder of ours hangs from by itself.
+            if id != "TARGETDIR" && !id.contains(|c: char| c.is_lowercase()) {
+                ways.push(format!("the command line can set '{id}'"));
+            }
+        }
+        for (tag, attributes) in &elements {
+            let ours = |name| folders.contains(&get(attributes, name));
+            let sets = match *tag {
+                "SetDirectory" => true,
+                "Property" | "SetProperty" => ours("Id"),
+                "CustomAction" => {
+                    ours("Property") || ours("Directory") && !get(attributes, "Value").is_empty()
+                }
+                _ => ours("Property"),
+            };
+            if sets {
+                ways.push(format!("a {tag} sets a folder: {attributes:?}"));
+            }
+            if !get(attributes, "ConfigurableDirectory").is_empty() {
+                ways.push(format!("a {tag} offers its folder"));
+            }
+        }
+        ways
+    }
+
+    /// #3331 — one wrong version for each of those ways, in each MSI.
+    #[test]
+    fn a_folder_that_somebody_could_set_is_found() {
+        const OURS: &str = "<Directory Id='RoomlerFolder'";
+        const END: &str = "</Product>";
+        for (msi, wxs) in BOTH_MSIS {
+            for (from, to, want) in [
+                (OURS, "<Directory Id='APPLICATIONFOLDER'", "can set 'APP"),
+                (OURS, "<Directory Id=\"APPLICATIONFOLDER\"", "can set 'APP"),
+                (
+                    OURS,
+                    "<Directory\n    Id = 'APPLICATIONFOLDER'",
+                    "can set 'APP",
+                ),
+                (OURS, "<Directory Id='OtherFolder'", "is not among"),
+                (OURS, "<Directory", "is not among"),
+                (
+                    END,
+                    "<SetDirectory Id='RoomlerFolder' Value='[X]' /></Product>",
+                    "a SetDirectory sets",
+                ),
+                (
+                    END,
+                    "<SetProperty Id='RoomlerFolder' Value='[X]' /></Product>",
+                    "a SetProperty sets",
+                ),
+                (
+                    END,
+                    "<CustomAction Id='Put' Property='RoomlerFolder' Value='[X]' /></Product>",
+                    "a CustomAction sets",
+                ),
+                (
+                    END,
+                    "<CustomAction Id='Put' Directory=\"RoomlerFolder\" Value='[X]' /></Product>",
+                    "a CustomAction sets",
+                ),
+                (
+                    END,
+                    "<Property\n Id='RoomlerFolder'><RegistrySearch Id='Was' /></Property></Product>",
+                    "a Property sets",
+                ),
+                (
+                    "<Feature",
+                    "<Feature ConfigurableDirectory=\"RoomlerFolder\"",
+                    "offers its folder",
+                ),
+            ] {
+                assert_eq!(wxs.matches(from).count(), 1, "{msi}: {from}");
+                let ways = ways_to_another_folder(&wxs.replace(from, to));
+                assert!(
+                    ways.iter().any(|way| way.contains(want)),
+                    "{msi}: {to} was let through: {ways:?}"
+                );
+            }
         }
     }
 
