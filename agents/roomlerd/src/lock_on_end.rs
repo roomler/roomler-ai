@@ -32,7 +32,8 @@
 //! - Windows: `LockWorkStation()`. For a service install the worker is SYSTEM
 //!   in the console session; FR-99's P0 showed the call locks from there
 //!   (2026-10-15). For a per-user install it is the person's own process.
-//! - Linux: `loginctl lock-session` on seat0's active session.
+//! - Linux: `loginctl lock-session` on seat0's active session, and for a lock
+//!   that waited on the one that was active when its wait began ([`Target`]).
 //! - macOS: none yet. The setting is accepted, and an end that should lock
 //!   says it could not.
 
@@ -47,7 +48,7 @@ use tracing::{info, warn};
 
 mod grace;
 
-use grace::{Began, Fell, Keeper, Meets};
+use grace::{Began, Fell, Keeper, Meets, Target};
 pub use grace::{Controller, End, GRACE, Held, Settling, by_server};
 
 /// No local input for this long reads as nobody at the computer.
@@ -335,7 +336,7 @@ pub async fn read_start(session: ObjectId, ask: Option<LockOnEnd>, who: Option<C
         keeper(),
         LOCK_FIRST_BOUND,
         (policy, ask, who),
-        |_| async { read_auto(LockOnEnd::Auto).await.0.locked },
+        reads_locked,
         read_auto(policy),
     )
     .await;
@@ -346,8 +347,23 @@ pub async fn read_start(session: ObjectId, ask: Option<LockOnEnd>, who: Option<C
 /// for the call, and then for the console to read locked.
 const LOCK_FIRST_BOUND: Duration = Duration::from_secs(2);
 
+/// Whether the session that was just locked reads locked: the one `left`
+/// names, or the console's.
+async fn reads_locked(left: Target) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Some(id) = left {
+        let hint = move || linux_session_hint(&id, "LockedHint");
+        return tokio::task::spawn_blocking(hint).await.unwrap_or(false);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = left;
+    read_auto(LockOnEnd::Auto).await.0.locked
+}
+
 /// [`read_start`], with what it reads handed in: `read` is what `auto` needs,
-/// and `reads_locked` says whether the console reads locked now.
+/// and `reads_locked` says whether the session that was locked reads so now.
+/// Where another controller's lock did not fall it is still owed: this start
+/// counts as read in the grace, and its session's end locks.
 async fn start_after<L, F, R>(
     keeper: &Arc<Keeper>,
     bound: Duration,
@@ -356,17 +372,14 @@ async fn start_after<L, F, R>(
     read: R,
 ) -> Start
 where
-    L: Fn(Option<String>) -> F,
+    L: Fn(Target) -> F,
     F: std::future::Future<Output = bool>,
     R: std::future::Future<Output = (Found, &'static str, &'static str)>,
 {
     let in_grace = match keeper.meets(who.as_ref()) {
         Meets::None => false,
         Meets::Own => true,
-        Meets::Other => {
-            lock_first(keeper, bound, reads_locked).await;
-            false
-        }
+        Meets::Other(left) => !lock_first(keeper, left, bound, reads_locked).await,
     };
     let (found, lock, source) = read.await;
     Start {
@@ -395,34 +408,46 @@ fn take_start(session: &ObjectId) -> Option<Start> {
 }
 
 /// #4853 — the lock another controller's grace held back, taken before this
-/// session goes on: the call, off the runtime's threads, and then the console
-/// reading locked, since `LockWorkStation` returns before the screen is. Both
-/// inside `bound`. A lock that is slower goes on by itself, and one that
-/// failed says so ([`Keeper::take`]): the session is not held up for either.
-async fn lock_first<L, F>(keeper: &Arc<Keeper>, bound: Duration, reads_locked: L)
+/// session goes on: the call, off the runtime's threads, and then the session
+/// it locked (`left`) reading locked, since `LockWorkStation` returns before
+/// the screen is. Both inside `bound`. A lock that is slower goes on by itself,
+/// and one that failed says so ([`Keeper::take`]): the session is not held up
+/// for either. `false` for both: nobody saw it fall. One whose session has
+/// signed out has nothing left to fall on.
+async fn lock_first<L, F>(
+    keeper: &Arc<Keeper>,
+    left: Target,
+    bound: Duration,
+    reads_locked: L,
+) -> bool
 where
-    L: Fn(Option<String>) -> F,
+    L: Fn(Target) -> F,
     F: std::future::Future<Output = bool>,
 {
     let until = tokio::time::Instant::now() + bound;
     let call = tokio::task::spawn_blocking({
         let keeper = Arc::clone(keeper);
-        move || keeper.take(None, "another_controller")
+        let left = left.clone();
+        move || keeper.take(left, None, "another_controller")
     });
     let fell = async {
-        if !call.await.unwrap_or(false) {
-            return;
+        match call.await.ok().flatten() {
+            None => return false,
+            Some(Fell::SignedOut) => return true,
+            Some(Fell::Locked) => {}
         }
-        while !reads_locked(None).await {
+        while !reads_locked(left.clone()).await {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        true
     };
-    if tokio::time::timeout_at(until, fell).await.is_err() {
+    tokio::time::timeout_at(until, fell).await.unwrap_or_else(|_| {
         warn!(
             bound_ms = bound.as_millis() as u64,
             "lock_on_end: the computer did not read locked within the bound; another controller's session goes on"
         );
-    }
+        false
+    })
 }
 
 // ── Which end locks (#4853: `grace`) ────────────────────────────────────────
@@ -684,17 +709,31 @@ fn lock_now(left: Option<&str>) -> Result<Fell, String> {
     })
 }
 
-/// Lock the session the screen shows, through `loginctl`, which gives what
-/// the call printed, or why it failed.
+/// Lock `left`, the session a dropped one left (#4853), or, given none, the
+/// one the screen shows (`shown`), through `loginctl`, which gives what the call
+/// printed, or why it failed. Never the one the screen shows in place of
+/// `left`: that is somebody else's. logind forgets a session that signed out,
+/// or keeps it `closing` while a process of it runs, and takes its lock then
+/// for nothing.
 #[cfg(any(target_os = "linux", test))]
 fn lock_session(
-    _left: Option<&str>,
+    left: Option<&str>,
     shown: impl FnOnce() -> Option<String>,
     loginctl: impl Fn(&[&str]) -> Result<String, String>,
 ) -> Result<Fell, String> {
-    let id = shown().ok_or("seat0 has no active session to lock")?;
+    let id = match left {
+        Some(id) => {
+            let state = loginctl(&["show-session", id, "--property=State", "--value"]);
+            if state.is_ok_and(|s| s == "closing") {
+                return Ok(Fell::SignedOut);
+            }
+            id.to_owned()
+        }
+        None => shown().ok_or("seat0 has no active session to lock")?,
+    };
     match loginctl(&["lock-session", &id]) {
         Ok(_) => Ok(Fell::Locked),
+        Err(e) if left.is_some() && e.contains("No session") => Ok(Fell::SignedOut),
         Err(e) => Err(format!("loginctl lock-session {id}: {e}")),
     }
 }
