@@ -34,6 +34,8 @@ const media = vi.hoisted(() => ({
   loadFails: null as Error | null,
   produceFails: null as string | null,
   closeFails: false,
+  /** A produce waits for this before it answers: the server's word is on its way. */
+  gate: null as Promise<void> | null,
 }))
 const hoisted = vi.hoisted(() => ({
   async stub(name: string) {
@@ -72,6 +74,7 @@ vi.mock('mediasoup-client', () => {
         rec.closed = true
       },
       produce: async ({ track }: { track: { kind: string } }) => {
+        if (media.gate) await media.gate
         if (media.produceFails === track.kind) throw new Error(`no ${track.kind} producer`)
         return {
           id: track.kind,
@@ -137,8 +140,16 @@ class FakeTrack extends EventTarget {
   constructor(readonly kind: 'audio' | 'video') {
     super()
   }
+  onended: (() => void) | null = null
+  /** The page's own stop, which fires no event. */
   stop() {
     this.readyState = 'ended'
+  }
+  /** "Stop sharing" in the browser's own bar. */
+  endedByTheBrowser() {
+    this.readyState = 'ended'
+    this.onended?.()
+    this.dispatchEvent(new Event('ended'))
   }
 }
 class FakeStream extends EventTarget {
@@ -193,6 +204,7 @@ beforeEach(() => {
   media.loadFails = null
   media.produceFails = null
   media.closeFails = false
+  media.gate = null
   tracks = []
   camera.mockReset().mockImplementation(async () => {
     const both = [new FakeTrack('audio'), new FakeTrack('video')]
@@ -593,5 +605,201 @@ describe('#5274: a refused camera, or a computer without one', () => {
     await clickJoin()
     expectInCall()
     expect(live()).toBe(2)
+  })
+})
+
+// The shared screen had the same fault as the camera: it came late, from the
+// picker or from the server's answer, into a call that was over or into the
+// next one, or it stayed live after a produce that failed.
+describe('#5274: a shared screen leaves nothing behind', () => {
+  let screen: FakeTrack
+  /** The browser's picker: open until `choose`. */
+  function picker(stream?: () => FakeStream) {
+    let choose!: () => void
+    const chosen = new Promise<void>((r) => (choose = r))
+    const opened = vi.fn(async () => {
+      await chosen
+      screen = new FakeTrack('video')
+      if (stream) return stream()
+      tracks.push(screen)
+      return new FakeStream([screen])
+    })
+    Object.assign(navigator.mediaDevices, { getDisplayMedia: opened })
+    return { opened, choose }
+  }
+  /** A produce that waits for the server's answer until `answer`. */
+  function heldProduce() {
+    let answer!: () => void
+    media.gate = new Promise<void>((r) => (answer = r))
+    return answer
+  }
+  async function clickShare() {
+    const icon = document.body.querySelector('.mdi-monitor-share, .mdi-monitor-off')
+    expect(icon, 'the call has a share button').toBeTruthy()
+    icon!.closest('button')!.click()
+    await settle()
+  }
+  async function inTheCall() {
+    await openCallPage()
+    await clickJoin()
+    expectInCall()
+  }
+  /** The camera and the microphone run on, and no screen does. */
+  function expectNoScreen() {
+    expect(screen.readyState, 'the screen').toBe('ended')
+    expect(conference.isScreenSharing).toBe(false)
+    expect(conference.producers.has('screen')).toBe(false)
+  }
+
+  beforeEach(() => {
+    Object.assign(navigator.mediaDevices, { getDisplayMedia: async () => new FakeStream() })
+  })
+
+  it('a produce that fails: the screen stops, nothing says it is shared, and the page says why', async () => {
+    await inTheCall()
+    const p = picker()
+    media.produceFails = 'video'
+    await clickShare()
+    p.choose()
+    await settle()
+    expectNoScreen()
+    expect(said()).toBe('Screen share failed: no video producer')
+    expect(live()).toBe(2)
+  })
+
+  it('a hang-up while the picker is open: the screen it hands over stops', async () => {
+    await inTheCall()
+    const p = picker()
+    await clickShare()
+    conference.leaveRoom()
+    p.choose()
+    await settle()
+    expectNoScreen()
+    expect(live()).toBe(0)
+    expect(said()).toBe('')
+  })
+
+  it('a hang-up and the next call while the picker is open: the screen is not in the next call', async () => {
+    await inTheCall()
+    const p = picker()
+    await clickShare()
+    conference.leaveRoom()
+    await conference.joinRoom('T', 'B', 'Room B')
+    p.choose()
+    await settle()
+    expectNoScreen()
+    expect(conference.isInCall).toBe(true)
+  })
+
+  it('a rejoin while the picker is open: the screen is not in the call that was joined again', async () => {
+    await inTheCall()
+    const p = picker()
+    await clickShare()
+    await conference.rejoin('rehomed')
+    p.choose()
+    await settle()
+    expectNoScreen()
+    expect(conference.isInCall).toBe(true)
+    expect(live()).toBe(2)
+  })
+
+  it('a produce that fails while the picker is open, and the call with it: the screen it hands over stops', async () => {
+    await inTheCall()
+    const p = picker()
+    await clickShare()
+    media.produceFails = 'audio'
+    await conference.rejoin('rehomed')
+    expect(conference.isInCall).toBe(false)
+    p.choose()
+    await settle()
+    expectNoScreen()
+    expect(live()).toBe(0)
+  })
+
+  it.each([
+    ['the server answers all the same', false],
+    ['the wait for the server ends in an error', true],
+  ])('a hang-up while the server is asked, and %s: no screen, and no word about it', async (_what, fails) => {
+    await inTheCall()
+    const p = picker()
+    const answer = heldProduce()
+    await clickShare()
+    p.choose()
+    await settle()
+    conference.leaveRoom()
+    if (fails) media.produceFails = 'video'
+    answer()
+    await settle()
+    expectNoScreen()
+    expect(live()).toBe(0)
+    expect(said()).toBe('')
+  })
+
+  it('"Stop sharing" in the browser\'s own bar ends the share, and the server hears of it', async () => {
+    await inTheCall()
+    const p = picker()
+    await clickShare()
+    p.choose()
+    await settle()
+    expect(conference.isScreenSharing).toBe(true)
+    screen.endedByTheBrowser()
+    await settle()
+    expectNoScreen()
+    expect(wire.sent.filter((t) => t === 'media:producer_close')).toHaveLength(1)
+  })
+
+  it('"Stop sharing" while the server is asked ends the share once the answer is in', async () => {
+    await inTheCall()
+    const p = picker()
+    const answer = heldProduce()
+    await clickShare()
+    p.choose()
+    await settle()
+    screen.endedByTheBrowser()
+    answer()
+    await settle()
+    expectNoScreen()
+    expect(wire.sent.filter((t) => t === 'media:producer_close')).toHaveLength(1)
+    expect(said()).toBe('')
+  })
+
+  it('a stream with no picture: whatever it holds stops', async () => {
+    await inTheCall()
+    const sound = new FakeTrack('audio')
+    tracks.push(sound)
+    const p = picker(() => new FakeStream([sound]))
+    await clickShare()
+    p.choose()
+    await settle()
+    expect(sound.readyState).toBe('ended')
+    expect(conference.isScreenSharing).toBe(false)
+  })
+
+  it('a second click while the picker is open opens no second one', async () => {
+    await inTheCall()
+    const p = picker()
+    await clickShare()
+    await clickShare()
+    expect(p.opened).toHaveBeenCalledTimes(1)
+    p.choose()
+    await settle()
+    expect(conference.isScreenSharing).toBe(true)
+    expect(live()).toBe(3)
+  })
+
+  it('a picker that was closed does not keep the next share away', async () => {
+    await inTheCall()
+    Object.assign(navigator.mediaDevices, {
+      getDisplayMedia: async () => {
+        throw named('NotAllowedError')
+      },
+    })
+    await clickShare()
+    expect(said()).toBe('')
+    const p = picker()
+    await clickShare()
+    p.choose()
+    await settle()
+    expect(conference.isScreenSharing).toBe(true)
   })
 })
