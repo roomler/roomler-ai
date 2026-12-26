@@ -82,10 +82,9 @@ pub struct PeerConfig {
     /// central /derp mux is open + registered for the whole session). A pair
     /// is floored at birth only when BOTH ends carry this.
     pub supports_derp_floor: bool,
-    /// Data-probe — the peer's overlay ENGINE answers the overlay-native
-    /// echo probe inline (guaranteed responder, netstack included). The
-    /// carrier data-probe uses the engine echo toward such peers and the
-    /// ICMP echo toward the rest. Pre-capability peer ⇒ `false` ⇒ ICMP.
+    /// The peer claims to answer the overlay-native echo. Nothing here reads it: the data
+    /// probe it was for went with #425 (rc.348). Releases up to 0.4.261 claim it all the
+    /// same, and answer nothing.
     pub supports_overlay_echo: bool,
     /// U2 — the server's relay-tier verdict for this edge, or `None` when the
     /// server didn't stamp one (pre-U2 server, or either end unflagged). When
