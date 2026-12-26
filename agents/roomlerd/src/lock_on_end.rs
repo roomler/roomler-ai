@@ -753,8 +753,12 @@ fn lock_now(_: Option<&str>) -> Result<Fell, String> {
 /// whatever the owner's policy reads while it runs (another cell sets it).
 #[cfg(test)]
 fn lock_now(_: Option<&str>) -> Result<Fell, String> {
+    shipped_tests::lock_call();
     Ok(Fell::Locked)
 }
+
+#[cfg(test)]
+mod shipped_tests;
 
 #[cfg(test)]
 mod tests {
