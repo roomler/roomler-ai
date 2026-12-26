@@ -10795,7 +10795,11 @@ another.
   look (once for a look, so a hung one is not a line at every reconnect),
   a look that took over 1 s once it ends, and every other step from the
   dial to the hello that took over 1 s (`a step on the way to the hello
-  took over 1 s`, with `step` and `took_ms`).
+  took over 1 s`, with `step` and `took_ms`). The dial itself has 10 s,
+  since a proxy that inspects TLS makes a slow one the normal case.
+- Behind the hello the overlay's start listed the interfaces once more, on
+  the same loop. That one is waited for by nothing now
+  ([overlay-communication.md](overlay-communication.md), the re-attach).
 - ⚠️ This does not give the daemon processor time. On such a computer the
   runtime's own timers can fire late too, and the 2 s with them.
 

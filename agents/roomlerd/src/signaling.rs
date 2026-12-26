@@ -1163,7 +1163,7 @@ impl Drop for ConnectedGuard {
 
 /// Aborts a task when dropped: ties a helper task (FR-103's renewal) to the
 /// loop that owns it, on every return path.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -2416,7 +2416,7 @@ async fn connect_once(
     // same hello every connection says.
     handed: Option<crate::handover::Replacement>,
 ) -> Result<(), ConnectError> {
-    let mut way = crate::host_looks::Way::begin(ctx.pump, "dial");
+    let mut way = crate::host_looks::Way::begin(ctx.pump, crate::host_looks::DIAL);
     let (mut ws, token) = if let Some(replacement) = handed {
         info!(
             server = %cfg.ws_url(),
@@ -2752,6 +2752,7 @@ async fn connect_once(
     let mut overlay_evt_tx = serving_kept(
         crate::overlay::maybe_start(
             cfg,
+            &crate::overlay::LAN,
             ctx.token.clone(),
             outbound_tx.clone(),
             overlay_view_tx.clone(),
@@ -3017,6 +3018,7 @@ async fn connect_once(
                     );
                     overlay_evt_tx = crate::overlay::maybe_start(
                         cfg,
+                        &crate::overlay::LAN,
                         ctx.token.clone(),
                         outbound_tx.clone(),
                         overlay_view_tx.clone(),
