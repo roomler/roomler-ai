@@ -253,6 +253,47 @@ test.describe('soft keyboard open, hardware keyboard — the chords with a secon
   })
 })
 
+test.describe('a key is let go at its press, whatever becomes of its release', () => {
+  // Chrome for Android with Gboard reports a hardware Backspace's press and
+  // never its release: here the key simply stays down in the browser.
+  test('a Backspace whose release never comes: one press, let go', async ({ page }) => {
+    await openSoftKeyboard(page)
+    await page.keyboard.down('Backspace')
+    const sent = await frames(page)
+    note('soft open, no release', 'Backspace', sent)
+    await expectOneOwner(page, sent, { 'hid:0x2a': 'listener' }, 'Backspace, no release')
+    await page.keyboard.up('Backspace')
+    expect(await frames(page), 'the release that comes after all').toHaveLength(2)
+  })
+
+  test('a held Backspace: one press for each keydown of the browser', async ({ page }) => {
+    await openSoftKeyboard(page)
+    for (let i = 0; i < 4; i++) await page.keyboard.down('Backspace')
+    const sent = await frames(page)
+    note('soft open, held', 'Backspace', sent)
+    expect(sent.map((f) => f.t === 'key' && f.down)).toEqual([true, false, true, false, true, false, true, false])
+  })
+
+  test('Ctrl+Backspace: Ctrl is down around it', async ({ page }) => {
+    await openSoftKeyboard(page)
+    await page.keyboard.down('Control')
+    await page.keyboard.down('Backspace')
+    await page.keyboard.up('Control')
+    const sent = await frames(page)
+    note('soft open, no release', 'Control+Backspace', sent)
+    expect(sent.map((f) => f.t === 'key' && [f.code, f.down])).toEqual([[0xe0, true], [0x2a, true], [0x2a, false], [0xe0, false]])
+  })
+
+  test('a held letter is the text of its input events, and no key', async ({ page }) => {
+    await openSoftKeyboard(page)
+    for (let i = 0; i < 3; i++) await page.keyboard.down('a')
+    await page.keyboard.up('a')
+    const sent = await frames(page)
+    note('soft open, held', 'a', sent)
+    expect(sent).toEqual(Array(3).fill({ via: 'soft-keyboard', t: 'key_text', text: 'a' }))
+  })
+})
+
 test.describe("the soft keyboard's own paths still reach the host once", () => {
   test('text typed by the OS keyboard (insertText: an input event, no keydown)', async ({ page }) => {
     await openSoftKeyboard(page)

@@ -16181,6 +16181,9 @@ export type RoutableKeyEvent = Pick<
   | 'target'
 >
 
+/** The HID usages 0xe0-0xe7 are the eight modifiers. */
+const FIRST_MODIFIER_HID = 0xe0
+
 /** What the viewer knows when a key arrives, besides the event itself. */
 export interface KeyRouteState {
   /** The pointer is over the stage (`pointerenter` / `pointerleave`). On a
@@ -16216,7 +16219,7 @@ export type KeyRoute =
    *  the host still holds is let go. `soft-keyboard`: a printable character
    *  aimed at the soft keyboard's textarea, which types it through its
    *  `input` handler (#2888). `drop`: nothing to send (an IME keydown, a
-   *  printable key's release, a `code` with no HID usage). */
+   *  `code` with no HID usage, the release of a key the host does not hold). */
   | { kind: 'untouched'; why: 'paused' | 'viewer-own' | 'soft-keyboard' | 'drop' }
   /** Ctrl+Alt+End (RDP convention) / a literal Ctrl+Alt+Del: both key
    *  directions are swallowed so no stray End or Delete reaches the host;
@@ -16240,7 +16243,7 @@ export type KeyRoute =
     }
   /** A HID key frame: a chord, a named key, Tab, a modifier. `code` is the
    *  usage BEFORE the mac Ctrl→Cmd substitution (`KeyRouteEffects.hostKeyCode`).
-   *  `tap`: a press whose release the browser will not report, so the frame
+   *  `tap`: a press whose release the browser may not report, so the frame
    *  that lets go follows at once. */
   | {
       kind: 'key'
@@ -16306,7 +16309,8 @@ function modifierBits(ev: Pick<KeyboardEvent, 'ctrlKey' | 'shiftKey' | 'altKey' 
  *  2. a key typed into one of the viewer's OWN inputs is that input's
  *     (`isViewerOwnInput`, #2869);
  *  3. the release of a key the host holds is sent, whatever the event reads as
- *     by then (#3316: Ctrl let go before the A of Ctrl+A);
+ *     by then (#3316: Ctrl let go before the A of Ctrl+A). No other release
+ *     is, a modifier's aside;
  *  4. the SAS chord, when the operator is driving the host;
  *  5. the deferred Ctrl+V, when driving (`isDeferredPasteChord`);
  *  6. `decideKeyAction`: IME and unmapped keys are dropped, a printable
@@ -16322,7 +16326,8 @@ function modifierBits(ev: Pick<KeyboardEvent, 'ctrlKey' | 'shiftKey' | 'altKey' 
  *  |-----------------------------------------|----------------------------------|
  *  | forwards a HID frame (a named key, a    | nothing — no `input` event, and  |
  *  | chord, a modifier): default prevented,  | `onKeyDown` never runs           |
- *  | propagation stopped                     |                                  |
+ *  | propagation stopped, and any key but a  |                                  |
+ *  | modifier let go at its press (`tap`)    |                                  |
  *  | leaves a printable character (no chord) | the character, through `input` — |
  *  | or a dead key UNTOUCHED                 | with the toolbar's sticky        |
  *  | (`soft-keyboard`)                       | Ctrl / Alt / Win applied; a dead |
@@ -16406,6 +16411,10 @@ export function routeKeyEvent(
   // keys as the HID usage of their position: nothing composes there, and
   // the host's own layout does.
   if (ev.key === 'Dead' && softKeyboard) return { kind: 'untouched', why: 'soft-keyboard' }
+  // What the host does not hold needs no letting go: a key aimed at the soft
+  // keyboard was let go at its press, wherever its release arrives. A modifier
+  // goes on: the host may hold it as another one (FR-13).
+  if (action.kind === 'key' && !down && action.code < FIRST_MODIFIER_HID) return { kind: 'untouched', why: 'drop' }
   const preventDefault =
     softKeyboard || shouldPreventDefault(ev, state.pointerInside, state.keyboardLocked)
   // Only on the down: a chord produces one keydown, and the mirror must not
@@ -16422,8 +16431,15 @@ export function routeKeyEvent(
     preventDefault,
     stopPropagation: driving,
     mirrorClipboard,
-    // A modifier's own up does come (usages 0xe0-0xe7).
-    ...(down && ev.metaKey && state.cmdHidesKeyUp && action.code < 0xe0 ? { tap: true as const } : {}),
+    // A press whose release may never come is let go at once: under Cmd on a
+    // Mac (#3316), and in the soft keyboard's field, where the OS keyboard sits
+    // between the key and the page. Chrome for Android with Gboard reports a
+    // hardware Backspace's press and never its release, and the host repeated
+    // it. A key held on purpose repeats through the browser's own keydowns.
+    // A modifier stays down for its chord, until its own release.
+    ...(down && action.code < FIRST_MODIFIER_HID && (softKeyboard || (ev.metaKey && state.cmdHidesKeyUp))
+      ? { tap: true as const }
+      : {}),
   }
 }
 
@@ -16491,7 +16507,7 @@ export function applyKeyRoute(
         const code = fx.hostKeyCode(route.code, route.down)
         fx.send({ t: 'key', code, down: route.down, mods: route.mods })
         if (route.tap) fx.send({ t: 'key', code, down: false, mods: route.mods })
-        else fx.held(code, route.down)
+        fx.held(code, route.down && !route.tap)
       }
       if (route.mirrorClipboard) fx.mirrorClipboard()
       return

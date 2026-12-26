@@ -365,6 +365,38 @@ describe('MobileKeyboard', () => {
       w.unmount()
     })
 
+    it("a phone's own letter (keydown and keyup named Unidentified, keyCode 229, the input between them): the component's, once", async () => {
+      const w = mount(MobileKeyboard, { props: { open: true }, attachTo: document.body })
+      const ta = w.find('textarea').element as HTMLTextAreaElement
+      const sent = withListener(() => {
+        const unnamed = { key: 'Unidentified', code: '', keyCode: 229, bubbles: true, cancelable: true }
+        ta.dispatchEvent(new KeyboardEvent('keydown', unnamed))
+        ta.value = 'a'
+        ta.dispatchEvent(new Event('input', { bubbles: true }))
+        ta.dispatchEvent(new KeyboardEvent('keyup', unnamed))
+      })
+      await flushPromises()
+      expect(sent).toEqual([])
+      expect(w.emitted('keyText')).toEqual([['a']])
+      expect(w.emitted('key')).toBeUndefined()
+      w.unmount()
+    })
+
+    it("a Backspace whose release never comes is the listener's alone, and let go", async () => {
+      const w = mount(MobileKeyboard, { props: { open: true }, attachTo: document.body })
+      const ta = w.find('textarea').element as HTMLTextAreaElement
+      const sent = withListener(() => {
+        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', code: 'Backspace', keyCode: 8, bubbles: true, cancelable: true }))
+      })
+      await flushPromises()
+      expect(sent).toEqual([
+        { t: 'key', code: 0x2a, down: true, mods: 0 },
+        { t: 'key', code: 0x2a, down: false, mods: 0 },
+      ])
+      expect(w.emitted('key')).toBeUndefined()
+      w.unmount()
+    })
+
     it("the toolbar's sticky Ctrl, then a hardware c: Ctrl+C once, from the component, and the modifier cleared", async () => {
       // `consumeModBits` in the `input` handler is the only code that turns an
       // armed toolbar modifier into a chord — the one chord mechanism a phone
