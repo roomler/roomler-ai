@@ -2092,7 +2092,7 @@ flowchart LR
 | | the install path | `installed_desktop`: the companion beside the daemon | `the companion's install path` |
 | | the daemon's own token | `respawn_context_for_self`: is this the SYSTEM service? | `the daemon's own token (…)` |
 | | the start | `start_desktop`, #3848's, with its session choice: the SYSTEM service starts the tray in the console session as its person (`WTSQueryUserToken`, `CreateEnvironmentBlock`, `CreateProcessAsUserW`), the person's own daemon a plain `CreateProcessW` in its session; since #3887 with `--for-prompt` (§10.6) | `the start in the console session (…)`, or `the start in the daemon's own session (…)` |
-| macOS: `start_tray`, [`companion.rs:2339`](../agents/roomlerd/src/companion.rs#L2339), then `start_persons_tray`, [`:2383`](../agents/roomlerd/src/companion.rs#L2383); `TrayStep`, [`:2154`](../agents/roomlerd/src/companion.rs#L2154) | the app | `/Applications/Roomler.app` exists | `the companion's app bundle (…)` |
+| macOS: `start_tray`, [`companion.rs:2340`](../agents/roomlerd/src/companion.rs#L2340), then `start_persons_tray`, [`:2384`](../agents/roomlerd/src/companion.rs#L2384); `TrayStep`, [`:2154`](../agents/roomlerd/src/companion.rs#L2154) | the app | `/Applications/Roomler.app` exists | `the companion's app bundle (…)` |
 | | whose tray (#4054) | `person_at_the_screen`: the uid that owns `/dev/console`, one `stat` in the daemon. At the login window there is nobody, and a daemon that runs as a person counts only that person | `the console's owner (/dev/console)` |
 | | the tray check | `companion_running_for_uid`: `pgrep -x -u <uid> roomler-desktop`, that person's app and nobody else's | `the process list (pgrep)` |
 | | the account | `a_persons_account`: a system account that holds the console (Setup Assistant's) gets no app. Asked only for a start | `the account database (…)` |
@@ -2130,7 +2130,7 @@ flowchart LR
     their home, and a login starts no app for them, as before.
   - Root opens the bundle only when it is root's own and nobody else can write it. The package installs
     it so (`0:0`, folders and the program `755`, `Info.plist` `644`), and the installer's CI job checks
-    that. The rule is the one root starts a person's program by (`one_row::not_roots_alone`).
+    that. The rule is the one `one-row` starts a person's child by (`one_row::not_roots_alone`).
   - Two rows open nothing. A person with no LaunchAgent has no per-user half there, so their app would
     have no daemon to ask (§10.8.1), and the question is said to have no surface.
   - Any other refusal of launchd's, an owner of the console that is not a person, a person who has left
@@ -2268,7 +2268,7 @@ Now the start says what it is for, and the tour waits for the person's own start
 | The start | Made by | Its argument | The tour, while it is not done |
 |---|---|---|---|
 | for a question or a banner, Windows and Linux | the daemon's `start_tray`: Windows [`companion.rs:2007`](../agents/roomlerd/src/companion.rs#L2007), Linux [`:2431`](../agents/roomlerd/src/companion.rs#L2431) | `--for-prompt` (`FOR_PROMPT_ARG`, `crates/agent-core/src/companion_autostart.rs:36`) | held back: the companion stays in the tray, and the question's or the banner's own window shows as before |
-| for a question, macOS | the daemon's `launchctl kickstart` ([`companion.rs:2383`](../agents/roomlerd/src/companion.rs#L2383)) | none: launchd's start carries none | the companion asks the daemon why it came (below), and holds the tour back when there is a question |
+| for a question, macOS | the daemon's `launchctl kickstart` ([`companion.rs:2384`](../agents/roomlerd/src/companion.rs#L2384)) | none: launchd's start carries none | the companion asks the daemon why it came (below), and holds the tour back when there is a question |
 | for a question, macOS, a person with no LaunchAgent of the app (#4054) | a one-row Mac's root daemon's opening of the app in their session (§10.4) | `--for-prompt` | held back, as on Windows and Linux |
 | at login | the `Run` value, the XDG entry, the LaunchAgent | `--autostart` (macOS: none) | shows |
 | after install | `launch_once` | `--first-run` | shows |

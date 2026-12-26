@@ -2281,8 +2281,9 @@ const MAC_BUNDLE_PARTS: [(&str, crate::one_row::Expected); 5] = {
 /// #4054 — why root does not open the installed app, if it does not: root opens
 /// the bundle only when it is root's own and nobody else can write it. Each of
 /// [`MAC_BUNDLE_PARTS`], as `lstat` reads it (its owner and full mode), by the
-/// rule root starts a person's program by ([`crate::one_row::not_roots_alone`]).
-/// The package installs it so, and CI's install of it checks that.
+/// rule `one-row` starts a person's child by
+/// ([`crate::one_row::not_roots_alone`]). The package installs it so, and CI's
+/// install of it checks that.
 #[cfg(any(target_os = "macos", test))]
 fn bundle_refusal(lstat: impl Fn(&str) -> std::io::Result<(u32, u32)>) -> Option<String> {
     MAC_BUNDLE_PARTS.iter().find_map(|(part, want)| {
@@ -2781,7 +2782,9 @@ fn start_tray(
 /// process start on Windows; `pgrep` and `launchctl kickstart`
 /// on macOS: tens to a few hundred milliseconds) takes well under half of
 /// it, which one start in flight needs to answer a prompt that asks just
-/// after another start began (`one_in_flight`'s cost).
+/// after another start began (`one_in_flight`'s cost). #4054 — a Mac's start
+/// that opens the app takes half a second more ([`LAUNCHD_ASKED_AGAIN_AFTER`]);
+/// the opening itself took 0.2 s on a hosted Mac whose person had run it before.
 #[cfg(any(target_os = "windows", unix))]
 const TRAY_START_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
 

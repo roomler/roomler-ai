@@ -1764,10 +1764,9 @@ pub enum Expected {
 
 /// FR-147 D1, #4054 — why `path`, as `lstat` read it (owner and full mode), is
 /// not root's own with nobody else to write it: a link, something other than
-/// `want`, not uid 0's, or writable by group or others. `None`: it is. The one
-/// rule for what root starts for a person: this package's program
-/// ([`program_refusal`]), and on a Mac the menu-bar app
-/// (`companion::bundle_refusal`).
+/// `want`, not uid 0's, or writable by group or others. `None`: it is. One rule
+/// for the program root starts as a person here ([`program_refusal`]) and for
+/// the menu-bar app it opens for one (`companion::bundle_refusal`).
 pub fn not_roots_alone(
     path: &str,
     want: Expected,
