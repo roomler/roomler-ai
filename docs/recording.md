@@ -827,7 +827,7 @@ flowchart LR
   of their own, so the refusal arrives, with its words.
 - **An attended recording is never asked.** The watch over a remote recording
   asks who is signed in only while the recording is unattended: `follow`
-  (`recording/remote.rs:2146`), and `grace_watch` for a detached recording
+  (`recording/remote.rs:2152`), and `grace_watch` for a detached recording
   (`recording/remote.rs:430`). A local recording has no watch at all. So a
   person's own recording, or a recording of their screen with the banner up,
   runs on through a hung logind. logind cannot switch sessions while it hangs.

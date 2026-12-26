@@ -2401,9 +2401,6 @@ jobs:
       - name: Clippy roomlerd (recording, incl. tests)
         if: matrix.part == 1
         run: cargo clippy -p roomlerd --features recording,openh264-encoder,synthetic-frame-source --tests -- -D warnings
-      # #3471 — and who is signed in at the console, asked of a session manager
-      # that does not answer: neither the hello, nor the tray's status, nor a
-      # timer waits for it, and a start is refused.
       - name: The identity rule — unit tests (the table, argv, env, impersonation, a console lookup that hangs)
         if: matrix.part == 1
         run: cargo test -p roomlerd --lib --features recording,openh264-encoder,synthetic-frame-source -- recording::launch recording::remote::console_lookup_tests --nocapture
