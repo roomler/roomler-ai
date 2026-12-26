@@ -481,6 +481,22 @@ describe('#5280: the socket comes back while the camera question is open', () =>
     expectNothingLeft()
   })
 
+  it('a rejoin that gives up says why, and the join adds nothing', async () => {
+    await joinToTheQuestion()
+    // The room moves again in every pass, up to the last one the store makes.
+    vi.mocked(rooms.joinCall).mockImplementation(async () => {
+      wire.members.add(wire.connectionId!)
+      wire.handlers.get('media:room_closed')!({ room_id: 'A', reason: 'rehomed' })
+      return undefined as never
+    })
+    await socketBack('c2')
+    await asked[0].grant()
+    expect(words).toHaveLength(1)
+    expect(words[0]).toContain('kept moving while the call was joined again')
+    expect(readyToJoin()).toBe(true)
+    expectNothingLeft()
+  })
+
   it('the person has gone on to another page: the call runs there, with one camera', async () => {
     await joinToTheQuestion()
     await router.push('/tenant/T')
