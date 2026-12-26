@@ -14,6 +14,8 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { flushPromises, shallowMount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createVuetify } from 'vuetify'
+import * as components from 'vuetify/components'
+import * as directives from 'vuetify/directives'
 import { createMemoryHistory, createRouter } from 'vue-router'
 
 import i18n from '@/plugins/i18n'
@@ -71,7 +73,7 @@ async function openPage(path: string): Promise<void> {
   await router.push(path)
   await router.isReady()
   shell = shallowMount(AppLayout, {
-    global: { plugins: [router, createVuetify(), i18n] },
+    global: { plugins: [router, createVuetify({ components, directives }), i18n] },
   })
   await settle()
 }

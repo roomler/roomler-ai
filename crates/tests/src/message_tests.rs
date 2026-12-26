@@ -433,9 +433,7 @@ async fn unread_counts_hold_the_callers_rooms_only() {
     let member = &tenant.member.access_token;
     let [joined, quiet, other] = [0, 1, 2].map(|i| tenant.rooms[i].id.as_str());
 
-    for room in [joined, quiet, other] {
-        join(&app, tid, room, admin).await;
-    }
+    // The admin made the rooms, and is a member of each from there.
     join(&app, tid, joined, member).await;
     join(&app, tid, quiet, member).await;
     say(&app, tid, joined, admin, 3).await;
@@ -498,7 +496,6 @@ async fn unread_counts_of_a_foreign_organisation_are_a_404() {
     let outsider = app.seed_tenant("unreadcounts2b").await;
     let tid = &tenant.tenant_id;
     let room = tenant.rooms[0].id.as_str();
-    join(&app, tid, room, &tenant.admin.access_token).await;
     join(&app, tid, room, &tenant.member.access_token).await;
     say(&app, tid, room, &tenant.admin.access_token, 1).await;
 
