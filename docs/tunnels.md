@@ -3055,7 +3055,7 @@ is theirs.
 
 | id | what it is | who sends it |
 |---|---|---|
-| `machine_id` | a hash of the client's name, the `HOSTNAME` variable (`COMPUTERNAME` on Windows, `unknown` when it is not set), the OS and the architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1587`) | every client; every server keys by it |
+| `machine_id` | a hash of the client's name, the `HOSTNAME` variable (`COMPUTERNAME` on Windows, `unknown` when it is not set), the OS and the architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1634`) | every client; every server keys by it |
 | `instance_id` | 32 lowercase hex characters the install made at random and keeps on its machine ([FR-159](fr/FR-159-tunnel-client-identity.md) D1) | an FR-159 client, beside `machine_id` (D2): `roomler enroll` and the setup wizard from FR-159's P2 on ([below](#a-tunnel-clients-own-id-fr-159)) |
 
 The `machine_id` is a guess at the machine. Where `HOSTNAME` is not set, two machines
@@ -3063,7 +3063,7 @@ enrolled under one name in one org send one hash, and the second lands on the fi
 row (#4479). The `instance_id` is the install's own. A row keeps the `machine_id` it was
 made with for good, because the client's overlay node is keyed by it, and it holds an
 `instance_id` once an FR-159 client has claimed it (`TunnelClient`,
-`crates/remote_control/src/models.rs:4074`). A row an FR-159 client creates takes its
+`crates/remote_control/src/models.rs:4266`). A row an FR-159 client creates takes its
 `instance_id` as its `machine_id` too (`create_row`, `routes/tunnel.rs:490`), so no legacy hash
 ever finds it.
 
@@ -3135,6 +3135,13 @@ When the update matches nothing the DAO reads the row again to tell why:
 | holds this request's own `instance_id` (one config enrolling twice at once) | `Revived` | the row, revived within the scope: never a second insert, which the unique index would refuse |
 | holds none, and the scope no longer holds (removed meanwhile) | `OutOfScope` | 409 `REMOVED_TUNNEL_CLIENT`, as a revival that lost its scope is |
 
+**A claim is for good.** Removing a client keeps its row's `instance_id`, and so does a revival by
+the `machine_id` alone. So when a machine that was set back to an earlier state is enrolled with
+an older client, it can get its removed row back, and its next enrollment with an FR-159 client
+still makes a second row: the row holds an id that the machine lost with its folder (the outcome
+table, "that row holds another `instance_id`"). The client names the row it leaves behind; remove
+that one. Read on Windows on 2026-12-26.
+
 **A row two machines share splits** over their two enrollments. The other machine keeps
 working on the row with the token it has (D3), and moves to a row of its own at its own
 next enrollment:
@@ -3189,9 +3196,9 @@ function, `enroll_ids` (`agents/roomler-cli/src/identity.rs:90`). The wizard pas
 tunnel dependency.
 
 - **`machine_id`** is the legacy hash, byte for byte (`legacy_machine_id`,
-  `agents/roomler-cli/src/cli.rs:1598`), pinned by a test to values computed from the
+  `agents/roomler-cli/src/cli.rs:1645`), pinned by a test to values computed from the
   derivation before FR-159. Its two environment reads stay in `cli.rs` (`hostname_lossy`,
-  `:1617`), by design: they are part of the hash.
+  `:1664`), by design: they are part of the hash.
 - **`instance_id`** is kept in a file of its own beside the config,
   `<config file name>.instance-id` (`id_file_path`, `identity.rs:73`): `config.toml.instance-id`,
   or beside the path `--config` names. Not inside `config.toml`: every released writer of that
@@ -3258,7 +3265,7 @@ makes no file.
 | no id: the switch is off, the file cannot be read, the OS gives no random bytes, or the file cannot be written | `Enrolling without this client's own id, as an older client does`, and why (`identity.rs:53`) |
 | a file made on another machine or before this machine was renamed, or not an id, is replaced | the file, and why a new id is made |
 | a request that carried an id is answered without `keyed_by`, or with `keyed_by: machine_id` | the server keyed the client the old way (an older server, or its switch is off); the client keeps its id, and its next enrollment against a server that reads it claims the row (`keyed_note`, `:351`) |
-| a new id, where the config it replaces held another row's credential | that row, named by the old token's `sub`, read without verifying it, stays in the organization's list: remove it there if no other machine uses it (`left_behind`, `:379`). The line says the client enrolled with an id of its own only when the answer's `keyed_by` is `instance_id` |
+| a new id, where the config it replaces held another row's credential | that row, named by the old token's `sub`, read without verifying it, stays in the organization's list: remove it there if no other machine uses it (`left_behind`, `:379`). The line says the client enrolled with an id of its own only when the answer's `keyed_by` is `instance_id`. The row is in the list of the organization the replaced config was enrolled in, which can be another one than the new row's |
 
 `roomler enroll` prints each line. The wizard shows the first, the second and the fourth as
 preflight warnings, and logs the third.
@@ -3294,7 +3301,7 @@ or said not to be used, the two places are compared (`one_place`, `config.rs:279
   config keeps it. Once the profile has synced, the others find none, and each one enrolled
   there is a client of its own.
 - **An uninstall** with `install.ps1 -Uninstall` keeps the client's `config` folder and removes
-  the rest of its install folder (`scripts/install.ps1:614-622`).
+  the rest of its install folder (`scripts/install.ps1:622-650`).
 
 | switch | off means |
 |---|---|
@@ -3308,6 +3315,19 @@ The tests: `identity.rs`'s; the move's in `config.rs`, each in a test's own fold
 request and answer in `tunnel_enroll.rs`; `a_windows_machine_names_itself_from_the_os` in
 `machine.rs`; and the wizard's `every_override_the_wizard_reads_is_refused_when_elevated`
 (`launch.rs:777`), which scans `identity.rs` and `config.rs`.
+
+**Read in the field,** by the rows of the organization's list (`GET
+/api/tenant/{tenant_id}/tunnel-client`):
+
+| what | before FR-159 | with the client's own id |
+|---|---|---|
+| two Linux machines, one name, `HOSTNAME` not set | one row for both | two rows |
+| one Linux machine, `HOSTNAME` set and then not set | two rows | one row |
+| a client from before FR-159, updated and enrolled again (Linux; Windows through the wizard) | a guard, no failing read | the same row; on macOS not read yet |
+| two machines that shared one row, both enrolled again | one row | two rows, and the first to enroll keeps the old one |
+| two Windows machines with names of their own, one enrolled again | a guard, no failing read | two rows, then two |
+
+The releases and the runs are in [FR-159](fr/FR-159-tunnel-client-identity.md)'s field log.
 
 ## What ends a tunnel client
 
@@ -3940,7 +3960,7 @@ client; a second use answers 401 `This enrollment token has already been used`, 
 a retryable 503 means the server could not check, with the token still good. The
 client's `machine_id` is a hash of `--name`, the `HOSTNAME` environment variable
 (`COMPUTERNAME` on Windows, `unknown` where it is not set), the OS and the
-architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1587`), so running
+architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1634`), so running
 `enroll` again with the same name, in the same environment, re-enrolls the same client.
 The variable is often not set on Linux and macOS, and two machines enrolled there under
 one name then send one id, so the server takes the second for the first (#4479);
