@@ -1721,6 +1721,19 @@ pub struct AgentConfig {
     /// console or the daemon's own account.
     #[serde(default)]
     pub lock_one_flight: Option<bool>,
+    /// #4853 (FR-164) — whether the lock `lock_on_end` owes waits up to 20 s
+    /// when the last session was DROPPED (its peer, its socket or its picture
+    /// was lost), for its controller to come back. Unset or `true` (the
+    /// built-in): it waits, and any other end locks at once. `false`, the kill
+    /// switch: every end locks at once, as before #4853, and a lock that waits
+    /// is taken at the set. `ROOMLERD_LOCK_ON_END_GRACE` wins when set. Read
+    /// LIVE: re-seeded after a local `ConfigSet` of the key.
+    ///
+    /// ⚠️ Device-owned, as `lock_on_end` is: never pushed, absent from
+    /// `DesiredConfig`, and set over the LocalAPI only by the person at the
+    /// console or the daemon's own account.
+    #[serde(default)]
+    pub lock_on_end_grace: Option<bool>,
     /// FR-108 — whether a controller's display match may switch this host's
     /// display mode: `auto` (the default: only while nobody is using this
     /// screen), `always` (whenever asked, rc.191's behaviour) or `never`. Read
@@ -3310,6 +3323,7 @@ pub fn test_fixture() -> AgentConfig {
         lock_on_end: Default::default(),
         lock_from_session: None,
         lock_one_flight: None,
+        lock_on_end_grace: None,
         display_match: Default::default(),
         peer_auth: Default::default(),
         rc_clipboard: Default::default(),

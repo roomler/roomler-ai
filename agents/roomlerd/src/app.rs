@@ -5643,6 +5643,8 @@ async fn run_cmd(
     // FR-164 P2a — and how the lock readings wait (live too; a daemon that
     // starts with the switch off says so once).
     roomlerd::lock_state::adopt_one_flight(cfg.lock_one_flight);
+    // #4853 — and whether a dropped session's lock waits (live too).
+    roomlerd::lock_on_end::adopt_grace(cfg.lock_on_end_grace);
     // FR-108 — the owner's display-match policy, likewise device-only, and the
     // presence sampler from here on (Windows), so a request mid-session can
     // tell the controller's input from a person's.

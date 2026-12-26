@@ -11545,6 +11545,9 @@ mod tests {
             "lock_from_session",
             // FR-164 P2a — and how its lock readings wait.
             "lock_one_flight",
+            // #4853 — and whether its lock waits for a dropped session's
+            // controller.
+            "lock_on_end_grace",
             // FR-108 — whether a controller may switch this device's display.
             // A server that could set it could take every screen it reaches.
             "display_match",

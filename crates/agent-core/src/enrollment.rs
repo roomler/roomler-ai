@@ -742,6 +742,7 @@ fn fresh_config(issued: Issued) -> AgentConfig {
         lock_from_session: None,
         // FR-164 P2a — each kind of lock reading shares one reading in flight.
         lock_one_flight: None,
+        lock_on_end_grace: None,
         // FR-108 — display match only while nobody is using the screen.
         display_match: Default::default(),
         // FR-100 P1c — check every browser that offers a session; refuse none.

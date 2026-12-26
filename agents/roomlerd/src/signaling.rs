@@ -1917,6 +1917,8 @@ pub async fn run(
                 // P5/A2 — a fatal goodbye is a PERMANENT stop (the row is gone);
                 // no restart will run the boot reconciler, so drop any exit-node
                 // split-default now or the host stays blackholed until reboot.
+                // #4853 — and a lock that waits is taken before any of it.
+                crate::lock_on_end::before_exit("removed");
                 crate::purge_exit_routes();
                 crate::run_end::exit_removed();
             }
@@ -1992,6 +1994,8 @@ pub async fn run(
                     write_replaced_sentinel(&message, displacements);
                     // P5/A2 — bypasses RAII; drop any exit-node split-default so
                     // a duel-losing instance doesn't leave the host blackholed.
+                    // #4853 — and a lock that waits is taken before it.
+                    crate::lock_on_end::before_exit("duel_lost");
                     crate::purge_exit_routes();
                     crate::run_end::exit_duel_lost();
                 }
@@ -3955,7 +3959,7 @@ async fn connect_once(
                 crate::gpu_clock::on_sessions_changed(peers.len());
                 setups.end(&sid);
                 crate::extauth::end_session(remote_cfg, sid);
-                indicator.hide_session(sid.to_hex());
+                indicator.hide_session(sid.to_hex(), crate::lock_on_end::End::AtOnce);
                 watchdog::tick(ctx.pump);
             }
             Some(reap) = tunnel_reap_rx.recv() => {
@@ -6457,7 +6461,18 @@ async fn handle_server_msg(
             // "Being viewed by X" is only true once pixels actually flow.
             // FR-99 P3b, FR-164 — the start first, with the device's lock ask
             // and `auto`'s reading off the runtime: `show_session_full` takes it.
-            crate::lock_on_end::read_start(session_id, lock_ask).await;
+            // #4853 — and whose session it is: a lock that waits for another
+            // controller falls here, before this one's answer leaves. An
+            // outside viewer (FR-52) is nobody a lock waits for.
+            let controller =
+                record_meta
+                    .filter(|_| !external)
+                    .map(|meta| crate::lock_on_end::Controller {
+                        org: crate::delegate::org_key(ctx.is_primary, &ctx.label)
+                            .map(str::to_string),
+                        user: meta.controller_user_id,
+                    });
+            crate::lock_on_end::read_start(session_id, lock_ask, controller).await;
             indicator.show_session_full(
                 session_id,
                 banner_name,
@@ -6483,9 +6498,13 @@ async fn handle_server_msg(
                 // (dropping a WebRTC peer frees none of its sockets) and take
                 // down the banner just raised for it (found in review).
                 // FR-99 P3: a session that never went live has no say in
-                // locking the screen.
+                // locking the screen. #4853: a live one whose re-offer this
+                // answered lost its socket, which is a drop.
                 crate::lock_on_end::session_aborted(session_id);
-                indicator.hide_session(session_id.to_hex());
+                indicator.hide_session(
+                    session_id.to_hex(),
+                    crate::lock_on_end::End::Dropped(std::time::Instant::now()),
+                );
                 close_within_budget(peer.close(), session_id, "answer_send_failed").await;
                 // #3468, from review — the session ends here, for a recording it held too.
                 #[cfg(feature = "recording")]
@@ -6570,6 +6589,14 @@ async fn handle_server_msg(
             // its recording lives — P1e-mac.)
             #[cfg(feature = "recording")]
             crate::recording::remote::session_ended(session_id);
+            // #4853 — whether the session was lost or ended, for the lock its
+            // end may owe: weighed while the table still holds it.
+            let how = crate::lock_on_end::by_server(
+                reason,
+                limit.as_deref(),
+                peers.held(&session_id),
+                std::time::Instant::now(),
+            );
             // FR-138 — a kept session too: the server refused its claim.
             if let Some(peer) = peers.take(&session_id, "terminate") {
                 // FR-101 P3 — the audit's last sample, before the close.
@@ -6600,7 +6627,7 @@ async fn handle_server_msg(
             // (FR-52 P4 — an external session's binding already ended ahead
             // of the delegation branch, which a delegated Terminate never
             // gets past.)
-            indicator.hide_session(session_id.to_hex());
+            indicator.hide_session(session_id.to_hex(), how);
         }
 
         ServerMsg::Error {
@@ -10046,7 +10073,7 @@ async fn end_in_gap<P: TablePeer>(
     #[cfg(feature = "recording")]
     crate::recording::remote::host_ended(sid);
     table.queue_end(end.terminate(sid));
-    indicator.hide_session(sid.to_hex());
+    indicator.hide_session(sid.to_hex(), crate::lock_on_end::End::AtOnce);
 }
 
 /// #3857, #3888 — what the WS loop hands an RC prompt's consent task: what
