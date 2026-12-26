@@ -6,6 +6,35 @@
 # deletes it: about 5 ms after that step's last line in the run that showed this. A step
 # of ours that outlives its action would do it again, so one such end a run passes (-Before).
 # Dot-source it; it does nothing by itself. chance-3010-test.ps1 holds the rule.
+# Since DropNeedlessRestart (restart-question.ps1) such a run ends 0, and is only told of.
+# What is left for the rule is one where a file that was moved aside waits as well.
+
+# Who has roomlerd.exe open in that moment: Windows' own trace of processes and file calls
+# beside one run, kept for its reader only where the case came about. A second or two a run.
+function Start-FileTrace {
+  $script:traceFile = Join-Path $env:RUNNER_TEMP 'smoke-5216.etl'
+  Remove-Item -LiteralPath $traceFile -Force -ErrorAction SilentlyContinue
+  & logman.exe start 'NT Kernel Logger' -p 'Windows Kernel Trace' 0x06000201 -o $traceFile -f bin -max 400 -bs 1024 -nb 64 256 -ets | Out-Null
+  # Somebody else's trace runs already: then this run goes without, and fails nothing.
+  $script:traced = $LASTEXITCODE -eq 0
+  if (-not $script:traced) { Write-Host "no trace beside this run: logman exited $LASTEXITCODE" }
+  $global:LASTEXITCODE = 0
+}
+function Stop-FileTrace([string]$label, [string]$log) {
+  if ($script:traced) { & logman.exe stop 'NT Kernel Logger' -ets | Out-Null; $global:LASTEXITCODE = 0 }
+  if (@(Select-String -LiteralPath $log -Pattern 'Info 1903\..*Deleting file .*\\Roomler\\roomlerd\.exe\.' -ErrorAction SilentlyContinue)) {
+    Write-Host "::notice title=#5216 open for a moment::${label}: roomlerd.exe was open as the old product's removal deleted it$(if ($script:traced) { '; the artifact who-had-roomlerd-open says who' })"
+    if ($script:traced) {
+      $to = Join-Path $env:RUNNER_TEMP 'who-had-roomlerd-open'
+      New-Item -ItemType Directory -Path $to -Force | Out-Null
+      Move-Item -LiteralPath $traceFile -Destination (Join-Path $to "$label.etl") -Force
+      Copy-Item -LiteralPath $log -Destination $to -Force
+      Get-Process | Sort-Object Id | ForEach-Object { "$($_.Id) $($_.ProcessName)" } | Set-Content -LiteralPath (Join-Path $to "$label.processes.txt")
+      'WHO_HAD_ROOMLERD_OPEN=1' | Out-File -FilePath $env:GITHUB_ENV -Append
+    }
+  }
+  Remove-Item -LiteralPath $traceFile -Force -ErrorAction SilentlyContinue
+}
 
 # Every pending operation of the next boot that names a file in the install folder.
 function Get-Pending([string]$under = "$env:ProgramFiles\Roomler") {
