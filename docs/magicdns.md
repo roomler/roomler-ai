@@ -180,8 +180,7 @@ flowchart LR
   ACL's port rules do not apply to the device itself. A peer's packet to 953 or
   954 is dropped in the utun, so there is one door. The Mac's own programs, its
   guests and a host on its LAN that sends to the overlay address reach the two
-  ports as they reached 53 before. So does a peer of a second organisation on
-  this Mac: that one's utun drops only what is for its own address.
+  ports as they reached 53 before.
 - **What no longer answers there:** port 53 of the overlay address for a guest
   or a LAN host. Their packets reach the Mac on another interface and never
   pass the utun. A guest set by hand to that address as its DNS server goes
