@@ -172,7 +172,7 @@ sequenceDiagram
 
 | Moment | Where | What happens |
 |---|---|---|
-| Join | `ConferenceView.vue:675`, `stores/rooms.ts:273` `callConnectionId`, `:279` `joinCall`; server `call.rs:163`, `dao/room.rs:749` `join_participant` | The page waits up to `CALL_SOCKET_WAIT_MS` (`rooms.ts:263`, 10 s) for its socket's id (`stores/ws.ts:971` `waitForConnectionId`; the id comes with the `connected` frame, `ws.ts:407`), then starts the call and joins naming it. Past the bound it starts and joins nothing, and says why: "Failed to join call: Not connected to the server…" (`ConferenceView.vue:741`). A join on a connection that already holds a session closes that one first |
+| Join | `ConferenceView.vue:675`, `stores/rooms.ts:274` `callConnectionId`, `:280` `joinCall`; server `call.rs:171`, `dao/room.rs:749` `join_participant` | The page waits up to `CALL_SOCKET_WAIT_MS` (`rooms.ts:264`, 10 s) for its socket's id (`stores/ws.ts:993` `waitForConnectionId`; the id comes with the `connected` frame, `ws.ts:410`), then starts the call and joins naming it. Past the bound it starts and joins nothing, and says why: "Failed to join call: Not connected to the server…" (`ConferenceView.vue:741`). A join on a connection that already holds a session closes that one first |
 | A join that fails | `ConferenceView.vue:766` `leaveFailedJoin` | The page goes back to "Ready to join?" and leaves nothing behind (#5274): the store's `leaveRoom` stops the camera and the microphone and leaves the media room, the page says why, and then `leaveCall` tells the server, once more after 2 s if that fails. The Join button waits for that leave, 5 s at most ([below](#a-media-worker-that-does-not-answer-5302)). Not when the session ended (the store has left by itself), and not without a socket (a leave with no id would close the person's sessions on other devices). The list of participants is not part of the join: the call opens, and a failed read of it is asked again after 2, 5 and 15 s (`:630` `readParticipants`). A refused camera, or none, is told by the first click, and the next click joins without it, to listen (`:692`) |
 | A shared screen | `stores/conference.ts:736` `startScreenShare` | Its picker and the server's answer both take their time, and what ends the share meanwhile wins (#5274): a hang-up, a rejoin (it brings another transport, which is what the share compares), or "Stop sharing" in the browser's own bar. The screen's track stops then, and nothing is said. A share that fails by itself stops the track too, and the page says why. One picker at a time |
 | Leave | `rooms.ts:288` `leaveCall`, `call.rs:236`, `finalize_call_leave_db` (`call.rs:313`), `leave_participant` (`dao/room.rs:951`) | Names the socket's id at leave time and closes that connection's open session. With no body (older clients) it closes every open session of the person in the room |
@@ -234,10 +234,10 @@ the click, against a real API, and reads the outcome from the server's participa
 One connection's messages run one after another (`crates/api/src/ws/handler.rs:496`),
 so a request to the media worker that is not answered holds everything the person sends
 behind it. On production the first track of one join had no answer for about a minute, and
-the `media:leave` sent behind it was acted on only after that. Whether the worker or the
-browser's side of the connection stood still that time is not known. The wait has an end
-either way: each step that asks the worker something for a person's message is answered
-within 3 s or given up.
+the `media:leave` sent behind it was acted on only after that. What stood still that time is
+not known, and the worker is one of several things a message waits for (see the log, below).
+Its part of the wait has an end now: each step that asks the worker something for a person's
+message is answered within 3 s or given up.
 
 ```mermaid
 sequenceDiagram
@@ -259,7 +259,7 @@ sequenceDiagram
 
 | `kind` in the log | The message that waits | What else its 3 s hold |
 |---|---|---|
-| `create_router` | the join, or `call/start`, that opens the room | |
+| `create_router` | the join, or `call/start`, that opens the room | a `call/start` goes on without its answer (`call.rs:60`): the call has begun, so its members are told, and the first join asks for the router again |
 | `create_transports` | `media:join` | both transports: one without the other is no seat |
 | `connect_transport` | `media:connect_transport` | |
 | `produce` | `media:produce` | |
@@ -269,21 +269,31 @@ sequenceDiagram
 
 | Bound | Where | Why this long |
 |---|---|---|
-| 3 s a step | `ANSWER_WITHIN`, `media/answer.rs:33`; asked in `Question::answer` (`:124`) | A page waits 10 s for an answer (`stores/ws.ts:949` `waitForMessage`), and a join's first track waits for two steps in a row, its transport's connect and the produce. Both and the way there and back fit |
-| 120 s for a late answer | `LATE_WITHIN`, `media/answer.rs:39` | A request given up is not taken back, because the worker may still run it: its task waits on, and drops what comes, which closes it. After 120 s the task lets go, or a request that is never answered would keep a transport's ports for the life of the process |
+| 3 s a step | `ANSWER_WITHIN`, `media/answer.rs:37`; asked in `Question::answer` (`:131`) | A page waits 10 s for an answer (`stores/ws.ts:949` `waitForMessage`), and a join's first track waits for two steps in a row, its transport's connect and the produce. For a person who is alone in the call both and the way there and back fit. With others there, a consume and a view report can be ahead of them, which is 12 s if the worker answers none of the four: the page's own wait ends first, and it says so in its own words |
+| 120 s for a late answer | `LATE_WITHIN`, `media/answer.rs:46` | A request given up is not taken back, because the worker may still run it: its task waits on, and drops what comes, which closes it. After 120 s the task lets go, or a request that is never answered would keep a transport's ports for the life of the process; what comes even later stays in the worker until its transport or its router closes, and a router for good |
 | 5 s on the bus | `forward_media_cmd`, `media_cluster.rs:222` | A command forwarded to the pod that serves the call waits longer than that pod waits for its worker. At the bus's usual 2 s a live pod with a slow worker was taken for a dead one, and lost its claim on the call. A view report keeps the 2 s: one that is lost costs no claim, and the next one follows |
-| 5 s for the leave | `LEAVE_WAIT_MS`, `ConferenceView.vue:746` | The Join button waits for the leave of a join that failed, so that a leave that arrives late does not end the next join. Past 5 s the page takes a new socket (`stores/ws.ts:345` `forceRedial`): the server ends the old connection's part of the call at its close, the next join waits for the new connection's id, and the late leave does not name that one |
+| 5 s for the leave | `LEAVE_WAIT_MS`, `ConferenceView.vue:746` | The Join button waits for the leave of a join that failed, so that a leave that arrives late does not end the next join. Past 5 s the page takes a new socket (`stores/ws.ts:345` `forceRedial`): the server ends the old connection's part of the call at its close, the next join waits for the new connection's id, and the late leave does not name that one. Only while the person is still on that page: from another one they can be joining another call on this socket, or be in a remote-control session signalled over it |
 
-The page ends its wait for the command that `request` names (`stores/conference.ts:473`
-`handleMediaError`, `stores/ws.ts:972` `failWait`): a track that failed ends the join with
-the server's words, a join that failed is asked once more at once, and another person's track
-that failed no longer holds back the next one. A page that hears nothing at all says so after
-its own 10 s.
+The page ends its wait for the command that `request` names (`stores/conference.ts:476`
+`handleMediaError`, `stores/ws.ts:974` `failWait`): a track that failed ends the join with
+the server's words, and a join that failed is asked once more at once. So is another person's
+track (`stores/conference.ts:591` `consumeProducer`): if the second ask fails too, the console
+has one line, and the next track is asked for. A join that the server refused comes without its
+name, so the page waits out its 10 s, asks once more, and then says what the server said
+(`stores/ws.ts:983` `noteWait`). A page that hears nothing at all says so after its own 10 s.
 
 In the server's log, `the media worker did not answer in time; the request is given up` is the
 one warning of a step that was given up, and `the media worker answered a request that was
-given up` says how long it took (`took_ms`). A page that waited in vain while its pod wrote
-neither was not kept waiting by the worker: look at its connection.
+given up` says how long it took (`took_ms`). Read them in the log of the pod that **serves** the
+call: a command forwarded from the pod of the person's socket asks the worker there. A page that
+waited in vain while the serving pod wrote neither was not kept waiting by the worker, and that
+is all it says. A join waits for these as well, and none of them writes that line:
+
+- MongoDB: a join is admitted before and after it is seated (`ws_media.rs:279`, `:546`), and
+  the org is read for its plan (`:492`);
+- Redis: which pod serves the call, and its claim (`media_cluster.rs:85`, `:136`);
+- the bus between the pods, for a forwarded command and for its answer;
+- the page's own connection.
 
 ### A call follows its page's socket (#5041)
 
