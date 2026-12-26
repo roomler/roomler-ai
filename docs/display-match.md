@@ -130,7 +130,7 @@ That clock moves for every input, and FR-108's P0 measured both kinds moving it:
 
 A move within 250 ms of a machine input is that input
 ([`presence.rs:58`](../agents/roomlerd/src/presence.rs#L58) `MACHINE_SLACK_MS`). A sampler reads the clock
-every 500 ms from the worker's start ([`presence.rs:495`](../agents/roomlerd/src/presence.rs#L495) `start`),
+every 500 ms from the worker's start ([`presence.rs:513`](../agents/roomlerd/src/presence.rs#L513) `start`),
 so a request mid-session still tells the controller's input from a person's.
 
 - ⚠️ **The note comes before the input, and a reading takes the clock before the notes** (#3701,
@@ -143,7 +143,7 @@ so a request mid-session still tells the controller's input from a person's.
 - **The decision** ([`presence.rs:87`](../agents/roomlerd/src/presence.rs#L87) `decide`): locked wins over
   everything; a lock after the person's last input means away (P1b, below); otherwise a person's input
   inside the window is `attended`.
-- **The source scan** ([`presence.rs:904`](../agents/roomlerd/src/presence.rs#L904)) fails the build on a
+- **The source scan** ([`presence.rs:922`](../agents/roomlerd/src/presence.rs#L922)) fails the build on a
   hook, raw input or a keyboard poll in `presence.rs` or `display_match.rs`, FR-92's rule.
 
 ### Locked waits for the unlock (P1b)
