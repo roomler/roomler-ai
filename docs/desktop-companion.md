@@ -1868,7 +1868,7 @@ Every caller of the portal's session helper takes the walk through `helper_sessi
 blocking threads: the capture, the portal probe, the audio, keep busy, FR-95's notification
 probe, the notification prompt and the being-viewed notice (FR-93 P6g). So does the recorder's
 launch (`session_of`,
-[`recording/launch.rs:1997`](../agents/roomlerd/src/recording/launch.rs#L1997)). A walk out of
+[`recording/launch.rs:2213`](../agents/roomlerd/src/recording/launch.rs#L2213)). A walk out of
 time is `SpawnError::Other` with the reason for the helper's callers (so the capture says the
 session is not known, the audio is a `backend_error`, keep busy a spawn error), and an error
 naming the uid for the recorder. logind's own answer keeps its words and its kind

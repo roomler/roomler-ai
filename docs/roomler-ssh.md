@@ -1028,7 +1028,7 @@ worker and every socket and timer on it: the shape #3830 measured for a hung log
 
 The lookup now runs on a thread of its own, named `account-lookup`, through one
 lookup in flight **per account name** (`one_in_flight::OneInFlightPerKey`,
-[`one_in_flight.rs:408`](../agents/roomlerd/src/one_in_flight.rs#L408); the
+[`one_in_flight.rs:425`](../agents/roomlerd/src/one_in_flight.rs#L425); the
 daemon's `ACCOUNTS`, [`exec.rs:1564`](../agents/roomlerd/src/exec.rs#L1564)). The
 session's own task awaits it `ACCOUNT_LOOKUP_WAIT` (1.5 s) at most
 (`unix_priv::session_account`,
@@ -1093,7 +1093,7 @@ hung, every ask held its blocking thread for as long as the hang lasted. They no
 the same lookup in flight (`unix_priv::account_blocking`,
 [`exec.rs:1325`](../agents/roomlerd/src/exec.rs#L1325), through
 `OneInFlightPerKey::ask_blocking`,
-[`one_in_flight.rs:453`](../agents/roomlerd/src/one_in_flight.rs#L453)), 1.5 s at most
+[`one_in_flight.rs:470`](../agents/roomlerd/src/one_in_flight.rs#L470)), 1.5 s at most
 from the caller's own thread. The recorder's uid is looked up through one lookup in
 flight per uid (`account_name`, [`exec.rs:1490`](../agents/roomlerd/src/exec.rs#L1490)).
 An ask from the recorder's launch and an exec as the same account share one lookup.
