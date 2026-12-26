@@ -1920,14 +1920,14 @@ jobs:
           sudo ROOMLER_TUN_KERNEL_TEST=1 "$BIN" macos_kernel_tests \
             --test-threads=1 --nocapture
 
-      - name: The route monitor's supervisor (#4382), the liveness clock (FR-156) and the IPv6 host reader (#4947) on macOS
+      - name: The route monitor's supervisor (#4382), the liveness clock (FR-156), the IPv6 host reader (#4947) and the hosts file (#5247) on macOS
         if: matrix.part == 3
         # #1867's respawn and #4382's stop cells, FR-156's C1 (the clock a liveness age reads counts
         # the host's sleep) and #4947's host_v6 cells run on Linux in rust-agent-overlay's step; the
         # step above runs only the utun tests, so on a Mac (`route -n monitor`, CLOCK_MONOTONIC's
         # sleep, the macOS IPv6 reader's SIOCGIFAFLAG_IN6) nothing ran them. The same build as the
-        # step above, run as the normal user: the cells start `sh` stand-ins, never `route`.
-        run: cargo test -p roomler-ai-tunnel-core --features overlay-l3 --lib -- monitor_child liveness::tests transport::host_v6 --test-threads=1 --nocapture
+        # step above, run as the normal user: the cells start `sh` stand-ins, never `route`; the hosts file's use files of their own.
+        run: cargo test -p roomler-ai-tunnel-core --features overlay-l3 --lib -- monitor_child liveness::tests transport::host_v6 overlay::hosts --test-threads=1 --nocapture
 
       # FR-6 wave 22 (#773): the job's LAST step. Only a master push
       # publishes, and an unchanged cache is not re-uploaded; see the action.
