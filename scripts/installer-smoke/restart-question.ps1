@@ -3,7 +3,9 @@
 # later step takes that delete out again. The note stayed: a start with windows asked the
 # person for a restart, and a silent one ended 3010, over a file that somebody had open
 # for a moment. DropNeedlessRestart takes the note back, and only then.
-# Red and green are the same package, without and with that one step.
+# Red and green are the same package, without and with that one step. Every reason of the
+# step's to leave the note has a cell too: a file of ours that waits, a file that was moved
+# aside, another program's entry, a list that cannot be read and a REBOOT=Force.
 # Runs on a throwaway Windows runner, as an administrator.
 . "$PSScriptRoot\held-common.ps1"
 . "$PSScriptRoot\chance-3010.ps1"
@@ -15,7 +17,10 @@ function Add-Wrong([string]$what) { $script:wrong += $what; Write-Host "::error 
 #   hold <file> <flag> <msi log> <our steps' logs> moment|end|now   opens the file to read
 #          it, sharing read only: as our own look at who has it open is over, right before
 #          the old product's removal deletes it (now: at once). Until that delete is left to
-#          the boot, or to the end
+#          the boot, or to the end. Two more words say what else comes about in that moment:
+#          came <file>  another program leaves its file to the boot, and one more, <file>.2,
+#                       in the second list
+#          unread       the second list is no list any more
 #   image <file> <flag>     the file as a running program: suspended, so it never runs a line
 #   person <out> <flag>     writes down every question of Windows Installer's, and says No
 $helper = Join-Path $env:RUNNER_TEMP 'smoke-asked.exe'
@@ -34,17 +39,33 @@ static class P {
   [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct StartInfo { public int cb; public string a, b, c; public int d, e, f, g, h, i, j, k; public short l, m; public IntPtr n, o, p, q; }
   [StructLayout(LayoutKind.Sequential)] struct ProcessInfo { public IntPtr process, thread; public int pid, tid; }
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool CreateProcessW(string app, string line, IntPtr a, IntPtr b, bool inherit, uint flags, IntPtr env, string dir, ref StartInfo start, out ProcessInfo made);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool MoveFileExW(string from, string to, uint how);
   static string Now() { return DateTime.UtcNow.ToString("HH:mm:ss.fff "); }
 
+  const string BootKey = @"SYSTEM\CurrentControlSet\Control\Session Manager";
   // How often a delete of the file waits for the boot.
   static int Deletes(string file) {
     int n = 0;
-    using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager"))
+    using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(BootKey))
       foreach (var name in new[] { "PendingFileRenameOperations", "PendingFileRenameOperations2" }) {
         var ops = key.GetValue(name) as string[]; if (ops == null) continue;
         for (int i = 0; i + 1 < ops.Length; i += 2) if (ops[i + 1] == "" && ops[i].EndsWith(file, StringComparison.OrdinalIgnoreCase)) n++;
       }
     return n;
+  }
+  static string Also(string what, string file) {
+    const string second = "PendingFileRenameOperations2";
+    using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(BootKey, true)) {
+      if (what == "unread") {
+        key.SetValue(second, "no list", Microsoft.Win32.RegistryValueKind.String);
+        return "the second list is no list now";
+      }
+      if (!MoveFileExW(file, null, 4)) return "error " + Marshal.GetLastWin32Error() + ": " + file + " is not left to the boot";
+      var ops = new List<string>((key.GetValue(second) as string[]) ?? new string[0]);
+      ops.Add(@"\??\" + file + ".2"); ops.Add("");
+      key.SetValue(second, ops.ToArray(), Microsoft.Win32.RegistryValueKind.MultiString);
+      return "another program left two files to the boot";
+    }
   }
   // The lines that came since the last look into a file others still write.
   static string News(string path, Dictionary<string, long> read) {
@@ -61,7 +82,7 @@ static class P {
   }
   static string[] Steps(string folder) { return Directory.Exists(folder) ? Directory.GetFiles(folder, "roomlerd-installer.log*") : new string[0]; }
 
-  static int Hold(string file, string flag, string log, string steps, string how) {
+  static int Hold(string file, string flag, string log, string steps, string how, string also, string theirs) {
     var read = new Dictionary<string, long>();
     foreach (var path in Steps(steps)) News(path, read);
     int before = Deletes(file);
@@ -85,6 +106,7 @@ static class P {
     using (open) {
       File.AppendAllText(flag, Now() + "open: " + why + ", refused " + refused + " times before\r\n");
       while (!File.Exists(flag + ".stop") && (how != "moment" || Deletes(file) <= before)) Thread.Sleep(1);
+      if (also != "") File.AppendAllText(flag, Now() + Also(also, theirs) + "\r\n");
     }
     File.AppendAllText(flag, Now() + "let go, " + Deletes(file) + " deletes pending\r\n");
     return 0;
@@ -132,7 +154,7 @@ static class P {
   }
   static int Main(string[] a) {
     if (a[0] == "hold") Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.High;
-    if (a[0] == "hold") return Hold(a[1], a[2], a[3], a[4], a[5]);
+    if (a[0] == "hold") return Hold(a[1], a[2], a[3], a[4], a[5], a.Length > 6 ? a[6] : "", a.Length > 7 ? a[7] : "");
     if (a[0] == "image") return Image(a[1], a[2]);
     return Person(a[1], a[2]);
   }
@@ -158,15 +180,15 @@ function Get-AllPending {
     for ($i = 0; $i -lt $ops.Count; $i += 2) { "$($ops[$i]) -> $(if ($ops[$i + 1]) { $ops[$i + 1] } else { '(delete)' })" }
   }
 }
-# One run to its end. $hold: '', 'moment', 'end', 'now' or 'image'.
-function Invoke-Asked([string]$label, [string]$arguments, [string]$hold = '') {
+# One run to its end. $hold: '', 'moment', 'end', 'now' or 'image'; $also: see the helper.
+function Invoke-Asked([string]$label, [string]$arguments, [string]$hold = '', [string]$also = '') {
   $log = Join-Path $logDir "$label.log"
   $said = Join-Path $logDir "$label.asked.txt"
   $flag = Join-Path $env:RUNNER_TEMP "$label.hold"
   $before = [System.Collections.Generic.List[string]]@(Get-AllPending)
   $person = Start-Helper $label "$flag-person" "person `"$said`" `"$flag-person`""
   $holder = if ($hold -eq 'image') { Start-Helper $label $flag "image `"$exe`" `"$flag`"" }
-            elseif ($hold) { Start-Helper $label $flag "hold `"$exe`" `"$flag`" `"$log`" `"$steps`" $hold" }
+            elseif ($hold) { Start-Helper $label $flag "hold `"$exe`" `"$flag`" `"$log`" `"$steps`" $hold $also" }
   $exit = 0
   try { Invoke-Installer -Label "msiexec, $label" -FilePath 'msiexec.exe' -Log $log -NoAnnotation -Tail 0 -Arguments "$arguments /l*v! `"$log`"" }
   catch {
@@ -185,7 +207,7 @@ function Invoke-Asked([string]$label, [string]$arguments, [string]$hold = '') {
     Label = $label; Exit = $exit; New = $new
     Asked = @(Get-Content -LiteralPath $said)
     Left = [bool]($lines -match 'Info 1903\..*Deleting file .*\\Roomler\\roomlerd\.exe\.')
-    Dropped = [bool]($lines -match 'roomler_msi_ca: spare: dropped the delete of .*\\Roomler\\roomlerd\.exe from ')
+    Dropped = [bool]($lines -match 'roomler_msi_ca: (spare|older): dropped the delete of .*\\Roomler\\roomlerd\.exe from ')
     Aside = @($new | Where-Object { $_ -like '*\Config.Msi\*' })
     Step = @($lines -match 'roomler_msi_ca: restart:' | ForEach-Object { $_ -replace '^.*?roomler_msi_ca: ', '' })
   }
@@ -206,19 +228,24 @@ function New-Next([switch]$Without) {
 # again. A hold that came too late made no such run, and neither did one where a file that
 # Windows Installer had moved aside waits as well: then a restart stays asked for, rightly.
 # Those are made again, six times in all.
+#   -First   runs before each try
+#   -Also    what else comes about in that moment (the helper)
+#   -Stays   something else keeps the restart asked for, and our step says that instead
+#   -Leaves  how many new entries the run leaves for the boot, none of them for roomlerd.exe
 $missed = 0
-function Invoke-Moment([string]$label, [string]$ui, [switch]$Without) {
+function Invoke-Moment([string]$label, [string]$ui, [switch]$Without, [switch]$Stays, [string]$Also = '', [int]$Leaves = 0, [scriptblock]$First = {}) {
   while ($true) {
-    $r = Invoke-Asked "$label$(if ($script:missed) { "-again-$script:missed" })" "/i `"$(New-Next -Without:$Without)`" $ui".Trim() 'moment'
+    & $First | Out-Host
+    $r = Invoke-Asked "$label$(if ($script:missed) { "-again-$script:missed" })" "/i `"$(New-Next -Without:$Without)`" $ui".Trim() 'moment' $Also
     if ($r.Left -and $r.Dropped -and -not $r.Aside) { break }
     $script:missed++
     Write-Host "::notice title=#5216, a cell made again::$($r.Label): left to the boot: $($r.Left); taken out again: $($r.Dropped); moved aside: $($r.Aside -join ', '); exit $($r.Exit)"
-    if ($r.Aside -and ($r.Exit -ne 0) -and -not ($r.Step -match 'files? waits? for the next start')) { if (-not $Without) { Add-Wrong "$($r.Label): a file was moved aside, and our step does not say that it waits: $($r.Step -join ' | ')" } }
+    if ($r.Aside -and ($r.Exit -ne 0) -and -not ($r.Step -match 'files? waits? for the next start')) { if (-not $Without -and -not $Stays) { Add-Wrong "$($r.Label): a file was moved aside, and our step does not say that it waits: $($r.Step -join ' | ')" } }
     if ($script:missed -gt 6) { throw "${label}: the case did not come about, so this cell proves nothing" }
   }
   Assert-Mode $r.Label $false $script:version
   if ((Get-ServiceFile $r.Label) -ne 'roomlerd.exe') { Add-Wrong "$($r.Label): the service does not run the file at the path" }
-  if ((Get-AfterBoot) -ne 'the file at the path' -or $r.New) { Add-Wrong "$($r.Label): something waits for the boot after a file that was open for a moment: $($r.New -join '; ')" }
+  if ((Get-AfterBoot) -ne 'the file at the path' -or $r.New.Count -ne $Leaves) { Add-Wrong "$($r.Label): after a file that was open for a moment $($r.New.Count) more entries wait for the boot, want ${Leaves}: $($r.New -join '; ')" }
   $r
 }
 $question = '\[(?=.*Yes)(?=.*No).*\] .*restart.* -> No$'
@@ -226,8 +253,13 @@ $gone = 'restart: no file waits for the next start: no restart is asked for'
 
 $boot = (Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 60).LastBootUpTime
 $bootKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+$second = 'PendingFileRenameOperations2'
 $asFound = @{}
-foreach ($name in 'PendingFileRenameOperations', 'PendingFileRenameOperations2') { $asFound[$name] = (Get-Item $bootKey).GetValue($name) }
+foreach ($name in 'PendingFileRenameOperations', $second) { $asFound[$name] = (Get-Item $bootKey).GetValue($name) }
+function Restore-List([string]$name) {
+  if ($null -ne $asFound[$name]) { Set-ItemProperty -LiteralPath $bootKey -Name $name -Value ([string[]]$asFound[$name]) -Type MultiString }
+  else { Remove-ItemProperty -LiteralPath $bootKey -Name $name -ErrorAction SilentlyContinue }
+}
 Invoke-Msi '/i' (New-Next) (Join-Path $logDir 'asked-0-first.log') ''
 Assert-Mode 'asked-0-first' $false $version
 # A restart that another product waits for, pending all through: neither hidden nor claimed.
@@ -265,17 +297,35 @@ foreach ($ui in '', '/qb', '', '/qn', '/passive') {
   if ($r.Exit -ne 0 -or $r.Asked) { Add-Wrong "$($r.Label) ($(if ($ui) { $ui } else { 'windows' })): exit $($r.Exit), asked: $($r.Asked -join ' | '); want 0 and no question" }
   if (($r.Step -join ' | ') -ne $gone) { Add-Wrong "$($r.Label): our step says '$($r.Step -join ' | ')', want '$gone'" }
 }
+# The same moment, and something else that keeps the restart asked for although no file of
+# ours waits: the step sees it, says it, and leaves the note.
+#   Another program leaves two files to the boot in those seconds, one in each list.
+$came = Join-Path $env:RUNNER_TEMP 'came-meanwhile.tmp'
+Set-Content -LiteralPath $came -Value 'theirs'
+$r = Invoke-Moment 'asked-3-came' '/qn' -Stays -Also "came `"$came`"" -Leaves 2 -First { Restore-List $second }
+if (@($r.New | Where-Object { $_ -like "*$came -> (delete)" -or $_ -like "*$came.2 -> (delete)" }).Count -ne 2) { throw "asked-3-came: the other program's two files were not left to the boot, so this cell proves nothing" }
+$want = "restart: 2 files wait for the next start (2 of another program's): Windows asks, and a run without questions ends 3010"
+if ($r.Exit -ne 3010 -or ($r.Step -join ' | ') -ne $want) { Add-Wrong "$($r.Label): exit $($r.Exit), our step says '$($r.Step -join ' | ')'; want 3010 and '$want'" }
+#   The second list turns into something that is no list, which is the one entry Get-AllPending finds.
+$r = Invoke-Moment 'asked-3-unread' '/qn' -Stays -Also 'unread' -Leaves 1 -First { Restore-List $second }
+Restore-List $second
+$want = "restart: ${second}: it is of type 1 | restart: what waits for the next start is not known: the restart stays asked for"
+if ($r.Exit -ne 3010 -or ($r.Step -join ' | ') -ne $want) { Add-Wrong "$($r.Label): exit $($r.Exit), our step says '$($r.Step -join ' | ')'; want 3010 and '$want'" }
+#   The command line wants a restart in any case (msiexec's /forcerestart). With windows alone:
+#   there Windows Installer asks, and without them it restarts this runner by itself
+#   (https://learn.microsoft.com/windows/win32/msi/reboot).
+$r = Invoke-Moment 'asked-3-forced' 'REBOOT=Force' -Stays
+$want = 'restart: the command line asks for a restart: it stays asked for'
+if ($r.Exit -ne 3010 -or -not $r.Asked -or @($r.Asked -notmatch $question) -or ($r.Step -join ' | ') -ne $want) { Add-Wrong "$($r.Label): exit $($r.Exit), asked: $($r.Asked -join ' | '), our step says '$($r.Step -join ' | ')'; want 3010, the question and '$want'" }
 
 # 3. Held to the end: the new file waits for the boot, and Windows says so in its own words.
-$i = 0
-foreach ($ui in '', '/qb', '/qn') {
-  $i++
+function Invoke-Held([string]$name, [string]$ui) {
   do {
-    $label = "asked-4-held-$i$(if ($missed) { "-again-$missed" })"
+    $label = "$name$(if ($script:missed) { "-again-$script:missed" })"
     $r = Invoke-Asked $label "/i `"$(New-Next)`" $ui".Trim() 'end'
-    Assert-Mode $label $false $version
+    Assert-Mode $label $false $script:version
     $own = @($r.New | Where-Object { $_ -like "* -> *$exe" } | ForEach-Object { Split-Path -Leaf (($_ -split ' -> ')[0]) })
-  } while (-not ($r.Left -and $own.Count -eq 1) -and ++$missed -le 6)
+  } while (-not ($r.Left -and $own.Count -eq 1) -and ++$script:missed -le 6)
   $boots = Get-AfterBoot
   Write-Host "${label}: the boot would leave $boots; this install's own copy: $($own -join ', ')"
   if (-not $r.Left -or $own.Count -ne 1) { throw "${label}: the file was not held to the end, so this cell proves nothing" }
@@ -284,10 +334,14 @@ foreach ($ui in '', '/qb', '/qn') {
   if ($ui -ne '/qn' -and ($r.Asked.Count -ne 1 -or $r.Asked[0] -notmatch $question)) { Add-Wrong "${label}: a restart is needed, and the person is asked: $($r.Asked -join ' | ')" }
   if (($r.Step -join ' | ') -notmatch '^restart: \d+ files? waits? for the next start \(.*roomlerd\.exe') { Add-Wrong "${label}: our step does not say what waits: $($r.Step -join ' | ')" }
 }
-# And the next update clears that, without a question.
-$r = Invoke-Asked 'asked-5-next' "/i `"$(New-Next)`""
-if ($r.Exit -ne 0 -or $r.Asked -or (Get-AfterBoot) -ne 'the file at the path') { Add-Wrong "asked-5-next: exit $($r.Exit), asked $($r.Asked.Count), the boot would leave $(Get-AfterBoot)" }
-Assert-Mode 'asked-5-next' $false $version
+Invoke-Held 'asked-4-held-1' ''
+Invoke-Held 'asked-4-held-2' '/qb'
+# And the next update clears that, without a question, also where it meets the moment of 2
+# itself. The delete of the held one's copy comes in its run and waits for the boot, and is
+# the one new entry that needs no restart: nothing ever ran from that copy.
+$r = Invoke-Moment 'asked-5-next' '' -Leaves 1 -First { Invoke-Held 'asked-4-held-3' '/qn' }
+if ("$($r.New)" -notlike '*\Roomler\TBM*.tmp -> (delete)') { throw "$($r.Label): the held one's copy is not the one entry that came, so this cell proves nothing: $($r.New -join '; ')" }
+if ($r.Exit -ne 0 -or $r.Asked -or ($r.Step -join ' | ') -ne $gone) { Add-Wrong "$($r.Label): exit $($r.Exit), asked $($r.Asked.Count), our step says '$($r.Step -join ' | ')'; want 0, no question and '$gone'" }
 $installed = Join-Path $out "asked-$n.msi"
 
 # 4. A program still runs from the old file as a repair replaces it. Windows Installer moves
@@ -307,8 +361,5 @@ if (-not @(Get-AllPending | Where-Object { $_ -like "*$theirs -> (delete)" })) {
 if ((Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 60).LastBootUpTime -ne $boot) { Add-Wrong 'Windows was restarted' }
 if ($wrong) { throw "#5216: $($wrong -join ' | ')" }
 # The next step finds the lists as this one did.
-foreach ($name in $asFound.Keys) {
-  if ($null -ne $asFound[$name]) { Set-ItemProperty -LiteralPath $bootKey -Name $name -Value ([string[]]$asFound[$name]) -Type MultiString }
-  else { Remove-ItemProperty -LiteralPath $bootKey -Name $name -ErrorAction SilentlyContinue }
-}
+foreach ($name in @($asFound.Keys)) { Restore-List $name }
 Write-Host "OK: a restart is asked for where a file waits for it, and nowhere else ($missed cells made again)"

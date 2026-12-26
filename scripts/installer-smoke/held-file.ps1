@@ -176,7 +176,8 @@ try {
   # passes only where our own action found nobody at our files before, with the new file in
   # place, and with nothing more in the install folder waiting for the boot than after an
   # exit of 0, the delete of the held update's copy.
-  # The rule is the per-User job's too (chance-3010.ps1, #5216).
+  # The rule is the per-User job's too (chance-3010.ps1, #5216): since the package's last
+  # step such a run ends 0 unless that step names something else that waits for the boot.
   if ($r.Started -and $r.Record.installer_exit_code -ne 0) {
     $faults = @(Get-ChanceFaults -Label 'held-4-let-go' -Exit $r.Record.installer_exit_code -Log @(Get-Content -LiteralPath (Join-Path $logDir 'held-4-let-go.log') -ErrorAction SilentlyContinue) `
         -While replaced -Pending @(Get-Pending) -Meant $own -Registered @(Get-Registered) -Version '0.4.9103' -NewFile $r.NewFile)
