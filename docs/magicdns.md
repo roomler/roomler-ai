@@ -122,9 +122,10 @@ to A-only without a rebuild.
 
 ### Which nameserver is asked (#5315)
 
-The organisation's list holds addresses, each with a port or without one (53). A
-device asks the first of them, and `1.1.1.1` where the list is empty. It reads
-the list as its overlay starts (`crates/tunnel-core/src/overlay/dns/upstream.rs`).
+The organisation's list holds IPv4 and IPv6 addresses (until 0.4.261 an IPv6 one
+got no query), each with a port or without one (53). A device asks the first of
+them, and `1.1.1.1` where the list is empty. It reads the list as its overlay
+starts (`crates/tunnel-core/src/overlay/dns/upstream.rs`).
 
 An organisation may name one of its own devices. On that device port 53 of the
 address is the resolver itself, and until 0.4.261 a query it forwarded there came

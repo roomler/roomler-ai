@@ -13,7 +13,7 @@
 //! too, its resolver asks this one back, and the query goes round between the
 //! two. The first of the list therefore forwards out of the organisation.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use roomler_ai_remote_control::signaling::OverlayNetworkInfo;
 use tracing::warn;
@@ -88,6 +88,19 @@ fn choose(
     let left_out: Vec<SocketAddr> = named.iter().copied().take_while(comes_back).collect();
     let next = named.get(left_out.len()).copied();
     (next.unwrap_or(default), left_out)
+}
+
+/// Where the socket that asks `upstream` is bound. An IPv4 socket sends nothing
+/// to an IPv6 address, so the family is the nameserver's. A server on this
+/// device's loopback is asked from there.
+pub(super) fn asked_from(upstream: SocketAddr) -> SocketAddr {
+    let ip: IpAddr = match upstream.ip() {
+        IpAddr::V4(ip) if ip.is_loopback() => Ipv4Addr::LOCALHOST.into(),
+        IpAddr::V6(ip) if ip.is_loopback() => Ipv6Addr::LOCALHOST.into(),
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    SocketAddr::new(ip, 0)
 }
 
 #[cfg(test)]
@@ -286,6 +299,28 @@ mod tests {
             let not_asked: Vec<String> = not_asked.iter().map(ToString::to_string).collect();
             assert_eq!(not_asked, *left_out, "{nameservers:?}");
             assert_eq!(of(&net, A, false), chosen, "{nameservers:?}");
+        }
+    }
+
+    /// The nameserver is IPv6: its answer comes back. The resolver asked from an
+    /// IPv4 socket, which sends nothing there, so no such server got a query.
+    #[tokio::test]
+    async fn an_ipv6_nameserver_is_asked() {
+        let out = UdpSocket::bind("[::1]:0").await.expect("an IPv6 loopback");
+        let outside = out.local_addr().unwrap();
+        let got = elsewhere(out);
+        let net = network(&[&outside.to_string()]);
+        let cfg = config("127.0.0.1:53".parse().unwrap(), of(&net, A, false));
+        let answer = build_response(&query("example.com"), &cfg).await;
+        assert_eq!(got.load(Ordering::SeqCst), 1, "queries at the nameserver");
+        assert_eq!(answer.as_deref(), Some(&b"\x12\x34an answer"[..]));
+
+        for (server, from) in [
+            ("192.0.2.53:53", "0.0.0.0:0"),
+            ("[2001:db8::53]:53", "[::]:0"),
+            ("127.0.0.1:5353", "127.0.0.1:0"),
+        ] {
+            assert_eq!(asked_from(server.parse().unwrap()).to_string(), from);
         }
     }
 
