@@ -401,7 +401,8 @@ pub async fn log_path(
     remote: &RTCIceCandidate,
     opening: Opening,
 ) {
-    // As the opening read it: no viewer has reported on its own end yet.
+    // As the opening read it, without the viewer's word. `none` is also what an
+    // opening says that could not read the held candidates in time.
     let by = view
         .relay_by(ViewerWord::Unheard)
         .unwrap_or(RelayBy::Nothing);

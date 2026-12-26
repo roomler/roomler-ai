@@ -376,8 +376,9 @@ pub struct ViewerFeedback {
     /// worker measured it (`rc:viewer-hz`); `0` = it never said. It stands until
     /// the viewer says otherwise, like the ask.
     viewer_hz: std::sync::atomic::AtomicU32,
-    /// #5290 — what this viewer says of its own end of the selected pair
-    /// (`rc:decodestat`'s `relay`), for the pump's 5 s look at its transport.
+    /// #5290 — what this viewer says of its own end of the pair its browser
+    /// selected (`rc:decodestat`'s `relay`), for the pump's 5 s look at its
+    /// transport.
     /// Read, never taken: it carries its own age.
     pub leg: crate::session_carrier::ViewerLeg,
 }

@@ -47,8 +47,9 @@
 //! The record decides nothing, but its rule is the pumps' too (#5099): the
 //! constrained flag asks [`PairView::on_a_far_relay`] of the pair it reads
 //! itself, at the opening, and [`PairView::relay_by`], the same rule with the
-//! viewer's word, at each re-check, so the flag and the record cannot take one
-//! pair for two.
+//! viewer's word on a match by port alone, at each re-check. So the flag and the
+//! agent's own read of a pair never differ. The viewer's report can raise the
+//! record further ([`reconciled`]), and no flag follows it there.
 //!
 //! ⚠️ Read **after a short settle**, not at the instant of `Connected`:
 //! Chrome nominates a relay pair first and renominates to the host pair a
@@ -245,8 +246,9 @@ impl PairView {
     /// ([`Self::far_end_kind`]) all read it here.
     ///
     /// #5290: a `prflx` one at such a relay's port, seen at another address
-    /// ([`RemoteRelay::SamePort`]), counts as that relay too, until the viewer's
-    /// own report says otherwise ([`Self::relay_by`], [`reconciled`]).
+    /// ([`RemoteRelay::SamePort`]), counts as that relay too. The viewer's report
+    /// can take that back in the flag at a re-check ([`Self::relay_by`]) and in
+    /// the record ([`reconciled`]). The other readers do not hear it.
     fn remote_is_relay(&self) -> bool {
         self.remote_kind == CandidateKind::Relay
             || (self.remote_kind == CandidateKind::Prflx
@@ -286,13 +288,16 @@ impl PairView {
     /// |---|---|
     /// | the agent's own relay, off the device | yes |
     /// | a `relay` remote, or a `prflx` one at a relay the far end signalled, off the device | yes |
+    /// | a `prflx` remote at such a relay's port, at another address (#5290) | yes |
     /// | a relay at a loopback or overlay address, either end: the device's own fast TURN | no |
-    /// | a `prflx` remote that no signalled relay is at, a `host` or `srflx` one | no |
+    /// | a `prflx` remote at neither, a `host` or `srflx` one | no |
     /// | a `prflx` remote off the device whose read did not finish | the read could not say |
     ///
     /// A viewer behind a NAT whose public address is also a TURN server's has
-    /// its own port there, and stays direct. What the opening asks: no viewer
-    /// has reported yet ([`Self::relay_by`] with [`ViewerWord::Unheard`]).
+    /// its own port there, and stays direct. The opening asks this, without the
+    /// viewer's word ([`ViewerWord::Unheard`]): a session's first pump opens
+    /// before its viewer reports, and one that opens in mid-session hears the
+    /// reports at its first re-check.
     pub fn on_a_far_relay(&self) -> Option<bool> {
         self.relay_by(ViewerWord::Unheard).map(RelayBy::is_relay)
     }
@@ -301,20 +306,27 @@ impl PairView {
     /// viewer's word on its own end of it ([`ViewerLeg::about`]). `None` when
     /// nobody can say now: a re-check then keeps the value it has.
     ///
-    /// The word is heard for one kind of pair only: a `prflx` remote off the
-    /// device and off the mesh that no signalled relay is exactly at. There the
-    /// agent cannot see whose address it is, and the browser can.
+    /// The word is heard for one kind of pair only, a `prflx` remote that a
+    /// port alone shows to be a relay ([`RemoteRelay::SamePort`]): it confirms
+    /// that match, or lifts it.
     ///
-    /// | Such a remote | No report yet | It names a relay | It names none | Reports stopped |
+    /// | A `prflx` remote | No report yet | It names a relay | It names none | Reports stopped |
     /// |---|---|---|---|---|
     /// | at a signalled relay's port, another address | relay | relay | direct | the last value |
-    /// | anywhere else | direct | relay | direct | the last value |
-    /// | the held candidates were not read in time | the last value | relay | the last value | the last value |
+    /// | at a signalled relay, exactly | relay | relay | relay | relay |
+    /// | at neither | direct | direct | direct | direct |
+    /// | the held candidates were not read in time | the last value | the last value | the last value | the last value |
     ///
-    /// Every other pair reads as before, whatever the viewer says. The word is
-    /// the far end's input. A wrong one can hold its own session at a relay's
-    /// rate, or give a relay seen at another address the direct rate it had
-    /// before #5290. It cannot lift a relay the agent sees for itself.
+    /// ⚠️ The word raises no pair by itself, and must not: the browser reports
+    /// the pair IT selected, and the two directions can ride different pairs. A
+    /// browser on its far TURN reports that relay in all honesty while the video
+    /// goes over a direct pair, and a rule that took its word would hold that
+    /// session at the relay's rate for as long as the browser stays there. The
+    /// carrier record does take it ([`reconciled`]), and decides nothing.
+    ///
+    /// The word is the far end's input. A wrong one can keep a match by port, or
+    /// give a relay seen at another address the direct rate it had before #5290.
+    /// It cannot lift a relay the agent sees at its exact address.
     pub fn relay_by(&self, viewer: ViewerWord) -> Option<RelayBy> {
         let far = |addr: &str| !crate::encode::relay_addr_is_fast_local(addr);
         if self.local_kind == CandidateKind::Relay && far(&self.local_addr) {
@@ -323,24 +335,21 @@ impl PairView {
         if !far(&self.remote_addr) {
             return Some(RelayBy::Nothing);
         }
-        if self.remote_kind != CandidateKind::Prflx || self.remote_relay == RemoteRelay::Signalled {
-            return Some(if self.remote_is_relay() {
-                RelayBy::Signalled
-            } else {
-                RelayBy::Nothing
-            });
+        match self.remote_kind {
+            CandidateKind::Prflx => {}
+            CandidateKind::Relay => return Some(RelayBy::Signalled),
+            _ => return Some(RelayBy::Nothing),
         }
-        // A local end on the mesh: the overlay names what carries that pair.
-        let viewer = if crate::peer::addr_is_overlay_range(&self.local_addr) {
-            ViewerWord::Unheard
-        } else {
-            viewer
-        };
-        match (self.remote_relay, viewer) {
-            (_, ViewerWord::Relay(_)) => Some(RelayBy::Viewer),
-            (RemoteRelay::Unknown, _) | (_, ViewerWord::Quiet) => None,
-            (RemoteRelay::SamePort, ViewerWord::Unheard) => Some(RelayBy::SamePort),
-            _ => Some(RelayBy::Nothing),
+        match self.remote_relay {
+            RemoteRelay::Signalled => Some(RelayBy::Signalled),
+            RemoteRelay::NotShown => Some(RelayBy::Nothing),
+            RemoteRelay::Unknown => None,
+            RemoteRelay::SamePort => match viewer {
+                ViewerWord::Unheard => Some(RelayBy::SamePort),
+                ViewerWord::Relay(_) => Some(RelayBy::Viewer),
+                ViewerWord::NoRelay => Some(RelayBy::Nothing),
+                ViewerWord::Quiet => None,
+            },
         }
     }
 }
@@ -359,7 +368,9 @@ pub enum RelayBy {
     /// A relay candidate the far end signalled at the remote's port, at another
     /// address ([`RemoteRelay::SamePort`]).
     SamePort,
-    /// The viewer's newest report names its relay ([`ViewerLeg`]).
+    /// The same, and the viewer's newest report names a relay as well
+    /// ([`ViewerLeg`]): a match by port that its viewer confirms. A report
+    /// alone never reads so.
     Viewer,
     /// The overlay carries the remote's peer through a relay.
     Mesh,
@@ -394,9 +405,9 @@ impl RelayBy {
     }
 }
 
-/// #5290 — the viewer's word on its own end of the pair: its newest
-/// `rc:decodestat` names the transport of its own TURN relay, or no relay.
-/// "It said no" and "it has not said" are two values, never one.
+/// #5290 — the viewer's word on its own end of the pair its browser selected:
+/// its newest `rc:decodestat` names the transport of its own TURN relay, or no
+/// relay. "It said no" and "it has not said" are two values, never one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewerWord {
     /// No report that is about this pair has come.
@@ -417,9 +428,9 @@ impl ViewerWord {
 }
 
 /// #5290 — how old a viewer's report may be at a pump's re-check. The page
-/// reports once a second and reads its own pair every 500 ms, so one inside
-/// this is about the pair selected now. An older one says only that the viewer
-/// stopped reporting.
+/// reports once a second while frames come, so an older one says only that the
+/// viewer stopped reporting. A fresh one is about the pair the BROWSER has
+/// selected, which can be another than the agent's ([`PairView::relay_by`]).
 pub const REPORT_FRESH: Duration = Duration::from_secs(3);
 
 /// #5290 — the viewer's reports of its own end of the pair, for the pumps'
@@ -427,11 +438,10 @@ pub const REPORT_FRESH: Duration = Duration::from_secs(3);
 /// [`crate::encode::viewer_rate::ViewerFeedback`], so one viewer's report never
 /// reaches another's session.
 ///
-/// A report counts for a pair only if it came after a re-check first read that
-/// pair: one from before a switch names the pair the browser left. The first
-/// re-check has no earlier pair to compare, and [`REPORT_FRESH`] covers it: only
-/// the reports of its last 3 s count, never the page's first ones, which it can
-/// send before it has read its own pair.
+/// A report counts for a pair only if it came after a pump first read that
+/// pair, at its opening ([`Self::opened_on`]) or at a re-check: one from before
+/// a switch names the pair the browser left. [`REPORT_FRESH`] drops the page's
+/// first one, which it can send before it has read its own pair.
 #[derive(Debug, Default)]
 pub struct ViewerLeg {
     state: std::sync::Mutex<LegState>,
@@ -441,9 +451,8 @@ pub struct ViewerLeg {
 struct LegState {
     /// The newest report and when it came: its relay, or that it names none.
     newest: Option<(Option<ViewerRelay>, Instant)>,
-    /// The pair the last re-check read, and since when; `None` for the first
-    /// one asked about.
-    pair: Option<(String, Option<Instant>)>,
+    /// The pair a pump read last ([`pair_key`]), and when one first read it.
+    pair: Option<(String, Instant)>,
 }
 
 impl ViewerLeg {
@@ -457,8 +466,13 @@ impl ViewerLeg {
         self.lock().newest = Some((report, at));
     }
 
-    /// The viewer's word on `pair`, the selected one now, by its two ends'
-    /// addresses and ports.
+    /// A pump opens on `pair` ([`pair_key`]): a report that comes from now on
+    /// can be about it, and none from before.
+    pub fn opened_on(&self, pair: &str) {
+        self.about(pair);
+    }
+
+    /// The viewer's word on `pair` ([`pair_key`]), the selected one now.
     pub fn about(&self, pair: &str) -> ViewerWord {
         self.about_at(pair, Instant::now())
     }
@@ -467,12 +481,11 @@ impl ViewerLeg {
         let mut state = self.lock();
         let since = match &state.pair {
             Some((last, since)) if last == pair => *since,
-            Some(_) => Some(now),
-            None => None,
+            _ => now,
         };
         state.pair = Some((pair.to_owned(), since));
         match state.newest {
-            Some((_, at)) if since.is_some_and(|since| at < since) => ViewerWord::Unheard,
+            Some((_, at)) if at < since => ViewerWord::Unheard,
             Some((_, at)) if now.saturating_duration_since(at) > REPORT_FRESH => ViewerWord::Quiet,
             Some((report, _)) => ViewerWord::of(report),
             None => ViewerWord::Unheard,
@@ -484,12 +497,23 @@ impl ViewerLeg {
     }
 }
 
-/// #5290 — the kill switch: `ROOMLERD_RC_RELAY_BEHIND_NAT=0` /
-/// `rc_relay_behind_nat = false`. Off, a `prflx` remote is the far end's relay
-/// only at a signalled relay's exact address, and no pump hears the viewer's
-/// report, as before. Read at each use; a config change needs a restart.
-pub(crate) fn relay_behind_nat() -> bool {
-    tunnel_core::env::node_env("RC_RELAY_BEHIND_NAT").as_deref() != Some("0")
+/// #5290 — a pair as [`ViewerLeg`] tells one from another: its two ends'
+/// addresses and ports. The opening and the re-check name a pair by this alone.
+pub fn pair_key(pair: &RTCIceCandidatePair) -> String {
+    let (local, remote) = (pair.local(), pair.remote());
+    format!(
+        "{}:{} {}:{}",
+        local.address, local.port, remote.address, remote.port
+    )
+}
+
+/// #5290 — the kill switch: `ROOMLERD_RC_RELAY_BEHIND_NAT=0` (or `false`,
+/// `no`, `off`) / `rc_relay_behind_nat = false`. Off, a `prflx` remote is the
+/// far end's relay only at a signalled relay's exact address, as before, so no
+/// match by port is left for the viewer's report to confirm or lift. Read at
+/// each use; a config change needs a restart.
+fn relay_behind_nat() -> bool {
+    tunnel_core::env::flag("RC_RELAY_BEHIND_NAT", true)
 }
 
 /// #3259 — whether the nominated pair's remote is the far end's relay, by a
@@ -618,10 +642,13 @@ pub struct Held {
 /// | the held relay's own address is neither | the device's own fast TURN, reached at another address of the device |
 /// | the far end signalled no `host` or `srflx` candidate at the remote's address | a symmetric NAT, which gives a direct viewer a second port at the address its `srflx` names |
 ///
-/// What is left is a direct viewer behind a NAT with several addresses, whose
-/// new port is one of its own relays' by chance: 1 in about 64,000 a held relay,
-/// or 1 in about 16,000 where the NAT and the relay both use the dynamic range.
-/// The viewer's report undoes it at the next re-check ([`PairView::relay_by`]).
+/// What is left is a direct viewer whose address the agent holds no `host` or
+/// `srflx` candidate at, and whose port is one of its own relays' by chance: 1 in
+/// about 64,000 a held relay, or 1 in about 16,000 where both ports come from
+/// the dynamic range. Such an address is one behind a NAT with several of them or
+/// a VPN's NAT, a LAN or IPv6 one the page named only by an mDNS name that did
+/// not resolve, or a symmetric NAT's before its `srflx` came. The viewer's
+/// report lifts the flag at the next re-check ([`PairView::relay_by`]).
 pub fn same_port_relay(
     local_addr: &str,
     addr: &str,
@@ -768,24 +795,25 @@ pub fn carrier_on(
 /// one ([`ViewerRelay`]). The agent reads only its own end of the pair, and
 /// there the viewer's relay is never a `host` or `srflx` remote: it reads as
 /// a `relay` remote, or as a `prflx` one learnt from a check. A `relay`
-/// remote, or a `prflx` one at a relay candidate the far end signalled,
-/// reads `turn` already ([`carrier_on`], #3259). Any other `prflx` remote
-/// reads `direct` there, and only the viewer's report can show its leg to be
-/// relayed.
+/// remote, or a `prflx` one at a relay candidate the far end signalled or at
+/// such a candidate's port (#5290), reads `turn` already ([`carrier_on`],
+/// #3259). Any other `prflx` remote reads `direct` there, and only the
+/// viewer's report can show its leg to be relayed.
 ///
 /// | `own` | The pair | The viewer's newest report | Reconciled |
 /// |---|---|---|---|
 /// | `direct` | off the mesh, a `prflx` remote | a relay: `udp`, `tcp` or `tls` | `turn`, or `turn_local` at a loopback or overlay address, by [`carrier_on`]'s address rule |
 /// | `direct` | a `host` or `srflx` remote | any | `direct` |
 /// | any | on the mesh | any | `own`: the overlay names the carrier there, and the viewer's leg is not the mesh's (D58) |
+/// | `turn` | off the mesh, a `prflx` remote at a signalled relay's port alone (#5290) | names no relay | what the pair reads without that port: `direct`, unless the agent's own relay carries it |
 /// | any other value | any | any | `own` |
-/// | any | any | none | `own` |
+/// | any other pair | any | names none, or none came | `own` |
 ///
-/// It only ever raises `direct`, so `turn` keeps its meaning and no other
-/// value moves, with one exception (#5290): a `turn` that rests on a port alone
-/// ([`RemoteRelay::SamePort`]) goes back to what the pair reads without that
-/// port once a report names no relay. [`carrier_on`] and [`carrier_of`] stay what the lane's class
-/// and the path memory's key read.
+/// So it raises `direct`, takes a match by port back, and moves no other value.
+/// The record is a word, not a rate: a raise moves no pump's flag
+/// ([`PairView::relay_by`]). [`carrier_on`] and [`carrier_of`] stay what the
+/// lane's class and the path memory's key read, so those two keep a match by
+/// port whatever the viewer reports.
 pub fn reconciled(
     own: SessionCarrier,
     pair: &PairView,
@@ -3497,11 +3525,11 @@ mod tests {
         }
     }
 
-    /// #5290 — the pump's rule with the viewer's word. The word decides only
-    /// where the agent cannot see for itself: it raises an unknown prflx, it
-    /// takes a port's match back, and it moves no other pair.
+    /// #5290 — the pump's rule with the viewer's word. The word confirms a match
+    /// by port or takes it back, and moves no other pair: it raises none, since a
+    /// browser reports the pair it selected, which can be another than this one.
     #[test]
-    fn the_viewers_word_decides_only_what_the_agent_cannot_see() {
+    fn the_viewers_word_only_confirms_or_lifts_a_match_by_port() {
         use CandidateKind::{Host, Prflx, Relay, Srflx};
         use RemoteRelay::{NotShown, SamePort, Signalled, Unknown};
         use ViewerWord::{NoRelay, Quiet, Unheard};
@@ -3510,8 +3538,8 @@ mod tests {
         let (relay, direct) = (true, false);
         for (shown, want) in [
             (SamePort, [Some(relay), Some(relay), Some(direct), None]),
-            (NotShown, [Some(direct), Some(relay), Some(direct), None]),
-            (Unknown, [None, Some(relay), None, None]),
+            (NotShown, [Some(direct); 4]),
+            (Unknown, [None; 4]),
             (Signalled, [Some(relay); 4]),
         ] {
             let view = seen_at_another_address(shown);
@@ -3525,7 +3553,7 @@ mod tests {
         for (shown, word, by) in [
             (SamePort, Unheard, RelayBy::SamePort),
             (SamePort, named, RelayBy::Viewer),
-            (NotShown, named, RelayBy::Viewer),
+            (NotShown, named, RelayBy::Nothing),
             (Signalled, named, RelayBy::Signalled),
             (SamePort, NoRelay, RelayBy::Nothing),
         ] {
@@ -3584,10 +3612,13 @@ mod tests {
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         // None has come: that is no word, never "no relay".
         let leg = ViewerLeg::default();
+        assert_eq!(leg.about_at("a", at(0)), ViewerWord::Unheard, "the opening");
         assert_eq!(leg.about_at("a", at(5_000)), ViewerWord::Unheard);
-        // The first re-check. A lone early report, sent before the page had read
-        // its pair, says nothing five seconds on; a fresh one counts.
+        // The first re-check, on the pair the pump opened on. A lone early report,
+        // sent before the page had read its pair, says nothing five seconds on; a
+        // fresh one counts.
         let leg = ViewerLeg::default();
+        leg.about_at("a", at(0));
         leg.note_at(None, at(400));
         assert_eq!(leg.about_at("a", at(5_000)), ViewerWord::Quiet);
         leg.note_at(Some(ViewerRelay::Udp), at(4_600));
@@ -3608,13 +3639,64 @@ mod tests {
         // The next one is about the new pair.
         leg.note_at(None, at(24_000));
         assert_eq!(leg.about_at("b", at(25_100)), ViewerWord::NoRelay);
-        // The viewer stopped reporting (a hidden tab): not known now.
+        // The viewer stopped reporting (no frame reached it): not known now.
         assert_eq!(leg.about_at("b", at(30_100)), ViewerWord::Quiet);
         // Two viewers: each session's own.
         let (one, other) = (ViewerLeg::default(), ViewerLeg::default());
-        one.note_at(Some(ViewerRelay::Udp), at(0));
+        for leg in [&one, &other] {
+            leg.about_at("a", at(0));
+        }
+        one.note_at(Some(ViewerRelay::Udp), at(5));
         assert_eq!(one.about_at("a", at(10)), relay);
         assert_eq!(other.about_at("a", at(10)), ViewerWord::Unheard);
+    }
+
+    /// #5290 — the first re-check after a switch. The pump opened on pair "a",
+    /// the browser left it at 4.3 s, and the re-check reads "b" with a report
+    /// from 4.2 s: it is about "a". So too where no opening named a pair.
+    #[test]
+    fn the_first_re_check_does_not_hear_a_report_about_the_openings_pair() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        for opened in [Some("a"), None] {
+            let leg = ViewerLeg::default();
+            if let Some(pair) = opened {
+                leg.about_at(pair, at(0));
+            }
+            leg.note_at(Some(ViewerRelay::Udp), at(4_200));
+            let word = leg.about_at("b", at(5_000));
+            assert_eq!(word, ViewerWord::Unheard, "opened on {opened:?}");
+            // The next one is about "b".
+            leg.note_at(None, at(9_800));
+            let word = leg.about_at("b", at(10_000));
+            assert_eq!(word, ViewerWord::NoRelay, "opened on {opened:?}");
+        }
+    }
+
+    /// #5290 — what the agent holds of the far end's candidates: its relays, and
+    /// the addresses it signalled as its own. A prflx is neither: the agent
+    /// learnt it from a check, and nobody signalled it.
+    #[tokio::test]
+    async fn the_far_ends_own_addresses_are_its_host_and_srflx_ones() {
+        use webrtc::ice::candidate::CandidateType::{Host, PeerReflexive, Relay, ServerReflexive};
+        let read = [
+            (Host, "192.168.1.20"),
+            (ServerReflexive, "198.51.100.4"),
+            (PeerReflexive, "192.0.2.7"),
+            (Relay, "203.0.113.7"),
+        ]
+        .map(|(candidate_type, ip)| CandidateStats {
+            network_type: webrtc::ice::network_type::NetworkType::Udp4,
+            ip: ip.to_owned(),
+            port: 49170,
+            candidate_type,
+            ..Default::default()
+        });
+        let held = held_within(async { Some(read.to_vec()) }, Duration::ZERO).await;
+        let held = held.expect("read at once");
+        assert_eq!(held.own, ["192.168.1.20", "198.51.100.4"]);
+        assert_eq!(held.relays.len(), 1);
+        assert_eq!(held.relays[0].addr, "203.0.113.7");
     }
 
     /// #5290 — the carrier's word and the flag agree on a relay known by its

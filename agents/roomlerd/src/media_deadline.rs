@@ -5129,7 +5129,8 @@ mod tests {
             ] {
                 assert_eq!(body.matches(call).count(), n, "{name} {call}");
             }
-            let detect = body.find("detect_constrained_transport(&pc, session_id).await");
+            let detect =
+                body.find("detect_constrained_transport(&pc, session_id, &viewer_report).await");
             let start = body.find("Pump::start(").unwrap();
             assert!(detect.unwrap() < start && start < body.find("lanes.lane(").unwrap());
             let task = &body[body.find(frame).unwrap()..];

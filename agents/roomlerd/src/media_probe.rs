@@ -9481,7 +9481,9 @@ mod leader {
         let pump = squeezed(&peer_fn("media_pump_ffmpeg_dc"));
         assert_eq!(pump.matches("media_probe::start(").count(), 1, "one start");
         let at = |text: &str| pump.find(text).unwrap_or_else(|| panic!("{text}"));
-        let transport = at("letmutconstrained=detect_constrained_transport(&pc,session_id).await;");
+        let transport = at(
+            "letmutconstrained=detect_constrained_transport(&pc,session_id,&viewer_report).await;",
+        );
         let lanes = at(
             "letlanes=crate::media_deadline::Pump::start(session_id,&pc,delivery.deadline()).await;",
         );

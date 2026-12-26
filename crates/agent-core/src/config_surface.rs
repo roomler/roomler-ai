@@ -1702,7 +1702,7 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Advanced,
         live: false,
         kind: "tribool",
-        description: "#5290 - run a remote desktop session with the relay's rate control when its relay is seen at another address than the one it hands out (a relay behind a 1:1 NAT, with this device beside it): by the relay's port, then by the viewer's own report. Off: only a relay at its exact address counts. Built-in default: on. Env: ROOMLERD_RC_RELAY_BEHIND_NAT. Restart required.",
+        description: "#5290 - run a remote desktop session with the relay's rate control when its relay is seen at another address than the one it hands out (a relay behind a 1:1 NAT, with this device beside it): by the relay's port, which the viewer's own report confirms or lifts. Off: only a relay at its exact address counts. Built-in default: on. Env: ROOMLERD_RC_RELAY_BEHIND_NAT. Restart required.",
     },
     KeyMeta {
         key: "overlay_rtt_q",
