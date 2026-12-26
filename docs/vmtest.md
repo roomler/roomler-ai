@@ -40,7 +40,7 @@ Every check is a result id `lane/method/type@host#check`, recorded `PASS`,
 | `install` | the served script / release installer put `roomlerd` (and the companion where one exists) on disk | the guest driver's verdict line |
 | `enroll` | `roomlerd enroll --ephemeral --overlay` produced a device that comes **online** | verdict line **and** the org's `/agent` listing (`wait_device_online`) |
 | `overlay` | the VM's `roomler peers` sees the anchor and `roomler ping` **round-trips** to it | inside the guest, against a permanent anchor node |
-| `overlay-reverse` | anchor → VM | best-effort `WARN`; the forward round-trip already proves both ways |
+| `overlay-reverse` | the anchor can **open** a path to the VM, which a device that is installed to be reached needs. The VM's own ping proves only that replies come back: an ACL or a firewall that lets in what the VM started leaves `overlay` green and turns this one red | the lab host's `ping`, in the anchor's network namespace, on the anchor's overlay interface (its container has no `ping`). `NA — not judged` = the lab's side could not send, so the check was blind. On Windows a block rule in Windows Firewall does not turn it red: the daemon's own permit for its adapter stands above that firewall ([overlay-wfp.md](overlay-wfp.md)) |
 | `wayland` | the Linux GUI session really is `seat0 … wayland` — the lane's premise | `loginctl` in the guest |
 | `rd` | a real browser decodes frames that **advance** | [`ui/e2e/vmtest-remote.spec.ts`](../ui/e2e/vmtest-remote.spec.ts) run in the pinned Playwright image, agent selected by **exact name** (`:36`) so parallel VMs cannot cross-match |
 | `desktop` | all five `roomler-desktop` views render | CDP DOM asserts on Windows; `--view` second-launch + `virsh screendump`, pairwise-distinct, on Linux |
@@ -66,6 +66,14 @@ codec/carrier/fps, and settles product-vs-oracle in seconds.
 | **macOS arm64** — throwaway **tart** VMs on the operator's Apple-silicon Mac, driven over roomler's **own mesh** | `install.sh` · `.pkg` | agent-only / agent+daemon (marker) | N/A headless (Aqua session + TCC) | N/A (same) |
 | `ephem/lifecycle` | — | — | the FR-51 lifecycle as a standing cell: power-cut reap, clean-stop self-unenroll, address recycling, ledger, the anchor untouched ([ephemeral-nodes.md](ephemeral-nodes.md)) | |
 | `stress/mesh` (opt-in, `--lane stress`) | — | direct / forced relay | the FR-81 overlay stress arm — the **one** lane that enrols into the fleet org | |
+
+The Win11 lane also has three **two-organisation** types, `multiorg`,
+`multiorg-narrow` and `multiorg-war`
+([multi-org.md](multi-org.md), "The stress cells"). ⚠️ `multiorg` runs with every
+default. The other two are controls: they also switch off two brakes of the route
+guard (`ROOMLERD_OVERLAY_ROUTE_EVICT_WINNERS_ONLY=0`, `ROOMLERD_OVERLAY_ROUTE_YIELD=0`),
+settings no shipped device has. They prove that the cell can see a spare and a war,
+not how a shipped device behaves.
 
 Impossible cells are recorded **`NA` with the reason, never skipped**:
 `machine-attended` is a Windows-only concept, ARM has no companion and no
