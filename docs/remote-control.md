@@ -4936,11 +4936,19 @@ daemon had last started. Now the display is looked at when a question is asked
   so it ends when it did, before the hub's own timer.
 - A question that ends before its panel is up (answered through `roomlerd
   consent`, withdrawn, or its socket closed) never comes up, leaves no marker and
-  starts no companion.
-- `ROOMLERD_CONSENT_PANEL_PER_QUESTION=0` is the kill switch: the panel connects
-  when the daemon starts and holds that connection, as before #2029.
-- Where the companion runs on GNOME it runs under Xwayland itself (`prefer_x11`),
-  so an Xwayland there is the app's, not the daemon's.
+  starts no companion. An SSH session's and a recording's question read an end only
+  once the panel has answered. One withdrawn by then leaves no marker and starts no
+  companion either, and a panel that came up for it is taken down at once.
+- `DISPLAY` is the daemon's own, not the session's: a per-user daemon that a boot
+  started before its environment had one shows no panel until it restarts. Its
+  questions go to the companion, then the notification.
+- `ROOMLERD_CONSENT_PANEL_PER_QUESTION=0` is the kill switch, the behaviour before
+  this change: the panel connects when the daemon starts and holds that connection.
+  The panel is built once, at that start, so a change of the switch takes a restart.
+- An Xwayland that runs later need not be this panel's. The companion runs under
+  Xwayland itself on GNOME (`prefer_x11`), and a session with the clipboard starts
+  the daemon's clipboard worker (`Clipboard::shared`), which connects to X11 and
+  keeps that connection for the daemon's life.
 
 ⚠️ **The X11 panel's unmap must be flushed** (FR-93 P6a). x11rb buffers
 requests, and the panel's loop flushed only when it repainted, which it stops
