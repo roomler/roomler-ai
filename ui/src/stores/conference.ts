@@ -144,9 +144,14 @@ export const useConferenceStore = defineStore('conference', () => {
   function leftGuard(): () => void {
     const epoch = callEpoch
     return () => {
-      if (epoch !== callEpoch) throw new Error('The call was left.')
+      if (epoch !== callEpoch) {
+        throw Object.assign(new Error('The call was left.'), { said: leaveSaid === callEpoch })
+      }
     }
   }
+  /** #5280 — the leave (its `callEpoch`) a failed rejoin made and told the
+   *  person about: a join that it ends says nothing more. */
+  let leaveSaid = -1
   let rejoining: Promise<void> | null = null
   let rejoinAgain: RejoinReason | null = null
   // The store holds the call in the call page and in the mini view alike, so
@@ -436,24 +441,72 @@ export const useConferenceStore = defineStore('conference', () => {
     // new view client's video paused until a report names it.
     scheduleView()
     startViewResend()
+    // #5280 — the socket can have come back after the media room's answer and
+    // before the store listened for it.
+    if (!rejoining && ws.connectionId) onSocketBack()
   }
 
+  /**
+   * The page's join sends the person's camera and microphone. #5280 — the
+   * browser's question can stay open for minutes, and the socket can come back
+   * meanwhile. The rejoin that follows it leaves the camera to this join, which
+   * waits for it and then sends on the transport it brought up. A rejoin that
+   * starts later, while this sends, takes the camera over, and its outcome is
+   * this join's.
+   */
   async function produceLocalMedia() {
     const stopIfLeft = leftGuard()
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: selectedAudioDeviceId.value ? { deviceId: { exact: selectedAudioDeviceId.value } } : true,
-      video: selectedVideoDeviceId.value ? { deviceId: { exact: selectedVideoDeviceId.value } } : true,
-    })
+    const rejoined = async () => {
+      while (rejoining) await rejoining
+      stopIfLeft()
+    }
+    let stream: MediaStream
+    try {
+      stream = await openCamera()
+    } catch (e) {
+      stopIfLeft()
+      throw e
+    }
+    answered = stream
     try {
       stopIfLeft()
+      await rejoined()
     } catch (e) {
       // The camera prompt was answered after the call was left.
       stream.getTracks().forEach((t) => t.stop())
       throw e
+    } finally {
+      answered = null
     }
-    localStream.value = stream
 
-    if (!sendTransport.value) return
+    const transport = sendTransport.value
+    try {
+      await sendCamera(stream)
+    } catch (e) {
+      stopIfLeft()
+      if (sendTransport.value === transport) throw e
+    }
+    if (sendTransport.value !== transport) await rejoined()
+    return localStream.value ?? undefined
+  }
+
+  /** A camera the browser just gave, while the join waits for a rejoin to end. */
+  let answered: MediaStream | null = null
+
+  function openCamera(): Promise<MediaStream> {
+    return navigator.mediaDevices.getUserMedia({
+      audio: selectedAudioDeviceId.value ? { deviceId: { exact: selectedAudioDeviceId.value } } : true,
+      video: selectedVideoDeviceId.value ? { deviceId: { exact: selectedVideoDeviceId.value } } : true,
+    })
+  }
+
+  /** Send a stream's microphone and camera on the current transport, and stop
+   *  where another one takes its place: that one's own join sends then. */
+  async function sendCamera(stream: MediaStream) {
+    localStream.value = stream
+    const transport = sendTransport.value
+    if (!transport) return
+    const moved = () => sendTransport.value !== transport
 
     // #5041 — a rejoin keeps the person's microphone and camera as they left
     // them: a track they turned off is off before it is produced, so not one
@@ -463,7 +516,7 @@ export const useConferenceStore = defineStore('conference', () => {
     const audioTrack = stream.getAudioTracks()[0]
     if (audioTrack) {
       audioTrack.enabled = !isMuted.value
-      const audioProducer = await sendTransport.value.produce({
+      const audioProducer = await transport.produce({
         track: audioTrack,
         appData: { source: 'audio' },
         // FR-127 P1 — Opus DTX when the server asks for it: a microphone that
@@ -473,6 +526,7 @@ export const useConferenceStore = defineStore('conference', () => {
         // without this (the P0 arithmetic).
         ...(meeting.value.audioDtx ? { codecOptions: { opusDtx: true } } : {}),
       })
+      if (moved()) return audioProducer.close()
       producers.set('audio', audioProducer)
       if (isMuted.value) {
         audioProducer.pause()
@@ -483,18 +537,17 @@ export const useConferenceStore = defineStore('conference', () => {
     const videoTrack = stream.getVideoTracks()[0]
     if (videoTrack) {
       videoTrack.enabled = isVideoOn.value
-      const videoProducer = await sendTransport.value.produce({
+      const videoProducer = await transport.produce({
         track: videoTrack,
         appData: { source: 'camera' },
       })
+      if (moved()) return videoProducer.close()
       producers.set('video', videoProducer)
       if (!isVideoOn.value) {
         videoProducer.pause()
         signalProducerPaused('video', true)
       }
     }
-
-    return stream
   }
 
   async function consumeProducer(
@@ -743,6 +796,7 @@ export const useConferenceStore = defineStore('conference', () => {
   function leaveRoom() {
     // #5041 — a rejoin in flight sees this and stops.
     callEpoch += 1
+    answered?.getTracks().forEach((t) => t.stop())
     dropMedia(true)
     // FR-127 P1 — the tiles on screen belong to the call that just ended. (A
     // rejoin keeps them: the tiles stay mounted, and report only on a change.)
@@ -871,11 +925,15 @@ export const useConferenceStore = defineStore('conference', () => {
       else rejoinAgain ??= 'reconnected'
       return rejoining
     }
+    // #5280 — what the page had when this began, for every pass (a pass drops
+    // it): with no camera the person listens, or the browser still asks them
+    // for the page's own join, which brings it. Switched off is not none.
+    const camera = localStream.value !== null
     rejoining = (async () => {
       let why = reason
       for (let pass = 1; ; pass++) {
         rejoinAgain = null
-        if (!(await rejoinOnce(why))) return
+        if (!(await rejoinOnce(why, camera))) return
         const again = rejoinAgain as RejoinReason | null
         if (!again) return
         if (again === 'reconnected' && ridesThisSocket()) return
@@ -899,7 +957,7 @@ export const useConferenceStore = defineStore('conference', () => {
   }
 
   /** One pass of `rejoin`. False when there is no call to follow, or it was left. */
-  async function rejoinOnce(reason: RejoinReason): Promise<boolean> {
+  async function rejoinOnce(reason: RejoinReason, camera: boolean): Promise<boolean> {
     const ws = useWsStore()
     const tid = tenantId.value
     const rid = roomId.value
@@ -948,8 +1006,15 @@ export const useConferenceStore = defineStore('conference', () => {
       await joinRoom(tid, rid, name, was)
       mine = sendTransport.value
       if (left()) return undo()
-      await produceLocalMedia()
-      if (left()) return undo()
+      if (camera) {
+        const stream = await openCamera()
+        if (left()) {
+          stream.getTracks().forEach((t) => t.stop())
+          return undo()
+        }
+        await sendCamera(stream)
+        if (left()) return undo()
+      }
       if (speaking) startActiveSpeaker()
       void rooms.fetchParticipants(tid, rid).catch(() => {})
       return true
@@ -957,6 +1022,7 @@ export const useConferenceStore = defineStore('conference', () => {
       if (left()) return undo()
       console.warn('[conference] joining the call again failed; the call is left:', e)
       leaveRoom()
+      leaveSaid = callEpoch
       if (session) void rooms.leaveCall(tid, rid).catch(() => {})
       const why = e instanceof Error ? e.message : String(e)
       useSnackbar().showError(`The call dropped with the connection, and joining it again failed: ${why}`)
@@ -969,6 +1035,7 @@ export const useConferenceStore = defineStore('conference', () => {
     const [tid, rid] = [tenantId.value, roomId.value]
     console.warn(`[conference] ${why}; the call is left`)
     leaveRoom()
+    leaveSaid = callEpoch
     if (tid && rid) {
       const { useRoomStore } = await import('./rooms')
       void useRoomStore()
