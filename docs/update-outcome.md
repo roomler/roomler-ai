@@ -171,7 +171,7 @@ read the watcher's verdict at its start and settled nothing at its clean-run mar
 Our program never waits for another program that has a file open. The updater and the watcher open a file
 they copy or start with a call that answers at once, ask again for at most 5 s (`HELD_WAIT`,
 `agents/roomlerd/src/post_install.rs`), and keep it open across the copy or the start (`no_wait::keep`,
-`crates/agent-core/src/no_wait.rs`).
+`crates/no-wait/src/lib.rs`).
 
 - The watcher's copy is made before the `update-attempt` marker is written and before the installer starts.
 - An update begins with that copy, or not at all, and the next check tries again (`spawn_update_with_watch`,

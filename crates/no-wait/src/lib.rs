@@ -10,7 +10,7 @@
 //! |---|---|
 //! | [`open_to_read`], [`read_to_string`] | the open asked again every 10 ms until its [`Deadline`]: a program that lets go by then changes nothing. After it, the error [`is_held`] knows |
 //! | [`keep`], [`keep_program_of`] | the same open, made twice, of a file that Windows opens for us next: a program to start, a file to copy or to map. Both stay open across that call |
-//! | the opens of [`crate::machine_tree`] | the same way of asking, for an entry opened as itself or below a held folder |
+//! | the opens of `machine_tree` in `crates/agent-core` | the same way of asking, for an entry opened as itself or below a held folder ([`open_itself`], [`ask`], [`again`]) |
 //!
 //! ⚠️ "Held" says nothing about the file but that another program has it. It is
 //! never "not there", never "not ours" and never "checked": each caller decides
@@ -22,6 +22,8 @@
 //! ⚠️ [`keep`] makes two opens and needs both, each an open of its own, never
 //! one handle duplicated. `nobody_takes_a_kept_file` measures it for every kind
 //! of oplock.
+
+#![cfg(windows)]
 
 use std::fs::File;
 use std::io::Read as _;
@@ -119,6 +121,7 @@ pub fn is_held(e: &std::io::Error) -> bool {
 
 /// [`is_held`] of an error that has had words put before it: whether that is
 /// what it comes from.
+#[cfg(any(test, feature = "anyhow"))]
 pub fn comes_from_held(e: &anyhow::Error) -> bool {
     e.chain().any(|cause| {
         cause.is::<Held>() || cause.downcast_ref::<std::io::Error>().is_some_and(is_held)
@@ -201,6 +204,7 @@ fn keep_with(
         Err(e) if is_held(&e) => Err(e),
         Err(e) => {
             if first_time(path, e.raw_os_error()) {
+                #[cfg(any(test, feature = "tracing"))]
                 tracing::warn!(
                     path = %path.display(),
                     error = %e,
@@ -262,7 +266,7 @@ pub fn open_to_read(path: &Path, until: Deadline) -> std::io::Result<File> {
 /// leads to, opened with `access` and its attributes and with backup intent (as
 /// `FILE_FLAG_OPEN_REPARSE_POINT` and `FILE_FLAG_BACKUP_SEMANTICS` open it),
 /// without a wait for another program past `until`.
-pub(crate) fn open_itself(path: &Path, access: u32, until: Deadline) -> std::io::Result<File> {
+pub fn open_itself(path: &Path, access: u32, until: Deadline) -> std::io::Result<File> {
     const ITSELF: u32 = FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT;
     open(
         path,
@@ -340,7 +344,7 @@ fn open(
 /// it answers something other than "another program has it": that answer's
 /// status, handle and `Information`. What it still says at `until` otherwise:
 /// [`Held`], or the sharing violation as it is. At least one ask is made.
-pub(crate) fn ask(
+pub fn ask(
     until: Deadline,
     mut attempt: impl FnMut(&mut HANDLE, &mut IO_STATUS_BLOCK) -> NTSTATUS,
 ) -> Result<(NTSTATUS, HANDLE, usize), Held> {
@@ -371,11 +375,7 @@ pub(crate) fn ask(
 
 /// `act` again while `held` says of its answer that another program has what it
 /// opens, until `until`: for an open that is to end before the next is made.
-pub(crate) fn again<T>(
-    until: Deadline,
-    held: impl Fn(&T) -> bool,
-    mut act: impl FnMut() -> T,
-) -> T {
+pub fn again<T>(until: Deadline, held: impl Fn(&T) -> bool, mut act: impl FnMut() -> T) -> T {
     loop {
         let answer = act();
         if !held(&answer) || until.passed() {
@@ -406,8 +406,8 @@ fn nt_name(path: &Path) -> Vec<u16> {
         .collect()
 }
 
-/// For the tests of this crate and of the daemon: another program that has a
-/// file open, and a limit for what must not wait for it.
+/// For the tests of this crate and of those that use it: another program that
+/// has a file open, and a limit for what must not wait for it.
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod test_support {
     use std::fs::File;
@@ -1122,7 +1122,12 @@ mod tests {
             assert_eq!(is_dir, at == dir.path());
         }
         let link = dir.path().join("link");
-        crate::machine_tree::test_support::junction(&link, dir.path());
+        let made = std::process::Command::new(r"C:\Windows\System32\cmd.exe")
+            .args(["/c", "mklink", "/J"])
+            .args([link.as_path(), dir.path()])
+            .output()
+            .expect("cmd runs");
+        assert!(made.status.success(), "mklink /J: {made:?}");
         let opened = open_itself(&link, 0, Deadline::one_ask()).expect("opens");
         assert!(opened.metadata().expect("its attributes").is_symlink());
 

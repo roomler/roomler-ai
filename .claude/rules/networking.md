@@ -9,6 +9,7 @@ paths:
   - "crates/tcp-turn-conn/**"
   - "crates/localapi/**"
   - "crates/agent-core/**"
+  - "crates/no-wait/**"
   - "crates/modules/network/**"
   - "crates/modules/fleet/**"
   - "crates/remote_control/src/models.rs"
@@ -203,7 +204,7 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 
 #### Another program that has a file open
 
-⚠️ **On Windows our program never waits for another program that has a file open** (`crates/agent-core/src/no_wait.rs`).
+⚠️ **On Windows our program never waits for another program that has a file open** (`crates/no-wait/src/lib.rs`).
 
 - An open in the machine folder, and one of our own program's file, goes through `no_wait` or `HeldPath`. It answers at once or by its deadline, and "held" is an answer of its own: never "absent", "refused" or a failure that counts.
 - ⚠️ **A start of a program opens its file first (`no_wait::keep`) and keeps it open across the start.**

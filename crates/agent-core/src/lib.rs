@@ -59,9 +59,10 @@ pub mod machine_key;
 /// #3609 — the chain a Windows background service loads its machine
 /// enrollment from: repaired, then checked, and written only through new files.
 pub mod machine_tree;
-/// Opens of a file that never wait for another program that has it open.
+/// Opens of a file that never wait for another program that has it open
+/// (`crates/no-wait`).
 #[cfg(windows)]
-pub mod no_wait;
+pub use roomler_no_wait as no_wait;
 pub mod notify;
 /// FR-129 — the device-pairing client (`/api/pair/start`, `/api/pair/poll`):
 /// the wizard's half in A3, the daemon's `enroll --pair` in A4.

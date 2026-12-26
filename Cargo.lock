@@ -8776,6 +8776,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "roomler-no-wait"
+version = "0.4.262"
+dependencies = [
+ "anyhow",
+ "tempfile",
+ "tracing",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "roomler-node-core"
 version = "0.4.262"
 dependencies = [
@@ -8790,6 +8800,7 @@ dependencies = [
  "roomler-ai-tunnel-core",
  "roomler-localapi",
  "roomler-log-capture",
+ "roomler-no-wait",
  "serde",
  "serde_ignored",
  "serde_json",

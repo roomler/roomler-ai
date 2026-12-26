@@ -4311,7 +4311,7 @@ INFO desktop companion is stale/missing — refreshing own="0.4.223" recorded="0
   with a marker that cannot be written beside a current EXE, status called the tray too old to
   connect, and the device list showed the version the marker names.
 - Our program never waits for another program that has a file open (`marker_now`, over
-  `no_wait::read_to_string`, `crates/agent-core/src/no_wait.rs`):
+  `no_wait::read_to_string`, `crates/no-wait/src/lib.rs`):
   - the refresh and its retry ask for the marker for `MARKER_WAIT` (5 s);
   - `roomler status` and the heartbeat ask once, and else answer with the version last read
     (`ExeVersions::while_marker_held`). A version that is not known is not reported as too old;

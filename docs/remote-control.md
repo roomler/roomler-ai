@@ -12124,7 +12124,7 @@ Crate: `windows-service = "0.7"` for the SCM lifecycle.
     `winsta0\default` desktop. Returns `OwnedProcess`.
   - Our program never waits for another program that has a file open. The host
     opens the EXE first and keeps it open across `CreateProcess*`
-    (`no_wait::keep`, `crates/agent-core/src/no_wait.rs`). A start that it
+    (`no_wait::keep`, `crates/no-wait/src/lib.rs`). A start that it
     refused for that is tried again every 2 s and is no failure of the worker
     (`note_failed_start`), and neither is a worker that left because its config
     was in use (`CONFIG_IN_USE_EXIT_CODE`).
