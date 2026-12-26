@@ -3345,8 +3345,9 @@ mod console_lookup_tests {
     /// asks again: with the person's folder in hand it could no longer read it as
     /// them, and answered with an empty list and no reason.
     ///
-    /// Linux answers the second question from the first one's answer, 5 s long,
-    /// so there it only holds.
+    /// Windows only: Linux answers what is decided from the last answer for 5 s,
+    /// so a second question there finds the first one's.
+    #[cfg(windows)]
     #[test]
     fn a_request_decides_who_is_signed_in_once() {
         let rt = runtime();
