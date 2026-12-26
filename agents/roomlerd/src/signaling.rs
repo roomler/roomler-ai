@@ -12559,16 +12559,98 @@ mod tests {
     }
 
     /// #4000 — the `rc:consent` an RC prompt's task sends, as the hub reads it.
+    /// #3962 — past the notice that nothing showed the question, which is no
+    /// answer.
     async fn said_to_the_hub(
         hub: &mut mpsc::Receiver<ClientMsg>,
         by: Duration,
     ) -> (bool, Option<String>) {
-        match tokio::time::timeout(by, hub.recv()).await {
-            Ok(Some(ClientMsg::Consent {
-                granted, reason, ..
-            })) => (granted, reason),
-            Ok(other) => panic!("not an rc:consent: {other:?}"),
-            Err(_) => panic!("no rc:consent within {by:?}"),
+        let deadline = tokio::time::Instant::now() + by;
+        loop {
+            match tokio::time::timeout_at(deadline, hub.recv()).await {
+                Ok(Some(ClientMsg::Consent {
+                    granted, reason, ..
+                })) => return (granted, reason),
+                Ok(Some(notice)) if notice.wire_tag() == "rc:consent.no_surface" => {}
+                Ok(other) => panic!("not an rc:consent: {other:?}"),
+                Err(_) => panic!("no rc:consent within {by:?}"),
+            }
+        }
+    }
+
+    /// #3962 — a question nothing on the device showed: the hub is told at
+    /// once, and the question goes on as if it had not been. An answer
+    /// `roomlerd consent` gives minutes later counts (the broker's
+    /// `record_decision`, its road), and one nobody gives ends the question
+    /// when its window is out and not before, as `no_prompt_surface`.
+    ///
+    /// Red before #3962: nothing was said until the question ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_question_nothing_showed_is_said_at_once_and_keeps_its_window() {
+        use crate::consent::{ConsentBroker, Mode};
+        use roomler_ai_remote_control::consent::ConsentDenyReason;
+        let window = Duration::from_secs(300);
+        let mode = Mode::Prompt { timeout: window };
+        for answer in [Some(true), Some(false), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let broker = ConsentBroker::new(mode, dir.path().to_path_buf()).unwrap();
+            let id = bson::oid::ObjectId::new();
+            let hex = id.to_hex();
+            let (outbound, mut hub) = mpsc::channel::<ClientMsg>(4);
+            let asked = tokio::time::Instant::now();
+            let prompt = broker.request_with_mode(&hex, mode);
+            let surfaces_up = rc_surfaces_verdict(
+                Some(RcSurfaces {
+                    shown: crate::indicator::session_panel::Prompted::plain(false),
+                    marker: true,
+                    behind: None,
+                    mark_up: None,
+                }),
+                ViewerIndicator::disabled(),
+                broker.clone(),
+                hex.clone(),
+                outbound.clone(),
+            );
+            tokio::spawn(rc_consent_task(
+                prompt,
+                surfaces_up,
+                true,
+                ViewerIndicator::disabled(),
+                outbound,
+                id,
+                hex.clone(),
+                None,
+                mode,
+            ));
+
+            let notice = tokio::time::timeout(window * 2, hub.recv())
+                .await
+                .expect("the hub hears of the question")
+                .expect("its socket is open");
+            assert_eq!(notice.wire_tag(), "rc:consent.no_surface", "{notice:?}");
+            assert!(asked.elapsed() < Duration::from_secs(1), "at once");
+            assert!(broker.is_asking(&hex), "{answer:?}: the question stands");
+
+            if let Some(allow) = answer {
+                tokio::time::sleep(Duration::from_secs(200)).await;
+                assert!(broker.is_asking(&hex), "and stands 200 s on");
+                assert!(broker.record_decision(&hex, allow), "it takes the answer");
+                let (granted, reason) = said_to_the_hub(&mut hub, Duration::from_secs(1)).await;
+                assert_eq!((granted, reason), (allow, None), "the answer counts");
+            } else {
+                let (granted, reason) = said_to_the_hub(&mut hub, window * 2).await;
+                assert!(!granted);
+                assert_eq!(
+                    reason.as_deref(),
+                    Some(ConsentDenyReason::NoPromptSurface.wire()),
+                    "as before"
+                );
+                let took = asked.elapsed();
+                assert!(
+                    took >= window && took < window + Duration::from_secs(1),
+                    "at the window's end, not at the notice: {took:?}"
+                );
+            }
         }
     }
 

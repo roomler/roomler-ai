@@ -3500,6 +3500,136 @@ mod tray_start_tests {
         }
     }
 
+    /// #3962 — a question's session, as the hub would name it.
+    const SID: &str = "64b1f0aa12cd34ef56ab78cd";
+
+    /// #3962 — what the surfaces of question [`SID`] say to the hub once they
+    /// have come to what they come to ([`crate::signaling::rc_surfaces_up`]),
+    /// with no panel up and the tray's start and its road `stood` in: each
+    /// message as JSON, and whether a surface showed the question. `asked`:
+    /// whether it is still on the broker's books by then.
+    fn said_by_the_surfaces(
+        rt: &tokio::runtime::Runtime,
+        stood: &StandIn,
+        asked: bool,
+    ) -> (Vec<serde_json::Value>, bool) {
+        let ind = crate::indicator::ViewerIndicator::disabled();
+        rt.block_on(asking(stood.clone(), async move {
+            let surfaces = crate::signaling::RcSurfaces {
+                shown: crate::indicator::session_panel::Prompted::plain(false),
+                marker: true,
+                behind: Some((start_for_prompt().await, rc_view(SID))),
+                mark_up: None,
+            };
+            let (outbound, mut hub) = tokio::sync::mpsc::channel(4);
+            let have_surface =
+                crate::signaling::rc_surfaces_up(surfaces, &ind, || asked, SID, &outbound).await;
+            drop(outbound);
+            let mut said = Vec::new();
+            while let Some(msg) = hub.recv().await {
+                said.push(serde_json::to_value(&msg).expect("a message serialises"));
+            }
+            (said, have_surface)
+        }))
+    }
+
+    /// #3962 — a question nothing on the device can show is said to the hub as
+    /// soon as that is known, not when its window is out: no app on the host,
+    /// or nobody at its screen to start one for. The fact and its session,
+    /// once; no cause. One whose question ended meanwhile says nothing.
+    #[test]
+    fn a_question_nothing_can_show_is_said_at_once() {
+        let rt = runtime();
+        let not_installed = Host::default();
+        not_installed.not_installed.store(true, SeqCst);
+        let nobody = Host::default();
+        nobody.nobody.store(true, SeqCst);
+        for (host, what) in [(&not_installed, "no app"), (&nobody, "nobody there")] {
+            let begun = Instant::now();
+            let (said, shown) = said_by_the_surfaces(&rt, &StandIn::new(host_steps(host)), true);
+            assert!(!shown, "{what}");
+            assert_eq!(
+                said,
+                [serde_json::json!({ "t": "rc:consent.no_surface", "session_id": SID })],
+                "{what}"
+            );
+            assert!(begun.elapsed() < RUNS_WITHIN, "{what}: at once");
+            let (said, _) = said_by_the_surfaces(&rt, &StandIn::new(host_steps(host)), false);
+            assert!(said.is_empty(), "{what}, the question over: {said:?}");
+        }
+    }
+
+    /// #3962 — a tray that is only late is not said to show nothing: its start
+    /// goes on past its wait, and the app may come up and show the question.
+    /// The verdict is `no surface` as before, and nothing goes to the hub:
+    /// neither from the ask that waited the start out, nor from one just after
+    /// it, which reads that verdict while it stands
+    /// ([`ENSURE_RETRY_AFTER_ERROR`]).
+    #[test]
+    fn a_tray_that_is_late_is_not_said_to_show_nothing() {
+        let rt = runtime();
+        let held = Held::default();
+        let _opened = OpenedAtTheEnd(held.clone());
+        let slow = Host {
+            held: Some(held.clone()),
+            ..Host::default()
+        };
+        let stood = StandIn::new(host_steps(&slow));
+        for ask in ["the ask that waited", "the next one"] {
+            let (said, shown) = said_by_the_surfaces(&rt, &stood, true);
+            assert!(!shown, "{ask}: not up yet, as before");
+            assert!(said.is_empty(), "{ask}: {said:?}");
+        }
+        assert_eq!(slow.starts(), 1, "both asks are about the one start");
+    }
+
+    /// #3962 — nor is a tray that is up, whatever its road. A closed road can
+    /// be one that opens while the question waits (a screen worker or a
+    /// per-user half that starts, a person socket slow to answer), and the app
+    /// that is up then shows it. The verdict is as before (#3864, #3967).
+    #[test]
+    fn a_tray_that_is_up_is_not_said_to_show_nothing_whatever_its_road() {
+        use crate::consent_relay::Worker;
+        use crate::consent_relay::stand_in::{Announced, Answers, Road};
+        let rt = runtime();
+        let up = Host::default();
+        up.up.store(true, SeqCst);
+        let (said, shown) = said_by_the_surfaces(&rt, &StandIn::new(host_steps(&up)), true);
+        assert!(shown, "the app shows it");
+        assert!(said.is_empty(), "{said:?}");
+
+        let one_row = |relays: bool, uid: Option<u32>, answers: Answers| {
+            StandIn::new(host_steps(&up)).on_one_row(Road {
+                worker: Worker { relays, uid },
+                answers,
+            })
+        };
+        let two_rows = |uid: Option<u32>, answers: Answers| {
+            StandIn::new(host_steps(&up)).on_two_rows(Announced { uid, answers })
+        };
+        for (stood, what) in [
+            (one_row(false, Some(501), Answers::Yes), "no worker relays"),
+            (
+                one_row(true, None, Answers::Yes),
+                "whose worker is not known",
+            ),
+            (one_row(true, Some(501), Answers::No), "no person socket"),
+            (
+                one_row(true, Some(501), Answers::Never),
+                "a slow person socket",
+            ),
+            (two_rows(None, Answers::Yes), "no per-user half announced"),
+            (
+                two_rows(Some(501), Answers::Never),
+                "a slow person socket, two rows",
+            ),
+        ] {
+            let (said, shown) = said_by_the_surfaces(&rt, &stood, true);
+            assert!(!shown, "{what}: not its surface, as before");
+            assert!(said.is_empty(), "{what}: {said:?}");
+        }
+    }
+
     /// #3888 — a question withdrawn while the tray's start is held (a
     /// `Terminate` the loop reads meanwhile, which finds nothing on the screen
     /// to take down) gets no notification once the start runs out of time: no
