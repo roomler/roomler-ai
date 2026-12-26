@@ -392,7 +392,9 @@ pub(super) enum Fell {
     /// The computer is locked, or will be in a moment.
     Locked,
     /// The session the lock was for has signed out, so nothing is left to
-    /// lock: whatever the screen shows is somebody else's.
+    /// lock: whatever the screen shows is somebody else's. Only Linux names a
+    /// session, so only Linux says this.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     SignedOut,
 }
 
