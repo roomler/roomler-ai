@@ -14,11 +14,33 @@
 function Start-FileTrace {
   $script:traceFile = Join-Path $env:RUNNER_TEMP 'smoke-5216.etl'
   Remove-Item -LiteralPath $traceFile -Force -ErrorAction SilentlyContinue
-  & logman.exe start 'NT Kernel Logger' -p 'Windows Kernel Trace' 0x06000201 -o $traceFile -f bin -max 400 -bs 1024 -nb 64 256 -ets | Out-Null
+  & logman.exe start 'NT Kernel Logger' -p 'Windows Kernel Trace' 0x06000203 -o $traceFile -f bin -max 400 -bs 1024 -nb 64 256 -ets | Out-Null
   # Somebody else's trace runs already: then this run goes without, and fails nothing.
   $script:traced = $LASTEXITCODE -eq 0
   if (-not $script:traced) { Write-Host "no trace beside this run: logman exited $LASTEXITCODE" }
   $global:LASTEXITCODE = 0
+}
+# Every program that opened roomlerd.exe while it ran, with its number, from tracerpt's CSV:
+# a file call names its thread at least, and a process or a thread names its own number.
+function Get-WhoOpened([string]$etl, [int]$show = 0) {
+  $csv = "$etl.csv"
+  & tracerpt.exe $etl -o $csv -of CSV -y | Out-Null
+  $global:LASTEXITCODE = 0
+  $names = @{}; $owner = @{}; $who = [ordered]@{}; $calls = @()
+  foreach ($line in [IO.File]::ReadLines($csv)) {
+    $c = $line.Split(','); $kind = $c[0].Trim()
+    if ($show -gt 0 -and ($kind -eq 'Event Name' -or ($kind -eq 'FileIo' -and $line -match 'roomlerd\.exe'))) { $show--; Write-Host "trace: $line" }
+    if ($c.Count -lt 22) { continue }
+    if ($kind -eq 'Process' -and $line -match '"([^"\\]+\.\w+)"') { $names[$c[20].Trim()] = $Matches[1] }
+    elseif ($kind -eq 'Thread') { $owner[$c[20].Trim()] = $c[19].Trim() }
+    elseif ($kind -eq 'FileIo' -and $c[1].Trim() -eq 'Create' -and $line -match '\\Roomler\\roomlerd\.exe"') { $calls += , @($c[9].Trim(), $c[10].Trim()) }
+  }
+  foreach ($call in $calls) {
+    $id = if ($names.ContainsKey($call[0])) { $call[0] } else { "$($owner[$call[1]])" }
+    if ($id) { $who["$($names[$id]) ($([Convert]::ToInt64($id, 16)))"] = $true }
+  }
+  Remove-Item -LiteralPath $csv -Force
+  @($who.Keys)
 }
 function Stop-FileTrace([string]$label, [string]$log) {
   if ($script:traced) { & logman.exe stop 'NT Kernel Logger' -ets | Out-Null; $global:LASTEXITCODE = 0 }

@@ -268,6 +268,8 @@ mod tests {
         assert_eq!(found(&[], &[OTHER]), theirs);
         // The same entry once more is one that came.
         assert_eq!(found(&[OTHER], &[OTHER, OTHER]), theirs);
+        // Nor is it the same one with the end of its first path at the start of its second.
+        assert_eq!(found(&[r"C:\ab|c|"], &[r"C:\a|bc|"]), theirs);
     }
 
     /// Only the delete of the copy itself, and only of one that waited before the run.

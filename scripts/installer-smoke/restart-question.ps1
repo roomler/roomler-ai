@@ -6,6 +6,7 @@
 # Red and green are the same package, without and with that one step.
 # Runs on a throwaway Windows runner, as an administrator.
 . "$PSScriptRoot\held-common.ps1"
+. "$PSScriptRoot\chance-3010.ps1"
 $wrong = @()
 function Add-Wrong([string]$what) { $script:wrong += $what; Write-Host "::error title=#5216, a restart nobody needs::$what" }
 
@@ -214,12 +215,16 @@ $question = '\[(?=.*Yes)(?=.*No).*\] .*restart.* -> No$'
 $gone = 'restart: no file waits for the next start: no restart is asked for'
 
 $boot = (Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 60).LastBootUpTime
+$bootKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+$asFound = @{}
+foreach ($name in 'PendingFileRenameOperations', 'PendingFileRenameOperations2') { $asFound[$name] = (Get-Item $bootKey).GetValue($name) }
 Invoke-Msi '/i' (New-Next) (Join-Path $logDir 'asked-0-first.log') ''
 Assert-Mode 'asked-0-first' $false $version
 # A restart that another product waits for, pending all through: neither hidden nor claimed.
 $theirs = Join-Path $env:RUNNER_TEMP 'another-product.tmp'
 Set-Content -LiteralPath $theirs -Value 'theirs'
-if (-not [Smoke.AtBoot]::MoveFileExW($theirs, $null, 4)) { throw 'the other product''s delete could not be left to the boot' }
+# PowerShell hands a plain $null over as an empty name.
+if (-not [Smoke.AtBoot]::MoveFileExW($theirs, [NullString]::Value, 4)) { throw "the other product's delete could not be left to the boot: error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
 
 # 1. Nothing held: no question, as ever, though another product's restart is pending.
 $r = Invoke-Asked 'asked-1-nothing-held' "/i `"$(New-Next)`""
@@ -228,7 +233,18 @@ Assert-Mode 'asked-1-nothing-held' $false $version
 
 # 2. Open for a moment. Without the step a start with windows asks and a silent one ends
 #    3010; with it neither. Every way of starting the package that a person or a tool has.
-$r = Invoke-Moment 'asked-2-without-windows' '' -Without
+# Beside the first one runs the trace that the other job keeps for a case nobody made (its
+# third question: who had the file open). Here the answer is known, so it is checked.
+Start-FileTrace
+try { $r = Invoke-Moment 'asked-2-without-windows' '' -Without }
+finally { if ($traced) { & logman.exe stop 'NT Kernel Logger' -ets | Out-Null; $global:LASTEXITCODE = 0 } }
+if ($traced) {
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  $who = Get-WhoOpened $traceFile 4
+  Write-Host "the trace says who opened roomlerd.exe ($([int]$clock.Elapsed.TotalSeconds) s): $($who -join ', ')"
+  if (-not ($who -like 'smoke-asked.exe (*')) { Add-Wrong 'the trace beside the run does not say that smoke-asked.exe opened roomlerd.exe' }
+  Remove-Item -LiteralPath $traceFile -Force
+}
 if ($r.Exit -ne 3010 -or $r.Asked.Count -ne 1 -or $r.Asked[0] -notmatch $question) { throw "asked-2-without-windows: exit $($r.Exit), asked: $($r.Asked -join ' | '): without the step the question is not there, so the cells below prove nothing" }
 $r = Invoke-Moment 'asked-2-without-silent' '/qn' -Without
 if ($r.Exit -ne 3010) { throw "asked-2-without-silent: exit $($r.Exit), want 3010, or the cells below prove nothing" }
@@ -278,4 +294,9 @@ if (Get-Service Roomler -ErrorAction SilentlyContinue) { throw 'asked-7-uninstal
 if (-not @(Get-AllPending | Where-Object { $_ -like "*$theirs -> (delete)" })) { Add-Wrong "the other product's delete no longer waits for the boot" }
 if ((Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 60).LastBootUpTime -ne $boot) { Add-Wrong 'Windows was restarted' }
 if ($wrong) { throw "#5216: $($wrong -join ' | ')" }
+# The next step finds the lists as this one did.
+foreach ($name in $asFound.Keys) {
+  if ($null -ne $asFound[$name]) { Set-ItemProperty -LiteralPath $bootKey -Name $name -Value ([string[]]$asFound[$name]) -Type MultiString }
+  else { Remove-ItemProperty -LiteralPath $bootKey -Name $name -ErrorAction SilentlyContinue }
+}
 Write-Host "OK: a restart is asked for where a file waits for it, and nowhere else ($missed cells made again)"
