@@ -2080,7 +2080,7 @@ took them, each recorded as it begins).
 flowchart LR
     P(["a prompt: ensure_running_inner,<br/>one for the three OSes"]) --> F["TRAY_STARTS: one start in flight<br/>on the tray-start thread, a 2.5 s wait"]
     F --> W["Windows: the tray check, the install path,<br/>the daemon's own token, start_desktop"]
-    F --> M["macOS: the app, pgrep, stat /dev/console,<br/>id -u, launchctl kickstart"]
+    F --> M["macOS: the app, who owns /dev/console,<br/>pgrep -u for that person, launchctl kickstart"]
     F --> L["Linux: §10.2's steps"]
     F -->|"no answer in 2.5 s"| E["an error naming the step<br/>the start was still waiting on"]
 ```
@@ -2092,9 +2092,9 @@ flowchart LR
 | | the daemon's own token | `respawn_context_for_self`: is this the SYSTEM service? | `the daemon's own token (…)` |
 | | the start | `start_desktop`, #3848's, with its session choice: the SYSTEM service starts the tray in the console session as its person (`WTSQueryUserToken`, `CreateEnvironmentBlock`, `CreateProcessAsUserW`), the person's own daemon a plain `CreateProcessW` in its session; since #3887 with `--for-prompt` (§10.6) | `the start in the console session (…)`, or `the start in the daemon's own session (…)` |
 | macOS: `start_tray`, [`companion.rs:2145`](../agents/roomlerd/src/companion.rs#L2145); `TrayStep`, [`:2062`](../agents/roomlerd/src/companion.rs#L2062) | the app | `/Applications/Roomler.app` exists | `the companion's app bundle (…)` |
-| | the tray check | `pgrep -x roomler-desktop` | `the process list (pgrep)` |
-| | the console's owner | `console_user_name`: `stat -f %Su /dev/console`, the way the pkg's postinstall reads it | `the console's owner (stat /dev/console)` |
-| | the uid | `account_uid`: `id -u <user>`, from the account database | `the account database (id -u, …)` |
+| | whose tray (#4054) | `person_at_the_screen`: the uid that owns `/dev/console`, one `stat` in the daemon. At the login window there is nobody, and a daemon that runs as a person counts only that person | `the console's owner (/dev/console)` |
+| | the tray check | `companion_running_for_uid`: `pgrep -x -u <uid> roomler-desktop`, that person's app and nobody else's | `the process list (pgrep)` |
+| | the account | `a_persons_account`: a system account that holds the console (Setup Assistant's) gets no app. Asked only for a start | `the account database (…)` |
 | | the start | `launchctl kickstart -k gui/<uid>/com.roomler.desktop`: launchd starts the LaunchAgent in the console user's GUI domain, with no argument (the companion asks why it came, §10.6) | `launchd (launchctl kickstart)` |
 
 - **`Started` only when the process was created.** On Windows `started_outcome` (#3824) reads
@@ -2105,6 +2105,13 @@ flowchart LR
   `launchctl kickstart gui/<uid>/com.roomler.desktop failed: …`). `ensure_running` logs either kind
   as `could not start the desktop companion`, and the prompt has no surface. FR-93 P6f's
   notification (§10.3) is Linux's alone; on Windows and macOS the next surface is the CLI.
+- **On a Mac the app of a person who has switched away does not count (#4054).** The tray check asked
+  for anybody's app, as FR-93 P6b had already stopped doing on Linux. With one person's app running and
+  another at the screen after a fast user switch, the question went to "the app", none was started for
+  the person at the screen, and it was on no screen there. Read on 0.4.260 with the session panel
+  switched off; by the code a question that panel does not take goes the same way. The app of the one
+  who left could not have answered it: the person socket serves whoever is at the screen, and asks the
+  seat again before it takes an answer (§12.3).
 - Unchanged: who the tray is started for (the console session's person on Windows, the console's
   owner on macOS), #3848's start and session choice, the launchctl domain, the callers and their
   3 s budget, and the 20 s verdict (`ENSURE_COOLDOWN`; since #3884 a failed start's verdict
@@ -2136,7 +2143,7 @@ long as it can stay true (`EnsureVerdicts`, [`companion.rs:1304`](../agents/room
 
 | Verdict | Stands | Why |
 |---|---|---|
-| the tray is up (`AlreadyRunning`, `Started`) | 20 s, `ENSURE_COOLDOWN` ([`companion.rs:1287`](../agents/roomlerd/src/companion.rs#L1287)) | a tray that started is visible within a second |
+| the tray is up (`AlreadyRunning`, `Started`) | 20 s, `ENSURE_COOLDOWN` ([`companion.rs:1287`](../agents/roomlerd/src/companion.rs#L1287)); on a Mac for the person it was said of (`VerdictsByPerson`, #4054), so the next person at the screen is asked about afresh | a tray that started is visible within a second |
 | no companion on this host (`Unsupported`) | 20 s | it changes only with an install, so no prompt in those 20 s starts anything |
 | the start failed, or ran out of its wait | 2 s, `ENSURE_RETRY_AFTER_ERROR` ([`companion.rs:1298`](../agents/roomlerd/src/companion.rs#L1298)) | it can change at once: a late tray, a person who signed in. Still a rate limit: the prompts in those 2 s are answered from it with no start of their own, and one that asks while a start still hangs joins that start (`TRAY_STARTS`, one in flight), never a second |
 
