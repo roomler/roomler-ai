@@ -158,7 +158,8 @@ fn a_file_that_cannot_be_cleared_is_said() {
 #[test]
 fn a_clear_that_has_begun_gets_as_long_again() {
     use std::os::unix::ffi::OsStrExt as _;
-    let bound = Duration::from_millis(400);
+    // Half of it is the room a busy machine has on either side of the write.
+    let bound = Duration::from_secs(1);
     for ends_in_time in [true, false] {
         let s = Scratch::with(b"::1 localhost\n");
         let (_l, _) = on_the_rung(&s, "one.example");

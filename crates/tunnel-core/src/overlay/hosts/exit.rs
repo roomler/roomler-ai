@@ -14,7 +14,9 @@ use std::time::Duration;
 
 /// How long an exit waits for its turn at the hosts file at most, and as long again
 /// for a write that has begun. Both together are inside what a Windows service has
-/// left of its 8 s behind the runtime's 3 s.
+/// left of its 8 s behind the runtime's 3 s. An ephemeral device asks the server for
+/// its removal before that, up to 3 s: there the service can end in the wait, and the
+/// block stays as after a kill.
 const WAIT: Duration = Duration::from_secs(1);
 
 /// What this process knows of a hosts file without a look at it. Never held over a
