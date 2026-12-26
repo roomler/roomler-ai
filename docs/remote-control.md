@@ -5424,6 +5424,21 @@ every reader already knows, and name the limit in an additive `limit` field
 on `rc:terminate` and in the `session_ended` audit row. An older agent, viewer
 or pod reads the reason it knows and ignores the field.
 
+#### A hang-up that is a redial (#4853)
+
+The page's redial hangs up the session it lost, and its Disconnect button hangs up too: both are `controller_hangup`.
+A device whose lock waits for a lost controller ([privacy-mode.md](privacy-mode.md#a-dropped-session-the-lock-waits-20-seconds-4853))
+must tell them apart, so the redial's `rc:terminate` carries `limit: redial`. It is a mark, not a limit:
+
+| Who | What it does with `redial` | Where |
+|---|---|---|
+| the page | sends it from the redial's hang-up alone, never from Disconnect, from leaving the page or from a new Connect | `scheduleReconnect`, `useRemoteControl.ts` |
+| the hub | takes it from a controller only, and only with `controller_hangup` (`controller_end_word`). It says the word itself where a viewer was lost and nobody hung up: its socket went, or the same person asks again (`end_lost`) | `crates/modules/fleet/src/hub.rs` |
+| the device | reads the session as dropped (`by_server`), and says nothing of it to a viewer | `agents/roomlerd/src/lock_on_end/grace.rs` |
+| the viewer, the row and the audit | never see it: `controller_hangup` and no `limit`, as before | `end_removed_saying`, `crates/modules/fleet/src/hub.rs` |
+
+An older server drops the word, so the device locks at once, as before. An older device logs it and does the same.
+
 The two limits are kept by different parties, because they see different
 things:
 
@@ -7049,7 +7064,8 @@ controller, the device told nothing, the row untouched, until the viewer rejoins
 the wait, `arm_viewer_wait`, `:158`). That end is marked `limit: hold_expired` on the device's `rc:terminate` and in
 the audit's `session_ended` (`LIMIT_HOLD_EXPIRED`, `:55`; review 2, N17), so a resume its viewer never rejoined reads
 apart from a person's hangup, and AC7's read counts it (`scripts/fr138-roll-read.sh`). It is a mark and not an
-`end_source`: the session's time is real, so the digest keeps its hours. The device only logs a limit. The cross-pod
+`end_source`: the session's time is real, so the digest keeps its hours. The device reads that mark as a lost session,
+not an ended one, for the lock its end may owe (#4853, §11.6). The cross-pod
 relay's `rc.conn_closed` takes the same path, through `unregister_controller`.
 
 `rc:session.rejoin` is answered on the pod the viewer's new socket reached (`rejoin`,

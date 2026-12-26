@@ -3,7 +3,8 @@
 **Issue:** [#4853](https://github.com/roomler/roomler-ai/issues/4853) · **Status:** claimed with #4853. P1 merged as
 #4862 and rides agent-v0.4.245; P2a merged as #4882, gives each kind of lock read one read in flight, bounded, with a
 ceiling for a read that never returns and a kill switch of its own, and rides agent-v0.4.246; P2's field reads run on
-that release, and #4853 records each one.
+that release, and #4853 records each one. P3 lets the lock at a session's end wait up to 20 s after a drop (D7); its
+field read needs an agent release and a server that both carry it.
 
 ## Goal
 
@@ -259,6 +260,38 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
   session, then the name, for consent's notice; WTS about the console session alone for the cross-adapter trigger. The
   idle source stays presence's tracker: it is not the lock question.
 
+### The lock waits after a drop (P3, #4853)
+
+The operator ruled on 2026-12-18 (D7) that a session that was only dropped is no reason to lock at once: its controller
+is often back within seconds. What the owner sees, and each end in a table:
+[privacy-mode.md](../privacy-mode.md#a-dropped-session-the-lock-waits-20-seconds-4853). How it is built:
+
+- **One place decides.** `Tracker` (`lock_on_end/grace.rs:176`) holds the live sessions, whether a lock is owed, and the one
+  wait there can be. It reads no clock and locks nothing: the time comes in, and it answers with a `Step`: nothing,
+  lock, or wait. `Keeper` (`:371`) holds the lock's call and the thread that waits. So every rule is a unit cell
+  on a stand-in clock.
+- **How a session ended is said by who knows** (`End`, `:57`). The session table says what it closes itself: a socket lost
+  with no window to keep the session, a kept session past its deadline, a claim that came too late (`Closed`,
+  `session_table.rs:406`). For an end the server sends, `by_server` (`:90`) reads its reason, its `limit` and
+  what the table still holds, before the table lets it go (`held`, `session_table.rs:1582`). A word it does not
+  know is an end, and locks at once.
+- **The redial says it is one.** The page's redial and its Disconnect button both hang up `controller_hangup`, so the
+  redial adds `limit: redial`, which the hub hands to the device alone (`controller_end_word`,
+  `crates/modules/fleet/src/hub.rs:768`; `end_lost`, `:2844`;
+  [remote-control.md §11.6](../remote-control.md#a-hang-up-that-is-a-redial-4853)).
+- **Only a connected peer cancels** (`Tracker::connected`, `lock_on_end/grace.rs:238`, from the peer's state handler). An
+  answer that left is no proof that anybody is there.
+- **Another controller's start locks first** (`lock_first`, `lock_on_end.rs:402`): the call, then the console reading locked,
+  2 s at most (`LOCK_FIRST_BOUND`), and then that start reads the console as it is.
+- **Every way out takes a lock that waits:** a stop (`note_stopping`), the hard exits (`before_exit`), a sleep
+  (`asleep`) and the switch turned off. `every_way_out_takes_a_lock_that_waits` reads each of those places. A crash or
+  a kill inside the wait takes no lock, as one inside a live session never did.
+- **The time is this device's own** (`Instant`), from the moment it knew of the loss. A session FR-138 kept has had it
+  already, so the two waits never add up.
+- **The kill switch** is `lock_on_end_grace` (`crates/agent-core/src/config.rs:1736`), a tribool set, gated and re-seeded as
+  `lock_one_flight` is (D6), on when unset. Off, every end locks at once, and a lock that waits is taken at the set
+  (`adopt_grace`, `lock_on_end.rs:449`). `ROOMLERD_LOCK_ON_END_GRACE` wins when set.
+
 ### Tests
 
 | Cell | Where | Shows |
@@ -312,6 +345,20 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
 | `consent_s_notice_waits_off_the_signalling_loop_s_thread` | `signaling.rs:10477` | consent's notice on a task of its own: the call returns while its read waits at a gate only a task on the runtime opens, and the notice follows; no notice after a read past its bound, a panicked read, a kind at its cap, or a console that reads unlocked |
 | `config_set_lock_one_flight_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:4847` | D6: live, and only a set of the key moves it |
 | `lock_one_flight_set_echo_clear` | `crates/agent-core/src/config_surface.rs:4029` | D6: the key on the surface |
+| `a_dropped_sessions_lock_waits_and_falls_when_nobody_is_back`, `the_wait_ends_in_the_lock_by_itself` | `lock_on_end/grace.rs:718`, `:1134` | P3: the wait after a drop, and its end in the lock, on a stand-in clock and by the thread that waits |
+| `every_end_but_a_drop_locks_at_once`, `the_servers_end_is_a_drop_only_when_something_was_lost` | `lock_on_end/grace.rs:706`, `:1015` | P3: which end is a drop; every other reason and every word this build does not know locks at once |
+| `a_return_in_time_cancels_and_the_first_decision_carries`, `a_session_begun_in_the_grace_locks_at_its_own_end`, `a_return_leaves_the_screen_open_until_that_session_ends` | `lock_on_end/grace.rs:735`, `:790`, `:1158` | P3: the return, and the lock that stays owed |
+| `a_return_that_never_connects_cancels_and_prolongs_nothing`, `a_disconnect_during_the_redial_locks_at_once` | `lock_on_end/grace.rs:756`, `:775` | P3: only a connected session cancels, and a Disconnect during the redial locks at once |
+| `another_controller_takes_the_waiting_lock_first`, `a_drop_between_another_controllers_reading_and_start_still_locks`, `an_outside_viewers_drop_locks_at_once` | `lock_on_end/grace.rs:821`, `:844`, `:863` | P3: another account, the same account from another organization, and an outside viewer |
+| `the_time_a_session_was_kept_counts`, `a_second_drop_has_its_own_time` | `lock_on_end/grace.rs:882`, `:929` | P3: the time FR-138 kept a session counts into the 20 s |
+| `leaving_or_switched_off_takes_the_lock_now`, `a_leaving_process_takes_the_lock_and_waits_for_it` | `lock_on_end/grace.rs:948`, `:1174` | P3: a stop, a hard exit, a sleep and the switch |
+| `a_drop_while_others_are_live_leaves_the_last_end_to_decide`, `an_aborted_answer_leaves_no_owed_lock_behind` | `lock_on_end/grace.rs:901`, `:998` | P3: the last end decides, and a session that was only being set up takes no owed lock with it |
+| `another_controllers_start_reads_the_screen_after_the_lock_fell`, `a_lock_that_does_not_fall_holds_the_next_start_for_its_bound_only`, `the_same_controllers_start_in_the_grace_locks_nothing` | `lock_on_end.rs:998`, `:1027`, `:1074` | P3: another controller's start, on a stand-in screen |
+| `every_way_out_takes_a_lock_that_waits`, `the_grace_is_on_unless_the_device_or_its_environment_says_off` | `lock_on_end.rs:891`, `:875` | P3: each exit, the sleep and the peer say so in the code; the switch |
+| `a_session_closed_with_its_socket_was_dropped_unless_the_exit_ends_it`, `a_kept_session_that_comes_to_nothing_was_dropped_when_its_socket_went`, `the_word_for_a_redial_never_reaches_a_viewer` | `session_table.rs:3255`, `:3300`, `:3234` | P3: what the table closes itself, and the word that no viewer hears |
+| `config_set_lock_on_end_grace_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:5069` | P3: live, and only a set of the key moves it |
+| `only_a_controllers_hangup_says_it_redials` | `crates/modules/fleet/src/hub.rs:5011` | P3: the hub takes the word from a controller only, with that hang-up only |
+| `a_redials_hangup_says_so_to_the_device_alone`, `an_end_for_a_viewer_that_is_gone_says_so_to_the_device` | `crates/modules/fleet/src/hub/hold.rs:565`, `:600` | P3: the device hears it; the viewer, the row and the audit do not |
 
 The callers' cells read stand-ins of each source (`lock_state::stand_in`, `lock_state.rs:2374`), never a
 live probe.
@@ -322,6 +369,7 @@ live probe.
 |---|---|---|
 | P1 | One PR: the function, the callers, the guard, the idle source, the source on every decision line, the kill switch, and the docs (`docs/remote-control.md` §5.1d) | `lock_from_session` (the device's own key; `ROOMLERD_LOCK_FROM_SESSION` wins) |
 | P2 | P2a, one PR: each kind of lock read has one read in flight in the process, on one reader thread per kind, joined and bounded, with a ceiling and a cap for a read that never returns (AC8, D6), and the docs. Then the field reads, AC4, AC5 and AC8, on an agent release that carries P1 and P2a | `lock_from_session` for the reading, as P1's; `lock_one_flight` for P2a's reads (the device's own key; `ROOMLERD_LOCK_ONE_FLIGHT` wins): off, the reads are as before P2a |
+| P3 | One PR: the lock waits up to 20 s after a drop, for the same controller (D7), with the page's and the hub's `limit: redial`, and the docs. Then its field read, on an agent release and a server that both carry it | `lock_on_end_grace` (the device's own key; `ROOMLERD_LOCK_ON_END_GRACE` wins) |
 
 ## Acceptance criteria
 
@@ -398,6 +446,14 @@ live probe.
   thread runs on that thread, as long as it takes; the monitor's, `auto`'s and consent's run on the blocking pool and
   are waited for their bound. Consent's, which read on the signalling loop's own thread before, keeps its task either
   way.
+
+- **D7, the lock after a drop (P3).** Ruled by the operator on 2026-12-18: a grace only when the last remote session
+  ended by a drop (a lost peer, socket or stall). A session of the same controller within about 20 s cancels the lock,
+  and the pending decision carries forward. A Disconnect, an admin's end, a limit and the person's own end lock at once.
+  Settled for the build on 2026-12-26: only a CONNECTED session cancels; a session begun in the wait locks at its own
+  end; another controller's start makes the lock fall first; the time a session was kept (FR-138) counts into the 20 s;
+  every way out of the process takes the lock; and the page says which hang-up is a redial's, since the device cannot
+  tell. The server cannot tell a closed tab from a lost one, so a closed tab waits too.
 
 ## Out of scope
 
