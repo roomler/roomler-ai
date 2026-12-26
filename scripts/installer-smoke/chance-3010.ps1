@@ -26,10 +26,10 @@ function Get-WhoOpened([string]$etl, [int]$show = 0) {
   $csv = "$etl.csv"
   & tracerpt.exe $etl -o $csv -of CSV -y | Out-Null
   $global:LASTEXITCODE = 0
-  $names = @{}; $owner = @{}; $who = [ordered]@{}; $calls = @()
+  $names = @{}; $owner = @{}; $who = [ordered]@{}; $calls = @(); $shown = @{}
   foreach ($line in [IO.File]::ReadLines($csv)) {
     $c = $line.Split(','); $kind = $c[0].Trim()
-    if ($show -gt 0 -and ($kind -eq 'Event Name' -or ($kind -eq 'FileIo' -and $line -match 'roomlerd\.exe'))) { $show--; Write-Host "trace: $line" }
+    if ($show -and ($kind -ne 'FileIo' -or $line -match 'roomlerd\.exe') -and ($shown["$kind$($c[1])"] += 1) -le $show) { Write-Host "trace: $($line -replace '\s+', ' ')" }
     if ($c.Count -lt 22) { continue }
     if ($kind -eq 'Process' -and $line -match '"([^"\\]+\.\w+)"') { $names[$c[20].Trim()] = $Matches[1] }
     elseif ($kind -eq 'Thread') { $owner[$c[20].Trim()] = $c[19].Trim() }
@@ -37,7 +37,8 @@ function Get-WhoOpened([string]$etl, [int]$show = 0) {
   }
   foreach ($call in $calls) {
     $id = if ($names.ContainsKey($call[0])) { $call[0] } else { "$($owner[$call[1]])" }
-    if ($id) { $who["$($names[$id]) ($([Convert]::ToInt64($id, 16)))"] = $true }
+    if (-not $id) { $id = $call[0] }
+    $who["$($names[$id]) ($([Convert]::ToInt64($id, 16)))"] = $true
   }
   Remove-Item -LiteralPath $csv -Force
   @($who.Keys)

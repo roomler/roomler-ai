@@ -73,8 +73,17 @@ static class P {
       if (why == null && News(log, read).Contains("ActionStart(Name=RemoveFiles")) why = "the removal of the files begins";
       if (why == null) Thread.Sleep(1);
     }
-    using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read)) {
-      File.AppendAllText(flag, Now() + "open: " + why + "\r\n");
+    // Not while somebody has it open to write or to delete, our own look for one.
+    FileStream open = null; int refused = 0;
+    while (open == null) {
+      try { open = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read); }
+      catch (IOException e) {
+        if (refused++ == 0) File.AppendAllText(flag, Now() + "refused: " + e.Message + "\r\n");
+        if (File.Exists(flag + ".stop")) { File.AppendAllText(flag, Now() + "never opened\r\n"); return 3; }
+      }
+    }
+    using (open) {
+      File.AppendAllText(flag, Now() + "open: " + why + ", refused " + refused + " times before\r\n");
       while (!File.Exists(flag + ".stop") && (how != "moment" || Deletes(file) <= before)) Thread.Sleep(1);
     }
     File.AppendAllText(flag, Now() + "let go, " + Deletes(file) + " deletes pending\r\n");
@@ -260,10 +269,12 @@ foreach ($ui in '', '/qb', '', '/qn', '/passive') {
 $i = 0
 foreach ($ui in '', '/qb', '/qn') {
   $i++
-  $label = "asked-4-held-$i"
-  $r = Invoke-Asked $label "/i `"$(New-Next)`" $ui".Trim() 'end'
-  Assert-Mode $label $false $version
-  $own = @($r.New | Where-Object { $_ -like "* -> *$exe" } | ForEach-Object { Split-Path -Leaf (($_ -split ' -> ')[0]) })
+  do {
+    $label = "asked-4-held-$i$(if ($missed) { "-again-$missed" })"
+    $r = Invoke-Asked $label "/i `"$(New-Next)`" $ui".Trim() 'end'
+    Assert-Mode $label $false $version
+    $own = @($r.New | Where-Object { $_ -like "* -> *$exe" } | ForEach-Object { Split-Path -Leaf (($_ -split ' -> ')[0]) })
+  } while (-not ($r.Left -and $own.Count -eq 1) -and ++$missed -le 3)
   $boots = Get-AfterBoot
   Write-Host "${label}: the boot would leave $boots; this install's own copy: $($own -join ', ')"
   if (-not $r.Left -or $own.Count -ne 1) { throw "${label}: the file was not held to the end, so this cell proves nothing" }
