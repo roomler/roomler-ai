@@ -671,28 +671,53 @@ export const useConferenceStore = defineStore('conference', () => {
     signalProducerPaused('video', !isVideoOn.value)
   }
 
+  /** The media a share is being started on: one picker at a time for it. */
+  let shareAskedOn: msTypes.Transport | null = null
+
+  /**
+   * Share a screen. #5274 — the picker and the server's answer both take their
+   * time, and whatever ends the share meanwhile wins: a hang-up or a rejoin (a
+   * rejoin is no leave, so it is the transport that tells, not `leftGuard`),
+   * and "Stop sharing" in the browser's own bar. No screen stays live then.
+   */
   async function startScreenShare() {
-    if (!sendTransport.value) return
+    const transport = sendTransport.value
+    if (!transport || shareAskedOn === transport) return
+    const over = () => sendTransport.value !== transport
 
-    const screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true })
-    const screenTrack = screenStream.getVideoTracks()[0]
-    if (!screenTrack) return
-    if (!sendTransport.value) {
-      // The picker was answered after the call was left.
-      screenTrack.stop()
-      return
-    }
+    shareAskedOn = transport
+    try {
+      const screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true })
+      const stopScreen = () => screenStream.getTracks().forEach((t) => t.stop())
+      const screenTrack = screenStream.getVideoTracks()[0]
+      if (!screenTrack || over()) return stopScreen()
 
-    const screenProducer = await sendTransport.value.produce({
-      track: screenTrack,
-      appData: { source: 'screen' },
-    })
-    screenProducerId = screenProducer.id
-    producers.set('screen', screenProducer)
-    isScreenSharing.value = true
+      let ended = false
+      let id: string | null = null
+      screenTrack.onended = () => {
+        ended = true
+        if (id !== null && screenProducerId === id) stopScreenShare()
+      }
 
-    screenTrack.onended = () => {
-      stopScreenShare()
+      let screenProducer: msTypes.Producer
+      try {
+        screenProducer = await transport.produce({ track: screenTrack, appData: { source: 'screen' } })
+      } catch (e) {
+        stopScreen()
+        if (ended || over()) return
+        throw e
+      }
+      if (over()) {
+        screenProducer.close()
+        return stopScreen()
+      }
+      id = screenProducer.id
+      screenProducerId = id
+      producers.set('screen', screenProducer)
+      isScreenSharing.value = true
+      if (ended) stopScreenShare()
+    } finally {
+      if (shareAskedOn === transport) shareAskedOn = null
     }
   }
 
