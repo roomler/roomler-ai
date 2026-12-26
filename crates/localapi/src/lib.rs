@@ -899,8 +899,8 @@ fn is_zero_u32(v: &u32) -> bool {
 pub struct DnsStatus {
     /// The magic domain in effect (e.g. `tenant.roomler.net`).
     pub magic_domain: String,
-    /// The local resolver holds `<overlay-ip>:53` (the split-DNS target)
-    /// right now. #1363: it follows the resolver for the whole session, so a
+    /// The local resolver is bound right now, on `<overlay-ip>:53` or a Mac's
+    /// two ports (#5308). #1363: it follows the resolver all session, so a
     /// resolver that lost its socket and is rebinding reads `false`.
     pub resolver_bound: bool,
     /// The OS steer for the magic domain was WRITTEN (Windows: the NRPT rule

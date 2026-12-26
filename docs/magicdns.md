@@ -11,8 +11,8 @@ de-duplication) is [`device-naming.md`](device-naming.md).
 
 | Half | What it is | Where |
 |---|---|---|
-| **The resolver** | a UDP server the daemon binds on `<self overlay ip>:53`, answering from a name map synced off the netmap | `crates/tunnel-core/src/overlay/dns.rs:95` (`run`) |
-| **The OS steer** | a host rule sending *only* `<magic domain>` at that resolver | `dns.rs:439` (`configure_os`) |
+| **The resolver** | a UDP server the daemon binds on `<self overlay ip>:53` (on a Mac [two ports of its own](#macos-port-53-is-the-virtual-machines-5308)), answering from a name map synced off the netmap | `crates/tunnel-core/src/overlay/dns.rs:137` (`run`) |
+| **The OS steer** | a host rule sending *only* `<magic domain>` at that resolver | `dns.rs:553` (`configure_os`) |
 
 🔑 **Either alone is useless, and the failure modes differ.** A resolver nobody
 is steered at answers nothing anybody asks. A steer pointing at a resolver that
@@ -32,7 +32,7 @@ says `active` only on that answer
 The org's MagicDNS domain and its upstream resolvers are the org's settings
 (`…/magic-dns`, the web app's **Network → MagicDNS** page), and every overlay node of
 the org applies them: its resolver answers for the domain and forwards every other
-name upstream, and under an exit node the host's whole DNS goes there (`dns.rs:752`).
+name upstream, and under an exit node the host's whole DNS goes there (`dns.rs:868`).
 
 | Route | Who | Why |
 |---|---|---|
@@ -57,7 +57,7 @@ sequenceDiagram
     R->>R: netmap arrives → magic domain + name map
     R->>D: spawn, hand it a watch(bool)
     activate D
-    D->>D: bind <self overlay ip>:53
+    D->>D: bind <self overlay ip>:53 (a Mac: 953 and 954)
     alt bind succeeds
         D-->>R: watch = true
         R->>OS: configure_os() → NRPT / resolvectl rule
@@ -89,7 +89,7 @@ whole thing down and rebuilds it — including this resolver. That single fact i
 behind both bugs in [FR-72](fr/FR-72-magicdns-without-an-os-port.md).
 
 🔑 **The bound signal is live for the whole session** (#1363). The resolver
-reports `false` the moment its socket fails for good (`dns.rs:133`), not only
+reports `false` the moment its socket fails for good (`dns.rs:244`), not only
 when a first bind fails, and the runtime reads it on every 5 s tick. Before, a
 resolver in its rebind loop read as bound for the rest of the session, and the
 status said `active` over a port nobody served. The steer is not withdrawn (the
@@ -124,16 +124,100 @@ to A-only without a rebuild.
 
 | Platform | Mechanism | Notes |
 |---|---|---|
-| **Windows** | `Add-DnsClientNrptRule -Namespace '.<domain>' -NameServers '<ip>' -Comment 'roomler-magic-dns'` (`dns.rs:543`; the comment since #5223) | ⚠️ The NRPT is **registry-global**, not per-interface — which is why a steer at a dead resolver breaks the domain for the whole host. ⚠️ NRPT nameservers carry **no port**: `-NameServers 'ip:port'` silently stores an *empty* list, so "just use another port" is not available here. ⚠️⚠️ **On a GPO-managed host a locally-written rule may not take effect until a policy refresh** — see below. |
-| **Linux** | `resolvectl dns/domain <link>` (`dns.rs:557`) | ⚠️ `resolvectl` **replaces** a link's settings, so multi-org hosts must write all orgs' entries together rather than one at a time. ⚠️ The steer lives in systemd-resolved, so it reaches only lookups that ask resolved. When nsswitch has no `resolve` and `/etc/resolv.conf` does not name resolved's stub (`127.0.0.53`), nothing asks it. WSL is that case: its generated `resolv.conf` names the Windows host's DNS proxy. `roomler status` then says `the OS does not reach the resolver`, or `names resolve through another resolver` when another node answers for this host (WSL whose Windows host runs roomlerd in the same org), each with where lookups go instead (FR-97 P3h, `dns.rs:476`, `resolver_bypass`; measured since #1363). |
-| **macOS** (FR-97 P1c) | a supplemental resolver in the SCDynamicStore: `State:/Network/Service/roomler-dns-<utun>/DNS` = `ServerAddresses [<ip>]`, `SupplementalMatchDomains [<domain>]`, `SupplementalMatchDomainsNoSearch 1` (`dns.rs`, `mod scdns`) | Per utun, so sibling orgs' zones coexist. Added as a **temporary** value of the daemon's one store session, so configd removes it when the daemon ends, crash included (measured: gone within 1–4 s of a SIGKILL). Honoured by the system resolver, not by `dig` (which reads `/etc/resolv.conf`); check with `scutil --dns`. `ROOMLERD_MACOS_DNS_STEER=0` turns it off. |
+| **Windows** | `Add-DnsClientNrptRule -Namespace '.<domain>' -NameServers '<ip>' -Comment 'roomler-magic-dns'` (`dns.rs:658`; the comment since #5223) | ⚠️ The NRPT is **registry-global**, not per-interface — which is why a steer at a dead resolver breaks the domain for the whole host. ⚠️ NRPT nameservers carry **no port**: `-NameServers 'ip:port'` silently stores an *empty* list, so "just use another port" is not available here. ⚠️⚠️ **On a GPO-managed host a locally-written rule may not take effect until a policy refresh** — see below. |
+| **Linux** | `resolvectl dns/domain <link>` (`dns.rs:673`) | ⚠️ `resolvectl` **replaces** a link's settings, so multi-org hosts must write all orgs' entries together rather than one at a time. ⚠️ The steer lives in systemd-resolved, so it reaches only lookups that ask resolved. When nsswitch has no `resolve` and `/etc/resolv.conf` does not name resolved's stub (`127.0.0.53`), nothing asks it. WSL is that case: its generated `resolv.conf` names the Windows host's DNS proxy. `roomler status` then says `the OS does not reach the resolver`, or `names resolve through another resolver` when another node answers for this host (WSL whose Windows host runs roomlerd in the same org), each with where lookups go instead (FR-97 P3h, `dns.rs:590`, `resolver_bypass`; measured since #1363). |
+| **macOS** (FR-97 P1c) | a supplemental resolver in the SCDynamicStore: `State:/Network/Service/roomler-dns-<utun>/DNS` = `ServerAddresses [<ip>]`, `SupplementalMatchDomains [<domain>]`, `SupplementalMatchDomainsNoSearch 1`, `ServerPort 953` (`dns.rs`, `mod scdns`) | ⚠️ Port 53 stays macOS' own, for its virtual machines ([below](#macos-port-53-is-the-virtual-machines-5308)). Per utun, so sibling orgs' zones coexist. Added as a **temporary** value of the daemon's one store session, so configd removes it when the daemon ends, crash included (measured: gone within 1–4 s of a SIGKILL). Honoured by the system resolver, not by `dig` (which reads `/etc/resolv.conf`); check with `scutil --dns`. `ROOMLERD_MACOS_DNS_STEER=0` turns it off. |
 | **everything else** | none — `setup_os` returns `false` | Names still resolve through the SOCKS path (which does its own DOMAIN resolution); the OS itself is simply not steered, and `roomler status` says `resolver up, OS steer FAILED`. |
 
-The rule is owned by a `DnsOsGuard` (`dns.rs:408`) that reverts it on `Drop`, so
+The rule is owned by a `DnsOsGuard` (`dns.rs:519`) that reverts it on `Drop`, so
 a teardown leaves no stale steer behind. On Windows the daemon's own end is the
 exception since #5223: the guard then runs nothing, and the exit's one purge removes
 every zone's rule by its comment
 ([why](overlay-exit-nodes.md#the-dns-purge-looks-before-it-starts-a-powershell-5223)).
+
+### macOS: port 53 is the virtual machines' (#5308)
+
+macOS answers the DNS of its virtual machines from `mDNSResponder`. As the
+guests' network starts, it takes UDP port 53 on **every** address. It sets no
+option that shares the port, logs nothing when it is refused, and does not try
+again. With our resolver on `<self overlay ip>:53`, one of the two lost:
+
+| Order, until 0.4.261 | The guests' names | MagicDNS |
+|---|---|---|
+| the daemon first, then the guests' network | **none**, for as long as that network lives | works |
+| the guests' network first, then the daemon | work | **off** until that network ends (`Address already in use`) |
+
+Measured on macOS 15.8.3, 26.7.3 and 27.0.1. No option on **our** socket helps
+in the first order: the side that is refused is the other one. So on a Mac the
+resolver leaves port 53 and has two sockets of its own on the overlay address
+(`BesideMacos`, `dns.rs:151`), and the utun hands port 53 to the second
+(`crates/tunnel-core/src/overlay/dns_hand_over.rs`):
+
+```mermaid
+flowchart LR
+    VM["a virtual machine"] -- "the gateway's :53" --> M["mDNSResponder<br/>UDP *:53"]
+    APP["a program on the Mac<br/>(getaddrinfo)"] --> M2["macOS' resolver"]
+    M -- "the zone, or every name<br/>under an exit" --> R1
+    M2 -- "ServerPort 953" --> R1["our resolver<br/>&lt;self&gt;:953"]
+    DIG["dig @&lt;self&gt;, or a program<br/>that reads resolv.conf"] -- "&lt;self&gt;:53" --> U{"our utun"}
+    P["a peer, past the ACL"] -- "&lt;self&gt;:53" --> U
+    U -- "port 53 → 954" --> R2["our resolver<br/>&lt;self&gt;:954"]
+    R2 -- "from 954 → from 53" --> U
+```
+
+- **`/etc/resolv.conf` has no port.** Under an exit it names our address, and
+  whoever reads that file asks port 53. Every packet for the utun's own address
+  passes the daemon (#4125), so the utun changes its port in passing.
+- **What is changed:** one whole UDP datagram over IPv4 to port 53 of our own
+  address, and an answer from our own port 954. A fragment, a length that does
+  not fit, TCP and IPv6 pass as they came. The checksum is updated from the old
+  one, so a damaged datagram stays damaged, and "no checksum" stays that.
+- **When:** only while both sockets are there (`resolver_up`). With MagicDNS
+  off, port 53 of the overlay address is whoever's it was.
+- **Who can ask:** the ACL judges a peer's packet as port 53, before the utun
+  sees it. A peer's packet to 953 or 954 is dropped in the utun, whatever the
+  ACL says about those ports. The Mac's own programs, its guests and a host on
+  its LAN that sends to the overlay address reach the two ports as they reached
+  53 before.
+- **What no longer answers there:** port 53 of the overlay address for a guest
+  or a LAN host. Their packets reach the Mac on another interface and never
+  pass the utun. A guest set by hand to that address as its DNS server goes
+  back to its gateway, the address DHCP gave it: that one resolves the overlay's
+  names too.
+- **Another DNS server on that Mac.** One that has port 53 on every address
+  used to keep our resolver from starting. Now both run, and port 53 of the
+  *overlay* address is ours while MagicDNS is on, as it is on Windows. If the
+  org's nameserver is this very address, it is not handed over: that server
+  keeps its clients, and what we forward to it does not come back to us
+  (`resolver_at`, `dns.rs:91`).
+
+| Switch | Then |
+|---|---|
+| `ROOMLERD_MACOS_DNS_PORT=53` | the resolver is on port 53 as before, in every part: the guests' trouble above included |
+| `ROOMLERD_OVERLAY_UTUN_SELF_DELIVERY=0` or `ROOMLERD_OVERLAY_UTUN_BLOCK_ROUTE=0` | the same: without them the utun does not see, or does not give back, what the Mac sends to its own address, and a port 53 nobody answers is worse |
+
+Each is read as the utun comes up, and one INFO then says `the MagicDNS resolver
+stays on port 53 of this address` and why (`gate`, `dns_hand_over.rs:62`).
+
+What holds it (a macOS runner, as root, in CI's `macOS overlay against a real utun`):
+
+| Test | Asserts |
+|---|---|
+| `names_resolve_beside_macos_own_port_53_in_either_order` (`runtime.rs:10273`) | the whole runtime on a real utun: macOS resolves a peer's name through the key, is told port 953, and `dig @<self>` answers, with another program on `*:53` before or after it |
+| `the_exits_catch_all_names_the_resolvers_own_port` (`runtime.rs:10357`) | the exit's key carries 953 too |
+| `macos_and_the_resolver_have_port_53_in_either_order` (`tun.rs:12705`) | port 53 is answered from port 53, a second copy of the resolver is refused, `[<self v6>]:53` is still whoever's it was |
+| `a_peer_is_answered_on_port_53_and_on_neither_port_of_the_resolver` (`tun.rs:12796`) | a peer's query to 53 is answered with a good checksum, to 953 and 954 it is lost |
+| `the_switches_leave_the_resolver_on_port_53` (`tun.rs:12840`) | each switch of the table above, and the refusal macOS then gets |
+
+⚠️ **A guests' network that is silent stays silent**, also after the daemon was
+updated or stopped. Stop every virtual machine once, all of them at a time: the
+next one starts a new network, and that one has names.
+
+```bash
+sudo lsof -nP -iUDP:53 -iUDP:953 -iUDP:954   # mDNSResponder on *:53 while guests run, roomlerd on 953 and 954
+scutil --dns                                 # our resolvers, each with "port : 953"
+dig @<self overlay ip> <peer>.<magic domain> # port 53, through the utun
+```
 
 ### ⚠️ Windows: on a GPO-managed host a local rule waits for a policy refresh
 
@@ -287,7 +371,7 @@ schedule in [What the probe costs the host's DNS](#what-the-probe-costs-the-host
 | `active` | the OS resolved the probe name to **this node's own** overlay address, in the latest reading | nothing |
 | `names resolve through another resolver` | the OS resolved it to **another** address, so something else answers the domain on this host. On WSL that is the Windows host's resolver, through its DNS proxy, when that host runs roomlerd in the same org. The second line names who answered, and the bypass | nothing urgent: names work, through another node. For this node's own resolver, fix the bypass (the Linux row above) |
 | `names served from the hosts file` | the hosts rung serves the names ([below](#the-hosts-rung-and-what-it-is-careful-about)), and the second line says why the DNS rung does not | nothing urgent: the ladder climbs back on its own |
-| `resolver binding (retrying)` | the resolver has no socket: it never bound, or it lost the socket and its rebind fails (1 s → 60 s) | who holds `<overlay ip>:53` ([below](#diagnosing-it--and-the-probes-that-lie)) |
+| `resolver binding (retrying)` | the resolver has no socket: it never bound, or it lost the socket and its rebind fails (1 s → 60 s) | who holds `<overlay ip>:53`, on a Mac 953 or 954 ([below](#diagnosing-it--and-the-probes-that-lie)) |
 | `resolver up, OS steer FAILED` | the steer could not be written, or the platform has none | the log: `magicdns: OS-config command failed` |
 | `the OS does not reach the resolver` | the probe had no answer within 5 s. The second line names why, when the daemon can tell | by the reason, next table |
 | `not measured yet` | the first reading is not in | wait a few seconds |
@@ -342,9 +426,9 @@ measured 2 s after it (kicks that come together cost one lookup):
 
 | Kick | Where |
 |---|---|
-| the steer is written late, once the resolver binds | `runtime.rs:3268` |
-| the resolver gets its socket back | `runtime.rs:3287` |
-| the network materially moves (a VPN connects, the default route changes). netstate publishes at most two such changes per 120 s, and one while a VPN's route war flaps the default route, so the war never drives it | `runtime.rs:3667` |
+| the steer is written late, once the resolver binds | `runtime.rs:3272` |
+| the resolver gets its socket back | `runtime.rs:3291` |
+| the network materially moves (a VPN connects, the default route changes). netstate publishes at most two such changes per 120 s, and one while a VPN's route war flaps the default route, so the war never drives it | `runtime.rs:3671` |
 | the host slept: the wall clock ran more than 30 s past the monotonic one, which stops in a suspend on Linux and macOS | `dns_probe.rs:104` |
 
 Each reading says when the next one comes (`next_at_ms`), so a client reads a
@@ -393,9 +477,11 @@ Get-DnsClientNrptPolicy -Effective          # which rule actually wins
 Resolve-DnsName <peer>.<magic domain>       # the real path an application takes
 ```
 
-⚠️ A wildcard `0.0.0.0:53` holder (Internet Connection Sharing, a local DNS
-proxy) does **not** block our specific-address bind — measured both plain and
-with `SO_REUSEADDR`. Do not design around it.
+⚠️ On **Windows** a wildcard `0.0.0.0:53` holder (Internet Connection Sharing, a
+local DNS proxy) does **not** block our specific-address bind — measured both
+plain and with `SO_REUSEADDR`. Do not design around it there. On **macOS** the two
+do block each other, and the wildcard holder is macOS itself
+([above](#macos-port-53-is-the-virtual-machines-5308)).
 
 ## Related
 

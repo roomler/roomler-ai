@@ -269,8 +269,8 @@ would have caught each of these before it reached a conclusion.
 
 | approach | why not |
 |---|---|
-| **SplitTun UDP interception** (the original P1–P3) | Solves third-party port ownership, which does not happen here — re-confirmed in P2 by binding successfully alongside the wildcard holder. Real engineering against a problem we do not have, in the packet path of every overlay host. |
-| **An alternate port** (the first instinct, and the FR's original title) | NRPT nameservers carry no port: `Add-DnsClientNrptRule -NameServers 'ip:port'` **silently stores an empty list**. Measured. |
+| **SplitTun UDP interception** (the original P1–P3) | Solves third-party port ownership, which does not happen here — re-confirmed in P2 by binding successfully alongside the wildcard holder. Real engineering against a problem we do not have, in the packet path of every overlay host. **On macOS since #5308 (2026-12-26) the problem is there**: `mDNSResponder` needs `*:53` for the virtual machines, and the utun hands port 53 of the overlay address to the resolver ([magicdns.md](../magicdns.md#macos-port-53-is-the-virtual-machines-5308)). On a Mac those packets pass the daemon already (#4125). |
+| **An alternate port** (the first instinct, and the FR's original title) | NRPT nameservers carry no port: `Add-DnsClientNrptRule -NameServers 'ip:port'` **silently stores an empty list**. Measured. True of Windows only: macOS' store keys take a `ServerPort`, and since #5308 a Mac's resolver is on 953. |
 | ~~**Writing the Group-Policy NRPT store** (Tailscale's `writeAsGP`)~~ | ⚠️ **REJECTION WITHDRAWN 2026-09-06 — this is now P5.** It was rejected as "works, but not needed: the local rule works there too". The second half is **false on the host that motivated this FR**, measured on 0.4.73: the local rule is written correctly and the effective table holds **0 rules**, before *and* after a completed `gpupdate`. See P5. |
 | **A DNS-manager fallback ladder** | Designed for a policy environment we then failed to reproduce. Local NRPT works on the host that motivated it. Revisit only with a host where it demonstrably does not. |
 

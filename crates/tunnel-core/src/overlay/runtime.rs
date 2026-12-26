@@ -2535,8 +2535,10 @@ impl OverlayRuntime {
             .as_deref()
             .map(|d| d.trim_end_matches('.').to_ascii_lowercase())
             .filter(|d| !d.is_empty());
+        // #5308 — port 53 of our address, or a Mac's own two.
+        let (dns_at, dns_hand_over) = dns::resolver_at(self_v4, dns_upstream, tun.dns_hand_over());
         let mut _dns_os_guard: Option<dns::DnsOsGuard> = None;
-        // P5 S4b — did the local resolver actually bind :53? Only meaningful when
+        // P5 S4b — did the local resolver actually bind? Only meaningful when
         // MagicDNS is on (else exit-DNS steers the public upstream directly). Gates
         // the "." steer so we never point the OS at a dead resolver (→ a total DNS
         // blackhole). Known before the first reconcile (awaited here), so there's
@@ -2592,7 +2594,7 @@ impl OverlayRuntime {
             // ourselves. Aborted in the teardown below, beside every other task.
             dns_task = Some(tokio::spawn(dns::run(
                 dns::DnsConfig {
-                    bind: SocketAddr::new(self_v4.into(), 53),
+                    bind: dns_at.into(),
                     magic_domain: magic_domain.clone(),
                     upstream: dns_upstream,
                     names: names.clone(),
@@ -2602,6 +2604,7 @@ impl OverlayRuntime {
                     // it blackholes; happy-eyeballs apps fall back, sequential apps
                     // may hang on it).
                     answer_aaaa: crate::env::node_env("DNS_AAAA").as_deref() != Some("0"),
+                    hand_over: dns_hand_over,
                 },
                 bound_tx,
             )));
@@ -2632,11 +2635,11 @@ impl OverlayRuntime {
             // works), surfaced below as `os_steer_active=false`.
             if dns_bound {
                 _dns_os_guard =
-                    Some(dns::configure_os(self_v4, &magic_domain, tun.os_name().as_deref()).await);
+                    Some(dns::configure_os(dns_at, &magic_domain, tun.os_name().as_deref()).await);
             } else {
                 tracing::warn!(
-                    %magic_domain,
-                    "overlay dns: resolver did not bind :53 — NOT steering the OS \
+                    %magic_domain, bind = %dns_at,
+                    "overlay dns: the resolver did not bind — NOT steering the OS \
                      (would blackhole the magic domain); names resolve via SOCKS only"
                 );
             }
@@ -2893,12 +2896,13 @@ impl OverlayRuntime {
         // network upstream via the exit; else steer "." at the public upstream
         // DIRECTLY), the catch-all target, and whether the local resolver bound.
         let dns_target = if dns_magic.is_some() {
-            self_v4
+            dns_at
         } else {
-            match dns_upstream.ip() {
+            let upstream = match dns_upstream.ip() {
                 IpAddr::V4(v4) => v4,
                 IpAddr::V6(_) => Ipv4Addr::new(1, 1, 1, 1),
-            }
+            };
+            std::net::SocketAddrV4::new(upstream, super::dns_hand_over::DNS_PORT)
         };
         let mut exit_state = ExitRoutingState {
             dns_magic_domain: dns_magic,
@@ -3353,7 +3357,7 @@ impl OverlayRuntime {
                     {
                         info!(%magic_domain, "magicdns: resolver bound late — steering the OS now");
                         _dns_os_guard = Some(
-                            dns::configure_os(self_v4, &magic_domain, tun.os_name().as_deref()).await,
+                            dns::configure_os(dns_at, &magic_domain, tun.os_name().as_deref()).await,
                         );
                         // The exit-DNS "." steer is gated on the same fact.
                         exit_state.dns_bound = true;
@@ -10215,6 +10219,191 @@ mod tests {
         }
     }
 
+    /// #5308 — the whole runtime on a Mac: a real utun, the resolver, the
+    /// store keys and macOS' own resolver. Run as root by CI's utun step.
+    #[cfg(all(target_os = "macos", feature = "overlay-l3"))]
+    mod macos_kernel_tests {
+        use super::*;
+        use crate::overlay::dns_hand_over::DnsHandOver;
+        use crate::overlay::tun::SystemTun;
+        use std::net::SocketAddrV4;
+
+        const OWN: Ipv4Addr = Ipv4Addr::new(100, 65, 0, 5);
+        const BOUND: Duration = Duration::from_secs(20);
+
+        fn kernel_test() -> bool {
+            let on = std::env::var("ROOMLER_TUN_KERNEL_TEST").as_deref() == Ok("1");
+            if !on {
+                eprintln!("skipping: set ROOMLER_TUN_KERNEL_TEST=1 (needs root)");
+            }
+            on
+        }
+
+        fn zone(domain: &str) -> OverlayNetworkInfo {
+            OverlayNetworkInfo {
+                cidr: "100.65.0.0/22".into(),
+                magic_domain: Some(domain.into()),
+                ..net()
+            }
+        }
+
+        /// UDP port 53 on every address with no option set, as macOS takes it
+        /// for its virtual machines' network.
+        fn as_macos_does() -> std::io::Result<std::net::UdpSocket> {
+            std::net::UdpSocket::bind("0.0.0.0:53")
+        }
+
+        async fn dig(args: Vec<String>) -> String {
+            tokio::task::spawn_blocking(move || {
+                let out = std::process::Command::new("dig")
+                    .args(["+time=2", "+tries=1", "+short"])
+                    .args(&args)
+                    .output()
+                    .expect("dig");
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            })
+            .await
+            .unwrap()
+        }
+
+        /// The organisation's names resolve through macOS, and port 53 of the
+        /// overlay address answers too, while another program has port 53 on
+        /// every address: whichever of the two is there first.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn names_resolve_beside_macos_own_port_53_in_either_order() {
+            if !kernel_test() {
+                return;
+            }
+            for (macos_first, domain) in [(false, "one-5308.test"), (true, "two-5308.test")] {
+                let before = macos_first.then(|| as_macos_does().expect("port 53 is free"));
+                let (a, b) = (WgKeypair::generate(), WgKeypair::generate());
+                let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                let dst = sock.local_addr().unwrap();
+                let (out, mut out_rx) = mpsc::channel::<ClientMsg>(16);
+                let (evt, evt_rx) = mpsc::channel::<OverlayEvent>(16);
+                let tf: TunFactory = Box::new(|ip, mask, mtu| {
+                    Ok(Arc::new(SystemTun::up(ip, mask, mtu)?) as Arc<dyn TunIo>)
+                });
+                let rt =
+                    OverlayRuntime::new(a, out, Arc::new(LoopbackLinks { sock, dst }), tf, 1280);
+                let run = tokio::spawn(rt.run(evt_rx, vec![]));
+                let _ = out_rx.recv().await;
+                evt.send(OverlayEvent::Netmap {
+                    self_ip: OWN.to_string(),
+                    network: zone(domain),
+                    peers: vec![NetmapPeer {
+                        name: "peer".into(),
+                        ..peer(&b, "100.65.0.9")
+                    }],
+                })
+                .await
+                .unwrap();
+
+                let name = format!("peer.{domain}");
+                let resolved = tokio::time::timeout(BOUND, async {
+                    loop {
+                        if let Ok(mut found) = tokio::net::lookup_host((name.as_str(), 80)).await
+                            && found.any(|a| a.ip() == IpAddr::from([100, 65, 0, 9]))
+                        {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                })
+                .await;
+                assert!(resolved.is_ok(), "macOS does not resolve {name}");
+                use dns::macos_kernel_tests::{resolver_of, scutil_dns};
+                assert_eq!(
+                    resolver_of(&scutil_dns(), domain),
+                    Some((OWN.to_string(), Some(953))),
+                    "macOS is told the resolver's own port"
+                );
+                let macos = before.map_or_else(as_macos_does, Ok);
+                let _macos = macos.expect("macOS is refused port 53 beside our resolver");
+                assert_eq!(
+                    dig(vec![format!("@{OWN}"), name.clone()]).await,
+                    "100.65.0.9",
+                    "port 53 of the overlay address"
+                );
+
+                drop(evt);
+                tokio::time::timeout(BOUND, run)
+                    .await
+                    .expect("the runtime ends")
+                    .unwrap();
+            }
+        }
+
+        /// A device in memory that hands port 53 over, as a Mac's utun does.
+        struct HandingTun(Arc<MockTun>, Arc<DnsHandOver>);
+
+        #[async_trait]
+        impl TunIo for HandingTun {
+            async fn read_packet(&self) -> io::Result<Vec<u8>> {
+                self.0.read_packet().await
+            }
+            async fn write_packet(&self, packet: &[u8]) -> io::Result<()> {
+                self.0.write_packet(packet).await
+            }
+            fn dns_hand_over(&self) -> Option<Arc<DnsHandOver>> {
+                Some(self.1.clone())
+            }
+        }
+
+        /// The exit's catch-all names the port the resolver is on. No route of
+        /// this host is changed: the device is in memory, and the DNS change
+        /// is only heard.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_exits_catch_all_names_the_resolvers_own_port() {
+            if !kernel_test() {
+                return;
+            }
+            let (a, b) = (WgKeypair::generate(), WgKeypair::generate());
+            let sock_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let sock_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let (addr_a, addr_b) = (sock_a.local_addr().unwrap(), sock_b.local_addr().unwrap());
+            let (mut exit, _at_the_exit) = WgDevice::new(b.secret.clone());
+            exit.add_peer(
+                a.public.to_bytes(),
+                Ipv4Addr::LOCALHOST,
+                Carrier::direct(sock_b, addr_a),
+                false,
+            );
+            let (out, mut out_rx) = mpsc::channel::<ClientMsg>(16);
+            let (evt, evt_rx) = mpsc::channel::<OverlayEvent>(16);
+            let (mock, _from_the_mac, _to_the_mac) = MockTun::new();
+            // The resolver binds this address, so it is one every Mac has.
+            let tun = Arc::new(HandingTun(mock, DnsHandOver::new(Ipv4Addr::LOCALHOST)));
+            let tf: TunFactory = Box::new(move |_, _, _| Ok(tun.clone() as Arc<dyn TunIo>));
+            let links = Arc::new(LoopbackLinks {
+                sock: sock_a,
+                dst: addr_b,
+            });
+            let rt = OverlayRuntime::new(a, out, links, tf, 1280)
+                .with_exit_node(Some("exit".into()), vec![]);
+            let (asked, mut dns_change) = mpsc::unbounded_channel();
+            let start = tokio::spawn(route_guard::HELD_STEER.scope(asked, rt.run(evt_rx, vec![])));
+            let _ = out_rx.recv().await;
+            evt.send(OverlayEvent::Netmap {
+                self_ip: Ipv4Addr::LOCALHOST.to_string(),
+                network: zone("three-5308.test"),
+                peers: vec![NetmapPeer {
+                    name: "exit".into(),
+                    routes: vec!["0.0.0.0/0".into()],
+                    ..peer(&b, "100.65.0.9")
+                }],
+            })
+            .await
+            .unwrap();
+            let target = tokio::time::timeout(BOUND, dns_change.recv())
+                .await
+                .expect("the exit's DNS change");
+            assert_eq!(target, Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 953)));
+            start.abort();
+            let _ = start.await;
+        }
+    }
+
     /// #5253 — a packet the device does not take is one lost packet, not the
     /// end of the inbound path. A Linux TUN whose link is down refuses every
     /// write (EIO) and takes them again once it is up; a full Wintun ring
@@ -10648,7 +10837,7 @@ mod tests {
     fn a_netstack_node_never_steers_the_hosts_dns() {
         let mut st = ExitRoutingState {
             split_default_installed: true,
-            dns_target: Some(Ipv4Addr::new(1, 1, 1, 1)),
+            dns_target: Some("1.1.1.1:53".parse().unwrap()),
             ..Default::default()
         };
         assert!(
