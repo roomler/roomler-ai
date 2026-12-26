@@ -246,6 +246,24 @@ mod tests {
         assert_eq!(moved, Some(Waiting::default()));
     }
 
+    /// What waits in the second list counts as in the first, before the run and after it.
+    #[test]
+    fn the_second_list_is_compared_as_the_first_is() {
+        let before = remember([&value(&[OTHER]), &value(&[MOVED_ASIDE])]).unwrap();
+        let listed = [ROOMLERD.to_string()];
+        let then = |second: &[&str]| {
+            waiting(&before, [&value(&[OTHER]), &value(second)], &listed, &[]).unwrap()
+        };
+        assert_eq!(then(&[MOVED_ASIDE]), Waiting::default());
+        assert_eq!(
+            then(&[MOVED_ASIDE, REPLACED, r"C:\theirs||"]),
+            Waiting {
+                named: vec!["roomlerd.exe".into()],
+                others: 1,
+            }
+        );
+    }
+
     #[test]
     fn a_file_of_ours_that_waits_counts_whoever_left_it() {
         let roomlerd = named(&["roomlerd.exe"]);

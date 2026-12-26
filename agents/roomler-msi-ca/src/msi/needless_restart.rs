@@ -9,22 +9,10 @@ use windows_sys::Win32::System::ApplicationInstallationAndServicing::{
 use super::*;
 use crate::restart;
 
-/// Both values as they are now, `Err` with the reason where one cannot be read.
-fn boot_lists(key: &Key) -> Result<[Vec<u16>; 2], String> {
-    let read = |value: &str| match boot_values::read(key, value) {
-        Ok(Stored::Units(units)) => Ok(units),
-        Ok(Stored::Absent) => Ok(Vec::new()),
-        Ok(Stored::Foreign(why)) => Err(format!("{value}: {why}")),
-        Err(rc) => Err(format!("reading {value} failed (error {rc})")),
-    };
-    let [first, second] = pending_ops::VALUES;
-    Ok([read(first)?, read(second)?])
-}
-
 /// The lists from before this run schedules anything, handed to the step at its end.
 /// Where they are not, that step leaves the restart asked for.
 pub(super) fn remember(install: MSIHANDLE, key: &Key) {
-    let kept = boot_lists(key).and_then(|[first, second]| {
+    let kept = boot_values::both(key).and_then(|[first, second]| {
         let marks = restart::remember([&first, &second])
             .ok_or("what waits for the next start cannot be read, or is too long")?;
         match set_property(install, restart::BEFORE_PROPERTY, &marks) {
@@ -43,7 +31,7 @@ pub(super) fn remember(install: MSIHANDLE, key: &Key) {
 fn waits_now(install: MSIHANDLE) -> Result<Option<restart::Waiting>, String> {
     let key = session_manager(KEY_QUERY_VALUE)
         .map_err(|rc| format!("opening the Session Manager key failed (error {rc})"))?;
-    let [first, second] = boot_lists(&key)?;
+    let [first, second] = boot_values::both(&key)?;
     let list = |name: &str| property(install, name);
     Ok(restart::waiting(
         &list(restart::BEFORE_PROPERTY),
