@@ -4171,6 +4171,103 @@ mod tray_start_tests {
         }
     }
 
+    /// #4054 — a Mac two people are signed in on, on the start's steps as they
+    /// are: who is at the screen, and whose app runs. `pgrep -x` finds anybody's.
+    #[cfg(target_os = "macos")]
+    #[derive(Clone)]
+    struct TwoPeople {
+        screen: Arc<Mutex<&'static str>>,
+        apps: Arc<Mutex<Vec<&'static str>>>,
+        ran: Ran,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl TwoPeople {
+        /// `ana` at the screen, with her app running.
+        fn new() -> Self {
+            Self {
+                screen: Arc::new(Mutex::new("ana")),
+                apps: Arc::new(Mutex::new(vec!["ana"])),
+                ran: Ran::default(),
+            }
+        }
+
+        fn at_the_screen(&self, who: &'static str) {
+            *self.screen.lock().unwrap() = who;
+        }
+
+        fn steps(&self) -> TraySteps {
+            let (at_running, at_console, at_launchctl) = (self.clone(), self.clone(), self.clone());
+            TraySteps {
+                installed: Arc::new(|| true),
+                running: Arc::new(move || !at_running.apps.lock().unwrap().is_empty()),
+                console: Arc::new(move || -> Result<String> {
+                    let who = *at_console.screen.lock().unwrap();
+                    console_owner_person(who)
+                }),
+                uid: Arc::new(|user: &str| -> Result<u32> {
+                    Ok(if user == "ana" { 501 } else { 502 })
+                }),
+                launchctl: Arc::new(
+                    move |cmd: std::process::Command| -> std::io::Result<std::process::Output> {
+                        at_launchctl.ran.record(&cmd);
+                        Ok(exited(0, ""))
+                    },
+                ),
+            }
+        }
+    }
+
+    /// #4054 — ana's app runs, and ben is at the screen after a fast user
+    /// switch: ben's own app is started.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn red_4054_the_app_of_a_person_who_switched_away_is_not_this_persons() {
+        let (rt, mac) = (runtime(), TwoPeople::new());
+        mac.at_the_screen("ben");
+        let got = start_on_a_worker(&rt, &StandIn::new(mac.steps()), RUNS_WITHIN)
+            .expect("a start in time is answered")
+            .0;
+        assert_eq!(got, Ok(EnsureOutcome::Started), "ben has no app yet");
+        assert_eq!(mac.ran.argvs().len(), 1, "one start, for ben");
+    }
+
+    /// #4054 — ana's app runs, and the login window is up: no app counts.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn red_4054_with_no_person_at_the_screen_no_app_counts() {
+        let (rt, mac) = (runtime(), TwoPeople::new());
+        mac.at_the_screen("root");
+        let got = start_on_a_worker(&rt, &StandIn::new(mac.steps()), RUNS_WITHIN)
+            .expect("a start in time is answered")
+            .0;
+        assert!(got.is_err(), "nobody is there to see an app: {got:?}");
+    }
+
+    /// #4054 — "the app is up", said of ana, does not answer for ben. The
+    /// process list here already knows whose app runs, so that the kept verdict
+    /// alone is read.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn red_4054_a_verdict_is_the_persons_it_was_reached_for() {
+        let (rt, mac) = (runtime(), TwoPeople::new());
+        let mut steps = mac.steps();
+        steps.running = {
+            let mac = mac.clone();
+            Arc::new(move || *mac.screen.lock().unwrap() == "ana")
+        };
+        let stood = StandIn::new(steps);
+        let ask = || {
+            ensure_on_a_worker(&rt, &stood, RUNS_WITHIN)
+                .expect("an ask in time is answered")
+                .0
+        };
+        assert!(ask(), "ana's app is up");
+        mac.at_the_screen("ben");
+        assert!(ask(), "ben's app is started");
+        assert_eq!(mac.ran.argvs().len(), 1, "one start, for ben");
+    }
+
     /// macOS' steps, stood in.
     #[cfg(target_os = "macos")]
     mod on_mac {
