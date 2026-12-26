@@ -14,10 +14,18 @@ Fixed-and-shipped issues live in `git log` and the docs.
   (`docs/code-signing.md` §7b). A hostile manifest can therefore withhold an update
   but not downgrade one. The tunnel CLI has been key-pinned since `tunnel-v0.4.149`.
 - **[MEDIUM]** [2026-04-17, FR-27] **Host consent**: every `PromptSurface` is
-  field-verified except the **macOS native panel**, which since #4053 sends a question
-  to the app when its root daemon cannot reach the screen (started before login, or
-  after a log-out); lab-pending. On Wayland the native panel is X11 through Xwayland,
-  with no stacking guarantee (#2286). Invariants: `.claude/rules/remote-desktop.md`.
+  field-verified, the macOS panels on a one-row Mac with the published 0.4.260
+  (2026-12-26, FR-149): the panel in the person's session and the root daemon's own. On a
+  two-row Mac the root daemon has only its own panel, and since #4053 a question that panel
+  cannot show (started before login, or after a log-out) goes to the app. On Wayland the
+  native panel is X11 through Xwayland, with no stacking guarantee (#2286). Invariants:
+  `.claude/rules/remote-desktop.md`.
+- **[LOW]** [2026-12-26, #4054] **A Mac with two people signed in: a consent question can
+  be on no screen.** The daemon asks whether the desktop app runs for any account, not for
+  the person at the console, so the app in the background session counts as theirs and none
+  is started for them. Read on 0.4.260 with `ROOMLERD_SESSION_PANEL=0`. By the code the same
+  holds with the session panel on, for a question that goes to the app instead (the panel
+  busy or without an answer in time). `docs/desktop-companion.md` §10.8.3.
 - **[LOW]** [2026-08-03] Overlay ACL is not field-proven under `enforce`. Flip a
   tenant to `warn` and read `rx_denied` first.
 - **[LOW]** [2026-04-20] NVENC `ActivateObject` fails with 0x8000FFFF on RTX 5090
