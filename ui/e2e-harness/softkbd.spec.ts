@@ -528,6 +528,46 @@ test.describe('a files paste has ONE owner, the drawer open or shut (#2910)', ()
   })
 })
 
+test.describe("the toolbar's button for the soft keyboard (#5277)", () => {
+  const button = (page: Page, says: 'Show' | 'Hide') =>
+    page.getByRole('button', { name: `${says} soft keyboard` })
+
+  for (const by of ['finger', 'mouse'] as const) {
+    test(`by ${by}: "Show" opens it, "Hide" closes it, and "Show" opens it again`, async ({ page }) => {
+      await open(page)
+      const press = (says: 'Show' | 'Hide') =>
+        by === 'finger' ? button(page, says).tap() : button(page, says).click()
+      await press('Show')
+      await expect(page.locator(CAPTURE)).toBeFocused()
+      await press('Hide')
+      // A field that was closed by its blur is opened again by the click.
+      await page.waitForTimeout(200)
+      await expect(page.locator(CAPTURE)).toHaveCount(0)
+      await expect(button(page, 'Show')).toBeVisible()
+      await press('Show')
+      await expect(page.locator(CAPTURE)).toBeFocused()
+    })
+  }
+
+  for (const key of ['Enter', 'Space']) {
+    test(`${key} on the button opens it`, async ({ page }) => {
+      await open(page)
+      await button(page, 'Show').focus()
+      await page.keyboard.press(key)
+      await expect(page.locator(CAPTURE)).toBeFocused()
+      await expect(button(page, 'Hide')).toBeVisible()
+    })
+  }
+
+  test('a click with no pointer, as a screen reader makes it, closes it', async ({ page }) => {
+    await open(page)
+    await openSoftKeyboard(page)
+    await button(page, 'Hide').evaluate((el: HTMLElement) => el.click())
+    await expect(page.locator(CAPTURE)).toHaveCount(0)
+    await expect(button(page, 'Show')).toBeVisible()
+  })
+})
+
 test.describe('the soft keyboard closed', () => {
   for (const focus of ['stage', 'body'] as const) {
     test(`hardware keys with the ${focus} focused reach the host once`, async ({ page }) => {

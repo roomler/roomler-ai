@@ -20,7 +20,10 @@
 //     the files drawer's first (the real `drawerPasteFiles`, registered at
 //     mount in `RemoteControl.vue`), then the deferred Ctrl+V's `onPaste` (the
 //     real `routeDeferredPaste`, registered later by `attachInput`), each
-//     recording the uploads it would start.
+//     recording the uploads it would start;
+//   - the viewer's own toolbar button for the soft keyboard (#5277), cut out of
+//     `RemoteControl.vue`'s template and compiled as it stands there, with plain
+//     elements for Vuetify's two.
 //
 // Playwright (`softkbd.spec.ts`) presses real keys, types through
 // `insertText` (the soft keyboard's own path), composes through the IME and
@@ -31,7 +34,9 @@
 // `window.__harness` is the spec's handle: the recorded frames, the viewer
 // state it can set (pointer inside, keyboard lock, Ctrl→Cmd), open / close.
 import { createApp, defineComponent, h, onMounted, ref } from 'vue'
+import { compile } from 'vue/dist/vue.esm-bundler.js'
 import MobileKeyboard from '@/components/remote/MobileKeyboard.vue'
+import viewerSource from '@/views/remote/RemoteControl.vue?raw'
 import {
   applyKeyRoute,
   createHeldInputTracker,
@@ -193,6 +198,23 @@ function onDrawerPaste(ev: ClipboardEvent) {
   sent.push({ via: 'drawer', t: 'upload', files: files.length })
 }
 
+/** The viewer's button, from its own template (#5277). */
+const labelAt = viewerSource.indexOf("'Hide soft keyboard'")
+if (labelAt < 0) throw new Error('the viewer has no button for the soft keyboard')
+const buttonTemplate = viewerSource.slice(
+  viewerSource.lastIndexOf('<v-btn', labelAt),
+  viewerSource.indexOf('</v-btn>', labelAt) + '</v-btn>'.length,
+)
+const SoftKeyboardButton = defineComponent({
+  name: 'SoftKeyboardButton',
+  components: {
+    VBtn: defineComponent({ setup: (_, { slots }) => () => h('button', { type: 'button' }, slots.default?.()) }),
+    VIcon: defineComponent({ setup: (_, { slots }) => () => h('i', slots.default?.()) }),
+  },
+  setup: () => ({ rc: { phase: { value: 'connected' } }, mobileKeyboardOpen: open }),
+  render: compile(buttonTemplate),
+})
+
 const HarnessApp = defineComponent({
   name: 'SoftKeyboardHarness',
   setup() {
@@ -202,6 +224,7 @@ const HarnessApp = defineComponent({
     })
     return () =>
       h('div', { id: 'harness' }, [
+        h(SoftKeyboardButton),
         h(
           'div',
           {

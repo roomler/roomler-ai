@@ -72,6 +72,7 @@
       }
     },
     "session": {
+      "consentNoSurface": "This request could not be shown on that device's screen. Someone there can still approve it: run `roomlerd consent --list` in a terminal, and it shows how. If it fails, run it as administrator or with sudo.",
       "endedByHost": {
         "title": "The person at the device ended the session.",
         "body": "They ended it from their screen (Disconnect, or their desktop's own Stop for screen sharing), so this viewer stays disconnected. Reconnect asks them again, as any new session does.",

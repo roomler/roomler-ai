@@ -972,6 +972,11 @@ impl AgentPeer {
             pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
                 info!(session = %session_id, state = ?s, "PC state change");
                 let tx = tx.clone();
+                // #4853 — a lock that waits for this session's controller
+                // waits no more: they are back.
+                if matches!(s, RTCPeerConnectionState::Connected) {
+                    crate::lock_on_end::session_connected(session_id);
+                }
                 // FR-102 P9c — record what the session rides, once. A weak
                 // handle: the observation must not keep a closed peer alive,
                 // and a peer gone before the settle records nothing.

@@ -48,7 +48,7 @@ use super::{EndWrite, ExecCall, Hub, StartedExec};
 
 /// The `limit` an access end names, beside the reason `admin_terminated`, on
 /// both ends' `rc:terminate` and in the audit's `session_ended`: what tells
-/// this end from an admin's. A device only logs a limit, and a viewer that
+/// this end from an admin's. A device only logs it, and a viewer that
 /// does not know it shows the reason's own words. Wire-stable, do not reword.
 pub const LIMIT_ACCESS_ENDED: &str = "access_ended";
 

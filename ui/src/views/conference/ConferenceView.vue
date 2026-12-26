@@ -710,8 +710,11 @@ async function doJoin() {
     // The login page needs no word about a call nobody there was joining, and
     // the store has left the call by itself.
     if (sessionEnded) return
+    // #5280 — nor is there a word to add when the store's rejoin failed: it
+    // left the call and said why.
+    const said = (err as { said?: boolean }).said === true
     const say = () => {
-      if (!sessionEnded && !anotherCallPage()) sayJoinFailed(err as Error)
+      if (!sessionEnded && !said && !anotherCallPage()) sayJoinFailed(err as Error)
     }
     await leaveFailedJoin(tid, rid, memberAsked, say, () => sessionEnded)
     return

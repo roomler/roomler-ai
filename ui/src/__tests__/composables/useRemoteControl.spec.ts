@@ -764,17 +764,31 @@ describe('selectedRelayProtocol (FR-148 P4b-3b cell 1, the viewer reports its re
     }
   })
 
-  it('gives none for a local candidate that is not a relay, whatever else it carries', () => {
-    for (const candidateType of ['host', 'srflx', 'prflx']) {
+  it('gives none for a host or a server-reflexive local candidate, whatever else it carries', () => {
+    for (const candidateType of ['host', 'srflx']) {
       expect(selectedRelayProtocol(chromium({ candidateType })), candidateType).toBeNull()
       expect(selectedRelayProtocol(chromium({ candidateType, relayProtocol: 'tls' })), candidateType).toBeNull()
     }
   })
 
+  it('#5290: reads the relayProtocol of a peer-reflexive local candidate, and none without one', () => {
+    // The far end reached this viewer's relay at another address than the one
+    // the relay hands out, so the browser learnt its own candidate from the
+    // check's answer. Chromium keeps the relay's protocol on it.
+    for (const p of ['udp', 'tcp', 'tls'] as const) {
+      expect(selectedRelayProtocol(chromium({ candidateType: 'prflx', relayProtocol: p })), p).toBe(p)
+    }
+    // Learnt through a NAT: no relay carries it.
+    expect(selectedRelayProtocol(chromium({ candidateType: 'prflx' }))).toBeNull()
+  })
+
   it('gives none for a relay with no relayProtocol, or one outside udp, tcp and tls', () => {
-    expect(selectedRelayProtocol(chromium({ candidateType: 'relay' }))).toBeNull()
-    for (const relayProtocol of ['TLS', 'quic', 'Udp', 'tcp ', '', 6, null, true]) {
-      expect(selectedRelayProtocol(chromium({ candidateType: 'relay', relayProtocol })), String(relayProtocol)).toBeNull()
+    for (const candidateType of ['relay', 'prflx']) {
+      expect(selectedRelayProtocol(chromium({ candidateType })), candidateType).toBeNull()
+      for (const relayProtocol of ['TLS', 'quic', 'Udp', 'tcp ', '', 6, null, true]) {
+        const label = `${candidateType} ${String(relayProtocol)}`
+        expect(selectedRelayProtocol(chromium({ candidateType, relayProtocol })), label).toBeNull()
+      }
     }
   })
 
@@ -6196,6 +6210,9 @@ describe('FR-27: friendlyEndReason', () => {
     expect(friendlyEndReason('idle_timeout', undefined)).toBeNull()
     expect(friendlyEndReason('idle_timeout', 'some_future_limit')).toBeNull()
     expect(friendlyEndReason('controller_hangup', 'max_duration')).toBeNull()
+    // #4853 — the server's word to the device about a redial, which only an
+    // older device passes on: it explains nothing to a person.
+    expect(friendlyEndReason('controller_hangup', 'redial')).toBeNull()
   })
 
   it('FR-101 P4b-2: says the session ended for want of activity when the idle limit ended it', () => {

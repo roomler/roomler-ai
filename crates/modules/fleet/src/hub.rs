@@ -38,8 +38,8 @@ use roomler_ai_remote_control::permissions::Permissions;
 use roomler_ai_remote_control::session::{ClientTx, LiveSession};
 use roomler_ai_remote_control::signaling::{
     AgentCloseReason, ClientMsg, IceServer, LIMIT_NO_COMMON_CODEC, LIMIT_NO_PATH,
-    LIMIT_NO_PATH_MESH_OFF, LOCAL_RELAYS_MAX, LocalRelayDescriptor, LocalRelayRefusal,
-    RcOverlayAutoWire, Role, ServerMsg,
+    LIMIT_NO_PATH_MESH_OFF, LIMIT_REDIAL, LOCAL_RELAYS_MAX, LocalRelayDescriptor,
+    LocalRelayRefusal, RcOverlayAutoWire, Role, ServerMsg,
 };
 use roomler_ai_remote_control::turn_creds::{
     self, RelayLoadMap, TurnConfig, TurnMap, ice_servers_for_session, pick_region_with_load,
@@ -755,6 +755,23 @@ pub fn device_end_limit(
                 .into_iter()
                 .find(|known| *known == word)
         }
+        _ => None,
+    }
+}
+
+/// #4853 — the word a CONTROLLER's `rc:terminate` may carry to the device:
+/// `redial` ([`LIMIT_REDIAL`]), and only with `ControllerHangup`, the reason
+/// it stands beside. The page's redial says it, so that a device whose lock
+/// waits for a lost controller does not take the hang-up for the person's own.
+/// By [`device_end_limit`]'s rule a `&'static str`, never the wire's string.
+/// It is no limit: it goes to the device alone ([`Hub::end_lost`]).
+pub fn controller_end_word(
+    role: Role,
+    reason: EndReason,
+    claimed: Option<&str>,
+) -> Option<&'static str> {
+    match (role, reason, claimed) {
+        (Role::Controller, EndReason::ControllerHangup, Some(LIMIT_REDIAL)) => Some(LIMIT_REDIAL),
         _ => None,
     }
 }
@@ -1892,7 +1909,7 @@ impl Hub {
             })
             .collect();
         for sid in orphaned {
-            let _ = self.end_own(sid, EndReason::ControllerHangup, None);
+            let _ = self.end_lost(sid, EndWrite::Own);
         }
 
         // #1045 — coalesce a DUPLICATE request that arrives on the SAME
@@ -2819,6 +2836,34 @@ impl Hub {
         self.end_session(session_id, reason, limit, EndWrite::Own)
     }
 
+    /// #4853 — an end whose viewer was LOST, or gave up a session it lost:
+    /// nobody hung up. It reads `controller_hangup`, as it always did, to the
+    /// viewer, the row and the audit. The DEVICE alone hears [`LIMIT_REDIAL`]
+    /// beside it, so a lock its end owes there waits for the controller to
+    /// come back (`lock_on_end`).
+    fn end_lost(&self, session_id: ObjectId, write: EndWrite) -> Result<()> {
+        let Some((_, arc)) = self.inner.sessions.remove(&session_id) else {
+            return Ok(()); // already gone, idempotent
+        };
+        let hung_up = EndReason::ControllerHangup;
+        self.end_removed_saying(session_id, &arc, hung_up, None, Some(LIMIT_REDIAL), write);
+        Ok(())
+    }
+
+    /// #4853 — [`Self::terminate`] for a controller's own hang-up, `word` what
+    /// [`controller_end_word`] let through of it.
+    pub fn terminate_by_controller(
+        &self,
+        session_id: ObjectId,
+        reason: EndReason,
+        word: Option<&'static str>,
+    ) -> Result<()> {
+        match word {
+            Some(_) => self.end_lost(session_id, EndWrite::Asked),
+            None => self.terminate(session_id, reason),
+        }
+    }
+
     /// The one place a session this hub holds ends: out of the map, its slot
     /// given back, the device's count freed, both ends told, and the end
     /// written to its row as `write` says.
@@ -2845,6 +2890,20 @@ impl Hub {
         arc: &Arc<Mutex<LiveSession>>,
         reason: EndReason,
         limit: Option<&'static str>,
+        write: EndWrite,
+    ) {
+        self.end_removed_saying(session_id, arc, reason, limit, None, write);
+    }
+
+    /// [`Self::end_removed`], with a word for the device alone (#4853): in the
+    /// `limit` of its `rc:terminate`, and in nothing else.
+    fn end_removed_saying(
+        &self,
+        session_id: ObjectId,
+        arc: &Arc<Mutex<LiveSession>>,
+        reason: EndReason,
+        limit: Option<&'static str>,
+        to_device: Option<&'static str>,
         write: EndWrite,
     ) {
         // FR-115 P3b — the session's slot goes back with it.
@@ -2874,16 +2933,16 @@ impl Hub {
         }
 
         // Notify both sides (best-effort; either may be gone).
-        let msg = ServerMsg::Terminate {
+        let told = |limit: Option<&'static str>| ServerMsg::Terminate {
             session_id,
             reason,
             limit: limit.map(str::to_string),
         };
         if let Some(tx) = controller_tx {
-            let _ = tx.try_send(msg.clone());
+            let _ = tx.try_send(told(limit));
         }
         if let Ok(agent_tx) = self.agent_tx(agent_id) {
-            let _ = agent_tx.try_send(msg);
+            let _ = agent_tx.try_send(told(limit.or(to_device)));
         }
 
         let attach_seq = match write {
@@ -3687,6 +3746,37 @@ pub struct DispatchCtx {
 }
 
 impl Hub {
+    /// #3962 — tell the viewer whose question `session_id` is that nothing on
+    /// its device could show it (`rc:consent.no_surface`), once a session and
+    /// only while the question stands. Words alone: the question, its window
+    /// and its audit rows are untouched, so an Approve still starts the
+    /// session, and a question nobody answers ends when it would have.
+    ///
+    /// It says early what the end of the window says
+    /// (`EndReason::NoPromptSurface`), and only to a viewer the end says it
+    /// to. Under `prompt_then_email` that end is never said, since the owner is
+    /// asked too ([`Self::deliver_consent`]). A viewer from outside the
+    /// organization (FR-52) hears it when the window ends, as before.
+    fn relay_no_surface(&self, session_id: ObjectId) {
+        let Some(arc) = self.inner.sessions.get(&session_id) else {
+            return;
+        };
+        let mut s = arc.value().lock();
+        if s.phase != SessionPhase::AwaitingConsent
+            || s.consent_slot.is_none()
+            || s.consent_mode == ConsentMode::PromptThenEmail
+            || s.external
+            || s.no_surface_told
+        {
+            return;
+        }
+        let told = s.controller_tx.as_ref().is_some_and(|tx| {
+            tx.try_send(ServerMsg::ConsentNoSurface { session_id })
+                .is_ok()
+        });
+        s.no_surface_told = told;
+    }
+
     /// Multi-user P3 security — is the dispatching CONNECTION a party to the
     /// session (the controller that owns it, or the agent it targets)?
     ///
@@ -3937,6 +4027,11 @@ impl Hub {
                 }
                 Ok(())
             }
+            (Role::Agent, ClientMsg::ConsentNoSurface { session_id }) => {
+                self.check_session_party(ctx, session_id)?;
+                self.relay_no_surface(session_id);
+                Ok(())
+            }
             (
                 role,
                 ClientMsg::Ice {
@@ -3962,6 +4057,10 @@ impl Hub {
                 // saying it about its own hangup is recorded as what it is.
                 // (It also keeps the echo away from a pre-P10 agent, which
                 // cannot decode the variant.)
+                //
+                // #4853 — a controller's own word, for the device alone, read
+                // before that: it stands only beside a hang-up said as one.
+                let word = controller_end_word(role, reason, limit.as_deref());
                 let reason = match (role, reason) {
                     (Role::Controller, EndReason::HostDisconnect) => EndReason::ControllerHangup,
                     (_, r) => r,
@@ -3976,6 +4075,9 @@ impl Hub {
                 // agent's overlay-badge disconnect and teardown races rely on
                 // it) — only a live session enforces the party check.
                 match self.check_session_party(ctx, session_id) {
+                    Ok(()) if word.is_some() => {
+                        self.terminate_by_controller(session_id, reason, word)
+                    }
                     Ok(()) => self.terminate_with_limit(session_id, reason, limit),
                     Err(Error::SessionNotFound(_)) => Ok(()),
                     Err(e) => Err(e),
@@ -4935,6 +5037,49 @@ mod tests {
             None
         );
         assert_eq!(device_end_limit(Role::Agent, IdleTimeout, None), None);
+    }
+
+    /// #4853 — `redial` is the controller's word, and only beside
+    /// `ControllerHangup`; no other word of a controller's passes, and the word
+    /// names no limit. An older server has only [`device_end_limit`], which
+    /// drops it: the device then hears a plain hang-up.
+    #[test]
+    fn only_a_controllers_hangup_says_it_redials() {
+        use EndReason::*;
+        assert_eq!(
+            controller_end_word(Role::Controller, ControllerHangup, Some("redial")),
+            Some("redial")
+        );
+        for reason in [
+            AgentHangup,
+            UserDenied,
+            ConsentTimeout,
+            NoPromptSurface,
+            AgentDisconnect,
+            AdminTerminated,
+            IdleTimeout,
+            EndReason::Error,
+            HostDisconnect,
+        ] {
+            let said = controller_end_word(Role::Controller, reason, Some("redial"));
+            assert_eq!(said, None, "{reason:?}");
+        }
+        for word in [
+            None,
+            Some(""),
+            Some("REDIAL"),
+            Some("idle"),
+            Some("hold_expired"),
+        ] {
+            let said = controller_end_word(Role::Controller, ControllerHangup, word);
+            assert_eq!(said, None, "{word:?}");
+        }
+        let device = controller_end_word(Role::Agent, ControllerHangup, Some("redial"));
+        assert_eq!(device, None, "a device loses no controller by redialling");
+        for role in [Role::Controller, Role::Agent] {
+            let limit = device_end_limit(role, ControllerHangup, Some("redial"));
+            assert_eq!(limit, None, "no limit of any session: {role:?}");
+        }
     }
 
     /// #2251 — `no_common_codec` is the device's to name too, and only with
@@ -9913,5 +10058,222 @@ mod tests {
         assert_eq!(hub.exec_holders(Some(org)).len(), 1);
         drop(started);
         assert!(hub.exec_holders(Some(org)).is_empty());
+    }
+
+    /// #3962 — the device's word that no surface there could show the consent
+    /// question of `sid`, as it comes off the wire.
+    fn no_surface(sid: ObjectId) -> ClientMsg {
+        serde_json::from_value(serde_json::json!({
+            "t": "rc:consent.no_surface",
+            "session_id": sid.to_hex(),
+        }))
+        .expect("the hub knows the notice")
+    }
+
+    /// The context of a frame that came on `agent_id`'s socket.
+    fn from_the_device(agent_id: ObjectId) -> DispatchCtx {
+        DispatchCtx {
+            role: Role::Agent,
+            user_id: None,
+            agent_id: Some(agent_id),
+            controller_name: None,
+            controller_tx: None,
+            consent_mode: ConsentMode::Prompt,
+            override_reason: None,
+            input_mode: None,
+            tenant_name: None,
+            may_record: false,
+            rc_overlay: RcOverlayMode::Off,
+            session_policy: OrgPolicy::Read(SessionPolicy::default()),
+            max_duration: None,
+            idle_secs: None,
+            lock_on_end: None,
+            org_session_cap: None,
+            slot: None,
+        }
+    }
+
+    /// A viewer's request on `agent_id` under `mode`, from outside the
+    /// organization when `external`: its session and what it is sent, past
+    /// `rc:session.created`.
+    fn asking(
+        hub: &Hub,
+        agent_id: ObjectId,
+        mode: ConsentMode,
+        external: bool,
+    ) -> (ObjectId, mpsc::Receiver<ServerMsg>) {
+        let (tx, mut rx) = mpsc::channel(8);
+        let sid = hub
+            .create_session_full(
+                agent_id,
+                ObjectId::new(),
+                "ctl".into(),
+                tx,
+                Permissions::VIEW,
+                Vec::new(),
+                None,
+                None,
+                None,
+                false,
+                mode,
+                None,
+                Vec::new(),
+                RcOverlayMode::Off, // rc_overlay
+                None,
+                None,
+                false,
+                OrgPolicy::Read(SessionPolicy::default()),
+                None,
+                None,
+                None,
+                external.then(|| roomler_ai_remote_control::signaling::ExternalGrant {
+                    attempt_id: "a1".into(),
+                }),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ServerMsg::SessionCreated { .. })
+        ));
+        (sid, rx)
+    }
+
+    /// #3962 — the notice goes to the viewer whose question it is, once, and
+    /// says nothing but that. It is no answer: the question still stands, and
+    /// an Approve after it starts the session as before. A device that asks
+    /// again after its socket flapped says it again, and the viewer does not
+    /// hear it twice.
+    #[tokio::test]
+    async fn the_no_surface_notice_reaches_its_viewer_once_and_the_question_stands() {
+        let hub = test_hub().await;
+        let agent_id = ObjectId::new();
+        let (_agent_tx, _cancel, _agent_rx) = hub.register_agent(
+            agent_id,
+            ObjectId::new(),
+            ObjectId::new(),
+            OsKind::Linux,
+            8,
+            true,
+            false,
+        );
+        let (sid, mut viewer) = asking(&hub, agent_id, ConsentMode::Prompt, false);
+        let (_other_sid, mut other) = asking(&hub, agent_id, ConsentMode::Prompt, false);
+        let device = from_the_device(agent_id);
+
+        hub.dispatch(&device, no_surface(sid)).unwrap();
+        let told = viewer.try_recv().expect("the viewer is told at once");
+        assert_eq!(
+            serde_json::to_value(&told).unwrap(),
+            serde_json::json!({ "t": "rc:consent.no_surface", "session_id": sid.to_hex() }),
+            "the fact alone: no cause, nothing about who else is asking"
+        );
+        assert!(
+            other.try_recv().is_err(),
+            "another viewer of the same device hears nothing"
+        );
+
+        hub.dispatch(&device, no_surface(sid)).unwrap();
+        assert!(viewer.try_recv().is_err(), "once for a question");
+
+        hub.deliver_consent(sid, true, None)
+            .expect("the question still takes its answer");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(matches!(viewer.try_recv(), Ok(ServerMsg::Ready { .. })));
+    }
+
+    /// #3962 — who does not hear it: a viewer whose question another device
+    /// speaks of; one whose question has its answer; one under
+    /// `prompt_then_email`, whom nothing tells today that the device could
+    /// not ask (the owner is asked too); and one from outside the
+    /// organization, who hears it when the window ends, as today.
+    #[tokio::test]
+    async fn the_no_surface_notice_is_not_relayed_where_it_would_say_more_than_today() {
+        let hub = test_hub().await;
+        let agent_id = ObjectId::new();
+        let (_agent_tx, _cancel, _agent_rx) = hub.register_agent(
+            agent_id,
+            ObjectId::new(),
+            ObjectId::new(),
+            OsKind::Linux,
+            8,
+            true,
+            false,
+        );
+        let device = from_the_device(agent_id);
+
+        let (sid, mut viewer) = asking(&hub, agent_id, ConsentMode::Prompt, false);
+        let elsewhere = from_the_device(ObjectId::new());
+        assert!(matches!(
+            hub.dispatch(&elsewhere, no_surface(sid)),
+            Err(Error::PermissionDenied(_))
+        ));
+        assert!(viewer.try_recv().is_err(), "not this device's question");
+
+        // At once after the answer, before the session has moved on, and after.
+        hub.deliver_consent(sid, true, None).unwrap();
+        hub.dispatch(&device, no_surface(sid)).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(matches!(viewer.try_recv(), Ok(ServerMsg::Ready { .. })));
+        hub.dispatch(&device, no_surface(sid)).unwrap();
+        assert!(viewer.try_recv().is_err(), "the question has its answer");
+
+        for (mode, external) in [
+            (ConsentMode::PromptThenEmail, false),
+            (ConsentMode::Prompt, true),
+        ] {
+            let (sid, mut viewer) = asking(&hub, agent_id, mode, external);
+            hub.dispatch(&device, no_surface(sid)).unwrap();
+            assert!(
+                viewer.try_recv().is_err(),
+                "{mode:?}, external={external}: not told"
+            );
+            hub.deliver_consent(sid, true, None)
+                .expect("and the question still takes its answer");
+        }
+    }
+
+    /// #3962 — the notice moves no timer: a question nobody answers ends when
+    /// it would have ended without it, for the same reason.
+    #[tokio::test(start_paused = true)]
+    async fn the_no_surface_notice_does_not_shorten_the_window() {
+        let hub = test_hub().await;
+        let agent_id = ObjectId::new();
+        let (_agent_tx, _cancel, _agent_rx) = hub.register_agent(
+            agent_id,
+            ObjectId::new(),
+            ObjectId::new(),
+            OsKind::Linux,
+            8,
+            true,
+            false,
+        );
+        let mut ended_after = Vec::new();
+        for told in [false, true] {
+            let asked = tokio::time::Instant::now();
+            let (sid, mut viewer) = asking(&hub, agent_id, ConsentMode::Prompt, false);
+            if told {
+                hub.dispatch(&from_the_device(agent_id), no_surface(sid))
+                    .unwrap();
+                viewer.recv().await.expect("the notice");
+            }
+            match viewer.recv().await {
+                Some(ServerMsg::Terminate {
+                    session_id, reason, ..
+                }) => {
+                    assert_eq!(session_id, sid);
+                    assert_eq!(reason, EndReason::ConsentTimeout, "told={told}");
+                }
+                other => panic!("told={told}: expected the window's end, got {other:?}"),
+            }
+            ended_after.push(asked.elapsed().as_secs());
+        }
+        assert!(ended_after[0] >= 300, "the full window: {ended_after:?}");
+        assert_eq!(
+            ended_after[0], ended_after[1],
+            "with and without the notice"
+        );
     }
 }
