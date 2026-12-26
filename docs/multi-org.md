@@ -907,7 +907,19 @@ side now lets go of the other within seconds:
   - `Closed` never comes back: the wait ends there, `detached_for` answers
     `None`, and the dispatcher returns with no pump and no join (#5087).
   - A follower let go when its pipeline closed goes on at once while its peer
-    is still arriving or `Connected`, as before.
+    is still arriving or `Connected`, as before. One whose quiet owner was
+    let go reads its own viewer first (`until_its_viewer_answers`): the
+    owner's browser may have held both. The owner sent nothing for 4 s, so a
+    viewer that lives has acknowledged everything on `video-bytes`, and its
+    follower goes on at once. A viewer killed with the owner's leaves its last
+    frames unacknowledged, while ICE still reads it `Connected` for up to
+    1.2 s. Then the follower reads its peer and those bytes every 250 ms, for
+    2 s at the most (`SPILL_PEER_GRACE`): a peer that falls holds it as above,
+    and fewer bytes than at the reading before are the viewer's answer. Not
+    after an owner that ended or was evicted: it may have sent a moment ago,
+    and a healthy viewer then still owes its last frame.
+  - Not caught: a viewer that dies during the owner's 4 quiet seconds owes
+    nothing, so its follower runs a pump until ICE reads it down.
   - A spilled follower whose peer still reads `Connected` reads it on for 2 s
     (`SPILL_PEER_GRACE`, `:1519`) before its pump. A spill comes 4 s at the
     earliest after the viewer's last packet, its queue full at every read for

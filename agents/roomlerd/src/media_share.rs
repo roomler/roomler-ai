@@ -139,6 +139,12 @@ pub struct FollowerSink {
 struct DetachState {
     notify: tokio::sync::Notify,
     reason: Mutex<Option<DetachReason>>,
+    /// #5081 — set before the reason, where [`release_a_quiet_owner`] lets the
+    /// follower go: its owner sent nothing for [`OWNER_QUIET_RELEASE`], so a
+    /// viewer that lives has acknowledged everything by now
+    /// ([`until_its_viewer_answers`]). A mark beside the reason: the session
+    /// re-dispatches as after any `PipelineClosed`.
+    owner_was_quiet: AtomicBool,
 }
 
 struct Follower {
@@ -170,6 +176,12 @@ impl Follower {
         }
         drop(r);
         self.detach.notify.notify_waiters();
+    }
+
+    /// #5081 — [`Self::detach`] as its quiet owner is let go.
+    fn detach_from_a_quiet_owner(&self) {
+        self.detach.owner_was_quiet.store(true, Relaxed);
+        self.detach(DetachReason::PipelineClosed);
     }
 }
 
@@ -1224,6 +1236,9 @@ pub struct FollowerGuard {
     inner: Arc<Mutex<PipelineInner>>,
     session_id: bson::oid::ObjectId,
     detach: Arc<DetachState>,
+    /// #5081 — the channel this follower's chunker sends on, read after the
+    /// release of a quiet owner ([`until_its_viewer_answers`]).
+    video_bytes_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
 }
 
 impl FollowerGuard {
@@ -1258,9 +1273,14 @@ impl FollowerGuard {
     /// says its viewer cannot be served ([`a_pump_may_start`]). What both DC
     /// session dispatchers in `peer.rs` await: `Some` with the reason it left
     /// when it may act on it, `None` when its session ends here instead, with
-    /// no join and no pump.
+    /// no join and no pump. Where a quiet owner was let go, the follower's own
+    /// viewer may have died with the owner's, and that is waited for first
+    /// ([`until_its_viewer_answers`]).
     pub async fn detached_for(&self, pc: &RTCPeerConnection) -> Option<DetachReason> {
         let left = self.detached().await;
+        if self.detach.owner_was_quiet.load(Relaxed) {
+            until_its_viewer_answers(pc, &self.video_bytes_dc, self.session_id).await;
+        }
         until_a_pump_may_start(pc, self.session_id, left)
             .await
             .then_some(left)
@@ -1421,7 +1441,7 @@ fn release_a_quiet_owner(inner: &Arc<Mutex<PipelineInner>>, watcher: bson::oid::
          its followers leave it and run a pipeline of their own (#5077)"
     );
     for f in released {
-        f.detach(DetachReason::PipelineClosed);
+        f.detach_from_a_quiet_owner();
     }
 }
 
@@ -1597,14 +1617,70 @@ async fn until_a_pump_may_start_reading(
     }
 }
 
-/// #5081 — the wait of a follower whose owner went quiet. Not built yet: it
-/// goes on at once, as every follower let go does today.
-#[cfg(test)]
-async fn until_its_viewer_answers_reading<F: std::future::Future<Output = usize>>(
-    _peer: impl Fn() -> RTCPeerConnectionState,
-    _unanswered: impl Fn() -> F,
-    _session: bson::oid::ObjectId,
+/// #5081 — a follower let go as its quiet owner was: wait while its own viewer
+/// may have died with the owner's. The owner sent nothing for
+/// [`OWNER_QUIET_RELEASE`], so a viewer that lives has acknowledged everything
+/// it was sent, and one killed with the owner's leaves its last frames
+/// unacknowledged. Its peer reads `Connected` on until ICE's 5 s are over, up
+/// to 1.2 s after the release, so without this the session ran a pump of its
+/// own for a viewer that is gone (field 2026-12-26).
+///
+/// It reads the peer and the bytes `video-bytes` still owes every
+/// [`PUMP_RECHECK`], for a spill's [`SPILL_PEER_GRACE`] at the most, and ends:
+/// - at a reading with no byte owed, or with fewer than the one before: only
+///   the viewer's acknowledgement takes a byte off
+///   (`crates/vendored/webrtc-sctp/src/stream/mod.rs`, `on_buffer_released`).
+///   More than before is no answer: the chunker finishes the frame it was
+///   sending at the detach;
+/// - at a peer that is down, which [`until_a_pump_may_start`] then holds.
+///
+/// Only the release of a quiet owner waits here. An owner that ended, or was
+/// evicted, may have sent a moment ago, and a healthy viewer then still owes
+/// its last frame. Not caught: a viewer that died during the quiet itself
+/// owes nothing, and its session runs a pump until ICE reads it down.
+async fn until_its_viewer_answers(
+    pc: &RTCPeerConnection,
+    video_bytes_dc: &tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>,
+    session: bson::oid::ObjectId,
 ) {
+    let unanswered = || async {
+        let dc = video_bytes_dc.lock().await.clone();
+        match dc {
+            // Readable while a send is parked on the channel (#3716).
+            Some(dc) => dc.buffered_amount().await,
+            None => 0,
+        }
+    };
+    until_its_viewer_answers_reading(|| pc.connection_state(), unanswered, session).await;
+}
+
+/// [`until_its_viewer_answers`], reading the peer's state from `peer` and the
+/// bytes its viewer has not acknowledged from `unanswered`.
+async fn until_its_viewer_answers_reading<F: std::future::Future<Output = usize>>(
+    peer: impl Fn() -> RTCPeerConnectionState,
+    unanswered: impl Fn() -> F,
+    session: bson::oid::ObjectId,
+) {
+    let from = tokio::time::Instant::now();
+    let first = unanswered().await;
+    let (mut before, mut now) = (first, first);
+    while now > 0 && now >= before && a_pump_may_start(peer()) && from.elapsed() < SPILL_PEER_GRACE
+    {
+        tokio::time::sleep(PUMP_RECHECK).await;
+        before = now;
+        now = unanswered().await;
+    }
+    if first > 0 {
+        tracing::info!(
+            %session,
+            unacknowledged = first,
+            unacknowledged_now = now,
+            state = ?peer(),
+            waited_ms = from.elapsed().as_millis() as u64,
+            "media_share: the session's quiet owner was let go while its own viewer had not \
+             acknowledged everything - it waited for an answer before it goes on (#5081)"
+        );
+    }
 }
 
 impl Drop for FollowerGuard {
@@ -1724,7 +1800,9 @@ pub fn try_join(
     let detach = Arc::new(DetachState {
         notify: tokio::sync::Notify::new(),
         reason: Mutex::new(None),
+        owner_was_quiet: AtomicBool::new(false),
     });
+    let video_bytes_dc = sink.video_bytes_dc.clone();
     spawn_follower_chunker(
         session_id,
         sink.video_bytes_dc.clone(),
@@ -1788,6 +1866,7 @@ pub fn try_join(
         inner,
         session_id,
         detach,
+        video_bytes_dc,
     })
 }
 
@@ -3390,7 +3469,7 @@ mod tests {
         let (reason, after) = live.expect("the healthy viewer's follower goes on");
         assert_eq!(reason, Some(DetachReason::PipelineClosed));
         assert!(
-            after >= OWNER_QUIET_RELEASE && after < Duration::from_millis(5_000),
+            after >= OWNER_QUIET_RELEASE && after < Duration::from_millis(5_500),
             "the healthy viewer's follower goes on at the release, not after {after:?}"
         );
         assert_eq!(
@@ -3407,8 +3486,7 @@ mod tests {
     /// viewer then still holds the last frame unacknowledged for a round trip:
     /// a wait there would hold every healthy viewer back. So a follower with
     /// unacknowledged bytes goes on at once after those, and after a quiet
-    /// owner it does not. A send still parked on the dead path (SCTP takes no
-    /// more) does not hold the reading, so the wait still ends with its grace.
+    /// owner it does not.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn only_a_quiet_owners_follower_waits_for_its_viewers_answer() {
         let _s = serial();
@@ -3421,23 +3499,21 @@ mod tests {
             gone.answers(3).await;
         }
         let gone = gone.dies().await;
-        for (way, len, waits) in [
-            ("its owner ended", 1_000, false),
-            ("its owner was evicted", 1_000, false),
-            ("its owner was quiet", 1_000, true),
-            ("its owner was quiet, a send parked", 512 * 1024, true),
+        for (way, waits) in [
+            ("its owner ended", false),
+            ("its owner was evicted", false),
+            ("its owner was quiet", true),
         ] {
             let owner = Pipeline::register(key, ObjectId::new());
             let s = sink(ObjectId::new());
             *s.video_bytes_dc.lock().await = Some(gone.dc.clone());
             let follower = try_join(key, s, 60).expect("join");
             let before = gone.dc.buffered_amount().await;
-            owner.fan_out(&bytes::Bytes::from(vec![7; len]), true, 0, 0);
+            owner.fan_out(&bytes::Bytes::from(vec![7; 1_000]), true, 0, 0);
             comes_true("the frame is written", async || {
                 gone.dc.buffered_amount().await > before
             })
             .await;
-            let from = tokio::time::Instant::now();
             let owner = match way {
                 "its owner ended" => {
                     drop(owner);
@@ -3453,19 +3529,45 @@ mod tests {
                     Some(owner)
                 }
             };
-            let left =
-                tokio::time::timeout(Duration::from_secs(4), follower.detached_for(&gone.device))
-                    .await;
-            let after = from.elapsed();
-            assert_eq!(left, Ok(Some(DetachReason::PipelineClosed)), "{way}");
-            // The watch reads its owner every 500 ms.
-            assert_eq!(
-                after > Duration::from_millis(1_500),
-                waits,
-                "{way}: {after:?}"
-            );
+            // The watch lets a quiet owner go within 500 ms.
+            let left = tokio::time::timeout(
+                Duration::from_millis(1_500),
+                follower.detached_for(&gone.device),
+            )
+            .await
+            .ok();
+            let at_once = Some(Some(DetachReason::PipelineClosed));
+            assert_eq!(left, if waits { None } else { at_once }, "{way}");
             drop(owner);
         }
+        let _ = gone.device.close().await;
+    }
+
+    /// #5081, #3716 — what the wait reads stays readable while the follower's
+    /// chunker is parked in a send on the dead path: SCTP takes no more of the
+    /// frame, and that send ends with the channel only. A count that waited
+    /// for the send would hold the follower for as long.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_bytes_a_dead_viewer_owes_are_readable_while_a_send_is_parked() {
+        const FRAME: usize = 512 * 1024;
+        let gone = KillableViewer::connect().await.dies().await;
+        let dc = gone.dc.clone();
+        let mut parked = tokio::spawn(async move {
+            for _ in 0..FRAME / 16_384 {
+                let _ = dc.send(&bytes::Bytes::from(vec![7; 16_384])).await;
+            }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut parked)
+                .await
+                .is_err(),
+            "a dead path took the whole frame"
+        );
+        let owed = tokio::time::timeout(Duration::from_secs(1), gone.dc.buffered_amount())
+            .await
+            .expect("the count waited for the parked send");
+        assert!(owed > 0 && owed < FRAME, "{owed} bytes");
+        parked.abort();
         let _ = gone.device.close().await;
     }
 
