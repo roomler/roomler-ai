@@ -576,8 +576,8 @@ async function handleJoin() {
     conferenceStore.startActiveSpeaker()
     wsStore.onMediaMessage('media:audio_playback', audioPlayback.handlePlaybackMessage)
     conferenceStore.setRehomedWhenOff(handleMediaRoomClosed)
+    void readParticipants(tenantId.value, roomId.value)
     await messageStore.fetchMessages(tenantId.value, roomId.value).catch(() => {})
-    await roomStore.fetchParticipants(tenantId.value, roomId.value)
     await nextTick()
     scrollChatToBottom()
     return
@@ -621,9 +621,37 @@ onUnmounted(
   }),
 )
 
+// #5274 — the list of participants gives the tiles their names. It is no reason
+// to fail a join, nor to throw a person out of a running call: a failed read is
+// asked again, and until it lands a tile shows a short id. Nothing else reads
+// the list during a call.
+const PARTICIPANTS_AGAIN_MS = [2_000, 5_000, 15_000]
+let pageGone = false
+async function readParticipants(tid: string, rid: string) {
+  for (const again of [...PARTICIPANTS_AGAIN_MS, null]) {
+    try {
+      await roomStore.fetchParticipants(tid, rid)
+      return
+    } catch (e) {
+      console.warn('[call] reading the participants failed', e)
+    }
+    if (again === null) return
+    await new Promise((r) => setTimeout(r, again))
+    if (pageGone || !joined.value || conferenceStore.roomId !== rid) return
+  }
+}
+
+/** The camera or the microphone was refused, or there is none, at this page's
+ *  last join: the next click joins without them, to listen. */
+let devicesRefused = false
+
 async function doJoin() {
   if (pageSessionEnded) return
   joining.value = true
+  // The join is for the room it began in: the URL may name another by its end.
+  const tid = tenantId.value
+  const rid = roomId.value
+  const anotherCallPage = () => route.name === 'room-call' && roomId.value !== rid
   // #5070 — the join belongs to the session that began it. Each step waits, the
   // first on the page's socket, and one that ends in another session's time
   // must not be followed by the next.
@@ -634,50 +662,121 @@ async function doJoin() {
   const step = async <T,>(work: Promise<T>): Promise<T> => {
     const done = await work
     if (sessionEnded) throw new Error('signed out')
+    // #5274 — the person opened another room's call page meanwhile, which
+    // would not show this call.
+    if (anotherCallPage()) throw new Error('another call was opened')
     return done
   }
+  let memberAsked = false
   try {
     // #3416 — the join waits for the page's socket to have its id, and is
     // refused without one. Waiting before the start too means a refused join
     // leaves no call started with nobody in it.
     await step(roomStore.callConnectionId())
-    await step(roomStore.startCall(tenantId.value, roomId.value))
-    await step(roomStore.joinCall(tenantId.value, roomId.value))
-    await step(roomStore.fetchRoom(tenantId.value, roomId.value))
+    await step(roomStore.startCall(tid, rid))
+    memberAsked = true
+    await step(roomStore.joinCall(tid, rid))
+    await step(roomStore.fetchRoom(tid, rid))
 
     // Use conference store instead of composable
     const rName = roomStore.current?.name || 'Call'
-    await step(conferenceStore.joinRoom(tenantId.value, roomId.value, rName))
-    await step(conferenceStore.produceLocalMedia())
-    await roomStore.fetchParticipants(tenantId.value, roomId.value)
-    fetchRoomMembers()
-    await messageStore.fetchMessages(tenantId.value, roomId.value).catch(() => {})
+    await step(conferenceStore.joinRoom(tid, rid, rName))
+    try {
+      await step(conferenceStore.produceLocalMedia())
+      devicesRefused = false
+    } catch (err) {
+      // In the call with no stream: the browser gave no camera or microphone.
+      // The first click says why and leaves; the second one joins to listen.
+      const refused = !sessionEnded && conferenceStore.isInCall && !conferenceStore.localStream
+      const listen = refused && devicesRefused && !anotherCallPage()
+      devicesRefused = refused
+      if (!listen) throw err
+      console.warn('[call] joined without a camera or microphone', err)
+    }
 
+    // #5274 — the media runs, so from here to the open call nothing waits, and
+    // nothing fails it: a call without a speaker's frame is still the call.
+    try {
+      conferenceStore.startActiveSpeaker()
+    } catch (e) {
+      console.warn('[call] no active speaker', e)
+    }
+    wsStore.onMediaMessage('media:audio_playback', audioPlayback.handlePlaybackMessage)
+    conferenceStore.setRehomedWhenOff(handleMediaRoomClosed)
     joined.value = true
     showChat.value = !smAndDown.value
     window.addEventListener('beforeunload', warnBeforeLeave)
-
-    // Scroll chat to latest message after joining
-    await nextTick()
-    scrollChatToBottom()
-
-    conferenceStore.startActiveSpeaker()
-    wsStore.onMediaMessage('media:audio_playback', audioPlayback.handlePlaybackMessage)
-    conferenceStore.setRehomedWhenOff(handleMediaRoomClosed)
   } catch (err: unknown) {
-    // The login page needs no word about a call nobody there was joining.
+    // The login page needs no word about a call nobody there was joining, and
+    // the store has left the call by itself.
     if (sessionEnded) return
-    const error = err as Error
-    if (error.name === 'NotAllowedError') {
-      snackbar.showError('Camera/microphone access denied. Please allow permissions in your browser settings.')
-    } else if (error.name === 'NotFoundError') {
-      snackbar.showError('No camera or microphone found. Please connect a device and try again.')
-    } else {
-      snackbar.showError('Failed to join call: ' + error.message)
+    const say = () => {
+      if (!sessionEnded && !anotherCallPage()) sayJoinFailed(err as Error)
     }
+    await leaveFailedJoin(tid, rid, memberAsked, say, () => sessionEnded)
+    return
   } finally {
     stopListening()
     joining.value = false
+  }
+
+  void readParticipants(tid, rid)
+  if (pageGone) return
+  fetchRoomMembers()
+  await messageStore.fetchMessages(tid, rid).catch(() => {})
+  // Scroll chat to latest message after joining
+  await nextTick()
+  scrollChatToBottom()
+}
+
+function sayJoinFailed(error: Error) {
+  if (error.name === 'NotAllowedError') {
+    snackbar.showError('Camera/microphone access denied. Please allow permissions in your browser settings.')
+  } else if (error.name === 'NotFoundError') {
+    snackbar.showError('No camera or microphone found. Please connect a device and try again.')
+  } else {
+    snackbar.showError('Failed to join call: ' + error.message)
+  }
+}
+
+/**
+ * #5274 — a join that failed leaves the call: the camera and the microphone
+ * stop first, then the page says why (`say`), then the server is told. Neither
+ * half may throw over the join's own error, or hide what it says.
+ */
+async function leaveFailedJoin(
+  tid: string,
+  rid: string,
+  memberAsked: boolean,
+  say: () => void,
+  sessionEnded: () => boolean,
+) {
+  try {
+    // Never another room's call, which the store may hold by now.
+    if (conferenceStore.roomId === rid) conferenceStore.leaveRoom()
+  } catch (e) {
+    console.warn('[call] closing the media of a failed join failed', e)
+  }
+  say()
+  if (!memberAsked) return
+  // The leave can meet what the join met (a 429): it is asked once more. The
+  // Join button waits for it, or a late leave would end the next join. A leave
+  // names the page's connection; one that named none would end the person's
+  // calls on other devices too, and a lost socket's part the server ends itself.
+  for (const again of [2_000, null]) {
+    if (sessionEnded() || !wsStore.connectionId) return
+    try {
+      await roomStore.leaveCall(tid, rid)
+      return
+    } catch (e) {
+      console.warn('[call] leaving after a failed join failed', e)
+      // The API client shows some refusals by itself, over the join's words.
+      say()
+    }
+    if (again === null) return
+    await new Promise((r) => setTimeout(r, again))
+    // Joined again from a page opened since: that membership is not this one.
+    if (conferenceStore.roomId === rid) return
   }
 }
 
@@ -839,7 +938,7 @@ onMounted(async () => {
     conferenceStore.startActiveSpeaker()
     wsStore.onMediaMessage('media:audio_playback', audioPlayback.handlePlaybackMessage)
     conferenceStore.setRehomedWhenOff(handleMediaRoomClosed)
-    await roomStore.fetchParticipants(tenantId.value, roomId.value)
+    void readParticipants(tenantId.value, roomId.value)
   } else if (joinOnArrival && !conferenceStore.isInCall) {
     // The previous room's page left its call for this one (Switch Call).
     await doJoin()
@@ -847,6 +946,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  pageGone = true
   releaseShownRoom()
   conferenceStore.clearRehomedWhenOff(handleMediaRoomClosed)
   window.removeEventListener('beforeunload', warnBeforeLeave)
