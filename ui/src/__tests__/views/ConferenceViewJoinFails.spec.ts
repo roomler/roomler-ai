@@ -33,6 +33,7 @@ const media = vi.hoisted(() => ({
   transports: [] as { closed: boolean }[],
   loadFails: null as Error | null,
   produceFails: null as string | null,
+  closeFails: false,
 }))
 const hoisted = vi.hoisted(() => ({
   async stub(name: string) {
@@ -67,11 +68,21 @@ vi.mock('mediasoup-client', () => {
       id: `t${media.transports.length}`,
       on: () => {},
       close: () => {
+        if (media.closeFails) throw new Error('already closed')
         rec.closed = true
       },
       produce: async ({ track }: { track: { kind: string } }) => {
         if (media.produceFails === track.kind) throw new Error(`no ${track.kind} producer`)
-        return { id: track.kind, kind: track.kind, pause() {}, resume() {}, close() {} }
+        return {
+          id: track.kind,
+          kind: track.kind,
+          track,
+          pause() {},
+          resume() {},
+          close() {
+            if (media.closeFails) throw new Error('already closed')
+          },
+        }
       },
     }
   }
@@ -181,6 +192,7 @@ beforeEach(() => {
   media.transports.length = 0
   media.loadFails = null
   media.produceFails = null
+  media.closeFails = false
   tracks = []
   camera.mockReset().mockImplementation(async () => {
     const both = [new FakeTrack('audio'), new FakeTrack('video')]
@@ -227,6 +239,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  media.closeFails = false
   wrapper?.unmount()
   wrapper = null
   conference.leaveRoom()
@@ -451,6 +464,54 @@ describe('#5274: a join that ends on "Ready to join?" leaves nothing behind', ()
     await clickJoin()
     expectNothingLeft()
     expect(said()).toBe('Failed to join call: no video producer')
+  })
+
+  // The guard is the store's, so a hang-up has it too.
+  it('a transport or a producer that throws as it closes leaves no live track', async () => {
+    await openCallPage()
+    media.closeFails = true
+    // No producer yet: the transports are what throws.
+    media.produceFails = 'audio'
+    await clickJoin()
+    expect(readyToJoin()).toBe(true)
+    expect(tracks).toHaveLength(2)
+    expect(live(), 'live after a transport that throws').toBe(0)
+    expect(said()).toBe('Failed to join call: no audio producer')
+  })
+
+  it('a hang-up whose producer throws as it closes leaves no live track, a shared screen included', async () => {
+    await openCallPage()
+    await clickJoin()
+    const screen = new FakeTrack('video')
+    tracks.push(screen)
+    Object.assign(navigator.mediaDevices, { getDisplayMedia: async () => new FakeStream([screen]) })
+    await conference.startScreenShare()
+    expect(live()).toBe(3)
+    media.closeFails = true
+    expect(() => conference.leaveRoom()).toThrow('already closed')
+    expect(live(), 'live after a producer that throws').toBe(0)
+  })
+
+  // The call goes on in the mini view, where nothing would take back what the
+  // page registers for itself.
+  it('a join that ends after the page was left registers nothing for the page that is gone', async () => {
+    const kept = vi.spyOn(conference, 'setRehomedWhenOff')
+    await openCallPage()
+    let granted!: (s: FakeStream) => void
+    camera.mockReturnValueOnce(new Promise<FakeStream>((r) => (granted = r)))
+    await clickJoin()
+    await router.push('/tenant/T')
+    await settle()
+    const late = [new FakeTrack('audio'), new FakeTrack('video')]
+    tracks.push(...late)
+    granted(new FakeStream(late))
+    await settle()
+    expect(conference.isInCall).toBe(true)
+    expect(live()).toBe(2)
+    expect(kept).not.toHaveBeenCalled()
+    const unload = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(unload)
+    expect(unload.defaultPrevented, 'the page that is gone asks before a reload').toBe(false)
   })
 
   // A leave that names no connection ends every session the person has in the

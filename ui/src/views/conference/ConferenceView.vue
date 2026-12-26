@@ -702,10 +702,10 @@ async function doJoin() {
       console.warn('[call] no active speaker', e)
     }
     wsStore.onMediaMessage('media:audio_playback', audioPlayback.handlePlaybackMessage)
-    conferenceStore.setRehomedWhenOff(handleMediaRoomClosed)
+    if (!pageGone) conferenceStore.setRehomedWhenOff(handleMediaRoomClosed) // else nothing takes it back
     joined.value = true
     showChat.value = !smAndDown.value
-    window.addEventListener('beforeunload', warnBeforeLeave)
+    if (!pageGone) window.addEventListener('beforeunload', warnBeforeLeave)
   } catch (err: unknown) {
     // The login page needs no word about a call nobody there was joining, and
     // the store has left the call by itself.
