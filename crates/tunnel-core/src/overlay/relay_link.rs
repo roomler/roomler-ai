@@ -304,6 +304,9 @@ pub struct RelayCoordinator {
     /// WireGuard to a dead allocation forever (the rc.125→126 field failure).
     /// Each `endpoints` trickle carries every *current* value.
     advertised: HashMap<ObjectId, String>,
+    /// #5312 — a try that ended took its address out of `advertised`, and the server has not
+    /// been told ([`send_owed_list`](Self::send_owed_list)).
+    list_owed: bool,
     /// A cell's relay, in place of the socket of a single-relay dialer.
     #[cfg(test)]
     pub(super) dials_from: Option<Arc<dyn RelayConn>>,
@@ -595,6 +598,7 @@ impl RelayCoordinator {
             pending: HashMap::new(),
             allocated: HashMap::new(),
             advertised: HashMap::new(),
+            list_owed: false,
             #[cfg(test)]
             dials_from: None,
             lan_endpoints,
@@ -1020,12 +1024,14 @@ impl RelayCoordinator {
     /// #5312 — nobody answered on the relay link that was tried beside the pair's `/derp`
     /// link, so the pair rests there, as one whose TURN carrier followed its peer back to
     /// `/derp` always has. The address this end advertised for it goes with the
-    /// allocation; the next trickle leaves it out, and none is sent for that alone. A peer
-    /// that is being coordinated anew keeps what it has.
+    /// allocation, and out of the server's list at the next tick
+    /// ([`send_owed_list`](Self::send_owed_list)): a peer that dials it meets nobody. A
+    /// peer that is being coordinated anew keeps what it has.
     ///
     /// A regrade that ended so leaves the pair as it found it, established on `/derp`. One
     /// that failed books the `strike` of an overruled one, and why: the next needs a reason.
     pub fn beside_lost(&mut self, node_id: &ObjectId, strike: Option<&'static str>) {
+        let out = self.advertised.len();
         if self.is_regrading(node_id) {
             self.forget(node_id);
             self.roles.insert(*node_id, RelayStrategy::Derp);
@@ -1035,6 +1041,7 @@ impl RelayCoordinator {
         } else if !self.is_tracking(node_id) {
             self.forget(node_id);
         }
+        self.list_owed |= self.advertised.len() < out;
     }
 
     /// The pair's relay could not be had: the allocation failed, or the bind at an org
@@ -1869,6 +1876,29 @@ impl RelayCoordinator {
         eps
     }
 
+    /// The same, for a re-join, which tells the server all of it.
+    pub(crate) fn rejoin_endpoints(&mut self) -> Vec<String> {
+        self.list_owed = false;
+        self.all_endpoints()
+    }
+
+    async fn send_list(&mut self) {
+        let candidates = self.all_endpoints();
+        let sent = self
+            .outbound
+            .send(ClientMsg::OverlayEndpoints { candidates });
+        self.list_owed &= sent.await.is_err();
+    }
+
+    /// #5312 — on the 5 s tick: one list for all the tries that ended since the last one,
+    /// and none where the server has it already. A peer that walks for it starts nothing:
+    /// the list is no reason for a regrade ([`strategy_fingerprint`]).
+    pub async fn send_owed_list(&mut self) {
+        if self.list_owed {
+            self.send_list().await;
+        }
+    }
+
     /// Already coordinating a link to this peer (pending, allocated, or a
     /// single-relay dialer awaiting the anchor's `R`)?
     pub fn is_tracking(&self, node_id: &ObjectId) -> bool {
@@ -2032,12 +2062,7 @@ impl RelayCoordinator {
                 info!(peer = %node_id, %own,
                       "overlay relay: warm leg committed as the anchor allocation (no round-trips)");
                 self.advertised.insert(node_id, own.to_string());
-                let _ = self
-                    .outbound
-                    .send(ClientMsg::OverlayEndpoints {
-                        candidates: self.all_endpoints(),
-                    })
-                    .await;
+                self.send_list().await;
             }
             // Straight into `allocated` — NOT via `commit_alloc`, whose
             // `try_build` would hand the ReadyLink back to US; every call
@@ -2121,12 +2146,7 @@ impl RelayCoordinator {
             // `advertised` field doc. A peer reads `endpoints[0]`, so a stale
             // relay must never outlive its allocation here.
             self.advertised.insert(node_id, own.to_string());
-            let _ = self
-                .outbound
-                .send(ClientMsg::OverlayEndpoints {
-                    candidates: self.all_endpoints(),
-                })
-                .await;
+            self.send_list().await;
         }
         self.pending.remove(&node_id);
         self.allocated.insert(node_id, Allocated { conn, peer });
@@ -3720,6 +3740,47 @@ mod tests {
             .or_else(|| parsed.iter().find(|s| !is_lan_addr(s.ip())))
             .copied();
         assert!(dst.is_none());
+    }
+
+    /// #5312 — an anchor with many peers after a restart: the addresses of the tries that
+    /// ended since the last tick leave the server's list together, and a tick with nothing
+    /// new sends none.
+    #[tokio::test]
+    async fn tries_that_ended_leave_the_list_together() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let lan = vec!["192.168.68.5:51820".to_string()];
+        let mut c = RelayCoordinator::new(tx, [0u8; 32], true, lan.clone(), None);
+        let peers: Vec<ObjectId> = (0..40).map(|_| ObjectId::new()).collect();
+        for (i, p) in peers.iter().enumerate() {
+            c.advertised
+                .insert(*p, format!("203.0.113.1:{}", 50_000 + i));
+        }
+        c.send_owed_list().await;
+        for ended in peers.chunks(20) {
+            ended.iter().for_each(|p| c.beside_lost(p, None));
+            for _ in 0..3 {
+                c.send_owed_list().await;
+            }
+        }
+        let mut told = Vec::new();
+        while let Ok(ClientMsg::OverlayEndpoints { candidates }) = rx.try_recv() {
+            told.push(candidates.len());
+        }
+        assert_eq!(told, [21, 1], "one a tick");
+        // One without an address changes nothing, and a re-join tells the server itself.
+        c.beside_lost(&peers[0], None);
+        c.send_owed_list().await;
+        c.advertised.insert(peers[0], "203.0.113.1:50000".into());
+        c.beside_lost(&peers[0], None);
+        assert_eq!(c.rejoin_endpoints(), lan);
+        c.send_owed_list().await;
+        assert!(rx.try_recv().is_err());
+        // Without a session it stays owed.
+        drop(rx);
+        c.advertised.insert(peers[0], "203.0.113.1:50000".into());
+        c.beside_lost(&peers[0], None);
+        c.send_owed_list().await;
+        assert!(c.list_owed);
     }
 
     /// #5312 — a regrade that was to use an org relay which goes keeps its time, and asks

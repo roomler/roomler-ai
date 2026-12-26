@@ -3142,7 +3142,7 @@ impl OverlayRuntime {
                             &srflx_advertised,
                             srflx_my_nat.clone(),
                             super::dialer::advertised_dialer_ok(),
-                            relay.as_ref().map(|r| r.all_endpoints()),
+                            relay.as_mut().map(|r| r.rejoin_endpoints()),
                             netcheck_enabled && !netcheck_pending,
                         );
                         if !self
@@ -3445,6 +3445,7 @@ impl OverlayRuntime {
                             let epoch = org_q.stamp(job.node_id);
                             spawn_org_bind(job, label, epoch, org_q.tx.clone());
                         }
+                        r.send_owed_list().await;
                     }
                     // P8 — resume-from-suspend: wall-vs-monotonic skew across
                     // the tick means the host slept. Every installed carrier is
@@ -4301,7 +4302,7 @@ impl OverlayRuntime {
                             &srflx_advertised,
                             srflx_my_nat.clone(),
                             super::dialer::advertised_dialer_ok(),
-                            relay.as_ref().map(|r| r.all_endpoints()),
+                            relay.as_mut().map(|r| r.rejoin_endpoints()),
                             false,
                         );
                         if self

@@ -110,7 +110,7 @@ numbers. On `rc:overlay.join` the server looks the machine up by
   capability vector, the warm relay. So a node that joins again mid-session
   (a control-WS Reattach, or an exit whose setup changed its offer, #3562)
   follows the join with what it wiped (`rejoin_plan`,
-  `crates/tunnel-core/src/overlay/runtime.rs:4725`), and an exit's re-offer
+  `crates/tunnel-core/src/overlay/runtime.rs:4726`), and an exit's re-offer
   reaches the admin row and every peer at once
   ([`overlay-exit-nodes.md`](./overlay-exit-nodes.md#the-offer-follows-the-setup-3562)).
   The rehydrate updates a node only while that node is live: both of its
@@ -254,7 +254,7 @@ WireGuard device, the TUN and every carrier running, one runtime per tenant
 re-attaches it (`OverlayEvent::Reattach`, `:275`) instead of starting another,
 the runtime joins again, and the full netmap the server answers that join with
 is the reconcile: whatever the runtime still holds that the netmap no longer
-lists is pruned (`crates/tunnel-core/src/overlay/runtime.rs:4259`). What the
+lists is pruned (`crates/tunnel-core/src/overlay/runtime.rs:4260`). What the
 device's own peer list says in between is in
 [§8](#the-peer-list-while-the-control-socket-is-down-4367).
 
@@ -1122,7 +1122,7 @@ with the floor off the other two did nothing: the stamp's probe never started, a
 establishing pair waited in `derping` with no carrier and no deadline. The relay
 coordinator now holds the opener, and the first DERP verdict that finds no mux opens
 it, once (`RelayCoordinator::open_derp_mux_for_verdict`,
-`crates/tunnel-core/src/overlay/relay_link.rs:843`).
+`crates/tunnel-core/src/overlay/relay_link.rs:852`).
 
 ```mermaid
 flowchart TD
@@ -1144,10 +1144,10 @@ flowchart TD
   it is born alive, and floors are built at birth.
 - **A WS that never registers reads down from the moment it was opened.** After
   `DERP_WS_DOWN_EVIDENCE` (60 s, `relay_link.rs:123`) the verdict is one this node
-  cannot serve (`derp_servable`, `:878`): the pair takes the tier it would have had
+  cannot serve (`derp_servable`, `:887`): the pair takes the tier it would have had
   without the verdict, and its relay requests report `derp_mux_failed`
-  (`derp_evidence_failed`, `:938`). A single-relay dialer asks the server for nothing
-  (its anchor does), so it sends one request only to report (`request`, `:1801`). The
+  (`derp_evidence_failed`, `:947`). A single-relay dialer asks the server for nothing
+  (its anchor does), so it sends one request only to report (`request`, `:1822`). The
   grant that answers it is dropped, as PR-B2's warm leg drops its own; the re-stamp is
   what moves the anchor back to TURN, and the dialer dials the anchor's relayed address
   as before.
@@ -1349,7 +1349,8 @@ match this node`), and an org-relay grant that needs them is refused.
   behind the peer's NAT can complete it. The window is the QUIC rendezvous' 90 s, and a
   link that met somebody has 45 s more for the handshake. A link without QUIC is asked at
   once, and has the 45 s. A try costs what the link cost before: one TURN allocation, held
-  for that long, and one address in the node's list. It books nothing against the
+  for that long, and one address in the node's list, which it leaves within 5 s of the try's
+  end (one list for all the tries that ended since the last). It books nothing against the
   peer or its paths, and none of `/derp`'s own clocks sees it. A first try that ended, for a
   direct probe too, is not made again: the pair rests on `/derp` until it is coordinated
   anew. The two ends move a moment apart, so for 15 s after it the peer's `/derp` frames are
@@ -1439,8 +1440,8 @@ match this node`), and an org-relay grant that needs them is refused.
   while the router read online. A wave now also restores them:
   - **What is defended.** Per installed peer, the subnets its crypto-router
     entry holds (what install routed, `WgDevice::peer_subnets`, read on the
-    select loop at `crates/tunnel-core/src/overlay/runtime.rs:3636` and
-    `crates/tunnel-core/src/overlay/runtime.rs:3836`) that the network map
+    select loop at `crates/tunnel-core/src/overlay/runtime.rs:3637` and
+    `crates/tunnel-core/src/overlay/runtime.rs:3837`) that the network map
     still approves (`defended_subnets_of`,
     `crates/tunnel-core/src/overlay/runtime/route_guard.rs:138`). An approved
     subnet that no install has routed yet is not defended: an OS route with
@@ -2015,7 +2016,7 @@ flowchart TD
 * **The utun's own address** is the one it was brought up with, read once, at
   the bring-up (`SelfDelivery`, `tun.rs:8256`, from `up_with` at
   `tun.rs:6162`). It does not change while the utun lives: a runtime whose
-  netmap names another address exits for a rebuild (`runtime.rs:4224`), and
+  netmap names another address exits for a rebuild (`runtime.rs:4225`), and
   the daemon reuses a utun only for the same address. Each utun hands back only
   its own address; a sibling org's utun hands back its own.
 * **IPv6.** macOS routes the derived IPv6 as a local address, and still, on

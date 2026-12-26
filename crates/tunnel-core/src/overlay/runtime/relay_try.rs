@@ -1587,6 +1587,39 @@ mod tests {
         t.carries().await;
     }
 
+    /// Both ends' regrades ended, and each tells the server that its address is gone, once.
+    /// The other end walks for that list, and nothing begins again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_list_of_a_try_that_ended_starts_nothing_at_the_other_end() {
+        let mut t = Two::after_a_pin([true; 2]).await;
+        for e in &mut t.ends {
+            e.rt.relay_try.window = SHORT;
+            e.walk(None).await;
+            e.is_ready(Some(true)).await;
+            assert_eq!(e.said(), (1, 1));
+        }
+        let over = |t: &Two| t.ends.iter().all(|e| !e.tries());
+        t.until("both tries end", over).await;
+        for e in &mut t.ends {
+            for _ in 0..3 {
+                e.relay.as_mut().unwrap().send_owed_list().await;
+            }
+            assert_eq!(e.said(), (0, 1));
+        }
+        for e in &mut t.ends {
+            let np = e.peers.get_mut(&e.nid).unwrap();
+            assert_eq!(np.endpoints.len(), 1, "the one that is gone");
+            np.endpoints.clear();
+            for _ in 0..3 {
+                e.walk(None).await;
+                e.look().await;
+            }
+            assert_eq!(e.said(), (0, 0));
+            assert!(!e.regrades() && !e.tries() && !e.is_due(700));
+        }
+        assert_eq!(t.both_on(), [Some(RelayKind::Derp); 2]);
+    }
+
     /// The relay cannot be had. The walk asks again while the regrade has its time, as it
     /// does for a peer without a carrier, and then it is over with a strike.
     #[tokio::test(flavor = "multi_thread")]
