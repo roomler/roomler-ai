@@ -41,8 +41,8 @@ fn listed(dir: &Path) -> Vec<String> {
     all
 }
 
-/// What the file is apart from its bytes, in words: its mode, owner and group, and
-/// on Linux its SELinux label.
+/// What the file is apart from its bytes, in words: its mode, owner and group, its
+/// access list, and on Linux its SELinux label.
 #[cfg(unix)]
 fn rights(path: &Path) -> String {
     use std::os::unix::fs::MetadataExt as _;
@@ -51,7 +51,9 @@ fn rights(path: &Path) -> String {
     let label = label(path);
     #[cfg(not(target_os = "linux"))]
     let label = "";
-    format!("{:o} {}:{} {label}", m.mode() & 0o7777, m.uid(), m.gid())
+    let list = list(path);
+    let mode = m.mode() & 0o7777;
+    format!("{mode:o} {}:{} [{list}] {label}", m.uid(), m.gid())
 }
 
 #[cfg(target_os = "linux")]
@@ -60,43 +62,176 @@ fn c_path(path: &Path) -> std::ffi::CString {
     std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap()
 }
 
-/// The SELinux label of a file, or nothing.
+/// An extended attribute of a file, or nothing.
 #[cfg(target_os = "linux")]
-fn label(path: &Path) -> String {
-    let mut label = [0u8; 256];
+fn attribute(path: &Path, name: &std::ffi::CStr) -> Vec<u8> {
+    let mut value = vec![0u8; 256];
     // SAFETY: both names end in NUL, and the buffer is as long as it says.
     let len = unsafe {
         libc::getxattr(
             c_path(path).as_ptr(),
-            c"security.selinux".as_ptr(),
-            label.as_mut_ptr().cast(),
-            label.len(),
+            name.as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
         )
     };
-    let label = &label[..usize::try_from(len).unwrap_or(0)];
-    String::from_utf8_lossy(label).trim_end_matches('\0').into()
+    value.truncate(usize::try_from(len).unwrap_or(0));
+    value
+}
+
+#[cfg(target_os = "linux")]
+fn set_attribute(path: &Path, name: &std::ffi::CStr, value: &[u8]) -> io::Result<()> {
+    // SAFETY: both names end in NUL, and the value is as long as it says.
+    let rc = unsafe {
+        libc::setxattr(
+            c_path(path).as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    match rc {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// The SELinux label of a file, or nothing.
+#[cfg(target_os = "linux")]
+fn label(path: &Path) -> String {
+    let label = attribute(path, c"security.selinux");
+    String::from_utf8_lossy(&label)
+        .trim_end_matches('\0')
+        .into()
 }
 
 /// Root can give a file a label also where no SELinux runs, but for root in some
 /// containers. Whether it did.
 #[cfg(target_os = "linux")]
 fn set_label(path: &Path, label: &str) -> bool {
-    // SAFETY: both names end in NUL, and the value is as long as it says.
-    let rc = unsafe {
-        libc::setxattr(
-            c_path(path).as_ptr(),
-            c"security.selinux".as_ptr(),
-            label.as_ptr().cast(),
-            label.len(),
-            0,
-        )
-    };
-    rc == 0
+    set_attribute(path, c"security.selinux", label.as_bytes()).is_ok()
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn set_label(_: &Path, _: &str) -> bool {
     false
+}
+
+/// The access list of a file, or nothing.
+#[cfg(target_os = "linux")]
+fn list(path: &Path) -> String {
+    attribute(path, c"system.posix_acl_access")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The access list of a file as `ls` says it, or nothing.
+#[cfg(target_os = "macos")]
+fn list(path: &Path) -> String {
+    let out = std::process::Command::new("/bin/ls")
+        .arg("-lde")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = said.lines().skip(1).map(str::trim).collect();
+    lines.join(", ")
+}
+
+/// Entries of an access list: the kind, the rights, and whose.
+#[cfg(target_os = "linux")]
+type List = [(u16, u16, u32); 5];
+
+/// Two lists, one with an entry for a user and one with an entry for a group.
+#[cfg(target_os = "linux")]
+const LISTS: [List; 2] = {
+    const NOBODY: u32 = u32::MAX;
+    [
+        [
+            (0x01, 6, NOBODY),
+            (0x02, 6, 12345),
+            (0x04, 4, NOBODY),
+            (0x10, 6, NOBODY),
+            (0x20, 4, NOBODY),
+        ],
+        [
+            (0x01, 6, NOBODY),
+            (0x04, 4, NOBODY),
+            (0x08, 6, 23456),
+            (0x10, 4, NOBODY),
+            (0x20, 0, NOBODY),
+        ],
+    ]
+};
+
+/// Give `path` this list, or a folder the list its new files get. `false` where the
+/// file system here has none, which on GitHub's runner is a failure.
+#[cfg(target_os = "linux")]
+fn set_list(path: &Path, list: &List) -> bool {
+    let name = if path.is_dir() {
+        c"system.posix_acl_default"
+    } else {
+        c"system.posix_acl_access"
+    };
+    let mut value = 2u32.to_le_bytes().to_vec();
+    for (kind, rights, whose) in list {
+        value.extend_from_slice(&kind.to_le_bytes());
+        value.extend_from_slice(&rights.to_le_bytes());
+        value.extend_from_slice(&whose.to_le_bytes());
+    }
+    match set_attribute(path, name, &value) {
+        Ok(()) => true,
+        Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) && !on_a_runner() => {
+            say("SKIPPED, this file system has no access lists");
+            false
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+#[cfg(unix)]
+fn on_a_runner() -> bool {
+    std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+}
+
+/// A line of the test's own on stderr, past the harness.
+#[cfg(unix)]
+fn say(line: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "hosts file: {line}");
+}
+
+/// What only root can do. On GitHub's runner the `test` runs once more as root, and
+/// has to say `done` there; elsewhere it says that it did not run, unless it is root
+/// already.
+#[cfg(unix)]
+#[track_caller]
+fn as_root(test: &str, done: &str, cell: impl FnOnce() -> String) {
+    // SAFETY: it reads this process's own number and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        say(&cell());
+    } else if on_a_runner() {
+        let out = std::process::Command::new("sudo")
+            .arg("-n")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", &full_name(test), "--nocapture"])
+            .output()
+            .expect("sudo runs");
+        let said = [out.stdout, out.stderr].concat();
+        let said = String::from_utf8_lossy(&said);
+        assert!(out.status.success() && said.contains(done), "{said}");
+        say(done);
+    } else {
+        say(&format!("SKIPPED {test}, it takes root"));
+    }
+}
+
+#[cfg(unix)]
+fn full_name(test: &str) -> String {
+    format!("overlay::hosts::tests::on_disk::{test}")
 }
 
 #[cfg(windows)]
@@ -132,51 +267,145 @@ fn the_file_keeps_its_mode() {
 }
 
 /// #5247 — and its owner, its group and its SELinux label. Only root can give a file
-/// to somebody else, so on GitHub's runner the test runs once more as root; elsewhere
-/// it says that it did not run, unless it is root already.
+/// to somebody else.
 #[cfg(unix)]
 #[test]
 fn the_file_keeps_its_owner_and_its_label() {
-    const NAME: &str = "overlay::hosts::tests::on_disk::the_file_keeps_its_owner_and_its_label";
-    const RAN: &str = "hosts file: its owner stayed";
-    let say = |line: &str| {
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr(), "{line}");
-    };
+    let done = |labelled: bool| format!("its owner stayed, with a label: {labelled}");
+    as_root(
+        "the_file_keeps_its_owner_and_its_label",
+        &done(cfg!(target_os = "linux")),
+        || {
+            let mut labelled = false;
+            for (uid, gid, mode) in [(12345, 23456, 0o640), (0, 23456, 0o664), (12345, 0, 0o600)] {
+                use std::os::unix::fs::PermissionsExt as _;
+                let s = Scratch::with(b"::1 localhost\n");
+                std::os::unix::fs::chown(s.hosts(), Some(uid), Some(gid)).unwrap();
+                let mode_ = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(s.hosts(), mode_).unwrap();
+                #[cfg(target_os = "linux")]
+                if mode == 0o664 {
+                    set_list(&s.hosts(), &LISTS[0]);
+                }
+                labelled = set_label(&s.hosts(), "system_u:object_r:net_conf_t:s0");
+                let before = rights(&s.hosts());
+                assert!(before.starts_with(&format!("{mode:o} {uid}:{gid} ")));
+                assert_eq!(before.ends_with(":net_conf_t:s0"), labelled);
+                through_the_rung(&s.hosts(), None, |step| {
+                    assert_eq!(rights(&s.hosts()), before, "{step}");
+                });
+                assert_eq!(listed(&s.0), ["hosts"]);
+            }
+            done(labelled)
+        },
+    );
+}
 
-    // SAFETY: it reads this process's own number and cannot fail.
-    if unsafe { libc::geteuid() } == 0 {
-        let mut labelled = false;
-        for (uid, gid, mode) in [(12345, 23456, 0o640), (0, 23456, 0o664), (12345, 0, 0o600)] {
-            use std::os::unix::fs::PermissionsExt as _;
-            let s = Scratch::with(b"::1 localhost\n");
-            std::os::unix::fs::chown(s.hosts(), Some(uid), Some(gid)).unwrap();
-            let mode_ = std::fs::Permissions::from_mode(mode);
-            std::fs::set_permissions(s.hosts(), mode_).unwrap();
-            labelled = set_label(&s.hosts(), "system_u:object_r:net_conf_t:s0");
-            let before = rights(&s.hosts());
-            assert!(before.starts_with(&format!("{mode:o} {uid}:{gid} ")));
-            assert_eq!(before.ends_with(":net_conf_t:s0"), labelled);
-            through_the_rung(&s.hosts(), None, |step| {
-                assert_eq!(rights(&s.hosts()), before, "{step}");
-            });
-            assert_eq!(listed(&s.0), ["hosts"]);
+/// #5247 — and its access list.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_file_keeps_its_access_list() {
+    for list in &LISTS {
+        let s = Scratch::with(b"::1 localhost\n");
+        if !set_list(&s.hosts(), list) {
+            return;
         }
-        say(&format!("{RAN}, with a label: {labelled}"));
-    } else if std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted") {
-        let out = std::process::Command::new("sudo")
-            .arg("-n")
-            .arg(std::env::current_exe().unwrap())
-            .args(["--exact", NAME, "--nocapture"])
+        let before = rights(&s.hosts());
+        assert!(!before.contains("[]"), "{before}");
+        through_the_rung(&s.hosts(), None, |step| {
+            assert_eq!(rights(&s.hosts()), before, "{step}");
+        });
+        assert_eq!(listed(&s.0), ["hosts"]);
+    }
+}
+
+/// A file without an access list gets none, also where its folder has one for new
+/// files.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_without_an_access_list_gets_none() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let s = Scratch::with(b"::1 localhost\n");
+    std::fs::set_permissions(s.hosts(), std::fs::Permissions::from_mode(0o664)).unwrap();
+    if !set_list(&s.0, &LISTS[0]) {
+        return;
+    }
+    std::fs::write(s.0.join("new"), b"").unwrap();
+    assert!(!list(&s.0.join("new")).is_empty());
+    std::fs::remove_file(s.0.join("new")).unwrap();
+
+    let before = rights(&s.hosts());
+    assert!(before.contains("[]"), "{before}");
+    through_the_rung(&s.hosts(), None, |step| {
+        assert_eq!(rights(&s.hosts()), before, "{step}");
+    });
+    assert_eq!(listed(&s.0), ["hosts"]);
+}
+
+/// Where the list cannot be given to a new file, the file is written in place. Here
+/// the writer is in a user namespace, and the list names a user who is not in it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_whose_access_list_cannot_be_copied_is_written_in_place() {
+    const TEST: &str = "a_file_whose_access_list_cannot_be_copied_is_written_in_place";
+    const FILE: &str = "ROOMLER_TEST_5247_FILE";
+    if let Some(path) = std::env::var_os(FILE).map(PathBuf::from) {
+        let before = rights(&path);
+        through_the_rung(&path, Some("os error 22"), |step| {
+            assert_eq!(rights(&path), before, "{step}");
+        });
+        return;
+    }
+    let done = "a list that names a stranger stayed";
+    as_root(TEST, done, || {
+        let s = Scratch::with(b"::1 localhost\n");
+        if !set_list(&s.hosts(), &LISTS[0]) {
+            return "no access list here".into();
+        }
+        let before = rights(&s.hosts());
+        // By its descriptor: in the namespace, the folders above the program are
+        // somebody else's.
+        let program = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let out = std::process::Command::new("unshare")
+            .args(["--user", "--map-root-user", "/proc/self/fd/0"])
+            .args(["--exact", &full_name(TEST), "--nocapture"])
+            .env(FILE, s.hosts())
+            .stdin(program)
             .output()
-            .expect("sudo runs");
+            .expect("unshare runs");
         let said = [out.stdout, out.stderr].concat();
         let said = String::from_utf8_lossy(&said);
-        let ran = format!("{RAN}, with a label: {}", cfg!(target_os = "linux"));
-        assert!(out.status.success() && said.contains(&ran), "{said}");
-        say(&ran);
-    } else {
-        say("hosts file: SKIPPED, only root can give a file to somebody else");
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        assert_eq!(rights(&s.hosts()), before);
+        assert_eq!(listed(&s.0), ["hosts"]);
+        done.into()
+    });
+}
+
+/// #5247 — on macOS a file with an access list is written in place, and keeps it. So
+/// is one without a list where its folder would give a new file one.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_file_keeps_its_access_list() {
+    let chmod = |what: &[&str], path: &Path| {
+        let mut chmod = std::process::Command::new("/bin/chmod");
+        let out = chmod.args(what).arg(path).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    for its_own in [true, false] {
+        let s = Scratch::with(b"::1 localhost\n");
+        if its_own {
+            chmod(&["+a", "daemon allow read"], &s.hosts());
+            chmod(&["+a", "everyone deny delete"], &s.hosts());
+        } else {
+            chmod(&["+a", "daemon allow read,write,file_inherit"], &s.0);
+        }
+        let before = rights(&s.hosts());
+        assert_eq!(before.contains("[]"), !its_own, "{before}");
+        through_the_rung(&s.hosts(), Some("access list"), |step| {
+            assert_eq!(rights(&s.hosts()), before, "{step}");
+        });
+        assert_eq!(listed(&s.0), ["hosts"]);
     }
 }
 
