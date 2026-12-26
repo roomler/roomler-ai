@@ -178,8 +178,23 @@
 //!   the service where a run ends before `InstallInitialize`.
 //!
 //! Every doubt leaves the service running for the step that has stopped it so far.
+//!
+//! ## #5216 — a restart is asked for only where a file waits for it
+//!
+//! Windows Installer notes that Windows has to restart as it leaves the old
+//! `roomlerd.exe` to the next boot. The spare takes that delete out again, and the note
+//! stays: a run with windows asked for a restart, and a silent one ended 3010, over a
+//! file somebody had open for a moment.
+//!
+//! - `ListInstalledFiles` keeps what waits for the boot before the run schedules
+//!   anything, as numbers and not as paths ([`restart::remember`]).
+//! - `DropNeedlessRestart`: immediate, right after `InstallFinalize`, so after the last
+//!   thing that can come. Where nothing came and no file of ours waits, it takes the note
+//!   back (`MsiSetMode`). An entry it cannot place counts as one that waits, and with no
+//!   list from before, or under `REBOOT=Force`, it leaves the note alone.
 
 pub mod carry;
+pub mod restart;
 pub mod stop_first;
 
 #[cfg(windows)]

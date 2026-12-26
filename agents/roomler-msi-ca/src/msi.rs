@@ -600,6 +600,7 @@ fn list_older(install: MSIHANDLE, files: &[String]) {
             return;
         }
     };
+    needless_restart::remember(install, &key);
     let [first, second] = pending_ops::VALUES.map(|value| match boot_values::read(&key, value) {
         Ok(Stored::Units(units)) => units,
         Ok(Stored::Absent | Stored::Foreign(_)) => Vec::new(),
@@ -921,6 +922,8 @@ pub extern "system" fn DropFinishedReplacements(install: MSIHANDLE) -> u32 {
         drop_finished(install)
     })
 }
+
+mod needless_restart;
 
 #[cfg(test)]
 mod tests {
