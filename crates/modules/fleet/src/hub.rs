@@ -38,8 +38,8 @@ use roomler_ai_remote_control::permissions::Permissions;
 use roomler_ai_remote_control::session::{ClientTx, LiveSession};
 use roomler_ai_remote_control::signaling::{
     AgentCloseReason, ClientMsg, IceServer, LIMIT_NO_COMMON_CODEC, LIMIT_NO_PATH,
-    LIMIT_NO_PATH_MESH_OFF, LOCAL_RELAYS_MAX, LocalRelayDescriptor, LocalRelayRefusal,
-    RcOverlayAutoWire, Role, ServerMsg,
+    LIMIT_NO_PATH_MESH_OFF, LIMIT_REDIAL, LOCAL_RELAYS_MAX, LocalRelayDescriptor,
+    LocalRelayRefusal, RcOverlayAutoWire, Role, ServerMsg,
 };
 use roomler_ai_remote_control::turn_creds::{
     self, RelayLoadMap, TurnConfig, TurnMap, ice_servers_for_session, pick_region_with_load,
@@ -755,6 +755,23 @@ pub fn device_end_limit(
                 .into_iter()
                 .find(|known| *known == word)
         }
+        _ => None,
+    }
+}
+
+/// #4853 — the word a CONTROLLER's `rc:terminate` may carry to the device:
+/// `redial` ([`LIMIT_REDIAL`]), and only with `ControllerHangup`, the reason
+/// it stands beside. The page's redial says it, so that a device whose lock
+/// waits for a lost controller does not take the hang-up for the person's own.
+/// By [`device_end_limit`]'s rule a `&'static str`, never the wire's string.
+/// It is no limit: it goes to the device alone ([`Hub::end_lost`]).
+pub fn controller_end_word(
+    role: Role,
+    reason: EndReason,
+    claimed: Option<&str>,
+) -> Option<&'static str> {
+    match (role, reason, claimed) {
+        (Role::Controller, EndReason::ControllerHangup, Some(LIMIT_REDIAL)) => Some(LIMIT_REDIAL),
         _ => None,
     }
 }
@@ -1892,7 +1909,7 @@ impl Hub {
             })
             .collect();
         for sid in orphaned {
-            let _ = self.end_own(sid, EndReason::ControllerHangup, None);
+            let _ = self.end_lost(sid, EndWrite::Own);
         }
 
         // #1045 — coalesce a DUPLICATE request that arrives on the SAME
@@ -2819,6 +2836,34 @@ impl Hub {
         self.end_session(session_id, reason, limit, EndWrite::Own)
     }
 
+    /// #4853 — an end whose viewer was LOST, or gave up a session it lost:
+    /// nobody hung up. It reads `controller_hangup`, as it always did, to the
+    /// viewer, the row and the audit. The DEVICE alone hears [`LIMIT_REDIAL`]
+    /// beside it, so a lock its end owes there waits for the controller to
+    /// come back (`lock_on_end`).
+    fn end_lost(&self, session_id: ObjectId, write: EndWrite) -> Result<()> {
+        let Some((_, arc)) = self.inner.sessions.remove(&session_id) else {
+            return Ok(()); // already gone, idempotent
+        };
+        let hung_up = EndReason::ControllerHangup;
+        self.end_removed_saying(session_id, &arc, hung_up, None, Some(LIMIT_REDIAL), write);
+        Ok(())
+    }
+
+    /// #4853 — [`Self::terminate`] for a controller's own hang-up, `word` what
+    /// [`controller_end_word`] let through of it.
+    pub fn terminate_by_controller(
+        &self,
+        session_id: ObjectId,
+        reason: EndReason,
+        word: Option<&'static str>,
+    ) -> Result<()> {
+        match word {
+            Some(_) => self.end_lost(session_id, EndWrite::Asked),
+            None => self.terminate(session_id, reason),
+        }
+    }
+
     /// The one place a session this hub holds ends: out of the map, its slot
     /// given back, the device's count freed, both ends told, and the end
     /// written to its row as `write` says.
@@ -2845,6 +2890,20 @@ impl Hub {
         arc: &Arc<Mutex<LiveSession>>,
         reason: EndReason,
         limit: Option<&'static str>,
+        write: EndWrite,
+    ) {
+        self.end_removed_saying(session_id, arc, reason, limit, None, write);
+    }
+
+    /// [`Self::end_removed`], with a word for the device alone (#4853): in the
+    /// `limit` of its `rc:terminate`, and in nothing else.
+    fn end_removed_saying(
+        &self,
+        session_id: ObjectId,
+        arc: &Arc<Mutex<LiveSession>>,
+        reason: EndReason,
+        limit: Option<&'static str>,
+        to_device: Option<&'static str>,
         write: EndWrite,
     ) {
         // FR-115 P3b — the session's slot goes back with it.
@@ -2874,16 +2933,16 @@ impl Hub {
         }
 
         // Notify both sides (best-effort; either may be gone).
-        let msg = ServerMsg::Terminate {
+        let told = |limit: Option<&'static str>| ServerMsg::Terminate {
             session_id,
             reason,
             limit: limit.map(str::to_string),
         };
         if let Some(tx) = controller_tx {
-            let _ = tx.try_send(msg.clone());
+            let _ = tx.try_send(told(limit));
         }
         if let Ok(agent_tx) = self.agent_tx(agent_id) {
-            let _ = agent_tx.try_send(msg);
+            let _ = agent_tx.try_send(told(limit.or(to_device)));
         }
 
         let attach_seq = match write {
@@ -3962,6 +4021,10 @@ impl Hub {
                 // saying it about its own hangup is recorded as what it is.
                 // (It also keeps the echo away from a pre-P10 agent, which
                 // cannot decode the variant.)
+                //
+                // #4853 — a controller's own word, for the device alone, read
+                // before that: it stands only beside a hang-up said as one.
+                let word = controller_end_word(role, reason, limit.as_deref());
                 let reason = match (role, reason) {
                     (Role::Controller, EndReason::HostDisconnect) => EndReason::ControllerHangup,
                     (_, r) => r,
@@ -3976,6 +4039,9 @@ impl Hub {
                 // agent's overlay-badge disconnect and teardown races rely on
                 // it) — only a live session enforces the party check.
                 match self.check_session_party(ctx, session_id) {
+                    Ok(()) if word.is_some() => {
+                        self.terminate_by_controller(session_id, reason, word)
+                    }
                     Ok(()) => self.terminate_with_limit(session_id, reason, limit),
                     Err(Error::SessionNotFound(_)) => Ok(()),
                     Err(e) => Err(e),
@@ -4935,6 +5001,49 @@ mod tests {
             None
         );
         assert_eq!(device_end_limit(Role::Agent, IdleTimeout, None), None);
+    }
+
+    /// #4853 — `redial` is the controller's word, and only beside
+    /// `ControllerHangup`; no other word of a controller's passes, and the word
+    /// names no limit. An older server has only [`device_end_limit`], which
+    /// drops it: the device then hears a plain hang-up.
+    #[test]
+    fn only_a_controllers_hangup_says_it_redials() {
+        use EndReason::*;
+        assert_eq!(
+            controller_end_word(Role::Controller, ControllerHangup, Some("redial")),
+            Some("redial")
+        );
+        for reason in [
+            AgentHangup,
+            UserDenied,
+            ConsentTimeout,
+            NoPromptSurface,
+            AgentDisconnect,
+            AdminTerminated,
+            IdleTimeout,
+            EndReason::Error,
+            HostDisconnect,
+        ] {
+            let said = controller_end_word(Role::Controller, reason, Some("redial"));
+            assert_eq!(said, None, "{reason:?}");
+        }
+        for word in [
+            None,
+            Some(""),
+            Some("REDIAL"),
+            Some("idle"),
+            Some("hold_expired"),
+        ] {
+            let said = controller_end_word(Role::Controller, ControllerHangup, word);
+            assert_eq!(said, None, "{word:?}");
+        }
+        let device = controller_end_word(Role::Agent, ControllerHangup, Some("redial"));
+        assert_eq!(device, None, "a device loses no controller by redialling");
+        for role in [Role::Controller, Role::Agent] {
+            let limit = device_end_limit(role, ControllerHangup, Some("redial"));
+            assert_eq!(limit, None, "no limit of any session: {role:?}");
+        }
     }
 
     /// #2251 — `no_common_codec` is the device's to name too, and only with

@@ -180,7 +180,7 @@ pub fn curtain_smoke(seconds: u64) -> anyhow::Result<bool> {
         indicator.set_privacy(session, false, "curtain-smoke");
         println!("curtain-smoke: down after {seconds}s");
     }
-    indicator.hide_session(session.to_hex());
+    indicator.hide_session(session.to_hex(), crate::lock_on_end::End::AtOnce);
     Ok(up)
 }
 

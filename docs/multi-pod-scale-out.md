@@ -288,6 +288,9 @@ How each kind of hang-up reaches the pod that holds the session:
 | An admin ends it (`POST …/session/{id}/terminate`) | the local hub, and the ctrl lane's `terminate` (published at `crates/modules/remote/src/routes.rs:136`), which a pod applies to a session of that org it holds (`ctrl.rs:108`) | the same | the row is written first (`admin_end`, `row_end.rs:142`) |
 | Another member's `rc:terminate` of a session that is not theirs, from a socket whose route names that pod | relayed as the viewer's | refused there by the party check (`check_session_party`, `hub.rs:3694`). The refusal reaches the sender as on one pod (`rc:error`, `session_id` null), and the session stays live | the same: the row names another person, so `controller_end` writes and publishes nothing |
 
+The redial's hang-up names itself (`limit: redial`, #4853), and the word takes both roads: in the relayed frame, and in
+`controller_terminate`. The owner's hub tells it to the device alone, and an older pod drops it.
+
 An external viewer's `rc:terminate` takes the same dispatch. `extauth::intercept` takes only
 `rc:extauth.*` frames (`crates/modules/remote/src/extauth.rs:1485`), and the extauth relay records
 the socket's route like any relayed frame (`extauth.rs:316`).

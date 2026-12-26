@@ -6196,6 +6196,9 @@ describe('FR-27: friendlyEndReason', () => {
     expect(friendlyEndReason('idle_timeout', undefined)).toBeNull()
     expect(friendlyEndReason('idle_timeout', 'some_future_limit')).toBeNull()
     expect(friendlyEndReason('controller_hangup', 'max_duration')).toBeNull()
+    // #4853 — the server's word to the device about a redial, which only an
+    // older device passes on: it explains nothing to a person.
+    expect(friendlyEndReason('controller_hangup', 'redial')).toBeNull()
   })
 
   it('FR-101 P4b-2: says the session ended for want of activity when the idle limit ended it', () => {

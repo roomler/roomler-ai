@@ -135,15 +135,27 @@ pub fn apply_rc_ctrl(hub: &Hub, ctrl: &serde_json::Value) {
                 return;
             };
             use roomler_ai_remote_control::models::EndReason;
-            let reason = match ctrl
+            // #4853 — the redial's word, for the device alone, by the rule it
+            // meets on one pod. Absent from an older pod: a plain hang-up.
+            let said = ctrl
                 .get("reason")
                 .cloned()
-                .and_then(|v| serde_json::from_value::<EndReason>(v).ok())
-            {
+                .and_then(|v| serde_json::from_value::<EndReason>(v).ok());
+            let word = said.and_then(|reason| {
+                let claimed = ctrl.get("limit").and_then(|v| v.as_str());
+                crate::hub::controller_end_word(
+                    roomler_ai_remote_control::signaling::Role::Controller,
+                    reason,
+                    claimed,
+                )
+            });
+            let reason = match said {
                 None | Some(EndReason::HostDisconnect) => EndReason::ControllerHangup,
                 Some(r) => r,
             };
-            if hub.session_snapshot(sid) == Some((tid, uid)) && hub.terminate(sid, reason).is_ok() {
+            if hub.session_snapshot(sid) == Some((tid, uid))
+                && hub.terminate_by_controller(sid, reason, word).is_ok()
+            {
                 info!(session = %sid, "rc ctrl: a controller's end applied from another pod");
             }
         }

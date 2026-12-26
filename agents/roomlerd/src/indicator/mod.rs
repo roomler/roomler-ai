@@ -406,7 +406,10 @@ impl ViewerIndicator {
     /// outlives it for the re-attach grace, and nothing may stop saying
     /// "recording" while a recording runs: the banner (native and listed)
     /// stays, marked reconnecting, until [`Self::end_recording`].
-    pub fn hide_session(&self, session_id: String) {
+    ///
+    /// #4853 — `how` the session ended, for the lock its end may owe: every
+    /// caller says whether it was dropped or ended.
+    pub fn hide_session(&self, session_id: String, how: crate::lock_on_end::End) {
         // FR-93 P6g — a being-viewed notification comes down with its session,
         // a recording's grace or not: nobody is viewing any more.
         #[cfg(all(target_os = "linux", feature = "portal-capture"))]
@@ -416,7 +419,7 @@ impl ViewerIndicator {
         if let Ok(oid) = bson::oid::ObjectId::parse_str(&session_id) {
             // FR-99 P3 — the session is over whether or not a recording keeps
             // its banner: the last end locks, when the decisions say so.
-            crate::lock_on_end::session_ended(oid);
+            crate::lock_on_end::session_ended(oid, how);
             let recording = self
                 .recordings
                 .lock()
@@ -803,6 +806,7 @@ mod tests {
     }
 
     use super::initials_of;
+    use crate::lock_on_end::End;
 
     #[test]
     fn initials_two_tokens() {
@@ -857,8 +861,8 @@ mod tests {
         ind.show_session_full(b, "Watch".into(), "VIEW".into(), String::new());
         assert!(ind.set_recording(a, true).listed);
 
-        ind.hide_session(b.to_hex());
-        ind.hide_session(a.to_hex());
+        ind.hide_session(b.to_hex(), End::AtOnce);
+        ind.hide_session(a.to_hex(), End::AtOnce);
         let listed = reg.list();
         assert_eq!(
             listed.len(),
@@ -887,7 +891,7 @@ mod tests {
         let listed = reg.list();
         assert_eq!(listed.len(), 1);
         assert!(!listed[0].recording && !listed[0].reconnecting);
-        ind.hide_session(a.to_hex());
+        ind.hide_session(a.to_hex(), End::AtOnce);
         assert!(reg.list().is_empty());
     }
 

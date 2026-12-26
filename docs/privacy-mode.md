@@ -197,9 +197,14 @@ sequenceDiagram
     V->>A: the session goes live
     A->>OS: auto: is the screen locked? anyone at it?
     Note over A: the decision is kept for this session<br/>(a re-offer keeps the first one)
-    V->>A: the session ends (hangup, Disconnect, a limit, a dropped connection)
+    V->>A: the session ends
     A->>A: another session still live? then wait for the last one
-    A->>OS: LockWorkStation() / loginctl lock-session
+    alt it was ended: a Disconnect on either side, an admin's end, a limit, a stop
+        A->>OS: LockWorkStation() / loginctl lock-session
+    else it was dropped: the peer, the socket or the picture was lost
+        A->>A: wait up to 20 s for the same controller (below)
+        A->>OS: nobody back: LockWorkStation() / loginctl lock-session
+    end
 ```
 
 - **The decision is taken at the session's start**, because that is what `auto` restores
@@ -207,10 +212,11 @@ sequenceDiagram
   next session, not the one already live.
 - **Only the last session's end locks.** Locking under a second controller who is still working would be a
   fault. A session whose answer never reached the viewer has no say.
+- **After a drop the lock waits up to 20 seconds** ([below](#a-dropped-session-the-lock-waits-20-seconds-4853)).
 - **Windows** locks with `LockWorkStation()` from the process that runs the session. On a service install
   that process is SYSTEM in the console session, and the spec's P0 measured the call locking from there
-  (§8 row 11). **Linux** locks seat0's active session with `loginctl lock-session`. **macOS** has no
-  mechanism yet: an end that should lock logs that it could not.
+  (§8 row 11). **Linux** locks seat0's active session with `loginctl lock-session`; after a wait, the one the
+  controller left (below). **macOS** has no mechanism yet: an end that should lock logs that it could not.
 - The key is the device's own. It is set over the LocalAPI only by the person at the console, whose screen
   it locks, and no server can push it. An admin can ask for stricter (below).
 - **The default is `never`, except on a new Windows service install, which starts at `auto`** (P3c, the
@@ -224,6 +230,75 @@ sequenceDiagram
   signs in again after it. Telling their input from the controller's would need the input hooks FR-92 bans.
 - ⚠️ **On a per-user install, `always` cannot be undone remotely.** That worker cannot reach the secure
   desktop, so the next session sees a padlock until someone signs in at the computer.
+
+### A dropped session: the lock waits 20 seconds (#4853)
+
+A session that was only **dropped** is often back within seconds. Locked at once, its controller came back to a lock
+screen they had not left. So when the **last** live session was dropped and a lock is owed, the lock waits for
+`GRACE`, 20 seconds ([`grace.rs`](../agents/roomlerd/src/lock_on_end/grace.rs)):
+
+```mermaid
+stateDiagram-v2
+    [*] --> Live
+    Live --> Locked: the last session ENDS and a lock is owed
+    Live --> Waiting: the last session is DROPPED and a lock is owed
+    Waiting --> Live: a session of the same controller CONNECTS (the lock stays owed)
+    Waiting --> Locked: 20 s are up, or another controller begins a session
+    Waiting --> Locked: a stop, a sleep, an exit, or the switch turned off
+```
+
+| The last session | Is it a drop? | How the device knows |
+|---|---|---|
+| Its peer failed, or the socket of the device went and the session could not be kept | yes | its own peer and its own table ([`session_table.rs`](../agents/roomlerd/src/session_table.rs)) |
+| The page gave it up to redial: its peer was lost, its control channel closed, its picture stalled | yes | `rc:terminate controller_hangup` with `limit: redial` ([§11.6](remote-control.md#a-hang-up-that-is-a-redial-4853)) |
+| The viewer's socket was lost, a closed tab included | yes | the server says `limit: redial` for it, or `limit: hold_expired` once it has kept the session for the viewer in vain (FR-138) |
+| Disconnect in the viewer, or leaving the page inside the app | no | `controller_hangup` with no `limit` |
+| Disconnect at the device, an admin's end, a limit, a stop, a reason this build does not know | no | the reason |
+
+- **Only a CONNECTED session cancels the wait.** One that only began does not: a page that redials on a network that
+  never connects would otherwise keep the screen open. Nothing the person at the computer does cancels it either.
+- **The same controller** is the same account through the same organization. An outside viewer
+  ([external-access.md](external-access.md)) is nobody's return: their drop locks at once.
+- **The lock stays owed.** The session that came back locks at its own end, whatever `auto` found when it began: the
+  screen it found is the one the wait left open. Under `never` nothing is owed and nothing waits.
+- **Another controller's session makes the lock fall first**, before its answer leaves the device, and is held up for
+  2 seconds at most. Its own start then reads the screen as it is after the lock. A lock that failed, or that nobody saw
+  fall in that time, stays owed: that session's own end locks.
+- **On Linux the lock is for the session the controller left**: seat0's active one when the wait began, whatever ends
+  the wait. Somebody who switches the screen to a text console inside the 20 seconds does not keep the desktop open.
+  Where that session has signed out by then, nothing is locked: what the screen shows is somebody else's.
+- **The 20 seconds run from the moment the device learnt of the loss.** A session FR-138 kept while the device's socket
+  was away has had that time already, so the lock waits only for what is left, or not at all. Setting the clock changes
+  nothing.
+- A lost peer is noticed about 25 to 30 seconds after its last packet, so after a network that went away the screen
+  locks 45 to 50 seconds after it.
+- **A closed tab counts as a drop, by choice.** The page does not hang up as it closes, and the server cannot tell a
+  closed tab from a browser that died, which is the case the wait is for. So after a closed tab the screen locks 20
+  seconds later. To lock at once, press **Disconnect** first.
+- ⚠️ **A daemon that crashes or is killed within the wait does not lock**, as one that dies while a session is live
+  never did. A Windows service also kills its worker outright when the console moves to another Windows session (a user
+  switch, a sign-out), and when a machine whose worker runs the signed-in person's own enrollment is enrolled itself: a
+  drop less than 20 seconds before that leaves this person's screen open. That is accepted, because asking the worker to
+  stop first would take an ephemeral enrollment out of its organization. A stop, a restart and an update are no kill:
+  each takes the lock first.
+- When two controllers are dropped together, the lock waits for the one whose session ended last. When the other one is
+  back first, it falls before their session begins, as for any other controller.
+- A controller whose access is taken away during the wait cannot come back, and the screen locks when the 20 seconds are
+  over.
+- On Linux, where the sleep cannot be held up for it (no logind inhibitor), the computer may be asleep before the lock,
+  which then falls after the wake.
+- **The kill switch** is the device's own key `lock_on_end_grace` (on by default, live, never pushed; over the
+  LocalAPI only the person at the console sets it). `roomler config set lock_on_end_grace false` locks at every end
+  at once, and takes a lock that waits. Off is not exactly the behaviour before #4853: two locks that were lost then are
+  still taken (one owed while another session was only being set up, and one of a live session whose new answer could not
+  leave). `ROOMLERD_LOCK_ON_END_GRACE=0` wins when set, in a process whose own environment carries it.
+
+In the log: `lock_on_end: the last session was dropped; the lock waits for its controller to come back` (`wait_ms=`),
+then either `lock_on_end: the controller of the dropped session is back; …` or `lock_on_end: the last session ended;
+the computer is locked` with `why=`: `nobody_back`, `another_controller`, `stopping`, `sleep`, `switch_off`, the
+exit's own name, or `ended` for a lock that did not wait. After a wait on Linux `left=` names the session that was
+locked, or, in `lock_on_end: the session the dropped one left has signed out; no other session is locked`, the one that
+is gone.
 
 ### An admin can ask for stricter (P3b)
 

@@ -3957,6 +3957,18 @@ pub const CONSOLE_PERSON_KEYS: &[ConsoleKey] = &[
                                 part that reads the lock, not the person's own screen or \
                                 session: on a root-mode install it stays root's",
     },
+    // #4853 — whether the device's lock waits after a dropped session, and
+    // that wait's kill switch: set where `lock_one_flight` is, by whom it is.
+    ConsoleKey {
+        keys: KeyMatch::Exact("lock_on_end_grace"),
+        fr: "FR-164",
+        refusal: "only the person at this device's screen can change whether its lock waits for \
+                  a dropped session's controller",
+        person_socket: &[],
+        why_not_person_socket: "whether the device's lock waits after a drop, a kill switch and \
+                                not the policy: `lock_on_end` is the person's there, and on a \
+                                root-mode install this stays root's",
+    },
     // FR-108 — whether a controller's display match may switch this
     // console's display mode: it is the console person whose screen would
     // change.
@@ -10334,6 +10346,11 @@ mod tests {
                 "only the person at this device's screen can change how its lock readings wait",
             ),
             (
+                "lock_on_end_grace",
+                "only the person at this device's screen can change whether its lock waits for a \
+                 dropped session's controller",
+            ),
+            (
                 "display_match",
                 "only the person at this device's screen can change whether a remote session \
                  may switch this display",
@@ -11310,6 +11327,8 @@ mod tests {
             ("lock_from_session", "FR-164", false),
             // FR-164 P2a — likewise how its lock readings wait.
             ("lock_one_flight", "FR-164", false),
+            // #4853 — and whether its lock waits after a drop.
+            ("lock_on_end_grace", "FR-164", false),
             ("display_match", "FR-108", true),
             ("peer_auth", "FR-100 P1c", true),
             ("rc_clipboard", "FR-101 P2b", true),
@@ -13657,6 +13676,18 @@ mod tests {
             let r = ask(ClientPeer::UNKNOWN, line).await;
             assert!(
                 matches!(&r, Response::Error { message } if message.starts_with(AT_THE_SCREEN) && message.contains("how its lock readings wait")),
+                "{line} → {r:?}"
+            );
+        }
+        // #4853 — and whether its lock waits for a dropped session's
+        // controller: its own words, never `lock_on_end`'s.
+        for line in [
+            r#"{"t":"config_set","d":{"key":"lock_on_end_grace","value":"false"}}"#,
+            r#"{"t":"config_set","d":{"key":"lock_on_end_grace"}}"#,
+        ] {
+            let r = ask(ClientPeer::UNKNOWN, line).await;
+            assert!(
+                matches!(&r, Response::Error { message } if message.starts_with(AT_THE_SCREEN) && message.contains("dropped session's controller")),
                 "{line} → {r:?}"
             );
         }
