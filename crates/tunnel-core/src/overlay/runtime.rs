@@ -3287,7 +3287,7 @@ impl OverlayRuntime {
                                     }
                                     None => {
                                         warn!(peer = %done.node_id, "overlay relay: off-loop allocate failed — dropping coordination (re-requested next tick)");
-                                        r.forget(&done.node_id);
+                                        r.relay_failed(&done.node_id);
                                     }
                                 }
                             }

@@ -1363,8 +1363,10 @@ impl OverlayRuntime {
     /// and only on the paths that would otherwise KEEP the relay: a direct tier
     /// beats every relay tier, so an available direct upgrade always wins and
     /// this never competes with it. `RelayCoordinator::derp_regrade_due` owns
-    /// the decision (and its cooldown); this owns the mechanics, which mirror
-    /// the P7 force-DERP teardown/rebuild in the other direction.
+    /// the decision (and its cooldown); this owns the mechanics. #5312: the new
+    /// link is made beside `/derp` ([`Self::regrade_beside`]). With
+    /// `OVERLAY_RELAY_MBB=0` they mirror the P7 force-DERP teardown/rebuild in the
+    /// other direction.
     ///
     /// Returns whether a regrade was performed.
     #[allow(clippy::too_many_arguments)]
@@ -1385,11 +1387,20 @@ impl OverlayRuntime {
         // make-before-break direct probe is in flight — that probe may be about
         // to retire the relay entirely, and tearing the peer down here would
         // drop its shadow carrier with it.
-        if by_node.get(&node_id).and_then(|e| e.relay_kind)
-            != Some(crate::overlay::relay_link::RelayKind::Derp)
-            || wg.has_direct_probe(pk)
-        {
+        let on_derp = by_node
+            .get(&node_id)
+            .is_some_and(|e| e.relay_kind == Some(RelayKind::Derp));
+        if !on_derp && let Some(r) = relay.as_mut() {
+            // #5312 — the link of its regrade went in at once: `/derp` had stopped carrying.
+            r.regrade_done(&node_id);
+        }
+        if !on_derp || wg.has_direct_probe(pk) {
             return false;
+        }
+        if self.relay_try.on {
+            return self
+                .regrade_beside(node_id, cfg, wg, by_node, tun, relay, relay_bq, now)
+                .await;
         }
         if !relay
             .as_mut()

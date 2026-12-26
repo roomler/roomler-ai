@@ -1042,7 +1042,7 @@ when the stamp turns again (the org back under, the pin lapsed) the pair stays o
 DERP, the floor every fleet pair is born on, until its next re-establishment reads
 the stamp afresh. Measured both ways (field 2026-10-26): in every run one end
 probed and the other, on an older agent or not, followed the nudge. So the
-DERP→TURN regrade (`derp_regrade_due`, break-before-make) fired on the prober
+DERP→TURN regrade (`derp_regrade_due`, break-before-make until #5312) fired on the prober
 alone. That left the follower with no carrier for 18 s, and the pair back on DERP
 by demote-follow anyway.
 ⚠️ The forget also clears a slot the move would otherwise leave behind. A peer that

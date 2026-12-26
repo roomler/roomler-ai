@@ -56,6 +56,11 @@ use crate::transport::relay::RelayConn;
 use roomler_ai_remote_control::signaling::{ClientMsg, IceServer, RelayStrategyWire};
 use roomler_ai_remote_control::worker_pick::pick_worker_fnv1a;
 
+/// #5312 — how long a regrade that is made beside `/derp` may take to get its relay
+/// link. Both ends begin on the same news, each at its next walk (every 30 s at the
+/// latest), and the end that owns the address waits 90 s to be met on it.
+const REGRADE_WINDOW: Duration = Duration::from_secs(120);
+
 /// Minimum spacing between break-before-make regrades OFF an established DERP
 /// link for the same peer (see [`RelayCoordinator::derp_regrade_due`]).
 ///
@@ -466,6 +471,8 @@ pub struct RelayCoordinator {
     /// never consumed, so it can enforce the absolute minimum spacing even when
     /// fresh evidence waives the backoff.
     derp_regrade_fired_at: HashMap<ObjectId, Instant>,
+    /// #5312 — a peer whose regrade is being made beside its `/derp` link, and since when.
+    regrading: HashMap<ObjectId, Instant>,
     /// U1 — one-shot context for the NEXT [`request`](Self::request) per
     /// peer: which relay flavour is being replaced + why it died. Stamped by
     /// the health sweep's teardown just before its re-request; consumed on
@@ -625,6 +632,7 @@ impl RelayCoordinator {
             derp_regrade_strikes: HashMap::new(),
             derp_regrade_inputs: HashMap::new(),
             derp_regrade_fired_at: HashMap::new(),
+            regrading: HashMap::new(),
             refresh_ctx: HashMap::new(),
             death_streaks: HashMap::new(),
             derp_mux_failed: false,
@@ -1009,10 +1017,82 @@ impl RelayCoordinator {
     /// `/derp` always has. The address this end advertised for it goes with the
     /// allocation; the next trickle leaves it out, and none is sent for that alone. A peer
     /// that is being coordinated anew keeps what it has.
-    pub fn beside_lost(&mut self, node_id: &ObjectId) {
-        if !self.is_tracking(node_id) {
+    ///
+    /// A regrade that ended so leaves the pair as it found it, established on `/derp`. One
+    /// that `failed` books the strike of an overruled one: the next needs a reason.
+    pub fn beside_lost(&mut self, node_id: &ObjectId, failed: bool) {
+        if self.is_regrading(node_id) {
+            self.forget(node_id);
+            self.roles.insert(*node_id, RelayStrategy::Derp);
+            if failed {
+                self.note_regrade_overruled(node_id, Instant::now());
+            }
+        } else if !self.is_tracking(node_id) {
             self.forget(node_id);
         }
+    }
+
+    /// The pair's relay could not be had: the allocation failed, or the bind at an org
+    /// relay. Its coordination is dropped, and the walk asks again: for a peer without a
+    /// carrier, and (#5312) for a regrade, within its window.
+    pub fn relay_failed(&mut self, node_id: &ObjectId) {
+        let regrading = self.regrading.get(node_id).copied();
+        self.forget(node_id);
+        if let Some(since) = regrading {
+            self.regrading.insert(*node_id, since);
+        }
+    }
+
+    /// #5312 — is a regrade of this peer being made beside its `/derp` link?
+    pub fn is_regrading(&self, node_id: &ObjectId) -> bool {
+        self.regrading.contains_key(node_id)
+    }
+
+    /// #5312 — the pair left `/derp`: its regrade held, until something overrules it.
+    pub fn regrade_done(&mut self, node_id: &ObjectId) {
+        self.regrading.remove(node_id);
+    }
+
+    /// #5312 — a regrade that [`derp_regrade_due`](Self::derp_regrade_due) allowed begins:
+    /// the pair is coordinated as a new one is, and its `/derp` link is not touched. The
+    /// link comes at once for a dialer whose anchor has its address out already.
+    pub async fn begin_regrade(
+        &mut self,
+        node_id: ObjectId,
+        peer: &PeerConfig,
+        since: Instant,
+    ) -> Option<ReadyLink> {
+        self.forget(&node_id);
+        self.regrading.insert(node_id, since);
+        self.request(node_id, peer.clone()).await;
+        self.maybe_complete(node_id, peer)
+    }
+
+    /// #5312 — a running regrade, seen from the walk: its link, if it is there now. `Err`:
+    /// it is over, and why.
+    pub async fn regrade_look(
+        &mut self,
+        node_id: ObjectId,
+        peer: &PeerConfig,
+        now: Instant,
+    ) -> Result<Option<ReadyLink>, &'static str> {
+        let Some(&since) = self.regrading.get(&node_id) else {
+            return Ok(None);
+        };
+        if self.strategy_is_derp(&node_id, peer) {
+            self.beside_lost(&node_id, false);
+            return Err("/derp is the pair's best tier again");
+        }
+        if now.saturating_duration_since(since) >= REGRADE_WINDOW {
+            self.beside_lost(&node_id, true);
+            return Err("no relay link in its time");
+        }
+        let link = self.maybe_complete(node_id, peer);
+        if link.is_none() && !self.is_tracking(&node_id) {
+            // Its role changed, or its grant was lost: once more, in the same window.
+            return Ok(self.begin_regrade(node_id, peer, since).await);
+        }
+        Ok(link)
     }
 
     /// P7 — is `node_id` currently force-pinned to DERP (unexpired pin)?
@@ -1627,10 +1707,11 @@ impl RelayCoordinator {
     /// server's DERP stamp both fall through, and the regrade's relay request
     /// carries the `derp_mux_failed` that lets the server let go of the pair.
     ///
-    /// ⚠️ The regrade is **break-before-make** (same as the P7 force-DERP
-    /// teardown/rebuild it mirrors): the caller drops a WORKING carrier to
-    /// rebuild it on the new tier. Hence the cooldown, and hence the caller's
-    /// requirement that no direct probe be in flight — a pair that oscillates
+    /// ⚠️ The regrade was **break-before-make** (same as the P7 force-DERP
+    /// teardown/rebuild it mirrors), and still is with `OVERLAY_RELAY_MBB=0`: the
+    /// caller drops a WORKING carrier to rebuild it on the new tier. #5312 makes it
+    /// beside that carrier, and it costs an allocation. Hence the cooldown, and hence
+    /// the caller's requirement that no direct probe be in flight — a pair that oscillates
     /// must cost at most one disturbance per [`DERP_REGRADE_COOLDOWN`].
     pub fn derp_regrade_due(
         &mut self,
@@ -1742,7 +1823,7 @@ impl RelayCoordinator {
         self.derp_regrade_at.insert(*node_id, now + wait);
         info!(
             peer = %node_id, strikes, backoff_s = wait.as_secs(),
-            "overlay relay: our DERP regrade was overruled (the server's pin, or a path too small for TURN) — backing off before retrying this pair"
+            "overlay relay: our DERP regrade was overruled (the server's pin, a path too small for TURN, or nobody answered there) — backing off before retrying this pair"
         );
     }
 
@@ -2430,7 +2511,7 @@ impl RelayCoordinator {
         self.org_peers.remove(peer);
         self.org_jobs.retain(|j| j.node_id != *peer);
         if self.roles.get(peer) == Some(&RelayStrategy::OrgRelay) {
-            self.forget(peer);
+            self.relay_failed(peer);
         }
     }
 
@@ -2709,6 +2790,7 @@ impl RelayCoordinator {
         self.floored.remove(node_id);
         self.roles.remove(node_id);
         self.org_binding.remove(node_id);
+        self.regrading.remove(node_id);
         self.org_jobs.retain(|j| j.node_id != *node_id);
         // C4 stage 2 (PR-B) — release the single-pair warm commit. If the leg
         // itself is still alive (its probes decide that, not this pair's

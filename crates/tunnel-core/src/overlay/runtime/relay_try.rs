@@ -17,6 +17,9 @@
 //! 4. Unanswered, it ends, and the pair rests on `/derp`. Nothing is booked against the
 //!    peer or the path.
 //!
+//! The regrade of an established `/derp` link ([`OverlayRuntime::regrade_beside`]) is made
+//! the same way.
+//!
 //! The invariants, each of which a change here has to keep:
 //!
 //! - **The direct path comes first.** A direct probe takes the slot at once, and the try
@@ -25,7 +28,8 @@
 //!   for a peer without one, and [`RelayTry::derp_mute`] after it was ready where `/derp`
 //!   brought no answer, or is down.
 //! - **One try a link.** Its slot in [`RelayBuildQueue`] is taken from the moment the
-//!   link is ready until the try ends, whatever ends it, and it starts no other.
+//!   link is ready until the try ends, whatever ends it, and it starts no other. Only a
+//!   regrade asks for a new link, 10 min after the last at the soonest.
 //! - **The peer goes over a moment later than this end.** Its `/derp` frames in between
 //!   are asked about on the new link before this end follows them back
 //!   ([`Installed::fresh_from_derp`]).
@@ -180,6 +184,9 @@ impl OverlayRuntime {
             }
             Built::Carrier(quic) => {
                 relay_bq.invalidate(&nid);
+                if let Some(r) = relay.as_mut() {
+                    r.regrade_done(&nid);
+                }
                 self.install_built(wg, by_node, tun, built.link, quic).await;
                 true
             }
@@ -189,6 +196,9 @@ impl OverlayRuntime {
                     peer = %nid, derp_up, waited_ms = built.ready.elapsed().as_millis() as u64,
                     "overlay relay: /derp brings no answer from the peer — going over to the relay link that was tried beside it"
                 );
+                if let Some(r) = relay.as_mut() {
+                    r.regrade_done(&nid);
+                }
                 if upgrade_probes.get(&nid).is_some_and(|p| p.beside.is_some())
                     && let Some(p) = upgrade_probes.remove(&nid)
                 {
@@ -207,11 +217,55 @@ impl OverlayRuntime {
                 relay_bq.invalidate(&nid);
                 if on_derp {
                     let why = "nobody met it";
-                    self.end_beside(&nid, why, by_node, relay.as_mut(), relay_bq);
+                    self.end_beside(&nid, why, true, by_node, relay.as_mut(), relay_bq);
                 }
                 false
             }
         }
+    }
+
+    /// A regrade off an established `/derp` link, from its beginning to the moment its relay
+    /// link is ready, one look a walk. That link is tried beside `/derp` like any other, and
+    /// where none comes the pair has lost nothing. Returns whether it is at it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn regrade_beside(
+        &self,
+        nid: ObjectId,
+        cfg: &PeerConfig,
+        wg: &mut WgDevice,
+        by_node: &mut HashMap<ObjectId, Installed>,
+        tun: &Arc<dyn TunIo>,
+        relay: &mut Option<RelayCoordinator>,
+        relay_bq: &mut RelayBuildQueue,
+        now: Instant,
+    ) -> bool {
+        let Some(r) = relay.as_mut() else {
+            return false;
+        };
+        if relay_bq.in_flight.contains_key(&nid) {
+            return false; // its link is being tried
+        }
+        let link = if r.is_regrading(&nid) {
+            match r.regrade_look(nid, cfg, now).await {
+                Ok(link) => link,
+                Err(why) => {
+                    info!(peer = %nid, why, "overlay relay: the regrade off /derp ended — the pair stays on /derp");
+                    return false;
+                }
+            }
+        } else if r.derp_regrade_due(&nid, cfg, now) {
+            info!(
+                peer = %nid,
+                "overlay relay: DERP no longer the best tier for this pair (srflx settled since it was built) — making the better link beside it"
+            );
+            r.begin_regrade(nid, cfg, now).await
+        } else {
+            return false;
+        };
+        if let Some(link) = link {
+            self.install_ready(wg, by_node, tun, link, relay_bq).await;
+        }
+        true
     }
 
     /// Put what became of the link into the probe slot. The end with the smaller key asks
@@ -291,13 +345,16 @@ impl OverlayRuntime {
                     via = cause.as_str(),
                     "overlay relay: the peer answered on the relay link — the pair moved off /derp onto it (make-before-break: /derp carried it until now)"
                 );
+                if let Some(r) = relay.as_mut() {
+                    r.regrade_done(&nid);
+                }
                 self.go_over(nid, p, true, wg, by_node, tun, current_peers, relay_bq)
                     .await;
             } else if upgrade_probes[&nid].since.elapsed() >= RELAY_HANDSHAKE_DEADLINE {
                 wg.drop_direct_probe(&pk).await;
                 upgrade_probes.remove(&nid);
                 let why = "what met it is not the peer, or cannot answer";
-                self.end_beside(&nid, why, by_node, relay.as_mut(), relay_bq);
+                self.end_beside(&nid, why, true, by_node, relay.as_mut(), relay_bq);
             }
         }
     }
@@ -349,6 +406,7 @@ impl OverlayRuntime {
         &self,
         nid: &ObjectId,
         why: &'static str,
+        failed: bool,
         by_node: &mut HashMap<ObjectId, Installed>,
         relay: Option<&mut RelayCoordinator>,
         relay_bq: &mut RelayBuildQueue,
@@ -358,7 +416,7 @@ impl OverlayRuntime {
             e.trying = None;
         }
         if let Some(r) = relay {
-            r.beside_lost(nid);
+            r.beside_lost(nid, failed);
         }
         info!(
             peer = %nid, why,
@@ -381,11 +439,12 @@ impl OverlayRuntime {
         {
             wg.drop_direct_probe(&p.pubkey).await;
             let why = "a direct path is tried, and that comes first";
-            self.end_beside(nid, why, by_node, relay.as_mut(), relay_bq);
+            self.end_beside(nid, why, false, by_node, relay.as_mut(), relay_bq);
         }
     }
 
-    /// The server pins the pair to `/derp`: a try ends, met or not.
+    /// The server pins the pair to `/derp`: a try ends, met or not, and so does a regrade
+    /// that has no link yet.
     pub(super) async fn end_try_for_pin(
         &self,
         nid: &ObjectId,
@@ -398,7 +457,8 @@ impl OverlayRuntime {
         let on_derp = by_node
             .get(nid)
             .is_some_and(|e| e.relay_kind == Some(RelayKind::Derp));
-        if !self.relay_try.on || !on_derp || !relay_bq.in_flight.contains_key(nid) {
+        let at_it = relay_bq.in_flight.contains_key(nid) || relay.is_regrading(nid);
+        if !self.relay_try.on || !on_derp || !at_it {
             return;
         }
         if upgrade_probes.get(nid).is_some_and(|p| p.beside.is_some())
@@ -407,7 +467,7 @@ impl OverlayRuntime {
             wg.drop_direct_probe(&p.pubkey).await;
         }
         let why = "the server pinned the pair to /derp";
-        self.end_beside(nid, why, by_node, Some(relay), relay_bq);
+        self.end_beside(nid, why, false, by_node, Some(relay), relay_bq);
     }
 }
 
@@ -647,6 +707,18 @@ mod tests {
                 || self.advertises()
         }
 
+        fn regrades(&self) -> bool {
+            self.relay.as_ref().unwrap().is_regrading(&self.nid)
+        }
+
+        /// Would the walk make the pair a better link, `secs` from now?
+        fn is_due(&mut self, secs: u64) -> bool {
+            let cfg = peer_config_from_netmap(&self.peers[&self.nid]).unwrap();
+            let at = Instant::now() + Duration::from_secs(secs);
+            let r = self.relay.as_mut().unwrap();
+            r.derp_regrade_due(&self.nid, &cfg, at)
+        }
+
         fn advertises(&self) -> bool {
             let own = self.leg.local_addr().unwrap().to_string();
             self.relay.as_ref().unwrap().all_endpoints().contains(&own)
@@ -681,6 +753,28 @@ mod tests {
             for e in &mut t.ends {
                 assert_eq!(e.on(), Some(RelayKind::Derp));
                 assert_eq!(e.said(), (1, 0), "a floored pair asks for a relay once");
+            }
+            t
+        }
+
+        /// The same two, established on `/derp` by a pin of the server's that has run out:
+        /// a relay is their better tier again.
+        async fn after_a_pin(new: [bool; 2]) -> Self {
+            let mut t = Self::on_derp(new).await;
+            for e in &mut t.ends {
+                let r = e.relay.as_mut().unwrap();
+                let link = r.force_derp(e.nid, Duration::from_millis(1), None);
+                let link = link.expect("it was being coordinated");
+                e.rt.install_ready(&mut e.wg, &mut e.by_node, &e.tun, link, &mut e.bq)
+                    .await;
+            }
+            t.talk(Duration::from_millis(500)).await;
+            for e in &mut t.ends {
+                assert!(
+                    e.on() == Some(RelayKind::Derp)
+                        && e.wg.peer_handshake_done(&e.pk) == Some(true)
+                );
+                e.said();
             }
             t
         }
@@ -1217,6 +1311,170 @@ mod tests {
         assert_eq!(e.was_on, there_and_back);
         assert!(e.bq.in_flight.contains_key(&e.nid) && e.advertises());
         assert!(e.probes.is_empty() && e.by_node[&e.nid].trying.is_none());
+    }
+
+    /// The pair's better tier is a relay again: both ends make that link beside `/derp`,
+    /// whichever is first, and move on the handshake.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_regrade_is_made_beside_derp() {
+        let rows = [(0, true), (1, false)];
+        all_at_once(rows.map(|(first, quic)| move || both_regrade(first, quic))).await;
+    }
+
+    async fn both_regrade(first: usize, quic: bool) {
+        let mut t = Two::after_a_pin([true; 2]).await;
+        for i in [first, 1 - first] {
+            let e = &mut t.ends[i];
+            let born = e.since();
+            e.walk(None).await;
+            assert!(e.regrades() && e.said().0 == 1, "it asks for a relay");
+            e.walk(None).await;
+            assert_eq!(e.said().0, 0, "once");
+            assert_eq!(e.since(), born, "and `/derp` is not touched");
+            t.talk_without_a_gap(Duration::from_millis(200)).await;
+            t.ends[i].is_ready(quic.then_some(i == first)).await;
+            t.talk_without_a_gap(Duration::from_millis(200)).await;
+        }
+        t.talk_without_a_gap(Duration::from_secs(3)).await;
+        t.carries_without_derp().await;
+        assert!(t.ends.iter().all(|e| !e.regrades()), "it held");
+    }
+
+    /// Only this end regrades. The pair loses nothing by it: `/derp` carries on, on its old
+    /// session. The next one needs a reason, or two hours.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_regrade_that_nobody_meets_costs_the_pair_nothing() {
+        for ready in [true, false] {
+            let mut t = Two::after_a_pin([true; 2]).await;
+            let born = t.ends[0].since();
+            t.ends[0].walk(None).await;
+            if ready {
+                t.ends[0].is_ready(Some(true)).await;
+                t.talk_without_a_gap(WINDOW + Duration::from_millis(500))
+                    .await;
+            } else {
+                // The server never grants it.
+                let e = &mut t.ends[0];
+                let cfg = peer_config_from_netmap(&e.peers[&e.nid]).unwrap();
+                e.rt.regrade_beside(
+                    e.nid,
+                    &cfg,
+                    &mut e.wg,
+                    &mut e.by_node,
+                    &e.tun,
+                    &mut e.relay,
+                    &mut e.bq,
+                    Instant::now() + Duration::from_secs(121),
+                )
+                .await;
+            }
+            let e = &mut t.ends[0];
+            assert!(e.on() == Some(RelayKind::Derp) && e.since() == born);
+            assert!(!e.regrades() && !e.tries(), "{ready}");
+            assert!(!e.is_due(700) && !e.is_due(6_000), "a strike: {ready}");
+            assert!(e.is_due(7_300));
+            t.talk_without_a_gap(Duration::from_millis(300)).await;
+        }
+    }
+
+    /// The relay cannot be had. The walk asks again while the regrade has its time, as it
+    /// does for a peer without a carrier, and then it is over with a strike.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_regrade_whose_relay_fails_asks_again() {
+        let mut t = Two::after_a_pin([true; 2]).await;
+        let e = &mut t.ends[0];
+        let born = e.since();
+        for _ in 0..2 {
+            e.walk(None).await;
+            assert!(e.regrades() && e.said().0 == 1, "it asks");
+            e.relay.as_mut().unwrap().relay_failed(&e.nid);
+        }
+        let cfg = peer_config_from_netmap(&e.peers[&e.nid]).unwrap();
+        let later = Instant::now() + Duration::from_secs(121);
+        let (wg, by_node, bq) = (&mut e.wg, &mut e.by_node, &mut e.bq);
+        e.rt.regrade_beside(e.nid, &cfg, wg, by_node, &e.tun, &mut e.relay, bq, later)
+            .await;
+        assert!(!e.regrades() && !e.tries() && e.since() == born);
+        assert!(!e.is_due(700) && e.is_due(7_300), "one strike");
+        t.talk_without_a_gap(Duration::from_millis(300)).await;
+    }
+
+    /// `/derp` is the best tier again before the link is there: the regrade is called off,
+    /// and that is no strike.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_regrade_is_called_off_when_derp_is_best_again() {
+        let mut t = Two::after_a_pin([true; 2]).await;
+        let e = &mut t.ends[0];
+        let born = e.since();
+        e.walk(None).await;
+        assert!(e.regrades());
+        e.relay.as_mut().unwrap().set_udp_relay_ok(false);
+        e.walk(None).await;
+        assert!(!e.regrades() && !e.tries() && e.since() == born);
+        e.relay.as_mut().unwrap().set_udp_relay_ok(true);
+        assert!(e.is_due(700), "no strike");
+        t.talk_without_a_gap(Duration::from_millis(300)).await;
+    }
+
+    /// A pin that comes while a regrade waits for its link ends it, and nothing of it is
+    /// left that could bring a relay link later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pin_ends_a_regrade() {
+        let mut t = Two::after_a_pin([true; 2]).await;
+        let e = &mut t.ends[0];
+        let born = e.since();
+        e.walk(None).await;
+        let r = e.relay.as_mut().unwrap();
+        let (probes, bq) = (&mut e.probes, &mut e.bq);
+        e.rt.end_try_for_pin(&e.nid, &mut e.wg, &mut e.by_node, r, probes, bq)
+            .await;
+        let again = r.force_derp(e.nid, Duration::from_secs(1_800), None);
+        assert!(again.is_none(), "a slot of the regrade's is left");
+        assert!(!e.regrades() && !e.tries() && e.since() == born);
+        t.talk_without_a_gap(Duration::from_millis(300)).await;
+    }
+
+    /// The direct path comes first here too: it is dialled while a regrade waits for its
+    /// link, and the link then waits for the verdict.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_regrade_leaves_the_slot_to_a_direct_probe() {
+        let _env = direct::MBB_ENV.lock().await;
+        let mut t = Two::after_a_pin([true; 2]).await;
+        let e = &mut t.ends[0];
+        e.walk(None).await;
+        e.walk_on_a_lan().await;
+        assert!(e.regrades() && e.on() == Some(RelayKind::Derp));
+        assert_eq!(e.probes[&e.nid].tier, DirectTier::Lan);
+        e.is_ready(None).await;
+        t.talk_without_a_gap(Duration::from_millis(300)).await;
+        let e = &t.ends[0];
+        assert_eq!(e.probes[&e.nid].tier, DirectTier::Lan, "it waits");
+    }
+
+    /// Both regrade, and one of them is an older release, which drops `/derp` for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_regrade_against_an_older_peer() {
+        let rows = [(true, 0), (true, 1), (false, 0), (false, 1)];
+        all_at_once(rows.map(|(quic, old)| move || an_older_peer_regrades(quic, old))).await;
+    }
+
+    async fn an_older_peer_regrades(quic: bool, old: usize) {
+        let what = format!("quic {quic}, old {old}");
+        let mut t = Two::after_a_pin([old != 0, old != 1]).await;
+        for i in [0, 1] {
+            t.ends[i].walk(None).await;
+        }
+        assert_eq!(t.ends[old].on(), None, "as it was");
+        assert_eq!(t.ends[1 - old].on(), Some(RelayKind::Derp));
+        for i in [0, 1] {
+            t.ends[i].is_ready(quic.then_some(i == 0)).await;
+        }
+        let gaps = t.talk(Duration::from_secs(6)).await;
+        let [a, b] = &t.ends;
+        println!("{what}: {gaps:?}, {:?} {:?}", a.was_on, b.was_on);
+        assert_eq!(a.on(), b.on(), "{what}");
+        assert!(gaps.iter().all(|g| *g < Duration::from_secs(3)), "{what}");
+        t.talk_without_a_gap(Duration::from_secs(1)).await;
     }
 
     /// The switch goes by the name in the docs. This test binary once more, because the
