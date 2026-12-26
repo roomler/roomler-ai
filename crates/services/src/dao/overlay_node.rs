@@ -7,6 +7,8 @@ use roomler_ai_remote_control::models::{
     AgentStatus, DEFAULT_ROUTE_V4, NodeRef, OverlayNode, RetiredKey,
 };
 
+use roomler_ai_remote_control::signaling::RelayFor;
+
 use super::base::{BaseDao, DaoResult};
 
 /// Overlay membership rows — one per host (agent or tunnel-client) that
@@ -228,6 +230,8 @@ impl OverlayNodeDao {
             // `lan_endpoints` survives so peers keep seeing the LAN address.
             lan_endpoints: endpoints.clone(),
             endpoints,
+            // #5309 — a join carries no relay address, so it marks none.
+            relay_for: Vec::new(),
             // Phase B — no srflx until the node gathers it (post-join, via STUN)
             // and trickles it up on `rc:overlay.srflx`.
             srflx_endpoints: Vec::new(),
@@ -328,6 +332,8 @@ impl OverlayNodeDao {
             // before the next relay trickle replaces `endpoints`.
             "endpoints": endpoints,
             "lan_endpoints": endpoints,
+            // #5309 — the marks go with the relay addresses they were for.
+            "relay_for": [],
             // Phase B — clear stale srflx on re-join; the node
             // re-gathers + re-trickles fresh srflx this connection
             // (a prior session's NAT mapping is meaningless now).
@@ -502,17 +508,21 @@ impl OverlayNodeDao {
             .await
     }
 
-    /// Replace the node's trickled connectivity candidates.
+    /// Replace the node's trickled connectivity candidates, and with them in
+    /// the same write whom each was allocated for (#5309): an address without
+    /// its mark is everybody's, if only for a moment.
     pub async fn update_endpoints(
         &self,
         node_id: ObjectId,
         endpoints: &[String],
+        relay_for: &[RelayFor],
     ) -> DaoResult<bool> {
         self.base
             .update_by_id(
                 node_id,
                 doc! { "$set": {
                     "endpoints": endpoints,
+                    "relay_for": bson::to_bson(relay_for)?,
                     "last_seen_at": DateTime::now(),
                     "updated_at": DateTime::now(),
                 } },

@@ -43,7 +43,7 @@ use roomler_ai_remote_control::{
     models::{AgentStatus, NodeRef, OverlayNode},
     signaling::{
         CapVectorWire, ClientMsg, IceServer, NetmapPeer, OverlayJoinRefusal, OverlayNetworkInfo,
-        RelayStrategyWire, ServerMsg,
+        RelayFor, RelayStrategyWire, ServerMsg,
     },
     turn_creds,
     worker_pick::pick_worker_fnv1a,
@@ -58,7 +58,11 @@ use tunnel_core::policy::{
 
 use roomler_core::turn::build_turn_config;
 
-use crate::{NetworkState, tunnel::Pushed};
+use crate::{
+    NetworkState,
+    relay_marks::{self, LiveNodes},
+    tunnel::Pushed,
+};
 
 /// Which underlying host an overlay message arrived from, captured at
 /// the WS handler so the broker can resolve the node + route replies.
@@ -146,8 +150,11 @@ pub(crate) async fn relay_overlay_msg_from_node_judged(
             .await;
             (None, Some(admitted))
         }
-        ClientMsg::OverlayEndpoints { candidates } => {
-            handle_overlay_endpoints(state, ident, candidates).await;
+        ClientMsg::OverlayEndpoints {
+            candidates,
+            relay_for,
+        } => {
+            handle_overlay_endpoints(state, ident, candidates, relay_for).await;
             (None, None)
         }
         ClientMsg::OverlaySrflx {
@@ -795,6 +802,7 @@ async fn handle_overlay_join(
     // `reachable: false`) is a no-op against an already-installed peer — only
     // the removes branch tears down the WG peer, its route and its carrier.
     let fan_roles = CompileRoles::new(self_node.tenant_id);
+    let live = LiveNodes::of(&all);
     let mut fanned = FanCount::default();
     for peer in all.iter().filter(|n| n.id != self_node.id) {
         let peer_src = overlay_source_of(state, peer, &fan_roles).await;
@@ -802,14 +810,14 @@ async fn handle_overlay_join(
         let joiner_ingress = acl.enforcing().then_some(&joiner_src);
         // U2 — this recipient's edge is `peer → self_node` (the joiner).
         let verdict = server_relay_verdict(state, peer, &self_node);
-        let (upserts, removes) = match shape_peer(&acl, &peer_src, &self_node, joiner_ingress, true)
-        {
-            Some(mut u) => {
-                u.relay_strategy = verdict;
-                (vec![u], vec![])
-            }
-            None => (vec![], vec![self_node.id.unwrap_or_default()]),
-        };
+        let (upserts, removes) =
+            match shape_peer(&acl, &peer_src, &self_node, joiner_ingress, true, &live) {
+                Some(mut u) => {
+                    u.relay_strategy = verdict;
+                    (vec![u], vec![])
+                }
+                None => (vec![], vec![self_node.id.unwrap_or_default()]),
+            };
         fanned.note(
             push_to_node(
                 state,
@@ -982,20 +990,31 @@ async fn order_rotation_for_retired_key(
 }
 
 /// Trickle: update the node's candidates → fan an upsert delta so peers
-/// learn the new endpoints.
+/// learn the new endpoints. Every message is fanned, whether it changed an
+/// address or only whom one is for (#5309): the peer that lost it has to hear
+/// that as well as the one that got it.
 async fn handle_overlay_endpoints(
     state: &NetworkState,
     ident: NodeIdentity,
     candidates: Vec<String>,
+    relay_for: Vec<RelayFor>,
 ) {
     let Some(self_node) = current_node(state, ident).await else {
         debug!(?ident, "overlay.endpoints before join; ignoring");
         return;
     };
     let Some(self_id) = self_node.id else { return };
+    let sent = relay_for.len();
+    let relay_for = relay_marks::kept(relay_for, &candidates, self_id);
+    if relay_for.len() < sent {
+        debug!(
+            %self_id, sent, kept = relay_for.len(),
+            "overlay.endpoints: marks dropped (not on an address of this message, on the sender itself, or more than addresses)"
+        );
+    }
     if let Err(e) = state
         .overlay_nodes
-        .update_endpoints(self_id, &candidates)
+        .update_endpoints(self_id, &candidates, &relay_for)
         .await
     {
         warn!(%self_id, %e, "overlay.endpoints: update failed");
@@ -1004,6 +1023,7 @@ async fn handle_overlay_endpoints(
 
     let mut updated = self_node;
     updated.endpoints = candidates;
+    updated.relay_for = relay_for;
     let epoch = next_epoch();
     fan_upsert_shaped(state, &updated, epoch, true).await;
 }
@@ -2049,6 +2069,7 @@ async fn fan_upsert_shaped(state: &NetworkState, node: &OverlayNode, epoch: u64,
     } else {
         (None, HashMap::new())
     };
+    let live = LiveNodes::of(&peers);
     let mut reverse_rows: Vec<NetmapPeer> = Vec::new();
     let mut fanned = FanCount::default();
     for peer in peers.iter().filter(|p| p.id != node.id) {
@@ -2056,13 +2077,14 @@ async fn fan_upsert_shaped(state: &NetworkState, node: &OverlayNode, epoch: u64,
         // U2 — the edge is `recipient=peer → this fanned node`; both full
         // rows are in hand, so stamp the server verdict onto the shaped peer.
         let verdict = server_relay_verdict(state, peer, node);
-        let (upserts, removes) = match shape_peer(&acl, &src, node, node_src.as_ref(), reachable) {
-            Some(mut u) => {
-                u.relay_strategy = verdict;
-                (vec![u], vec![])
-            }
-            None => (vec![], vec![node.id.unwrap_or_default()]),
-        };
+        let (upserts, removes) =
+            match shape_peer(&acl, &src, node, node_src.as_ref(), reachable, &live) {
+                Some(mut u) => {
+                    u.relay_strategy = verdict;
+                    (vec![u], vec![])
+                }
+                None => (vec![], vec![node.id.unwrap_or_default()]),
+            };
         fanned.note(
             push_to_node(
                 state,
@@ -2089,6 +2111,7 @@ async fn fan_upsert_shaped(state: &NetworkState, node: &OverlayNode, epoch: u64,
                 peer,
                 peer_src_arg,
                 is_reachable(&peer_reach, peer),
+                &live,
             ) {
                 r.relay_strategy = rev_verdict;
                 reverse_rows.push(r);
@@ -2137,6 +2160,25 @@ async fn fan_upsert_shaped(state: &NetworkState, node: &OverlayNode, epoch: u64,
     }
 }
 
+/// #5309 — who is in the pair's network, for a push that has only the two rows
+/// in hand. It is read only when one of them marks an address.
+async fn live_beside(state: &NetworkState, a: &OverlayNode, b: &OverlayNode) -> LiveNodes {
+    if a.relay_for.is_empty() && b.relay_for.is_empty() {
+        return LiveNodes::unread();
+    }
+    match state
+        .overlay_nodes
+        .list_active_in_network(a.tenant_id, a.network_id)
+        .await
+    {
+        Ok(rows) => LiveNodes::of(&rows),
+        Err(e) => {
+            warn!(%e, "overlay: the pair's network could not be read; every relay mark counts for this push");
+            LiveNodes::unread()
+        }
+    }
+}
+
 /// D2 — re-stamp ONE pair's verdicts on both ends, now.
 ///
 /// Used by the P7 escalation so the forced-DERP decision rides the verdict
@@ -2157,6 +2199,7 @@ async fn fan_pair_verdicts(state: &NetworkState, a: &OverlayNode, b: &OverlayNod
     // snapshot so a dead peer's row does not read dialable.
     let b_reach = is_reachable(&reach, b);
     let enforcing = acl.enforcing();
+    let live = live_beside(state, a, b).await;
     if a.supports_server_relay_strategy
         && let Some(mut row) = shape_peer(
             &acl,
@@ -2164,6 +2207,7 @@ async fn fan_pair_verdicts(state: &NetworkState, a: &OverlayNode, b: &OverlayNod
             b,
             if enforcing { Some(&b_src) } else { None },
             b_reach,
+            &live,
         )
     {
         row.relay_strategy = server_relay_verdict(state, a, b);
@@ -2185,6 +2229,7 @@ async fn fan_pair_verdicts(state: &NetworkState, a: &OverlayNode, b: &OverlayNod
             a,
             if enforcing { Some(&a_src) } else { None },
             true,
+            &live,
         )
     {
         row.relay_strategy = server_relay_verdict(state, b, a);
@@ -3166,6 +3211,7 @@ pub async fn shape_full_netmap(
     let acl = load_acl(state, self_node.tenant_id).await;
     let roles = CompileRoles::new(self_node.tenant_id);
     let self_src = overlay_source_of(state, self_node, &roles).await;
+    let live = LiveNodes::of(all);
     let mut peers: Vec<NetmapPeer> = Vec::new();
     for n in all.iter().filter(|n| n.id != self_node.id) {
         // P4 — resolving the peer's own identity costs up to 2 reads, so do it
@@ -3182,6 +3228,7 @@ pub async fn shape_full_netmap(
             n,
             peer_src.as_ref(),
             is_reachable(reach, n),
+            &live,
         ) {
             // U2 — the recipient's full-netmap edge is `self_node → n`.
             p.relay_strategy = server_relay_verdict(state, self_node, n);
@@ -3195,15 +3242,24 @@ pub async fn shape_full_netmap(
     }
 }
 
+/// `peer`'s row as the node behind `src` gets it, or `None` when it may not see
+/// the peer. Whatever the ACL says, a relay address that `peer` allocated for
+/// others is left out (#5309); `live` is who is in the network now.
 fn shape_peer(
     acl: &AclCtx,
     src: &OverlaySource,
     peer: &OverlayNode,
     peer_src: Option<&OverlaySource>,
     reachable: bool,
+    live: &LiveNodes,
 ) -> Option<NetmapPeer> {
+    let row = || {
+        let mut row = to_netmap_peer(peer, reachable);
+        relay_marks::narrow(&mut row, peer, src.node_id, live);
+        row
+    };
     if matches!(acl.mode, OverlayAclMode::Off) {
-        return Some(to_netmap_peer(peer, reachable));
+        return Some(row());
     }
     // FR-97 P0b — the ACL grants from what the peer OFFERS, the same set
     // `to_netmap_peer` fans; a route visible only through an approval the
@@ -3227,12 +3283,12 @@ fn shape_peer(
                 granted = access.routes.len(), approved = routes.len(),
                 "overlay acl [warn]: would narrow routes");
         }
-        return Some(to_netmap_peer(peer, reachable));
+        return Some(row());
     }
     if !access.visible {
         return None;
     }
-    let mut shaped = to_netmap_peer(peer, reachable);
+    let mut shaped = row();
     shaped.routes = access.routes;
     // P4 — per-source ingress rules: what THIS peer may address through the
     // recipient, including the port/proto dimensions `routes` cannot carry.
@@ -3248,8 +3304,10 @@ fn shape_peer(
 /// verdict ([`reachability`] for peer lists; `true` for a node's OWN upsert —
 /// the sender of a live WS message is reachable by construction).
 ///
-/// This is the PERMISSIVE shape. Access control is applied by [`shape_peer`],
-/// which decides whether a given recipient sees this peer at all and narrows
+/// This is the PERMISSIVE shape. It names no recipient, so it holds every relay
+/// address, also those that are for other peers (#5309). Access control is
+/// applied by [`shape_peer`], and that is the only way to a recipient: it
+/// decides whether a given recipient sees this peer at all and narrows
 /// `routes` to the subset that recipient may install — `reachable` deliberately
 /// stays a presence signal, because shipping `reachable: false` does not tear
 /// down an already-installed peer (only a `removes` does).
@@ -3893,6 +3951,7 @@ mod tests {
             key_epoch: 0,
             retired_keys: Vec::new(),
             endpoints: vec!["1.2.3.4:1234".into()],
+            relay_for: vec![],
             lan_endpoints: vec!["192.168.1.5:41641".into()],
             srflx_endpoints: vec!["5.6.7.8:5678".into()],
             srflx_nat: Some("cone".into()),
@@ -4016,14 +4075,123 @@ mod tests {
         let mut router = node("router", "100.64.0.9");
         router.approved_routes = vec!["10.1.0.0/24".into()];
         router.advertised_routes = vec!["10.1.0.0/24".into()];
-        let shaped = shape_peer(&acl, &src, &router, None, true)
+        let shaped = shape_peer(&acl, &src, &router, None, true, &LiveNodes::unread())
             .expect("visible through the subnet it offers");
         assert_eq!(shaped.routes, vec!["10.1.0.0/24".to_string()]);
 
         router.advertised_routes.clear();
         assert!(
-            shape_peer(&acl, &src, &router, None, true).is_none(),
+            shape_peer(&acl, &src, &router, None, true, &LiveNodes::unread()).is_none(),
             "an approval the device no longer offers grants nothing"
+        );
+    }
+
+    /// #5309 — whatever the ACL's posture is, a peer is shown the relay address that was
+    /// allocated for it and not another peer's; the standing (warm) one is no way round
+    /// that; and an address that is for nobody in the network is everybody's again.
+    #[test]
+    fn a_relay_address_reaches_the_peer_it_is_for_in_every_acl_posture() {
+        use roomler_ai_remote_control::models::{
+            OverlayRule, OverlaySelector, OverlayTarget, PortRange, ProtocolKind,
+        };
+        let (b, c, gone) = (ObjectId::new(), ObjectId::new(), ObjectId::new());
+        let is_for = |endpoint: &str, node_id| RelayFor {
+            endpoint: endpoint.into(),
+            node_id,
+        };
+        let mut a = node("a", "100.64.0.9");
+        let own = a.id.unwrap();
+        a.endpoints = (1..5).map(|port| format!("203.0.113.7:{port}")).collect();
+        a.endpoints.insert(0, "192.168.1.5:41641".into());
+        a.warm_relay_endpoint = Some("203.0.113.7:2".into());
+        a.relay_for = vec![
+            is_for("203.0.113.7:1", b),
+            is_for("[::ffff:203.0.113.7]:2", c),
+            is_for("203.0.113.7:3", gone),
+            is_for("192.168.1.5:41641", c),
+            is_for("203.0.113.7:4", b),
+            is_for("203.0.113.7:4", c),
+        ];
+        let rows = [own, b, c].map(|id| {
+            let mut n = node("n", "100.64.0.1");
+            n.id = Some(id);
+            n
+        });
+        let now = bson::DateTime::now();
+        let policies = vec![OverlayPolicy {
+            id: None,
+            tenant_id: a.tenant_id,
+            name: "the mesh".into(),
+            enabled: true,
+            sources: vec![OverlaySelector::AllNodes],
+            via: vec![OverlayTarget::AllNodes],
+            destinations: vec![OverlayRule {
+                cidr: "100.64.0.0/10".into(),
+                port_range: PortRange {
+                    low: 1,
+                    high: u16::MAX,
+                },
+                proto: ProtocolKind::Any,
+            }],
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+        }];
+        for mode in [
+            OverlayAclMode::Off,
+            OverlayAclMode::Warn,
+            OverlayAclMode::Enforce,
+        ] {
+            let acl = AclCtx {
+                mode,
+                policies: policies.clone(),
+            };
+            let shown = |to: ObjectId, live: &LiveNodes| {
+                let src = OverlaySource {
+                    node_id: to,
+                    owner_user_id: None,
+                    role_ids: vec![],
+                };
+                let row = shape_peer(&acl, &src, &a, None, true, live).expect("visible");
+                (row.endpoints.join(" "), row.warm_relay_endpoint)
+            };
+            let live = LiveNodes::of(&rows);
+            assert_eq!(
+                shown(b, &live),
+                (
+                    "192.168.1.5:41641 203.0.113.7:1 203.0.113.7:3 203.0.113.7:4".into(),
+                    None
+                ),
+                "{mode:?}"
+            );
+            assert_eq!(
+                shown(c, &live),
+                (
+                    "192.168.1.5:41641 203.0.113.7:2 203.0.113.7:3 203.0.113.7:4".into(),
+                    Some("203.0.113.7:2".into())
+                ),
+                "{mode:?}"
+            );
+            assert_eq!(
+                shown(ObjectId::new(), &live),
+                ("192.168.1.5:41641 203.0.113.7:3".into(), None),
+                "{mode:?}"
+            );
+        }
+        // The network could not be read: what is for others stays out.
+        let acl = AclCtx {
+            mode: OverlayAclMode::Off,
+            policies: vec![],
+        };
+        let src = OverlaySource {
+            node_id: b,
+            owner_user_id: None,
+            role_ids: vec![],
+        };
+        let row = shape_peer(&acl, &src, &a, None, true, &LiveNodes::unread()).unwrap();
+        assert_eq!(
+            row.endpoints,
+            ["192.168.1.5:41641", "203.0.113.7:1", "203.0.113.7:4"]
         );
     }
 
@@ -4665,15 +4833,15 @@ mod tests {
         let gone = source(None);
 
         let by_owner = acl_for(vec![OverlaySelector::UserId { user_id: owner }]);
-        assert!(shape_peer(&by_owner, &member, &peer, None, true).is_some());
+        assert!(shape_peer(&by_owner, &member, &peer, None, true, &LiveNodes::unread()).is_some());
         assert!(
-            shape_peer(&by_owner, &gone, &peer, None, true).is_none(),
+            shape_peer(&by_owner, &gone, &peer, None, true, &LiveNodes::unread()).is_none(),
             "an owner with no membership matches no rule that names them"
         );
         let by_role = acl_for(vec![OverlaySelector::RoleId { role_id: role }]);
-        assert!(shape_peer(&by_role, &member, &peer, None, true).is_some());
-        assert!(shape_peer(&by_role, &gone, &peer, None, true).is_none());
+        assert!(shape_peer(&by_role, &member, &peer, None, true, &LiveNodes::unread()).is_some());
+        assert!(shape_peer(&by_role, &gone, &peer, None, true, &LiveNodes::unread()).is_none());
         let everyone = acl_for(vec![OverlaySelector::AllNodes]);
-        assert!(shape_peer(&everyone, &gone, &peer, None, true).is_some());
+        assert!(shape_peer(&everyone, &gone, &peer, None, true, &LiveNodes::unread()).is_some());
     }
 }

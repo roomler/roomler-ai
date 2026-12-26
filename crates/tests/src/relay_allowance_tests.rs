@@ -744,6 +744,75 @@ async fn an_over_allowance_orgs_pairs_leave_turn_for_the_derp_floor() {
     );
 }
 
+/// #5309 — the push that re-stamps ONE pair has only the pair's two rows in hand, and it
+/// keeps to whom a relay address is for all the same: the other end's own is there, another
+/// peer's is not, and one that is for a node that is gone is everybody's.
+#[tokio::test]
+async fn a_pairs_own_push_leaves_out_another_peers_relay_address() {
+    use futures::SinkExt;
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message;
+    let app = TestApp::spawn_with_settings(|s| {
+        enable(s);
+        s.relay_allowance.turn = true;
+    })
+    .await;
+    let Some(redis) = app.state.redis_pubsub.clone() else {
+        eprintln!("skipping: no Redis available");
+        return;
+    };
+    let seeded = app.seed_tenant("marks-pair").await;
+    let tid = oid(&seeded.tenant_id);
+    let mut ws: Vec<Ws> = Vec::new();
+    let mut ids = Vec::new();
+    for (seed, m) in [
+        (1, "marks-pair-a"),
+        (2, "marks-pair-b"),
+        (3, "marks-pair-c"),
+    ] {
+        let (_, token) = enroll(&app, &seeded, m).await;
+        let mut socket = connect_agent(&app, &token).await;
+        join_derp(&mut socket, seed, true).await;
+        ws.push(socket);
+        ids.push(live_node(&app, tid, m).await);
+    }
+    let (a_id, b_id, c_id) = (ids[0].id.unwrap(), ids[1].id.unwrap(), ids[2].id.unwrap());
+    let set = serde_json::json!({ ids[0].network_id.to_hex(): 125_000 }).to_string();
+    let key = relay_allowance::set_key(app.db.name());
+    redis.kv_set_ex(&key, &set, 900).await.unwrap();
+    relay_allowance::refresh(net(&app)).await;
+
+    let relay = |port: u16| format!("192.0.2.7:{port}");
+    let is_for = |port, node: ObjectId| serde_json::json!({ "endpoint": relay(port), "node_id": node.to_hex() });
+    let holds = serde_json::json!({
+        "t": "rc:overlay.endpoints",
+        "candidates": [relay(1), relay(2), relay(3)],
+        "relay_for": [is_for(1, b_id), is_for(2, c_id), is_for(3, ObjectId::new())],
+    });
+    ws[0]
+        .send(Message::Text(holds.to_string().into()))
+        .await
+        .expect("send endpoints");
+    // What the change itself sent is read off first, so the next row is the pair push's.
+    recv_t(&mut ws[1], "drain", Duration::from_secs(1)).await;
+    relay_request(&mut ws[0], b_id).await;
+    let delta = recv_t(
+        &mut ws[1],
+        "rc:overlay.netmap_delta",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("the pair's own push");
+    let rows = delta["upserts"].as_array().expect("rows");
+    assert_eq!(rows.len(), 1, "one pair, one row: {delta}");
+    assert_eq!(rows[0]["node_id"], a_id.to_hex());
+    assert_eq!(
+        rows[0]["endpoints"],
+        serde_json::json!(["203.0.113.1:41641", relay(1), relay(3)])
+    );
+    redis.kv_del(&key).await.unwrap();
+}
+
 /// A relay request that says whether the requester's `/derp` failed, as an
 /// agent's does (`derp_mux_failed`, absent when false).
 async fn relay_request_reporting(ws: &mut Ws, peer: ObjectId, derp_mux_failed: bool) {
