@@ -388,6 +388,10 @@ mod privacy_gate_tests;
 mod push_deadline_tests;
 #[cfg(test)]
 mod rate_limit_tests;
+/// #3962 — a consent question no surface on the device could show: its viewer
+/// is told at once, the question stands, and an older server drops the notice.
+#[cfg(test)]
+mod rc_consent_no_surface_tests;
 /// #4042 — a viewer's hang-up of a session that runs through the cross-pod
 /// relay reaches the pod that holds it, at the window's default of 0 and with
 /// it on, within a bound measured from a same-pod hang-up; the next Connect

@@ -10165,3 +10165,38 @@ mod fr163_flow_end_wire_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod consent_no_surface_tests {
+    use super::*;
+
+    /// #3962 — the notice that nothing on the device could show a consent
+    /// question, from the device to the server and from the server to that
+    /// viewer: one tag, the session, and nothing else. No cause: a busy
+    /// panel's would say that someone else is asking.
+    #[test]
+    fn the_notice_names_its_session_and_nothing_else_both_ways() {
+        let wire = serde_json::json!({
+            "t": "rc:consent.no_surface",
+            "session_id": "64b1f0aa12cd34ef56ab78cd",
+        });
+        let up: ClientMsg = serde_json::from_value(wire.clone()).expect("the server reads it");
+        assert_eq!(up.wire_tag(), "rc:consent.no_surface");
+        assert_eq!(up.namespace(), Owner::Fleet);
+        assert_eq!(serde_json::to_value(&up).unwrap(), wire);
+        let down: ServerMsg = serde_json::from_value(wire.clone()).expect("the viewer is told");
+        assert_eq!(serde_json::to_value(&down).unwrap(), wire);
+    }
+
+    /// An older end does not know the tag, and its parse says so: the server's
+    /// device loop then drops the frame and reads on
+    /// (`crates/modules/fleet/src/socket.rs`, "ignoring non-rc:* message on
+    /// agent socket"). A tag no build knows stands in for it.
+    #[test]
+    fn a_tag_an_end_does_not_know_is_a_parse_error_and_nothing_else() {
+        let newer =
+            r#"{"t":"rc:consent.from_a_newer_device","session_id":"64b1f0aa12cd34ef56ab78cd"}"#;
+        assert!(serde_json::from_str::<ClientMsg>(newer).is_err());
+        assert!(serde_json::from_str::<ServerMsg>(newer).is_err());
+    }
+}

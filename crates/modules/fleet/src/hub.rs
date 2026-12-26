@@ -9914,4 +9914,219 @@ mod tests {
         drop(started);
         assert!(hub.exec_holders(Some(org)).is_empty());
     }
+
+    /// #3962 — the device's word that no surface there could show the consent
+    /// question of `sid`, as it comes off the wire.
+    fn no_surface(sid: ObjectId) -> ClientMsg {
+        serde_json::from_value(serde_json::json!({
+            "t": "rc:consent.no_surface",
+            "session_id": sid.to_hex(),
+        }))
+        .expect("the hub knows the notice")
+    }
+
+    /// The context of a frame that came on `agent_id`'s socket.
+    fn from_the_device(agent_id: ObjectId) -> DispatchCtx {
+        DispatchCtx {
+            role: Role::Agent,
+            user_id: None,
+            agent_id: Some(agent_id),
+            controller_name: None,
+            controller_tx: None,
+            consent_mode: ConsentMode::Prompt,
+            override_reason: None,
+            input_mode: None,
+            tenant_name: None,
+            may_record: false,
+            rc_overlay: RcOverlayMode::Off,
+            session_policy: OrgPolicy::Read(SessionPolicy::default()),
+            max_duration: None,
+            idle_secs: None,
+            lock_on_end: None,
+            org_session_cap: None,
+            slot: None,
+        }
+    }
+
+    /// A viewer's request on `agent_id` under `mode`, from outside the
+    /// organization when `external`: its session and what it is sent, past
+    /// `rc:session.created`.
+    fn asking(
+        hub: &Hub,
+        agent_id: ObjectId,
+        mode: ConsentMode,
+        external: bool,
+    ) -> (ObjectId, mpsc::Receiver<ServerMsg>) {
+        let (tx, mut rx) = mpsc::channel(8);
+        let sid = hub
+            .create_session_full(
+                agent_id,
+                ObjectId::new(),
+                "ctl".into(),
+                tx,
+                Permissions::VIEW,
+                Vec::new(),
+                None,
+                None,
+                None,
+                false,
+                mode,
+                None,
+                Vec::new(),
+                RcOverlayMode::Off, // rc_overlay
+                None,
+                None,
+                false,
+                OrgPolicy::Read(SessionPolicy::default()),
+                None,
+                None,
+                None,
+                external.then(|| roomler_ai_remote_control::signaling::ExternalGrant {
+                    attempt_id: "a1".into(),
+                }),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ServerMsg::SessionCreated { .. })
+        ));
+        (sid, rx)
+    }
+
+    /// #3962 — the notice goes to the viewer whose question it is, once, and
+    /// says nothing but that. It is no answer: the question still stands, and
+    /// an Approve after it starts the session as before. A device that asks
+    /// again after its socket flapped says it again, and the viewer does not
+    /// hear it twice.
+    #[tokio::test]
+    async fn the_no_surface_notice_reaches_its_viewer_once_and_the_question_stands() {
+        let hub = test_hub().await;
+        let agent_id = ObjectId::new();
+        let (_agent_tx, _cancel, _agent_rx) = hub.register_agent(
+            agent_id,
+            ObjectId::new(),
+            ObjectId::new(),
+            OsKind::Linux,
+            8,
+            true,
+            false,
+        );
+        let (sid, mut viewer) = asking(&hub, agent_id, ConsentMode::Prompt, false);
+        let (_other_sid, mut other) = asking(&hub, agent_id, ConsentMode::Prompt, false);
+        let device = from_the_device(agent_id);
+
+        hub.dispatch(&device, no_surface(sid)).unwrap();
+        let told = viewer.try_recv().expect("the viewer is told at once");
+        assert_eq!(
+            serde_json::to_value(&told).unwrap(),
+            serde_json::json!({ "t": "rc:consent.no_surface", "session_id": sid.to_hex() }),
+            "the fact alone: no cause, nothing about who else is asking"
+        );
+        assert!(
+            other.try_recv().is_err(),
+            "another viewer of the same device hears nothing"
+        );
+
+        hub.dispatch(&device, no_surface(sid)).unwrap();
+        assert!(viewer.try_recv().is_err(), "once for a question");
+
+        hub.deliver_consent(sid, true, None)
+            .expect("the question still takes its answer");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(matches!(viewer.try_recv(), Ok(ServerMsg::Ready { .. })));
+    }
+
+    /// #3962 — who does not hear it: a viewer whose question another device
+    /// speaks of; one whose question has its answer; one under
+    /// `prompt_then_email`, whom nothing tells today that the device could
+    /// not ask (the owner is asked too); and one from outside the
+    /// organization, who hears it when the window ends, as today.
+    #[tokio::test]
+    async fn the_no_surface_notice_is_not_relayed_where_it_would_say_more_than_today() {
+        let hub = test_hub().await;
+        let agent_id = ObjectId::new();
+        let (_agent_tx, _cancel, _agent_rx) = hub.register_agent(
+            agent_id,
+            ObjectId::new(),
+            ObjectId::new(),
+            OsKind::Linux,
+            8,
+            true,
+            false,
+        );
+        let device = from_the_device(agent_id);
+
+        let (sid, mut viewer) = asking(&hub, agent_id, ConsentMode::Prompt, false);
+        let elsewhere = from_the_device(ObjectId::new());
+        assert!(matches!(
+            hub.dispatch(&elsewhere, no_surface(sid)),
+            Err(Error::PermissionDenied(_))
+        ));
+        assert!(viewer.try_recv().is_err(), "not this device's question");
+
+        hub.deliver_consent(sid, true, None).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(matches!(viewer.try_recv(), Ok(ServerMsg::Ready { .. })));
+        hub.dispatch(&device, no_surface(sid)).unwrap();
+        assert!(viewer.try_recv().is_err(), "the question has its answer");
+
+        for (mode, external) in [
+            (ConsentMode::PromptThenEmail, false),
+            (ConsentMode::Prompt, true),
+        ] {
+            let (sid, mut viewer) = asking(&hub, agent_id, mode, external);
+            hub.dispatch(&device, no_surface(sid)).unwrap();
+            assert!(
+                viewer.try_recv().is_err(),
+                "{mode:?}, external={external}: not told"
+            );
+            hub.deliver_consent(sid, true, None)
+                .expect("and the question still takes its answer");
+        }
+    }
+
+    /// #3962 — the notice moves no timer: a question nobody answers ends when
+    /// it would have ended without it, for the same reason.
+    #[tokio::test(start_paused = true)]
+    async fn the_no_surface_notice_does_not_shorten_the_window() {
+        let hub = test_hub().await;
+        let agent_id = ObjectId::new();
+        let (_agent_tx, _cancel, _agent_rx) = hub.register_agent(
+            agent_id,
+            ObjectId::new(),
+            ObjectId::new(),
+            OsKind::Linux,
+            8,
+            true,
+            false,
+        );
+        let mut ended_after = Vec::new();
+        for told in [false, true] {
+            let asked = tokio::time::Instant::now();
+            let (sid, mut viewer) = asking(&hub, agent_id, ConsentMode::Prompt, false);
+            if told {
+                hub.dispatch(&from_the_device(agent_id), no_surface(sid))
+                    .unwrap();
+                viewer.recv().await.expect("the notice");
+            }
+            match viewer.recv().await {
+                Some(ServerMsg::Terminate {
+                    session_id, reason, ..
+                }) => {
+                    assert_eq!(session_id, sid);
+                    assert_eq!(reason, EndReason::ConsentTimeout, "told={told}");
+                }
+                other => panic!("told={told}: expected the window's end, got {other:?}"),
+            }
+            ended_after.push(asked.elapsed().as_secs());
+        }
+        assert!(ended_after[0] >= 300, "the full window: {ended_after:?}");
+        assert_eq!(
+            ended_after[0], ended_after[1],
+            "with and without the notice"
+        );
+    }
 }
