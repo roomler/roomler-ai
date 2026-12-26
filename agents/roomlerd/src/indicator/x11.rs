@@ -49,9 +49,9 @@
 //! outstanding — before any media flows for that session — so the exposure is
 //! bounded to a concurrent second session already in progress.
 //!
-//! `ROOMLERD_CONSENT_PANEL_PER_QUESTION=0` is the kill switch: the panel as
-//! before #2029, connected when the daemon starts and for as long as it runs
-//! ([`AtStart`]).
+//! `ROOMLERD_CONSENT_PANEL_PER_QUESTION=0` is the kill switch, the behaviour
+//! before #2029: the panel connects when the daemon starts and holds that
+//! connection for as long as it runs ([`AtStart`]).
 
 #![cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
 
@@ -882,21 +882,27 @@ mod tests {
             Self(conn, screen)
         }
         fn sees_the_panel(&self) -> bool {
+            self.panel(1).is_some()
+        }
+        /// Where the panel is on the screen, drawn `k` times its size: its
+        /// top left corner.
+        fn panel(&self, k: u16) -> Option<(i16, i16)> {
             use super::{H, W};
             let Self(conn, screen) = self;
             let root = conn.setup().roots[*screen].root;
             let tree = conn.query_tree(root).unwrap().reply().unwrap();
-            tree.children.into_iter().any(|w| {
+            tree.children.into_iter().find_map(|w| {
                 let (Ok(a), Ok(g)) = (
                     conn.get_window_attributes(w).unwrap().reply(),
                     conn.get_geometry(w).unwrap().reply(),
                 ) else {
-                    return false; // It went away between the two reads.
+                    return None; // It went away between the two reads.
                 };
-                a.override_redirect
-                    && g.width == W
-                    && g.height == H
-                    && a.map_state == MapState::VIEWABLE
+                let up = a.override_redirect
+                    && g.width == W * k
+                    && g.height == H * k
+                    && a.map_state == MapState::VIEWABLE;
+                up.then_some((g.x, g.y))
             })
         }
     }
@@ -1064,7 +1070,7 @@ mod tests {
     /// dismissed leaves the screen. Its unmap was never flushed, so on the
     /// FR-93 lab's GNOME 50 the panel stayed up, frozen, after the person at
     /// the screen had approved. #2029 — the panel that opens for a question,
-    /// and the one its kill switch gives back.
+    /// and with its kill switch set, the behaviour before this change.
     #[test]
     fn a_dismissed_prompt_leaves_the_screen() {
         if !on_the_x11_lane() {
@@ -1093,6 +1099,64 @@ mod tests {
             );
         }
         println!("x11-real: a dismissed prompt left the screen");
+    }
+
+    /// #2029 — a click on the real panel, by a pointer the X server moves and
+    /// presses (XTest): Approve is a yes and Deny a no, said once however often
+    /// it is clicked, and a click between the two says nothing and leaves the
+    /// question up. For the panel a question opens, and with its kill switch set
+    /// (the behaviour before this change), at its own size and at a HiDPI
+    /// desktop's.
+    ///
+    /// Compiled with the injector that clicks, as the X11 lane builds it.
+    #[cfg(feature = "enigo-input")]
+    #[test]
+    fn a_click_on_the_real_panel_says_what_its_button_says() {
+        use super::{approve_rect, deny_rect};
+        use enigo::{Button, Coordinate, Direction, Enigo, Mouse, Settings};
+        const SCALE: &str = "ROOMLERD_CONSENT_PANEL_SCALE";
+        if !on_the_x11_lane() {
+            return;
+        }
+        let onlooker = Onlooker::new();
+        let mut pointer =
+            Enigo::new(&Settings::default()).expect("a pointer on the lane's display");
+        let middle = |(x, y, w, h): (i16, i16, u16, u16)| (x + w as i16 / 2, y + h as i16 / 2);
+        let (deny, approve) = (middle(deny_rect()), middle(approve_rect()));
+        let between = ((deny.0 + approve.0) / 2, deny.1);
+        for (per_question, k) in [(true, 1u16), (true, 2), (false, 1), (false, 2)] {
+            // SAFETY (edition 2024): the lane runs its tests one at a time.
+            unsafe { std::env::set_var(SCALE, k.to_string()) };
+            let (tx, mut said) = tokio::sync::mpsc::channel(4);
+            let panel = Inner::on(desktop("x11", lanes_display()), per_question, tx)
+                .expect("the panel opens on the lane's X server");
+            for (id, button, allow) in [("a", approve, true), ("d", deny, false)] {
+                let how = format!("{id}, per question: {per_question}, {k}x");
+                assert_eq!(ask(&panel, question(id)), Ok(()), "{how}");
+                assert!(soon(|| onlooker.panel(k).is_some()), "{how}: not up");
+                let (left, top) = onlooker.panel(k).unwrap();
+                let mut click = |(x, y): (i16, i16)| {
+                    let on_the_screen =
+                        |edge: i16, at: i16| i32::from(edge) + i32::from(at) * i32::from(k);
+                    let (x, y) = (on_the_screen(left, x), on_the_screen(top, y));
+                    pointer.move_mouse(x, y, Coordinate::Abs).unwrap();
+                    pointer.button(Button::Left, Direction::Click).unwrap();
+                };
+                click(between);
+                std::thread::sleep(Duration::from_millis(300));
+                assert_eq!(said.try_recv().ok(), None, "{how}: beside the buttons");
+                assert!(onlooker.panel(k).is_some(), "{how}: it went with no answer");
+                click(button);
+                click(button);
+                assert!(soon(|| onlooker.panel(k).is_none()), "{how}: still up");
+                std::thread::sleep(Duration::from_millis(200));
+                assert_eq!(said.try_recv().ok(), Some((id.into(), allow)), "{how}");
+                assert_eq!(said.try_recv().ok(), None, "{how}: said twice");
+            }
+            // SAFETY: as above.
+            unsafe { std::env::remove_var(SCALE) };
+        }
+        println!("x11-real: a click on the panel said what its button says");
     }
 
     /// #2029 — against a real X server, by its connections: the daemon's start
@@ -1124,7 +1188,7 @@ mod tests {
         );
     }
 
-    /// #2029 — the kill switch gives back the panel as it was, whole: it
+    /// #2029 — the kill switch is the behaviour before this change: the panel
     /// connects when the daemon starts, and holds that one connection through
     /// every question and between them.
     #[test]

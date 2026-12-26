@@ -10070,7 +10070,7 @@ pub(crate) async fn panel_and_marker(
     };
     // FR-149 P1 — and read on the session panel's books after it
     // (`session_panel::write_marker`).
-    let (marker, over) = match crate::indicator::session_panel::write_marker_while_asking(
+    let (marker, over) = match crate::indicator::session_panel::write_marker(
         &broker, id, &prompt, &shown,
     ) {
         Ok(written) => (written, !written),
@@ -10550,10 +10550,10 @@ pub(crate) fn shown_by_now(mut verdict: tokio::sync::oneshot::Receiver<Shown>) -
 /// surfaces came to, never waited for. Not known yet (still going up, or a
 /// task that ended with no verdict) counts as shown, so the question reads as
 /// the person's `timeout` and not `no_prompt_surface`. That takes surfaces
-/// slower than the window, which a 30 s or 300 s window and a chain of 13 s at
-/// most (#2029's 2 s for an X server that hangs among them) never are, and is logged so the field can see it. #4016 — only where a
-/// surface was `asked`: an auto-grant asks none, and its answer is ready before
-/// the task that sends the verdict has run.
+/// slower than a 30 s or 300 s window, which a chain of 13 s at most (#2029's
+/// 2 s for an X server that hangs among them) never is, and it is logged so
+/// the field can see it. #4016 — only where a surface was `asked`: an
+/// auto-grant asks none, and its answer is ready before the verdict's task ran.
 fn rc_shown_by_now(
     mut verdict: tokio::sync::oneshot::Receiver<bool>,
     session_hex: &str,
@@ -11990,6 +11990,48 @@ mod tests {
                 .count(),
             1,
             "a delegated session's, by the function that ends it"
+        );
+    }
+
+    /// #2029 — remote control's arm and exec's ask the build whether a
+    /// question's surfaces go up beside the loop, and never answer it
+    /// themselves. A fixed `false` would hold every session's signalling for
+    /// the 2 s of an X server that hangs, and a fixed `true` would take their
+    /// order from Windows and macOS. What each answer does is shown in
+    /// `companion::tray_start_tests`; the arms need a live socket, so they are
+    /// read as source.
+    #[test]
+    fn both_arms_ask_the_build_whether_surfaces_go_up_beside_the_loop() {
+        let code: String = include_str!("signaling.rs")
+            .split("\nmod tests {")
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        for (arm, going_up) in [
+            (
+                "remote control",
+                "letgoing_up=rc_panel_first(indicator.start_prompt(",
+            ),
+            (
+                "exec",
+                "letgoing_up=panel_and_marker(indicator.start_prompt(",
+            ),
+        ] {
+            let after = code.split(going_up).nth(1);
+            let handed_on = after
+                .and_then(|after| after.split("beside_the_loop_or_on_it(").nth(1))
+                .unwrap_or_else(|| panic!("{arm}: its surfaces go up through the one function"));
+            assert!(
+                handed_on.starts_with("crate::indicator::panel_opens_for_a_question(),going_up"),
+                "{arm}: {}",
+                &handed_on[..60]
+            );
+        }
+        assert_eq!(
+            code.matches("beside_the_loop_or_on_it(").count(),
+            2,
+            "a third caller is not read here"
         );
     }
 

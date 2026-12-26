@@ -3289,20 +3289,22 @@ mod sshd {
             },
         };
         // FR-149 P1 — and read on the session panel's books after it.
-        let marker = match crate::indicator::session_panel::write_marker(
+        // #2029 — `over`: the question ended while its panel was coming up.
+        // It has no marker, and nothing more goes up for it.
+        let (marker, over) = match crate::indicator::session_panel::write_marker(
             broker, sentinel, &prompt, &on_screen,
         ) {
-            Ok(_) => true,
+            Ok(written) => (written, !written),
             Err(e) => {
                 warn!(?caller, %sentinel, %e, native, "ssh: could not write the .pending consent marker");
-                false
+                (false, !broker.is_asking(sentinel))
             }
         };
         let mut have_surface = native;
         let mut notified = false;
         // #4140 — why nothing showed it, if nothing does: the refusal's words.
         let mut why_not = crate::consent::NoSurface::NothingUp;
-        if !native {
+        if !native && !over {
             // Awaited, not spawned, and bounded: its verdict is what lets the
             // refusal below say "nobody could be asked" instead of "nobody
             // answered" — different fixes, and the caller cannot tell them
@@ -3318,7 +3320,7 @@ mod sshd {
             }
             if notified && marker {
                 prompt.surface = crate::consent::PromptSurface::Notification;
-                if let Err(e) = broker.write_prompt(sentinel, &prompt) {
+                if let Err(e) = broker.write_prompt_while_asking(sentinel, &prompt) {
                     warn!(?caller, %sentinel, %e, "ssh: could not mark the consent prompt as shown by a notification");
                 }
             }

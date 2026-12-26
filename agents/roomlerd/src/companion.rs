@@ -1493,6 +1493,9 @@ async fn verdict_for_a_question() -> TrayVerdict {
 // FR-149 P1 — and before it, on a one-row Mac's root daemon, the wait for the
 // screen worker's word on its panel (`PANEL_WITHIN`), which a question that
 // goes on to the app waits out first.
+// #2029 — not counted: the 2 s that an X server that hangs costs first on
+// Linux (`x11_ask::UP_WITHIN`). With the start's 3 s they come to that grace,
+// not under it, and no timer of the hub's runs for these two questions.
 const _: () = assert!(
     crate::indicator::session_panel::PANEL_WITHIN.as_millis()
         + crate::signaling::COMPANION_START_BUDGET.as_millis()
@@ -3607,6 +3610,45 @@ mod tray_start_tests {
             ));
         }
 
+        /// The same for an exec question, which stands for as long as the
+        /// caller holds the first half; the second is its panel and marker.
+        async fn exec_asked(
+            &self,
+            beside: bool,
+        ) -> (
+            impl std::future::Future<Output = crate::consent::Decision>,
+            futures::future::BoxFuture<'static, crate::signaling::PanelAndMarker>,
+        ) {
+            let mode = crate::consent::Mode::Prompt {
+                timeout: self.window,
+            };
+            let prompt = self.broker.request_with_mode(&self.hex(), mode);
+            let view = rc_view(&self.hex());
+            let going_up = crate::signaling::panel_and_marker(
+                self.ind.start_prompt(view.clone()),
+                view,
+                crate::consent::PromptKind::Exec,
+                "Alice".into(),
+                self.window,
+                self.ind.clone(),
+                self.broker.clone(),
+            );
+            let asked = crate::signaling::beside_the_loop_or_on_it(beside, going_up).await;
+            (prompt, asked)
+        }
+
+        /// What the command's own task puts up behind them, and hears.
+        async fn exec_shown(
+            &self,
+            asked: futures::future::BoxFuture<'static, crate::signaling::PanelAndMarker>,
+        ) -> crate::signaling::Shown {
+            let view = rc_view(&self.hex());
+            asking(StandIn::new(host_steps(&self.host)), async {
+                crate::signaling::exec_surfaces(asked.await, &self.ind, view).await
+            })
+            .await
+        }
+
         /// The question's marker, as the companion reads it.
         fn marker(&self) -> Option<serde_json::Value> {
             let path = self.dir.path().join(format!("{}.pending", self.hex()));
@@ -3841,40 +3883,103 @@ mod tray_start_tests {
     /// to the companion.
     #[test]
     fn an_exec_question_beside_the_loop_leaves_nothing_behind_either() {
-        use crate::signaling::{Shown, exec_surfaces, panel_and_marker};
+        use crate::signaling::Shown;
         runtime().block_on(async {
             for withdrawn in [true, false] {
                 let q = Beside::new(Duration::from_secs(30));
                 q.screens.hang(true);
-                let mode = crate::consent::Mode::Prompt { timeout: q.window };
-                let _prompt = q.broker.request_with_mode(&q.hex(), mode);
-                let view = rc_view(&q.hex());
-                let going_up = panel_and_marker(
-                    q.ind.start_prompt(view.clone()),
-                    view.clone(),
-                    crate::consent::PromptKind::Exec,
-                    "Alice".into(),
-                    q.window,
-                    q.ind.clone(),
-                    q.broker.clone(),
-                );
-                let asked = crate::signaling::beside_the_loop_or_on_it(true, going_up).await;
+                let (_prompt, asked) = q.exec_asked(true).await;
                 if withdrawn {
                     q.broker.cancel(&q.hex());
                     q.ind.hide_prompt(&q.hex());
                 }
-                let stood = StandIn::new(host_steps(&q.host));
-                let ind = q.ind.clone();
-                let shown = asking(stood, async move {
-                    exec_surfaces(asked.await, &ind, view).await
-                })
-                .await;
+                let shown = q.exec_shown(asked).await;
                 if withdrawn {
                     assert!(matches!(shown, Shown::No(_)), "{shown:?}");
                     q.leaves_nothing("withdrawn").await;
                 } else {
                     assert_eq!(shown, Shown::Yes, "the companion shows it");
                     assert_eq!(q.marker().unwrap()["surface"], "companion");
+                    q.screens.hang(false);
+                }
+            }
+        });
+    }
+
+    /// #2029 — an exec question on the loop, as Windows and macOS keep it: the
+    /// panel was asked, then the marker written, saying what the panel came
+    /// to, and only then does the loop go on. The companion's start was never
+    /// the loop's: the command's own task begins it, where no panel is up.
+    #[test]
+    fn a_loop_that_waits_for_an_exec_questions_panel_keeps_the_order_it_had() {
+        use crate::signaling::Shown;
+        runtime().block_on(async {
+            for refused in [false, true] {
+                let q = Beside::new(Duration::from_secs(30));
+                q.screens.refuse(refused);
+                let (_prompt, asked) = q.exec_asked(false).await;
+                assert_eq!(q.screens.connects(), 1, "the panel was asked");
+                let marker = q.marker().expect("the marker is written on the loop");
+                let surface = if refused { "companion" } else { "native" };
+                assert_eq!(marker["surface"], surface);
+                assert_eq!(q.screens.on_screen().is_some(), !refused);
+                assert_eq!(q.host.starts(), 0, "the loop started the companion");
+                assert_eq!(q.exec_shown(asked).await, Shown::Yes);
+                assert_eq!(q.host.starts(), usize::from(refused));
+                q.broker.cancel(&q.hex());
+                q.ind.hide_prompt(&q.hex());
+            }
+        });
+    }
+
+    /// #2029 — an SSH question asked as the daemon asks it
+    /// ([`crate::ssh::ask_here`]): one that is withdrawn while the panel hangs
+    /// leaves no marker and starts no companion, and its caller hears that it
+    /// was withdrawn. One that stands goes to the companion after those 2 s,
+    /// with its marker, and the answer given there counts.
+    #[cfg(feature = "ssh-server")]
+    #[test]
+    fn an_ssh_question_withdrawn_while_its_panel_hangs_leaves_nothing_behind() {
+        let rt = runtime();
+        // A companion's start waits here, its question's marker beside it.
+        let held = Held::default();
+        let _opened = OpenedAtTheEnd(held.clone());
+        rt.block_on(async {
+            for withdrawn in [true, false] {
+                let mut q = Beside::new(Duration::from_secs(30));
+                q.host.held = withdrawn.then(|| held.clone());
+                q.screens.hang(true);
+                let (broker, ind, id) = (q.broker.clone(), q.ind.clone(), q.hex());
+                let stood = StandIn::new(host_steps(&q.host));
+                let asked = tokio::spawn(asking(stood, async move {
+                    crate::ssh::ask_here(
+                        &broker,
+                        &ind,
+                        Companion::System,
+                        "Alice",
+                        Some("g2029"),
+                        &id,
+                        "open an interactive shell",
+                        Duration::from_secs(30),
+                    )
+                    .await
+                }));
+                soon("the panel is on its way", || q.screens.connects() == 1).await;
+                if withdrawn {
+                    assert!(q.broker.cancel(&q.hex()));
+                    while !asked.is_finished() {
+                        assert_eq!(q.marker(), None, "a marker for a question that is over");
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    let said = asked.await.unwrap().expect_err("nobody answered");
+                    assert!(said.starts_with("the request was withdrawn"), "{said}");
+                    q.leaves_nothing("withdrawn").await;
+                } else {
+                    soon("the companion has the question", || q.marker().is_some()).await;
+                    assert_eq!(q.marker().unwrap()["surface"], "companion");
+                    soon("the companion starts", || q.host.up()).await;
+                    assert!(q.broker.record_decision(&q.hex(), true));
+                    assert_eq!(asked.await.unwrap(), Ok(()));
                     q.screens.hang(false);
                 }
             }

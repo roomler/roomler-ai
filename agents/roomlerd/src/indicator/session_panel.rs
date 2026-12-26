@@ -293,56 +293,30 @@ impl Road for TheRoad {
 /// the person's app here. Whichever comes first, the panel's end or this
 /// write, a question the session panel no longer shows ends with its marker
 /// saying `companion` while it is asked, and the app started once.
-#[cfg_attr(
-    not(any(feature = "recording", feature = "ssh-server")),
-    allow(dead_code)
-)]
+///
+/// #2029 — a question can end before its panel has answered, which on Linux
+/// can take 2 s. So its marker is written only while the broker asks it
+/// (`ConsentBroker::write_prompt_while_asking`). `false`: it had ended,
+/// nothing was written, and its caller puts nothing more up for it.
 pub fn write_marker(
     broker: &crate::consent::ConsentBroker,
     id: &str,
     prompt: &crate::consent::PendingPrompt<'_>,
     shown: &Prompted,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     marked(&TheRoad, broker, id, prompt, shown)
 }
 
 /// [`write_marker`] on `road`.
-#[cfg_attr(
-    not(any(feature = "recording", feature = "ssh-server")),
-    allow(dead_code)
-)]
 fn marked(
     road: &dyn Road,
     broker: &crate::consent::ConsentBroker,
     id: &str,
     prompt: &crate::consent::PendingPrompt<'_>,
     shown: &Prompted,
-) -> anyhow::Result<()> {
-    broker.write_prompt(id, prompt)?;
-    read_the_books(road, id, shown);
-    Ok(())
-}
-
-/// #2029 — [`write_marker`] for a caller whose question can end first: written
-/// only while the broker asks it
-/// (`ConsentBroker::write_prompt_while_asking`). `false`: it had ended, and
-/// nothing was written.
-pub fn write_marker_while_asking(
-    broker: &crate::consent::ConsentBroker,
-    id: &str,
-    prompt: &crate::consent::PendingPrompt<'_>,
-    shown: &Prompted,
 ) -> anyhow::Result<bool> {
     let written = broker.write_prompt_while_asking(id, prompt)?;
-    if written {
-        read_the_books(&TheRoad, id, shown);
-    }
-    Ok(written)
-}
-
-/// The panel's books, read once `id`'s marker is written ([`write_marker`]).
-fn read_the_books(road: &dyn Road, id: &str, shown: &Prompted) {
-    if shown.on_the_session_panel() && !road.on_the_panel(id) {
+    if written && shown.on_the_session_panel() && !road.on_the_panel(id) {
         let moved = road.to_the_app(id);
         tracing::info!(
             %id,
@@ -351,6 +325,7 @@ fn read_the_books(road: &dyn Road, id: &str, shown: &Prompted) {
              marker was written; it goes to the person's app for the rest of its window (FR-149)"
         );
     }
+    Ok(written)
 }
 
 /// `/dev/console`'s owner now, when that is a person: uid 0 is the login
@@ -1879,14 +1854,8 @@ mod tests {
         assert_eq!(host.app_starts(), 0, "nothing to move yet");
 
         let road = HostRoad(host.clone());
-        marked(
-            &road,
-            &broker,
-            ID,
-            &marker(window, PromptSurface::Native),
-            &shown,
-        )
-        .unwrap();
+        let native = marker(window, PromptSurface::Native);
+        assert!(marked(&road, &broker, ID, &native, &shown).unwrap());
         assert_eq!(
             marker_of(&broker, ID).expect("marked").surface,
             "companion",

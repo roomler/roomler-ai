@@ -326,12 +326,12 @@ struct BrokerInner {
     /// withdrawn, decided and released (with its marker and answers) under
     /// it. So an answer is on the books before its question ends, or it is
     /// refused: never reported taken by a question that has already ended.
-    /// Two files are written outside it: the `.pending` marker, by the caller
-    /// that shows the question ([`ConsentBroker::write_prompt`]), and an
-    /// answer from the CLI's fallback, with no check at all. That is why
-    /// each look reads the books before any answer. With the file channel
-    /// off there are no files: the marker goes on the books under this lock
-    /// too, and no answer comes from outside them.
+    /// One file is written outside it: an answer from the CLI's fallback,
+    /// with no check at all. That is why each look reads the books before any
+    /// answer. The `.pending` marker is written under it, while its question
+    /// is asked ([`ConsentBroker::write_prompt_while_asking`], #2029). With
+    /// the file channel off there are no files: the marker goes on the books,
+    /// and no answer comes from outside them.
     pending: Mutex<Books>,
 }
 
@@ -1005,12 +1005,13 @@ impl ConsentBroker {
     /// prompt begins. The tray watches for these files; the poll loop removes
     /// this one when the decision resolves. Best-effort — a write failure just
     /// means the tray falls back to its CLI-less state; the CLI path still works.
-    /// FR-27 — the typed form of [`Self::write_pending`]. Every subsystem
-    /// should use this; the raw string form stays for tests.
+    /// FR-27 — the typed form of [`Self::write_pending`], for a test's marker
+    /// (#2029): the daemon's is [`Self::write_prompt_while_asking`]'s.
     ///
     /// #3939 — with the file channel off there is no folder: the marker goes
     /// on the books, where the LocalAPI lists it from ([`Self::pending_in_memory`]),
     /// and the question's end takes it off them as it removes a file.
+    #[cfg(test)]
     pub fn write_prompt(&self, session_hex: &str, prompt: &PendingPrompt<'_>) -> Result<()> {
         let body = prompt.to_body(session_hex);
         if self.inner.sentinel_dir.is_none() {
@@ -1026,7 +1027,7 @@ impl ConsentBroker {
     }
 
     /// The marker as a file in the folder. With the file channel off there is
-    /// no folder, and it fails ([`Self::write_prompt`] then keeps the marker).
+    /// no folder, and it fails: the books keep the marker then.
     pub fn write_pending(&self, session_hex: &str, body: &str) -> Result<PathBuf> {
         let path = self
             .pending_path(session_hex)
@@ -1125,7 +1126,7 @@ pub(crate) fn nobody_could_be_asked(policy: &str, why: NoSurface) -> String {
 }
 
 impl ConsentBroker {
-    /// #4000 — [`Self::write_prompt`], only while `session_hex`'s question is
+    /// #4000 — a question's marker, only while `session_hex`'s question is
     /// on the books, and under their lock. An RC question's surfaces go up
     /// beside its window, so the notification's marker rewrite can come after
     /// the question ended: its release took the marker away under the same
