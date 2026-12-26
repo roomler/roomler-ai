@@ -2186,6 +2186,11 @@ mod tests {
         p.b_holds_a_on_lan(true).await;
         assert_eq!(p.walks(61, &[LAN_1], &[SRFLX_1]).await, None);
         assert_eq!(held(&p), None, "it carries the pair");
+        p.at = Some(LAN_2.parse().unwrap());
+        p.b_holds_a_on_lan(true).await;
+        assert_eq!(p.walks(1, &[LAN_1, LAN_2], &[SRFLX_1]).await, None);
+        assert_eq!(held(&p).as_deref(), Some("10.1.2.3"), "the next one does");
+        p.at = Some(LAN_1.parse().unwrap());
         p.b_holds_a_on_srflx().await;
         assert_eq!(p.walks(1, &[LAN_1], &[SRFLX_1]).await, None);
         assert_eq!(held(&p).as_deref(), Some("10.1.2.3"), "on another path");
@@ -2328,6 +2333,24 @@ mod tests {
             let at = e.carrier_dst.map(|dst| dst.to_string());
             assert_eq!((e.tier, at.as_deref()), (srflx, Some(SRFLX_1)), "walk {n}");
         }
+    }
+
+    /// #3618 — a punch that has just gone out holds no address of another tier either: only a
+    /// relay gets 15 s to shake hands.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_address_waits_on_a_punch_that_is_still_open() {
+        let mut p = Pair::new().await;
+        p.at = Some(LAN_1.parse().unwrap());
+        for _ in 0..2 {
+            p.dial_and_give_up(DirectTier::Lan, Filter::Both).await;
+        }
+        p.b.remove_peer(&p.pk_a).await;
+        p.by_node.clear();
+        assert_eq!(p.walks(61, &[], &[SRFLX_1]).await, None, "a punch");
+        assert_eq!(p.by_node[&p.nid].tier, DirectTier::Srflx);
+        assert_eq!(p.b.peer_handshake_done(&p.pk_a), Some(false));
+        let got = p.walks(1, &[LAN_1], &[SRFLX_1]).await;
+        assert_eq!(got, Some((DirectTier::Lan, LAN_1.into())));
     }
 
     /// A comes back with another overlay address, or with another key. The walk that hears of
