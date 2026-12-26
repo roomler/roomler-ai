@@ -110,7 +110,8 @@ fn still(held: &[u8], original: &[u8]) -> io::Result<()> {
 }
 
 /// A new file at `tmp`, empty, with the owner, the group and the mode of the file at
-/// `path`, and with its SELinux label.
+/// `path`, and with what else says who may use it. An error where that cannot be: the
+/// file is written in place then, and keeps all of it.
 ///
 /// The owner is set only where it is another one, for that takes a right of its own.
 #[cfg(unix)]
@@ -127,41 +128,103 @@ fn create_like(path: &Path, tmp: &Path) -> io::Result<File> {
         fchown(&new, Some(wanted.uid()), Some(wanted.gid()))?;
     }
     #[cfg(target_os = "linux")]
-    copy_label(&old, &new)?;
-    // Last: a new owner takes bits out of it.
+    copy_attributes(&old, &new)?;
+    #[cfg(target_os = "macos")]
+    if has_access_list(&old)? || has_access_list(&new)? {
+        return Err(io::Error::other(
+            "it, or a new file in its folder, has an access list",
+        ));
+    }
+    // Last: a new owner changes it, and so does an access list.
     new.set_permissions(wanted.permissions())?;
     Ok(new)
 }
 
-/// A new file has the label of its folder's files, and the hosts file one of its own
-/// (`net_conf_t`). Where no SELinux runs there is none to copy.
+/// A new file has its access list, if any, and its SELinux label from its folder. The
+/// hosts file has its own: the list somebody gave it or none, and `net_conf_t`.
 #[cfg(target_os = "linux")]
-fn copy_label(old: &File, new: &File) -> io::Result<()> {
+fn copy_attributes(old: &File, new: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd as _;
-    let name = c"security.selinux".as_ptr();
-    let read = |file: &File| {
-        let mut label = vec![0u8; 1024];
-        // SAFETY: a live descriptor, a name that ends in NUL, and a buffer as long as
-        // it says.
-        let len = unsafe {
-            libc::fgetxattr(
-                file.as_raw_fd(),
-                name,
-                label.as_mut_ptr().cast(),
-                label.len(),
-            )
-        };
-        label.truncate(usize::try_from(len).unwrap_or(0));
-        label
-    };
-    let label = read(old);
-    if label.is_empty() || label == read(new) {
-        return Ok(());
+    if attribute(old, c"system.nfs4_acl")?.is_some() {
+        // The server's, and it changes with the mode.
+        return Err(io::Error::other("it has an access list of NFS"));
     }
-    // SAFETY: as above, and the value is as long as it says.
-    match unsafe { libc::fsetxattr(new.as_raw_fd(), name, label.as_ptr().cast(), label.len(), 0) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
+    for name in [c"system.posix_acl_access", c"security.selinux"] {
+        let wanted = attribute(old, name)?;
+        if wanted == attribute(new, name)? {
+            continue;
+        }
+        let new = new.as_raw_fd();
+        // SAFETY: a live descriptor, a name that ends in NUL, and a value as long as
+        // it says.
+        let rc = unsafe {
+            match &wanted {
+                Some(value) => {
+                    libc::fsetxattr(new, name.as_ptr(), value.as_ptr().cast(), value.len(), 0)
+                }
+                None => libc::fremovexattr(new, name.as_ptr()),
+            }
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// The extended attribute with this `name`. `None` where the file has none, or its file
+/// system knows none.
+#[cfg(target_os = "linux")]
+fn attribute(file: &File, name: &std::ffi::CStr) -> io::Result<Option<Vec<u8>>> {
+    use std::os::fd::AsRawFd as _;
+    // No value is longer.
+    let mut value = vec![0u8; 1 << 16];
+    // SAFETY: a live descriptor, a name that ends in NUL, and a buffer as long as it
+    // says.
+    let len = unsafe {
+        libc::fgetxattr(
+            file.as_raw_fd(),
+            name.as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+        )
+    };
+    if let Ok(len) = usize::try_from(len) {
+        value.truncate(len);
+        return Ok(Some(value));
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(None),
+        _ => Err(e),
+    }
+}
+
+/// Whether a file has an access list.
+///
+/// It is not copied to a new file: `fcopyfile`, which does that, leaves out the entries
+/// that a file has from its folder.
+#[cfg(target_os = "macos")]
+fn has_access_list(file: &File) -> io::Result<bool> {
+    use std::ffi::{c_int, c_void};
+    use std::os::fd::AsRawFd as _;
+    /// `ACL_TYPE_EXTENDED` of `<sys/acl.h>`, the one kind macOS has.
+    const EXTENDED: c_int = 0x100;
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void;
+        fn acl_free(list: *mut c_void) -> c_int;
+    }
+    // SAFETY: a live descriptor and a known kind; the list is given back once.
+    let list = unsafe { acl_get_fd_np(file.as_raw_fd(), EXTENDED) };
+    if !list.is_null() {
+        // SAFETY: the list from above, which nothing else has.
+        unsafe { acl_free(list) };
+        return Ok(true);
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::ENOENT) => Ok(false),
+        _ => Err(e),
     }
 }
 
