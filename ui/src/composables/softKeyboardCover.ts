@@ -72,7 +72,8 @@ export function watchKeyboardGone(gone: () => void): () => void {
       }, KEYBOARD_GONE_AFTER_MS)
     }
   }
-  read()
+  // Not read now: what covers the page at the opening may be the keyboard of a
+  // moment ago, on its way out.
   view.addEventListener('resize', read)
   globalThis.addEventListener('keydown', onKey, { capture: true })
   return () => {
