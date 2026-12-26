@@ -197,6 +197,8 @@ export function createMotionOnce(): (
   let openX = 0
   let openY = 0
   let silent = 0
+  /** How far the raw events moved since the last move. */
+  let since = 0
   const none = { dx: 0, dy: 0 }
   return ({ type, pointerType, movementX: dx, movementY: dy, timeStamp: at }) => {
     if (!dx && !dy) return none
@@ -212,6 +214,7 @@ export function createMotionOnce(): (
       }
       rawAt = at
       silent = 0
+      since += Math.abs(dx) + Math.abs(dy)
       openX -= dx
       openY -= dy
       return { dx, dy }
@@ -222,10 +225,18 @@ export function createMotionOnce(): (
     }
     openX += dx
     openY += dy
+    // At the same moment both have told everything. Else one is ahead, by a
+    // frame at most: without that limit, two that differ in size and never
+    // carry the same time would pile up a jump, for a silence to let out.
+    if (at === rawAt) openX = openY = 0
+    else if (since) {
+      const most = since + Math.abs(dx) + Math.abs(dy)
+      openX = Math.min(most, Math.max(-most, openX))
+      openY = Math.min(most, Math.max(-most, openY))
+    }
+    since = 0
     if (at <= rawAt) {
       silent = 0
-      // Both have told everything up to the same moment.
-      if (at === rawAt) openX = openY = 0
       return none
     }
     silent += 1

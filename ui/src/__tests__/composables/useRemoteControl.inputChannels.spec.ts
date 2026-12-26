@@ -615,6 +615,17 @@ describe('#5272 — in relative mode each count of the mouse goes out once, on t
     expect(counts()).toEqual([[3, 0], [2, 0]])
   })
 
+  // No browser measured does this: there the two tell the same and often meet.
+  it.each([['newer', 0.5], ['older', -0.5]])('saves up no jump where the raw events tell half of it and are always %s', async (_which, off) => {
+    const { v, tell, counts } = await inBrowser()
+    v.lock(true)
+    for (let i = 1; i <= 20; i++) await tell([raw(i + off, 5), move(i, 10)])
+    expect(counts()).toEqual(Array(20).fill([5, 0]))
+    // The three moves, and what one frame of both can hold.
+    await tell([move(21, 10), move(22, 10), move(23, 10)])
+    expect(counts().reduce((sum, [dx]) => sum + Number(dx), 0)).toBe(30 + 15)
+  })
+
   it('counts no motion from before the lock, and what it knew before does not hold the next lock back', async () => {
     const { v, tell, counts } = await inBrowser()
     // The mouse is moving as the browser gives the lock.
