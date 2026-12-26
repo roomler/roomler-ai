@@ -3687,6 +3687,37 @@ pub struct DispatchCtx {
 }
 
 impl Hub {
+    /// #3962 — tell the viewer whose question `session_id` is that nothing on
+    /// its device could show it (`rc:consent.no_surface`), once a session and
+    /// only while the question stands. Words alone: the question, its window
+    /// and its audit rows are untouched, so an Approve still starts the
+    /// session, and a question nobody answers ends when it would have.
+    ///
+    /// It says early what the end of the window says
+    /// (`EndReason::NoPromptSurface`), and only to a viewer the end says it
+    /// to. Under `prompt_then_email` that end is never said, since the owner is
+    /// asked too ([`Self::deliver_consent`]). A viewer from outside the
+    /// organization (FR-52) hears it when the window ends, as before.
+    fn relay_no_surface(&self, session_id: ObjectId) {
+        let Some(arc) = self.inner.sessions.get(&session_id) else {
+            return;
+        };
+        let mut s = arc.value().lock();
+        if s.phase != SessionPhase::AwaitingConsent
+            || s.consent_slot.is_none()
+            || s.consent_mode == ConsentMode::PromptThenEmail
+            || s.external
+            || s.no_surface_told
+        {
+            return;
+        }
+        let told = s.controller_tx.as_ref().is_some_and(|tx| {
+            tx.try_send(ServerMsg::ConsentNoSurface { session_id })
+                .is_ok()
+        });
+        s.no_surface_told = told;
+    }
+
     /// Multi-user P3 security — is the dispatching CONNECTION a party to the
     /// session (the controller that owns it, or the agent it targets)?
     ///
@@ -3935,6 +3966,11 @@ impl Hub {
                         });
                     }
                 }
+                Ok(())
+            }
+            (Role::Agent, ClientMsg::ConsentNoSurface { session_id }) => {
+                self.check_session_party(ctx, session_id)?;
+                self.relay_no_surface(session_id);
                 Ok(())
             }
             (
@@ -10067,7 +10103,9 @@ mod tests {
         ));
         assert!(viewer.try_recv().is_err(), "not this device's question");
 
+        // At once after the answer, before the session has moved on, and after.
         hub.deliver_consent(sid, true, None).unwrap();
+        hub.dispatch(&device, no_surface(sid)).unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(matches!(viewer.try_recv(), Ok(ServerMsg::Ready { .. })));
         hub.dispatch(&device, no_surface(sid)).unwrap();

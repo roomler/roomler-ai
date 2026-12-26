@@ -4386,6 +4386,33 @@ session's half reads both from the session dictionary
 ([`lock_state.rs:1265-1286`](../agents/roomlerd/src/lock_state.rs#L1265-L1286)).
 A Linux host does not say it yet (§5.1d).
 
+**A question nothing on the device could show (#3962).** With no panel, no app and no notification
+for it, nobody at the device sees the question. The device says so as soon as it knows
+(`rc:consent.no_surface{session_id}`,
+[`signaling.rs:1212`](../crates/remote_control/src/signaling.rs#L1212)), and the waiting page
+adds a line to its wait: the request could not be shown there, and `roomlerd consent --list` still
+approves it. Before, the viewer read it only at the window's end, up to 5 minutes later.
+
+- **It is no answer.** The question keeps its whole window, an Approve starts the session as ever, and
+  a question nobody answers still ends as `no_prompt_surface` when the window is out. No timer moves,
+  on the device, on the server or on the page.
+- **It names no cause.** A busy panel's would tell the viewer that someone else is asking.
+- **The hub relays it once a session**, from the session's own device, while the question stands
+  (`relay_no_surface`, [`hub.rs:3701`](../crates/modules/fleet/src/hub.rs#L3701)). The page shows it
+  for its own session, and only while it waits (`consentNoSurface`,
+  [`useRemoteControl.ts:6235`](../ui/src/composables/useRemoteControl.ts#L6235)).
+
+| Whose question | Told at once | At the window's end |
+|---|---|---|
+| a member of the organization, `prompt` | yes | `no_prompt_surface` |
+| a viewer from outside the organization (FR-52) | no | `no_prompt_surface` |
+| any viewer under `prompt_then_email` | no | nothing: the owner is asked too, and the session waits for them |
+
+An older server does not know the message and drops it with a debug line
+([`socket.rs:1230`](../crates/modules/fleet/src/socket.rs#L1230)), an older page has no handler for
+it, and an older device never says it. Each of the three leaves the viewer with the window's end, as
+before, so there is no capability for it.
+
 `prompt_then_email` is "and", not "then" — the mail goes out at once. What is
 sequential is the two windows: the host modal closes after the attended window
 while the emailed link keeps the full async one, so a host nobody answers hands
