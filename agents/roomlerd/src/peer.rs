@@ -2132,6 +2132,7 @@ impl Drop for AgentPeer {
 async fn detect_constrained_transport(
     pc: &Arc<RTCPeerConnection>,
     session_id: bson::oid::ObjectId,
+    viewer: &crate::encode::viewer_rate::ViewerFeedback,
 ) -> bool {
     if crate::encode::transport_is_constrained() {
         return true;
@@ -2144,6 +2145,9 @@ async fn detect_constrained_transport(
         if let Some(pair) = ice.get_selected_candidate_pair().await {
             // FR-148 P4 — a ranked-last pair waits up to 1.5 s for the move; never under `route`.
             let (pair, opening) = crate::carrier_rank::opening_pair(pc, ice, pair).await;
+            // #5290 — the re-checks hear only the viewer's reports from here on.
+            let key = crate::session_carrier::pair_key(&pair);
+            viewer.leg.opened_on(&key);
             // Loopback-TURN corp-relay (Phase 3): a relay candidate at a
             // loopback/overlay address is the local agent's own fast TURN (the
             // loopback-TURN), NOT the capped far coturn — so it must not count
@@ -2194,8 +2198,8 @@ async fn nominated_remote_ip(pc: &Arc<RTCPeerConnection>) -> Option<String> {
 /// LIVE instead of staying pinned to the guess made at pump start.
 /// `None` = no pair currently nominated (transient) — keep the last value.
 ///
-/// #5290 — for a peer-reflexive remote that no signalled relay is exactly at,
-/// the viewer's newest report of its own end decides (`viewer`,
+/// #5290 — where only a relay's port shows the relay, the viewer's newest report
+/// of its own end confirms or lifts that (`viewer`,
 /// [`crate::session_carrier::PairView::relay_by`]), and the line names what
 /// showed the relay (`relay_by`).
 #[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
@@ -2266,7 +2270,7 @@ async fn current_pair_is_relay(
     previous: bool,
     viewer: &crate::encode::viewer_rate::ViewerFeedback,
 ) -> Option<bool> {
-    use crate::session_carrier::{RelayBy, ViewerWord};
+    use crate::session_carrier::RelayBy;
     let sctp = pc.sctp();
     let dtls = sctp.transport();
     let ice = dtls.ice_transport();
@@ -2276,17 +2280,12 @@ async fn current_pair_is_relay(
     // The opening's rule (`detect_constrained_transport`), the device's own fast
     // TURN included. `None` keeps the pump's last value: the remote is
     // peer-reflexive and the relays the far end signalled could not be read at
-    // once (#5099). A flip on a read that knows nothing would lift a relayed
-    // session's clamp for 5 s.
+    // once (#5099), or it is at a relay's port alone and its viewer stopped
+    // reporting (#5290). A flip on a read that knows nothing would lift a
+    // relayed session's clamp for 5 s.
     let view = crate::session_carrier::view_on_a_pumps_path(ice, &pair, Duration::ZERO).await;
-    let local_at = format!("{}:{}", local.address, local.port);
-    let remote_at = format!("{}:{}", remote.address, remote.port);
-    let word = if crate::session_carrier::relay_behind_nat() {
-        viewer.leg.about(&format!("{local_at} {remote_at}"))
-    } else {
-        ViewerWord::Unheard
-    };
-    let mut by = view.relay_by(word)?;
+    let key = crate::session_carrier::pair_key(&pair);
+    let mut by = view.relay_by(viewer.leg.about(&key))?;
     if !by.is_relay() && overlay_remote_is_relay_tier(&remote.address, session_id).await {
         by = RelayBy::Mesh;
     }
@@ -2296,9 +2295,9 @@ async fn current_pair_is_relay(
             %session_id,
             was_relay = previous,
             now_relay = relay,
-            local_addr = %local_at,
+            local_addr = %format!("{}:{}", local.address, local.port),
             remote_typ = ?remote.typ,
-            remote_addr = %remote_at,
+            remote_addr = %format!("{}:{}", remote.address, remote.port),
             relay_by = %by.as_str(),
             "transport path changed mid-session — updating bitrate clamp (relay-escape)"
         );
@@ -4215,9 +4214,9 @@ async fn media_pump_vp9_444_dc(
     // default) and, per Change D, trip AIMD at a shallower 256 KiB buffered
     // watermark so we shed BEFORE the relay's tiny pipe backs up seconds deep.
     // Adaptive bitrate (A1) — detect THIS session's actual ICE path rather
-    // than reading the process-wide env flag. The env flag still wins as an
-    // explicit override (see `detect_constrained_transport`).
-    let mut constrained_transport = detect_constrained_transport(&pc, session_id).await;
+    // than reading the process-wide env flag, which still wins as an override.
+    let mut constrained_transport =
+        detect_constrained_transport(&pc, session_id, &viewer_report).await;
     let lanes = crate::media_deadline::Pump::start(session_id, &pc, delivery.deadline()).await;
     // FR-74 P3 — the worst quality libvpx may pick on a DIRECT transport
     // (`rc_max_quantizer`; relay keeps the uncapped 63). Resolved once: the
@@ -6994,7 +6993,7 @@ async fn media_pump_ffmpeg_dc(
     // briefly polls; the AIMD converges regardless of the initial guess.
     // Relay-escape: `mut` — the loop re-checks the selected pair periodically
     // and follows a mid-session renomination (see the block at the loop top).
-    let mut constrained = detect_constrained_transport(&pc, session_id).await;
+    let mut constrained = detect_constrained_transport(&pc, session_id, &viewer_report).await;
     let lanes = crate::media_deadline::Pump::start(session_id, &pc, delivery.deadline()).await;
     let probe =
         crate::media_probe::start(entry, &pc, &control_dc, &mut delivery, constrained).await;
@@ -12072,7 +12071,7 @@ fn attach_control_handler(
                     // road), and `rc:carrier` back on this channel.
                     //
                     // #5290 — and the pumps' own copy, for the 5 s look at their
-                    // transport: a report that names no relay is a word too.
+                    // transport: there a report that names no relay is a word too.
                     let own_relay = crate::media_deadline::ViewerRelay::of_decodestat(&val);
                     viewer_report.leg.note(own_relay);
                     if carrier.note(session_id, own_relay) {
