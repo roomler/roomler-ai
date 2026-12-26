@@ -15573,9 +15573,14 @@ export type RelayProtocol = 'udp' | 'tcp' | 'tls'
  * proxy that passes port 443 alone) must say so, on `rc:decodestat`'s `relay`.
  *
  * The `relayProtocol` of the selected pair's local candidate, when that
- * candidate's `candidateType` is `relay`: exactly `udp`, `tcp` or `tls`, and
- * `null` in every other case (no selected pair, a local candidate that is no
- * relay, a relay with no `relayProtocol`, or any other value). The selected
+ * candidate's `candidateType` is `relay` or `prflx`: exactly `udp`, `tcp` or
+ * `tls`, and `null` in every other case (no selected pair, a `host` or `srflx`
+ * local candidate, one with no `relayProtocol`, or any other value). A `prflx`
+ * that has one is this viewer's relay too (#5290): the agent reaches the relay
+ * at another address than the one it hands out, as beside a relay behind a 1:1
+ * NAT, so the browser learns its own candidate from the check's answer and
+ * Chromium keeps the relay's protocol on it. A `prflx` learnt through a NAT on
+ * a direct path has none. The selected
  * pair is the one a `transport` report names in `selectedCandidatePairId`
  * (Chromium's shape); when no `transport` report names one, the
  * `candidate-pair` whose `selected` is `true` (Firefox's shape). Pure over one
@@ -15596,7 +15601,8 @@ export function selectedRelayProtocol(report: RTCStatsReport): RelayProtocol | n
   const pair = named !== undefined ? (report.get(named) as Record<string, unknown> | undefined) : flagged
   if (!pair || pair.type !== 'candidate-pair' || typeof pair.localCandidateId !== 'string') return null
   const local = report.get(pair.localCandidateId) as Record<string, unknown> | undefined
-  if (!local || local.type !== 'local-candidate' || local.candidateType !== 'relay') return null
+  if (!local || local.type !== 'local-candidate') return null
+  if (local.candidateType !== 'relay' && local.candidateType !== 'prflx') return null
   const p = local.relayProtocol
   return p === 'udp' || p === 'tcp' || p === 'tls' ? p : null
 }

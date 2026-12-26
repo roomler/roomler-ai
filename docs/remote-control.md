@@ -5789,7 +5789,9 @@ off the mesh a `turn` that the agent's own read gives is a session whose flag is
 - **FR-148 AC33's reconciliation (below) still moves none of these readers.** The class and the path
   memory's key read the pair themselves, and the flag does too, so a `turn` that only the viewer's
   report gives is a record that no decision reads. That is the relay reached from its private side,
-  whose prflx address nobody signalled. Whether the flag should follow it is the rate path's question.
+  whose prflx address nobody signalled. Its browser learns its own candidate as `prflx` too, and since
+  #5290 the viewer reports that candidate's relay protocol as well, so such a session reads `turn`.
+  Whether the flag should follow it is the rate path's question.
 
 The agent still reads the pair once, after the settle. A relay candidate that reaches the agent
 after that read changes no recorded value and writes no second carrier line, so it moves neither
@@ -7480,7 +7482,7 @@ AC33 the session's carrier reads it too, from a copy of its own
 
 | Key | Value | Absent |
 |---|---|---|
-| `relay` | exactly one of `udp`, `tcp` or `tls`: the `relayProtocol` of the selected pair's local candidate, when that candidate's `candidateType` is `relay` | with no pair selected, a local candidate that is not a relay, a relay with no `relayProtocol`, or any other value. Absent is no report, never `udp` |
+| `relay` | exactly one of `udp`, `tcp` or `tls`: the `relayProtocol` of the selected pair's local candidate, when that candidate's `candidateType` is `relay`, or `prflx` (#5290: the viewer's relay, which the agent reaches at another address than the one the relay hands out, [§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)) | with no pair selected, a `host` or `srflx` local candidate, a `relay` or `prflx` one with no `relayProtocol`, or any other value. Absent is no report, never `udp` |
 
 | Piece | Rule | Where |
 |---|---|---|

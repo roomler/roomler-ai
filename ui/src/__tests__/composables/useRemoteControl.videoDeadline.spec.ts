@@ -326,6 +326,12 @@ describe('FR-148 P4b-3b — the page reports its relay on each rc:decodestat', (
     window()
     expect(decodestats().at(-1)!.relay).toBe('tls')
 
+    // #5290: the same relay, learnt by the browser as peer-reflexive.
+    FakePc.stats = selectedLocal({ candidateType: 'prflx', relayProtocol: 'udp' })
+    await vi.advanceTimersByTimeAsync(500)
+    window()
+    expect(decodestats().at(-1)!.relay).toBe('udp')
+
     FakePc.stats = selectedLocal({ candidateType: 'prflx' })
     await vi.advanceTimersByTimeAsync(500)
     window()
