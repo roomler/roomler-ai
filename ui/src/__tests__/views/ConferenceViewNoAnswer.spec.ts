@@ -49,6 +49,11 @@ vi.mock('mediasoup-client', () => {
             resolve({ id, kind: track.kind, track, pause() {}, resume() {}, close() {} })
           ask!({ kind: track.kind, rtpParameters: {}, appData }, made, reject)
         }),
+      consume: async (made: { id: string; producerId: string; kind: 'audio' | 'video' }) => ({
+        ...made,
+        track: new FakeTrack(made.kind),
+        close() {},
+      }),
     }
   }
   return {
@@ -216,6 +221,7 @@ beforeEach(() => {
   markSignedIn()
   vi.stubGlobal('WebSocket', FakeSocket)
   vi.stubGlobal('fetch', vi.fn(rest))
+  vi.stubGlobal('MediaStream', FakeStream)
   sockets = []
   members = new Set()
   calls = []
@@ -272,6 +278,11 @@ beforeEach(() => {
         name: 'room-call',
         component: ConferenceView,
         meta: { remountOn: 'roomId' },
+      },
+      {
+        path: '/tenant/:tenantId/agent/:agentId/remote',
+        name: 'agent-remote',
+        component: { render: () => h('div', 'remote control') },
       },
       { path: '/tenant/:tenantId', name: 'tenant-home', component: { render: () => h('div', 'home') } },
     ],
@@ -389,20 +400,19 @@ describe('#5302: the media server does not answer', () => {
     expectInCall()
   })
 
-  it("another person's track: the next one is asked for at once", async () => {
-    answers.set('media:consume', (frame) =>
-      frame.data?.producer_id === 'p1' ? unanswered('media:consume')(frame) : [],
-    )
+  it('a join the server refuses: the page asks once more, and then says what the server said', async () => {
+    answers.set('media:join', () => [
+      { type: 'media:error', data: { message: 'Not a participant of this call' } },
+    ])
     await openCallPage()
+    clocks()
     await clickJoin()
-    for (const producer_id of ['p1', 'p2']) {
-      sockets[0]!.hears({
-        type: 'media:new_producer',
-        data: { producer_id, user_id: 'u2', connection_id: 'c9', kind: 'audio' },
-      })
-    }
-    await settle()
-    expect(sent('media:consume').map((f) => f.data?.producer_id)).toEqual(['p1', 'p2'])
+    await pass(10_000)
+    expect(sent('media:join')).toHaveLength(2)
+    expect(said()).toBe('')
+    await pass(10_000)
+    expectJoinFailed('Not a participant of this call')
+    expect(sent('media:join')).toHaveLength(2)
   })
 
   it('no word from the server at all: the page says so after its own wait', async () => {
@@ -413,6 +423,63 @@ describe('#5302: the media server does not answer', () => {
     expect(said()).toBe('')
     await pass(10_000)
     expectJoinFailed('The server did not answer in time — please try again')
+  })
+})
+
+describe("#5302: another person's track is given up", () => {
+  /** The server gives up the first `times` asks for p1, and answers every other. */
+  function givesUp(times: number) {
+    answers.set('media:consume', (frame) => {
+      const { producer_id } = frame.data as { producer_id: string }
+      if (producer_id === 'p1' && times-- > 0) return unanswered('media:consume')(frame)
+      const data = { id: `to-${producer_id}`, producer_id, kind: 'audio', rtp_parameters: {} }
+      return [{ type: 'media:consumer_created', data }]
+    })
+  }
+  /** In a call with others: p1 is the first one's microphone, p2 the second one's. */
+  async function joinOthers(others = [['p1', 'c8'], ['p2', 'c9']]) {
+    await openCallPage()
+    await clickJoin()
+    for (const [producer_id, connection_id] of others) {
+      sockets[0]!.hears({
+        type: 'media:new_producer',
+        data: { producer_id, user_id: `of-${connection_id}`, connection_id, kind: 'audio' },
+      })
+    }
+    await settle()
+  }
+  const asked = () => sent('media:consume').map((f) => f.data?.producer_id)
+  const heard = () => [...conference.remoteStreams.keys()]
+
+  it('once: it is asked for once more, and comes', async () => {
+    givesUp(1)
+    await joinOthers()
+    expect(asked()).toEqual(['p1', 'p1', 'p2'])
+    expect(heard()).toEqual(['c8', 'c9'])
+    expect(console.error).not.toHaveBeenCalled()
+  })
+
+  it('twice: one plain line in the console, and the next one is asked for at once', async () => {
+    givesUp(2)
+    await joinOthers()
+    expect(asked()).toEqual(['p1', 'p1', 'p2'])
+    expect(heard()).toEqual(['c9'])
+    expect(vi.mocked(console.error).mock.calls.map(([line]) => line)).toEqual([
+      "[conference] another person's track did not come, and the call goes on without it:",
+    ])
+  })
+
+  it('the call was joined again meanwhile: the old ask is not asked again', async () => {
+    answers.set('media:consume', () => [])
+    await joinOthers([['p1', 'c8']])
+    expect(asked()).toEqual(['p1'])
+    sockets[0]!.hears({ type: 'media:room_closed', data: { room_id: 'A', reason: 'rehomed' } })
+    await settle()
+    expect(sent('media:join')).toHaveLength(2)
+    expectInCall()
+    sockets[0]!.hears(unanswered('media:consume')({ type: 'media:consume' })[0]!)
+    await settle()
+    expect(asked()).toEqual(['p1'])
   })
 })
 
@@ -431,6 +498,14 @@ describe("#5302: the failed join's leave is not answered", () => {
   }
 
   it('the Join button waits 5 s for it, and the leave that comes late does not end the next join', async () => {
+    // A join reads the call's list once. It gives the tiles their names.
+    const rooms = useRoomStore()
+    vi.mocked(rooms.fetchParticipants).mockImplementation(async () => {
+      rooms.participants = [{ user_id: 'u2', display_name: 'Second person' }] as never
+      return rooms.participants
+    })
+    const names = () => rooms.participants.map((p) => p.display_name)
+
     await failedJoin()
     await pass(4_900)
     expect(joinWaits()).toBe(true)
@@ -447,22 +522,54 @@ describe("#5302: the failed join's leave is not answered", () => {
     await settle()
     expectInCall()
     expect(calls).toEqual(['start', 'join c1', 'leave c1', 'start', 'join c2'])
+    expect(names()).toEqual(['Second person'])
 
     // The late leave arrives now.
     leaveArrives!()
     await settle()
     expect([...members], 'who the server has in the call').toEqual(['c2'])
+    expect(names(), 'the names of the call the page is in').toEqual(['Second person'])
     expectInCall()
     expect(sockets).toHaveLength(2)
   })
 
-  it('the person is in another call by then: its socket stays', async () => {
-    await failedJoin()
+  /** The person opens another page while the leave is out. */
+  async function open(path: string) {
     // Vuetify's back-button guard passes a navigation on from a timer.
-    const opened = router.push('/tenant/T/room/B/call')
+    const opened = router.push(path)
     await pass(1)
     await opened
     await settle()
+  }
+
+  it('the person is joining another call by then: that join keeps its socket', async () => {
+    await failedJoin()
+    await open('/tenant/T/room/B/call')
+    // The server has them in B's call, and the page is not in its media yet.
+    const rooms = useRoomStore()
+    let roomRead!: (room: never) => void
+    vi.mocked(rooms.fetchRoom).mockReturnValueOnce(new Promise((read) => (roomRead = read)))
+    await clickJoin()
+    expect(calls).toEqual(['start', 'join c1', 'leave c1', 'start', 'join c1'])
+    expect(conference.roomId).toBeNull()
+    await pass(6_000)
+    expect(sockets).toHaveLength(1)
+    roomRead(null as never)
+    await settle()
+    expect(conference.roomId).toBe('B')
+    expectInCall()
+  })
+
+  it('the person is on a remote-control page by then: the socket of its session stays', async () => {
+    await failedJoin()
+    await open('/tenant/T/agent/D/remote')
+    await pass(6_000)
+    expect(sockets).toHaveLength(1)
+  })
+
+  it('the person is in another call by then: its socket stays', async () => {
+    await failedJoin()
+    await open('/tenant/T/room/B/call')
     await clickJoin()
     expectInCall()
     await pass(6_000)

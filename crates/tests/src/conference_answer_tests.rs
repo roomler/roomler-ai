@@ -86,6 +86,64 @@ async fn call_with_a_member(app: &TestApp) -> (SeededTenant, UserWs, UserWs, Str
     (tenant, host, page, c1)
 }
 
+/// A call whose router does not come. It has begun all the same, so its
+/// members hear of it, as of any other call: the next start finds the call in
+/// progress and tells no one. The first join asks for the router again.
+#[tokio::test]
+async fn a_call_whose_router_does_not_come_is_told_to_its_members() {
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("router").await;
+    let room = &tenant.rooms[0].id;
+    let (admin, member) = (&tenant.admin.access_token, &tenant.member.access_token);
+    let post = async |action: &str, token: &str, body: Value| {
+        let path = format!("/api/tenant/{}/room/{room}/{action}", tenant.tenant_id);
+        app.auth_post(&path, token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    };
+    // The member is a member of the room, so its call's notices are theirs.
+    assert_eq!(post("join", member, json!({})).await.status().as_u16(), 200);
+    let (mut page, _) = connect_user_ws_conn(&app, member).await;
+
+    let held = conf(&app).room_manager.hold_answers("create_router");
+    let started = post("call/start", admin, json!({})).await;
+    let told = next_frame_of(&mut page, "room:call_started").await;
+    assert_eq!(told["data"]["room_id"], room.as_str(), "{told}");
+    assert_eq!(started.status().as_u16(), 200, "call/start");
+    drop(held);
+
+    let (mut host, connection) = connect_user_ws_conn(&app, admin).await;
+    let joined = post("call/join", admin, json!({ "connection_id": connection })).await;
+    assert_eq!(joined.status().as_u16(), 200, "call/join");
+    media_join(&mut host, room).await;
+}
+
+/// A join that opens the call's media room, as the first one does on a pod
+/// that took the call over, and gets no router: the page is told that its join
+/// failed, and the join it sends then opens the room.
+#[tokio::test]
+async fn a_join_that_gets_no_router_is_told_and_the_next_one_opens_the_room() {
+    let app = TestApp::spawn().await;
+    let (tenant, _host, mut page, connection) = call_with_a_member(&app).await;
+    let room = &tenant.rooms[0].id;
+    let rooms = &conf(&app).room_manager;
+    rooms.remove_room(&bson::oid::ObjectId::parse_str(room).unwrap());
+
+    let held = rooms.hold_answers("create_router");
+    send(&mut page, "media:join", json!({ "room_id": room })).await;
+    assert_not_answered(&mut page, "media:join").await;
+    assert_eq!(rooms.room_count(), 0, "a room with no router");
+    drop(held);
+
+    media_join(&mut page, room).await;
+    assert!(
+        rooms.get_connection_room(&connection).is_some(),
+        "the next join holds no seat"
+    );
+}
+
 /// The report: a join's first track is not answered, and the person leaves.
 /// The page hears that its track failed, and the leave is acted on while the
 /// worker is still silent: the other person sees them go. The answer that
