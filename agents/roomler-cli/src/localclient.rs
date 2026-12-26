@@ -801,6 +801,9 @@ fn print_why(p: &PeerInfo) {
             w.relayed_instead_strikes
         );
     }
+    for line in w.tiers.iter().filter_map(lost_data_line) {
+        println!("{line}");
+    }
     if let Some(s) = w.forced_derp_s {
         // Deliberately spelled out. The pin selects which RELAY FLAVOUR this
         // pair uses; it does NOT hold the pair off a direct tier —
@@ -834,10 +837,25 @@ fn print_why(p: &PeerInfo) {
     }
     if w.relayed_instead_s.is_none()
         && w.forced_derp_s.is_none()
-        && w.tiers.iter().all(|t| t.eligible)
+        && w.tiers
+            .iter()
+            .all(|t| t.eligible && t.lost_data_s.is_none())
     {
         println!("  No hold-down is active: every tier is eligible.");
     }
+}
+
+/// #3618 — an address of the peer's that this device passes by because its path lost data.
+/// Unlike the `HELD DOWN` of a follow, it is about one address, and nobody relayed instead:
+/// the device asked, the path passed the handshake, and no data came.
+fn lost_data_line(t: &TierWhy) -> Option<String> {
+    let (s, ip) = (t.lost_data_s?, t.lost_data_ip.as_deref()?);
+    Some(format!(
+        "  HELD OFF  {} {ip} for {s}s more: this path passed a handshake and lost the\n\
+         \x20           data. Only this address is held. Another one of the peer's is tried in\n\
+         \x20           its place. Look at a firewall or a VPN on the path, at either end.",
+        t.tier
+    ))
 }
 
 /// One row of the `why` TIER table. #2089 — a tier with no dialable
@@ -4056,7 +4074,31 @@ mod tests {
             penalty: 0.0,
             score: 330.0,
             fails: 0,
+            lost_data_s: None,
+            lost_data_ip: None,
         }
+    }
+
+    /// #3618 — the line names the tier and the address, and does not say that the peer
+    /// relayed. A tier whose next address is dialled in its place has the line too.
+    #[test]
+    fn an_address_held_for_lost_data_is_named_and_the_peer_is_not_blamed() {
+        let mut t = tier_row("lan", true, Some(true));
+        assert_eq!(lost_data_line(&t), None);
+        (t.lost_data_s, t.lost_data_ip) = (Some(174), Some("192.0.2.7".into()));
+        let line = lost_data_line(&t).unwrap();
+        for must in [
+            "HELD OFF  lan 192.0.2.7 for 174s",
+            "lost the",
+            "Only this address",
+        ] {
+            assert!(line.contains(must), "{must:?}: {line}");
+        }
+        for never in ["relay", "derp", "PEER"] {
+            assert!(!line.contains(never), "{never:?}: {line}");
+        }
+        (t.eligible, t.blocked_by) = (false, Some("loses-data".into()));
+        assert!(why_tier_row(&t).ends_with("   loses-data"));
     }
 
     /// #2089 — the row that misled on 2026-10-11: `public` behind NAT is

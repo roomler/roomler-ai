@@ -101,8 +101,9 @@ impl OverlayRuntime {
             None => path::Incumbent::None,
         };
         let monitor_inbound = self.shadow(|s| {
+            let src = inb.src.ip();
             s.mon
-                .inbound_init(&node_id, tier, incumbent, make_before_break, now)
+                .inbound_init(&node_id, tier, src, incumbent, make_before_break, now)
         });
         let record_inbound = |legacy: Option<path::PathAction>| {
             if let Some(m) = monitor_inbound {
