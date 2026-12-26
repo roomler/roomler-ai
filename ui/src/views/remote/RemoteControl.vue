@@ -313,7 +313,11 @@
            during a connected session — the phone use case is the
            main driver but desktop operators have asked for it too
            (the field-test host use case where the user types the host's
-           username during an unlock from another PC). -->
+           username during an unlock from another PC).
+           #5277 — while it is open, a press does not take the focus from the
+           keyboard's own field: that blur closed it, and the click of the same
+           press opened it again. A click with no press (Enter, Space, a screen
+           reader) is as before. -->
       <v-btn
         v-if="rc.phase.value === 'connected'"
         icon
@@ -323,6 +327,7 @@
         :color="mobileKeyboardOpen ? 'primary' : undefined"
         :aria-label="mobileKeyboardOpen ? 'Hide soft keyboard' : 'Show soft keyboard'"
         :title="mobileKeyboardOpen ? 'Hide keyboard' : 'Show keyboard'"
+        @pointerdown="mobileKeyboardOpen && $event.preventDefault()"
         @click="mobileKeyboardOpen = !mobileKeyboardOpen"
       >
         <v-icon>mdi-keyboard</v-icon>
@@ -2133,7 +2138,7 @@
             data-testid="rc-clipboard-autosync-blocked"
           >
             The browser does not let this page read your clipboard, so what you copy here is not sent to the device by
-            itself. To allow it in Chrome: menu, Site controls, Permissions, Clipboard.
+            itself. To allow it in Chrome: menu, Page info, Permissions, Clipboard.
           </div>
           <!-- FR-13 (#789): mac hosts only — Ctrl chords translate to Cmd
                (copy/paste work); switch OFF to send literal Ctrl for

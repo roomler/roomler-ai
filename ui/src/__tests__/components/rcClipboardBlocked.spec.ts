@@ -59,7 +59,9 @@ describe('#2947: a browser that does not let the page read the clipboard', () =>
     expect(captioned({ coarsePointer: true, blocked: false })).toBe(false)
     expect(captioned({ coarsePointer: true, blocked: true, on: false })).toBe(false)
     const text = byTestId('rc-clipboard-autosync-blocked')!.loc.source
-    expect(text).toMatch(/Site controls/)
+    // The words of Chrome for Android 149's own menu (read in the emulator).
+    expect(text.replace(/\s+/g, ' ')).toContain('menu, Page info, Permissions, Clipboard')
+    expect(text).not.toMatch(/Site controls/)
     expect(text).not.toMatch(/address bar/)
   })
 

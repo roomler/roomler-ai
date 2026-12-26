@@ -3900,6 +3900,20 @@ keyboard button, the toolbar's ▾ and the phone's own key close the keyboard. T
 browser moves no focus here: the picture prevents the default of each press. With
 the keyboard open and the pointer inside, a key has one owner as in the table above.
 
+**Each of the three closes it in its own way** (#5277):
+
+| What the person does | What the page gets | How it closes |
+|---|---|---|
+| presses the keyboard button | a press, then a click | the press leaves the focus in the field while the keyboard is open, and the click closes it. Without that the field's blur closed it, and the click of the same press opened it again |
+| presses the toolbar's ▾ | a press | the press closes it |
+| uses the phone's Back key or the keyboard's own arrow | nothing: the field keeps the focus | `softKeyboardCover.ts` reads how much of the layout is covered (`visualViewport`). At least 120 px covered, then nothing for 400 ms, and the keyboard is gone |
+
+The last reading says nothing where it cannot know: the key row stays with a
+hardware keyboard (none ever covered the page, or a hardware key was typed), for
+the browser's own bar, while the person zooms, after a turn until a keyboard
+covers the page again, and in a browser without `visualViewport`. A change from a
+docked to a floating keyboard reads as gone, once.
+
 **No key but a modifier can be held on the host from that field.** Each is let go at its press
 (#2888), so a held arrow is a row of presses at the browser's rate. For moving a cursor or
 scrolling that is the same; a game would notice. With the soft keyboard closed a key is held as
