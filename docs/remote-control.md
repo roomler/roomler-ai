@@ -4591,7 +4591,7 @@ daemon (the config surface notes changes apply on the next start). Making a
 device auto-grant is a device-owner decision the server cannot make for it.
 
 **Prompt surfaces.** A chain, logged per prompt (`native`, `companion`, `notified` and `have_surface` on one line). The X11
-panel connects to its display once, when the daemon starts, and keeps that connection for the process's life (#2029):
+panel connects to its display for a question, never at the daemon's start, and closes the connection after it (#2029, below):
 
 1. **native** — the daemon draws the panel itself. Windows
    (`viewer-indicator`, and `WDA_EXCLUDEFROMCAPTURE` so the requester cannot
@@ -4904,6 +4904,43 @@ is not `native`, so a new word would have a companion that starts late ask the
 question a second time. The helper's D-Bus work runs on a plain thread, because
 zbus's blocking API panics on a runtime thread: the first candidate's helper
 panicked there before it posted anything. Kill switch `ROOMLERD_NOTIFY_CONSENT=0`.
+
+⚠️ **The X11 panel connects only while it asks** (#2029). On GNOME Wayland the X
+server is an Xwayland that starts for its first client and ends some time after
+its last. Until #2029 the panel connected when the daemon started and held that
+connection for the process's life, so every start of a per-user daemon started an
+Xwayland and kept it, and whether a question had this panel depended on how the
+daemon had last started. Now the display is looked at when a question is asked
+(`may_connect`, `agents/roomlerd/src/indicator/x11_ask.rs`):
+
+| Session of the daemon's environment | The display | The question |
+|---|---|---|
+| Wayland (`XDG_SESSION_TYPE`, or a `WAYLAND_DISPLAY` where it says neither `wayland` nor `x11`) | an Xwayland runs on `DISPLAY`, read from `/proc` | the panel |
+| Wayland | none runs, or the read fails | no connect, which would start one: the companion, then the notification |
+| X11, or an environment that says neither | `DISPLAY` is set | the panel |
+| any | no `DISPLAY`, or the daemon's own virtual desktop | no panel, as before |
+
+- One question makes one connection, on a thread of its own, and never a second
+  try. An Xwayland that ends between the look and the connect is started again by
+  that connect, once, for one question.
+- `native = true` means that the X server answered that the drawn window is on
+  the screen. If it has not within 2 s (`UP_WITHIN`), the question goes on to the
+  companion, and a connect that answers later shows nothing and closes. While one
+  connect hangs, no other is made.
+- Those 2 s are not spent on the signalling loop. For remote control and for an
+  exec command, the panel, the marker and what is behind them go up beside the
+  loop where the panel opens for the question
+  (`beside_the_loop_or_on_it`, `agents/roomlerd/src/signaling.rs`). Windows and
+  macOS keep their order: the loop waits for the panel's answer and the marker.
+  The question's window runs from the request either way: those 2 s run beside it,
+  so it ends when it did, before the hub's own timer.
+- A question that ends before its panel is up (answered through `roomlerd
+  consent`, withdrawn, or its socket closed) never comes up, leaves no marker and
+  starts no companion.
+- `ROOMLERD_CONSENT_PANEL_PER_QUESTION=0` is the kill switch: the panel connects
+  when the daemon starts and holds that connection, as before #2029.
+- Where the companion runs on GNOME it runs under Xwayland itself (`prefer_x11`),
+  so an Xwayland there is the app's, not the daemon's.
 
 ⚠️ **The X11 panel's unmap must be flushed** (FR-93 P6a). x11rb buffers
 requests, and the panel's loop flushed only when it repainted, which it stops

@@ -286,10 +286,10 @@ fn told_with(aware: bool, facts: impl FnOnce() -> Facts) -> Option<InputReach> {
 /// what starts one. The brief reads every minute, so on a Wayland desktop it
 /// connects only to an Xwayland already running (found in `/proc`), and with
 /// none it reads "no X server". An X11 session cannot exist without its
-/// server, so there connecting starts nothing. (Measured on GNOME 50: a daemon
-/// RESTART starts an Xwayland on 0.4.129 and on this build alike, because the
-/// x11 consent panel connects at start, `indicator/x11.rs`. A boot does not.
-/// This rule keeps the brief from adding to that.)
+/// server, so there connecting starts nothing. (The x11 consent panel keeps the
+/// same rule since #2029, at each question, `indicator/x11_ask.rs`. Until then
+/// it connected at the daemon's start, so on GNOME 50 a RESTART started an
+/// Xwayland, and a boot did not.)
 ///
 /// #2473 — `auto_system`: the plan says a root daemon's automatic system
 /// capture (FR-95, FR-113) would open (`capture::ArmFacts::auto_system`). Its

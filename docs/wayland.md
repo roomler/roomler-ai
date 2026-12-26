@@ -157,7 +157,11 @@ prompt surfaces are FR-27's chain ([`remote-control.md`](remote-control.md)
 
 A per-user daemon whose own panel cannot open (no Xwayland) starts the
 companion for the prompt from P6b, through the user's own systemd manager. On
-0.4.135 that launch waited on polkit and failed after 25 s.
+0.4.135 that launch waited on polkit and failed after 25 s. Since #2029 the daemon's
+start no longer starts an Xwayland for its panel: the panel connects for a
+question alone, and on Wayland only to an Xwayland that runs already
+([`remote-control.md`](remote-control.md#112-consent) §11.2, "The X11 panel
+connects only while it asks").
 
 Where neither a panel nor the companion can show the question, the daemon posts
 it as the desktop's own notification (P6f), from inside the person's session, at
@@ -224,4 +228,5 @@ ones that decide this page:
 | — | `ROOMLERD_SESSION_WATCH` | on | the user-switch notice (`session_away`); off = the last frame stays, with no reason |
 | — | `ROOMLERD_SLEEP_NOTICE` | on | the sleep notice (`host_sleep`) and the logind delay inhibitor that gives it time; off = a sleeping computer says nothing, as before P5h |
 | — | `ROOMLERD_NOTIFY_CONSENT` | on | a consent question no panel or companion can show goes to the desktop's notification (P6f); off = `no_prompt_surface` there, as before |
+| — | `ROOMLERD_CONSENT_PANEL_PER_QUESTION` | on | the daemon's own X11 panel connects to its display for a question and closes the connection after it (#2029); off = it connects when the daemon starts and holds that connection, which keeps an Xwayland running |
 | — | `ROOMLERD_VIEWING_NOTICE` | on | a session on the DRM arm, which no compositor indicator shows, starts the companion, else posts a being-viewed notification with Disconnect (P6g). Since #2531 the banner counts only once the companion has read the session within 6 s, and the notification goes up when it has not, or when it stops reading; off = nothing at the screen, as before |
