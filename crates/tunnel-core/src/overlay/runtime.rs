@@ -6869,24 +6869,30 @@ mod tests {
     /// #2819: the peer did not answer over `/derp` a moment ago, and now the pair loses
     /// TURN as well. A relay is asked for in the same sweep, beside the floor: to wait on
     /// `/derp` for the answer that did not come would leave the pair with nothing for 45 s.
+    /// The same for a pair that has not asked, because another one's question was lost.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_pair_unanswered_over_derp_asks_for_a_relay_at_once() {
-        let mut g = GiveUp::new().await;
-        g.on_a_dead(DirectTier::Relay, Some(RelayKind::Turn)).await;
-        let now = Instant::now();
-        let relay = g.relay.as_mut().unwrap();
-        assert!(relay.note_too_small(g.nid, now));
-        relay.note_stamp_probe_failed(g.nid, now);
-        g.sweep().await;
-        assert!(g.asked_for_a_relay());
-        assert_eq!(g.on(), Some(Some(RelayKind::Derp)), "its floor meanwhile");
-        let relay = g.relay.as_mut().unwrap();
-        let grant = relay.grant_accept(g.nid, vec![], "pair".into());
-        assert!(grant.is_some(), "and the relay is still wanted");
-        // It does not rest on that floor, so nothing long goes ahead there: lost, it
-        // would hold up the node's other pairs.
-        while let Ok((_, frame)) = g.on_derp.try_recv() {
-            assert!(frame.len() < 300, "{} B", frame.len());
+        for asked in [None, Some(ObjectId::new())] {
+            let mut g = GiveUp::new().await;
+            g.on_a_dead(DirectTier::Relay, Some(RelayKind::Turn)).await;
+            let now = Instant::now();
+            let relay = g.relay.as_mut().unwrap();
+            assert!(relay.note_too_small(g.nid, now));
+            if let Some(another) = asked {
+                assert!(relay.note_too_small(another, now));
+            }
+            relay.note_stamp_probe_failed(asked.unwrap_or(g.nid), now);
+            g.sweep().await;
+            assert!(g.asked_for_a_relay(), "another one's question: {asked:?}");
+            assert_eq!(g.on(), Some(Some(RelayKind::Derp)), "its floor meanwhile");
+            let relay = g.relay.as_mut().unwrap();
+            let grant = relay.grant_accept(g.nid, vec![], "pair".into());
+            assert!(grant.is_some(), "and the relay is still wanted");
+            // It does not rest on that floor, so nothing long goes ahead there: lost, it
+            // would hold up the node's other pairs.
+            while let Ok((_, frame)) = g.on_derp.try_recv() {
+                assert!(frame.len() < 300, "{} B", frame.len());
+            }
         }
     }
 
@@ -6911,6 +6917,24 @@ mod tests {
 
         g.lose_the_carrier().await;
         assert!(g.asked_for_a_relay());
+    }
+
+    /// #2819: each `/derp` carrier a pair is to rest on opens with a full packet's
+    /// bytes, the one it is rebuilt on as well: a handshake alone says nothing about a
+    /// way that loses long segments.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_floor_in_the_half_hour_opens_with_a_full_packet() {
+        let mut g = GiveUp::new().await;
+        let long = |g: &mut GiveUp| {
+            std::iter::from_fn(|| g.on_derp.try_recv().ok())
+                .filter(|(_, frame)| frame.len() == 32 + 1312)
+                .count()
+        };
+        g.on_derp_for_want_of_room().await;
+        assert_eq!(long(&mut g), 1, "the first one");
+        g.lose_the_carrier().await;
+        assert_eq!(g.on(), Some(Some(RelayKind::Derp)));
+        assert_eq!(long(&mut g), 1, "the next one");
     }
 
     /// #2819: the half hour is about the paths of one network. A rebuild of the direct

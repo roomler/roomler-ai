@@ -953,9 +953,9 @@ lose its bulk traffic after a few minutes, too.
 |---|---|---|
 | Ask | A lowered connection asks for the room back at once, then every 2 s while full packets wait for it (else with its keep-alive, every 8 s): one probe of 1,350 B, three tries. Any QUIC peer acknowledges it, whatever its release. It is the smallest size at which quinn has room for a full packet, and 6 B more than the longest one needs. A connection that was not lowered asks nothing | `overlay_datagram_transport_config` (`crates/tunnel-core/src/transport/quic.rs`), `RelayUdpSocket::asking_sizes` |
 | Heal | The probe arrives: full packets pass again, on the same carrier. Bad luck costs about a round trip, and a narrow moment is over with the first question after it | quinn |
-| Judge | No room for 10 s on end (`QUIC_NO_ROOM_DEADLINE`) with no recovery in between, and at least three probes lost in that time: the path is too small. quinn calls a probe lost only when a packet sent after it was acknowledged, so an outage is not taken for a small path. One WARN names the pair, and its row reads `stalled` | `Carrier::too_small` (`crates/tunnel-core/src/overlay/wg.rs`) |
+| Judge | No room for 10 s on end (`QUIC_NO_ROOM_DEADLINE`) with no recovery in between, and at least nine probes lost in that time (`QUIC_NO_ROOM_PROBES`), which are three searches: the path is too small. quinn calls a probe lost only when a packet sent after it was acknowledged, so an outage is not taken for a small path. One WARN names the pair, and its row reads `stalled` | `Carrier::too_small` (`crates/tunnel-core/src/overlay/wg.rs`) |
 | Move | The probe of the section above asks the peer over `/derp`, behind a frame as long as a full packet. TURN keeps the small packets until the peer answers there, and stays if it does not | `move_too_small_to_derp` (`crates/tunnel-core/src/overlay/runtime/establish.rs`), `DerpConn::open_with` (`crates/tunnel-core/src/transport/derp.rs`) |
-| Stay | For 30 minutes (`TOO_SMALL_HOLD`) a new establishment of the pair takes `/derp` and asks for no relay, while `/derp` is up and the peer has not left a probe there unanswered in the last 10 minutes (`STAMP_PROBE_BACKOFF`). Else a relay is asked for in the same sweep: one that passes small packets is better than none. The pair asks over `/derp` again once it is back, or the 10 minutes are over. Forgotten when nobody answers on a new `/derp` carrier, on a rebuild of the direct plane (another network), and when a TURN carrier got its room back; a new TURN carrier says nothing about the path | `RelayCoordinator::note_too_small`, `keeps_to_derp` (`crates/tunnel-core/src/overlay/relay_link.rs`) |
+| Stay | For 30 minutes (`TOO_SMALL_HOLD`) a new establishment of the pair takes `/derp` and asks for no relay, while `/derp` is up and the peer has not left a probe there unanswered in the last 10 minutes (`STAMP_PROBE_BACKOFF`), and no other pair's question was lost there in that time (below). Else a relay is asked for in the same sweep: one that passes small packets is better than none. The pair asks over `/derp` again once it is back, or the 10 minutes are over. Forgotten when nobody answers on a new `/derp` carrier, on a rebuild of the direct plane (another network), and when a TURN carrier got its room back; a new TURN carrier says nothing about the path | `RelayCoordinator::note_too_small`, `keeps_to_derp` (`crates/tunnel-core/src/overlay/relay_link.rs`) |
 
 ⚠️ **A handshake over `/derp` does not prove that a full packet passes there.** `/derp` is
 a TCP connection, which cuts its frames to the path where it learns the size: from the
@@ -970,15 +970,42 @@ to the relay and one on to the peer: the handshake arrives behind that frame or 
 The frame has the head of a WireGuard cookie reply and the wrong length: the peer needs
 nothing new to drop it, like the byte that opens every relay carrier, and no relay holds it
 back as it does bulk. On such a path the question itself holds up the node's `/derp` for
-those 90 s, once in 10 minutes for a pair.
+those 90 s. The narrow way out is the node's, so each of its pairs on TURN comes to the same
+question. One that was not answered keeps the others from asking for the same 10 minutes
+(`derp_takes_no_question`), and from resting on `/derp` when they are established anew. Then
+they ask together: 90 s in 10 minutes for the node, and not for each pair. Where a pair was
+answered in that time the way takes long frames, and another peer that says nothing holds
+nobody up.
 
 How well the two are told apart, measured with quinn's own code in virtual time: an hour
 each of bulk and of light traffic over a path of 60 ms, with 0.1 to 20 % of all packets
 lost, evenly or in spells of 200 ms. The verdict never fell, though quinn lowered the
 connection up to 521 times in the hour, and it was without room for at most 2.6 % of the
-time. On a path that stays small it fell 14 to 17 s after the path narrowed.
+time.
+
+Longer spells are the hard case: one that loses most packets for a second or more takes all
+probes of a search. Bulk over the same path, at 5 and 10 % mean loss, in spells of 1, 2 and
+4 s that lose 70 %, 36 h in all:
+
+| Lost probes that count as the proof | Verdicts on a path that is whole |
+|---|---|
+| three, one search (as first built) | 13 |
+| six | 11 |
+| **nine** | **1** |
+
+On a path that stays small the verdict falls about 15 s after the path narrowed with light
+traffic, and 25 s with bulk.
 
 ⚠️ What this does not cover:
+- **A radio with such spells** can still be taken for a small path. The pair then goes on over
+  `/derp`, which works, until it is established anew.
+- **A path that is whole again while `/derp` is asked** (15 s at most): the pair moves all the
+  same.
+- **A peer that is just not on `/derp`** looks like such a hop. If no other pair was answered in
+  the 10 minutes before, the node's other pairs keep TURN and their small packets for as long.
+- **The other end does not know.** One that restarts in the half hour may ask for its relay as
+  ever and take the pair back to TURN, until the next frame this end sends over `/derp` brings
+  it there again: one bounce, and small packets wait for as long as this end is silent.
 - **Each end judges what it sends.** An older peer whose own way out is small still sends
   into it for as long as its connection lives.
 - **The raw relay and the direct carriers.** They have no acknowledgement of their own, so
