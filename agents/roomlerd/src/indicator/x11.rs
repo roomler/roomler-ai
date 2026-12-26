@@ -1508,17 +1508,18 @@ mod tests {
     }
 
     /// #2029 — the session's own server runs as this daemon's account or as
-    /// root, and its account is read.
+    /// root, and its account is read. The overflow uid is no account's own.
     #[test]
     fn the_sessions_own_server_runs_as_this_account_or_as_root() {
         type Uid = fn(&UnixStream) -> std::io::Result<u32>;
         let (connection, _server) = UnixStream::pair().unwrap();
-        let rows: [(&str, Uid, u32, bool); 6] = [
+        let rows: [(&str, Uid, u32, bool); 7] = [
             ("a person's own", |_| Ok(1000), 1000, true),
             ("root's, for a person's daemon", |_| Ok(0), 1000, true),
             ("root's, for a root daemon", |_| Ok(0), 0, true),
             ("another number", |_| Ok(1001), 1000, false),
             ("another number, for a root daemon", |_| Ok(1000), 0, false),
+            ("the overflow uid", |_| Ok(65534), 65534, false),
             (
                 "not read",
                 |_| Err(std::io::ErrorKind::Other.into()),
