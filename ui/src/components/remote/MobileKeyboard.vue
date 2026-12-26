@@ -101,7 +101,8 @@
  * the planner's "v1 sends composed string only on compositionend"
  * design — per-keystroke composition deferred to a follow-up.
  */
-import { ref, watch, nextTick, computed } from 'vue'
+import { ref, watch, nextTick, computed, onBeforeUnmount } from 'vue'
+import { watchKeyboardGone } from '@/composables/softKeyboardCover'
 
 const props = defineProps<{
   open: boolean
@@ -366,6 +367,12 @@ function flushInputBuffer() {
   ta.setSelectionRange(0, 0)
 }
 
+/** #5277 — the phone's Back key and the keyboard's own arrow put the keyboard
+ *  away and leave the textarea focused, so no blur comes: the parent hears it
+ *  from here. Only while we are open. */
+let stopWatchingCover: (() => void) | null = null
+onBeforeUnmount(() => stopWatchingCover?.())
+
 /** Auto-focus the capture textarea when the parent shows us. iOS
  *  Safari requires the focus call to happen inside a user gesture;
  *  the parent toggles `open` from a tap handler, so the synchronous
@@ -373,7 +380,10 @@ function flushInputBuffer() {
 watch(
   () => props.open,
   (open) => {
+    stopWatchingCover?.()
+    stopWatchingCover = null
     if (open) {
+      stopWatchingCover = watchKeyboardGone(() => emit('close'))
       void nextTick(() => {
         captureRef.value?.focus()
       })

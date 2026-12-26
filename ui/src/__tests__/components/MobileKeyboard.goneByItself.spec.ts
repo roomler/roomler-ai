@@ -126,6 +126,24 @@ describe('#5277: with a hardware keyboard no soft keyboard ever comes, and the k
     expect(closed()).toBe(0)
   })
 
+  it('a soft keyboard that leaves for a hardware one leaves the row to it', async () => {
+    const press = (code: string, key: string) =>
+      wrapper.find('textarea').element.dispatchEvent(new KeyboardEvent('keydown', { code, key, bubbles: true }))
+    shows({ covered: 312 })
+    press('KeyA', 'a')
+    shows({ covered: 0 })
+    await later(1_000)
+    expect(closed()).toBe(0)
+  })
+
+  it("a soft keyboard's own key, which names no place on a keyboard, is no hardware key", async () => {
+    shows({ covered: 312 })
+    wrapper.find('textarea').element.dispatchEvent(new KeyboardEvent('keydown', { code: '', key: 'Unidentified', bubbles: true }))
+    shows({ covered: 0 })
+    await later(1_000)
+    expect(closed()).toBe(1)
+  })
+
   it('the person zooms in and out', async () => {
     shows({ covered: 0, scale: 2.5 })
     await later(1_000)

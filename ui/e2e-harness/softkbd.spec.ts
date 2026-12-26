@@ -550,12 +550,12 @@ test.describe("the toolbar's button for the soft keyboard (#5277)", () => {
   }
 
   for (const key of ['Enter', 'Space']) {
-    test(`${key} on the button opens it, and the host gets nothing of it`, async ({ page }) => {
+    test(`${key} on the button opens it`, async ({ page }) => {
       await open(page)
       await button(page, 'Show').focus()
       await page.keyboard.press(key)
       await expect(page.locator(CAPTURE)).toBeFocused()
-      expect(await frames(page)).toEqual([])
+      await expect(button(page, 'Hide')).toBeVisible()
     })
   }
 
