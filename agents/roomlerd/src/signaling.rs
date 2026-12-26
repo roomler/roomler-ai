@@ -335,7 +335,7 @@ pub(crate) async fn close_within_budget(
 
 /// FR-27 — how long to wait for the tray's start before deciding this host has
 /// no on-screen prompt surface. #3983: the road to the tray is asked after it,
-/// not inside it (`companion::up_for_a_question`, which asserts that both stay
+/// not inside it (`companion::verdict_for_a_question`, which asserts that both stay
 /// under `CONSENT_VERDICT_GRACE`, `crates/remote_control/src/consent.rs:149`).
 /// Bounded because the probe shells out (`launchctl`, `loginctl`, `systemd-run`,
 /// `tasklist`) and the attended prompt is already counting down against a 30 s
@@ -10083,6 +10083,9 @@ pub(crate) struct RcSurfaces {
 /// question whose control socket closed meanwhile (#2416), and one started as
 /// it was withdrawn is taken down here. A question that ended before the
 /// verdict says so in its line (#4016).
+///
+/// #3962 — a question still asked that nothing showed, and that nothing still
+/// on its way may show, is said to the hub here, once ([`tell_nothing_showed_it`]).
 pub(crate) async fn rc_surfaces_up(
     surfaces: RcSurfaces,
     indicator: &ViewerIndicator,
@@ -10099,9 +10102,13 @@ pub(crate) async fn rc_surfaces_up(
     let native = shown.native;
     let mut companion = None;
     let mut notified = false;
+    // #3962 — a tray that is only late, or up behind a closed road.
+    let mut may_yet_show = false;
     if let Some((starting, view)) = behind {
-        let up = starting.up().await;
+        let tray = starting.verdict().await;
+        let up = tray.up();
         companion = Some(up);
+        may_yet_show = tray.may_yet_show();
         // FR-93 P6f — the last on-screen surface: a desktop notification with
         // Approve and Deny, where the companion cannot show the question (none
         // installed: a system daemon on Fedora, openSUSE, Arch, aarch64; or no
@@ -10135,6 +10142,9 @@ pub(crate) async fn rc_surfaces_up(
             have_surface,
             "consent prompt surface"
         );
+        if !have_surface && !may_yet_show {
+            tell_nothing_showed_it(session_hex, outbound);
+        }
     } else {
         info!(
             session = %session_hex, native, panel, session_panel, why, ?companion, notified,
@@ -10143,6 +10153,26 @@ pub(crate) async fn rc_surfaces_up(
         );
     }
     have_surface
+}
+
+/// #3962 — the notice that nothing on this device showed the question of
+/// `session_hex`: the hub tells the viewer whose question it is, which until
+/// then heard it only when the window ended. Words alone. The question stays
+/// on the broker's books with the window it has, `roomlerd consent` still
+/// answers it, and the `rc:consent` at its end is the one it always was. A
+/// server that does not know the notice drops it, so it needs no capability.
+/// Never waited for: a full queue loses it, and the viewer hears it at the end.
+fn tell_nothing_showed_it(session_hex: &str, outbound: &mpsc::Sender<ClientMsg>) {
+    let Ok(session_id) = bson::oid::ObjectId::parse_str(session_hex) else {
+        return;
+    };
+    let told = outbound
+        .try_send(ClientMsg::ConsentNoSurface { session_id })
+        .is_ok();
+    info!(
+        session = %session_hex, told,
+        "nothing on this device could show the question; it stands its window for `roomlerd consent` (#3962)"
+    );
 }
 
 /// #3857 — FR-93 P6f's notification for an RC prompt: only where the
