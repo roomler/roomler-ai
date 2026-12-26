@@ -10291,6 +10291,42 @@ mod tests {
         );
     }
 
+    /// #3331 — the folder of the running program says which MSI it is from only while
+    /// neither MSI takes a folder. An Id all in capitals is a public property, which
+    /// `msiexec`'s command line sets: up to 0.4.261 a per-Machine install could be put
+    /// anywhere. It then took itself for a per-user one, fetched that package at every
+    /// update, stayed at its release and reported a verified update.
+    #[test]
+    fn neither_msi_takes_a_folder() {
+        for (msi, wxs) in [
+            ("per-user", include_str!("../wix/main.wxs")),
+            ("per-Machine", include_str!("../wix-perMachine/main.wxs")),
+        ] {
+            let folders: Vec<&str> = wxs
+                .split("<Directory ")
+                .skip(1)
+                .map(|rest| {
+                    let rest = rest.split_once("Id='").expect("a Directory has an Id").1;
+                    rest.split_once('\'').expect("a closing quote").0
+                })
+                .collect();
+            // The parse found them, the install folder among them.
+            assert!(folders.len() >= 3, "{msi}: {folders:?}");
+            let settable: Vec<_> = folders
+                .iter()
+                .filter(|id| **id != "TARGETDIR" && !id.contains(|c: char| c.is_lowercase()))
+                .collect();
+            assert!(
+                settable.is_empty(),
+                "{msi}: the command line can set {settable:?}"
+            );
+            assert!(
+                !wxs.contains("ConfigurableDirectory="),
+                "{msi}: a feature offers its folder"
+            );
+        }
+    }
+
     // ----- B6 regression: wizard-EXE locations are NOT classifiable ---
 
     #[cfg(target_os = "windows")]
