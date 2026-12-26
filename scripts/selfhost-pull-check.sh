@@ -33,14 +33,24 @@ SUDO=""
 CROWD=()
 trap '[ ${#CROWD[@]} = 0 ] || kill "${CROWD[@]}" 2>/dev/null' EXIT
 
+# The document's lines for a host whose connections could take one of them ("Ports a
+# connection of the host can take"). First, because a connection that already has one
+# keeps it.
+RESERVED=/proc/sys/net/ipv4/ip_local_reserved_ports
+SYSCTL_FILE=/etc/sysctl.d/90-roomler.conf
+say "reserved ports before this run: '$(cat "$RESERVED")'"
+echo "net.ipv4.ip_local_reserved_ports = $MEDIA,$RELAY" | $SUDO tee "$SYSCTL_FILE" >/dev/null
+$SUDO sysctl -p "$SYSCTL_FILE" || bad "the published ports could not be reserved"
+
 # holders: every socket of this machine that sits on one of those ports.
 holders() {
   $SUDO ss -Htuanp "( sport >= :${MEDIA%-*} and sport <= :${MEDIA#*-} ) or ( sport >= :${RELAY%-*} and sport <= :${RELAY#*-} )"
 }
 
 # crowd <tcp|udp> <first> <last>: 30 outgoing connections, held until the end, that
-# took their ports from first-last. A busy host's connections land there by chance; 30
-# out of 64 ports, half of them published, land there every time.
+# took their ports from first-last. A busy host's connections land on a published port by
+# chance; 30 out of 64 ports, half of them published, do every time, unless the
+# reservation keeps them off.
 crowd() {
   local was out ports hit p
   was="$(cat /proc/sys/net/ipv4/ip_local_port_range)"
@@ -104,9 +114,6 @@ done
 VOLS_BEFORE="$(mktemp)"
 docker volume ls -q | sort > "$VOLS_BEFORE"
 
-say "CENSUS at start: $($SUDO ss -Htan | awk '{n=split($4,a,":"); p=a[n]; if (p>=32768 && p<=60999) c[$1]++} END {for (s in c) printf "%s %d  ", s, c[s]}')"
-holders
-
 # ── a stranger's machine: no login, nothing cached ───────────────────────────
 DOCKER_CONFIG="$(mktemp -d)"
 export DOCKER_CONFIG
@@ -129,17 +136,12 @@ if ! "${DC[@]}" pull --quiet; then
   exit 1
 fi
 say "pull took $(($(date +%s) - T0)) s"
-say "CENSUS before up: $($SUDO ss -Htan | awk '{n=split($4,a,":"); p=a[n]; if (p>=32768 && p<=60999) c[$1]++} END {for (s in c) printf "%s %d  ", s, c[s]}')"
-holders
 crowd tcp 40000 40063
 crowd udp 49221 49284
 if ! "${DC[@]}" up -d; then
   bad "docker compose up -d failed"
   echo "who holds a published port:"
   holders
-  echo "RED ONLY: the same with the TCP connections gone"
-  kill "${CROWD[0]}"; sleep 2
-  "${DC[@]}" up -d 2>&1 | grep -i error
   "${DC[@]}" ps -a
   "${DC[@]}" logs --tail 40
   exit 1
@@ -254,5 +256,14 @@ for v in $(docker volume ls -q | sort | comm -13 "$VOLS_BEFORE" -); do
   bad "down -v left a volume this run created: $v $(docker volume inspect "$v" --format '{{json .Labels}} {{.CreatedAt}}')"
 done
 rm -f "$ENVF" "$OVR"
+
+# ── the reservation at boot, and the document's way back from it ─────────────
+$SUDO sysctl -qw net.ipv4.ip_local_reserved_ports=
+$SUDO systemctl restart systemd-sysctl # what reads the file at boot
+[ "$(cat "$RESERVED")" = "$MEDIA,$RELAY" ] || bad "$SYSCTL_FILE does not bring the reservation back: '$(cat "$RESERVED")'"
+$SUDO rm -f "$SYSCTL_FILE"
+$SUDO sysctl -qw net.ipv4.ip_local_reserved_ports=
+[ -z "$(cat "$RESERVED")" ] || bad "the document's way back leaves ports reserved: '$(cat "$RESERVED")'"
+
 [ "$FAIL" = 0 ] && say "the documented path works on $(uname -m)"
 exit "$FAIL"

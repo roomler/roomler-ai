@@ -103,6 +103,10 @@ image is compiled from source instead of downloaded. Skipping the `pull` costs
 you the twenty minutes the published image exists to save, and it does it
 silently.
 
+If `up -d` says `failed to bind host port … address already in use`, a connection of the
+host may be sitting on one of the ports:
+[ports a connection of the host can take](#ports-a-connection-of-the-host-can-take).
+
 > Images are published at
 > [`ghcr.io/roomler/roomler-ai`](https://github.com/orgs/roomler/packages/container/package/roomler-ai)
 > for **linux/amd64 and linux/arm64**. The tag is a manifest list, so a
@@ -284,6 +288,34 @@ on `Server selection timeout … Address: mongo:27017` and the web port answers 
 If signalling looks perfect and no video arrives, this is nearly always the
 cause. `connect_transport` succeeding proves only that the client sent its DTLS
 parameters — it says nothing about whether packets can flow.
+
+### Ports a connection of the host can take
+
+The media ports, 40000 to 40031, and the relay's, 49152 to 49252, lie in the range Linux
+gives outgoing connections a port from (32768 to 60999 by default). So any connection of the
+host can sit on one of them when `up -d` wants it, and then the server does not start:
+
+```text
+failed to bind host port 0.0.0.0:40020/tcp: address already in use
+```
+
+`sudo ss -tuanp 'sport = :40020'` names what holds the port. Tell Linux to keep the ports out
+of that range, on the Linux host itself:
+
+```bash
+cat /proc/sys/net/ipv4/ip_local_reserved_ports   # empty, unless something here reserves ports already
+echo 'net.ipv4.ip_local_reserved_ports = 40000-40031,49152-49252' | sudo tee /etc/sysctl.d/90-roomler.conf
+sudo sysctl -p /etc/sysctl.d/90-roomler.conf
+```
+
+It holds from then on, and the file brings it back after a reboot. A program that asks for one
+of these ports by number, as Docker does, still gets it; nothing else on the host changes. The
+line replaces the whole list, so if the first command printed ports, add them to it. A
+connection that already has one of the ports keeps it until it ends: then run `up -d` again.
+If you widen a range, change it here too.
+
+To take it back, delete the file and run `sudo sysctl -w net.ipv4.ip_local_reserved_ports=`,
+with what the first command printed after the `=`, or with nothing.
 
 ---
 
