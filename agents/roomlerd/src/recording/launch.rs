@@ -733,7 +733,6 @@ pub(crate) mod console {
     /// none runs on an async worker. A system that does not answer holds this
     /// one thread, however many ask.
     pub(crate) struct Console {
-        #[cfg_attr(windows, allow(dead_code))]
         last: Remembered<Seat>,
         look: Look,
         /// How long a caller that must have an answer waits for one.
@@ -756,12 +755,7 @@ pub(crate) mod console {
         /// old, with a lookup started when it is past [`CONSOLE_TTL`].
         /// [`Seat::NotKnownYet`] before the first answer.
         pub(super) fn now(&'static self) -> Seat {
-            // The old order on Windows, for the cells to be red on (#3471).
-            #[cfg(windows)]
-            let last = Some((self.look)());
-            #[cfg(not(windows))]
-            let last = self.last.now(self.look);
-            remembered(last)
+            remembered(self.last.now(self.look))
         }
 
         /// For what is DECIDED. On Linux an answer at most [`CONSOLE_TTL`] old,
@@ -773,7 +767,7 @@ pub(crate) mod console {
             #[cfg(target_os = "linux")]
             let asked = self.last.current(self.wait, self.look).await;
             #[cfg(windows)]
-            let asked = Asked::Answer((self.look)());
+            let asked = self.last.fresh(self.wait, self.look).await;
             answered(asked, self.wait)
         }
 
@@ -788,14 +782,7 @@ pub(crate) mod console {
         /// and an answer not had in time is [`Seat::NotKnownYet`], never the
         /// cached one.
         pub(super) async fn fresh(&'static self) -> Seat {
-            #[cfg(windows)]
-            let asked = match tokio::task::spawn_blocking(self.look).await {
-                Ok(seat) => Asked::Answer(seat),
-                Err(e) => Asked::Failed(e.to_string()),
-            };
-            #[cfg(not(windows))]
-            let asked = self.last.fresh(self.wait, self.look).await;
-            answered(asked, self.wait)
+            answered(self.last.fresh(self.wait, self.look).await, self.wait)
         }
     }
 
@@ -1072,7 +1059,7 @@ pub(crate) mod win {
             Ok(None) => Seat::NoPerson,
             Err(e) => {
                 tracing::debug!(%e, session, "recording: who is signed in at the console cannot be told");
-                Seat::NoPerson
+                Seat::NotKnownYet
             }
         }
     }

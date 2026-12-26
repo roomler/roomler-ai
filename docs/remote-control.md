@@ -11090,6 +11090,16 @@ another.
   dial to the hello that took over 1 s (`a step on the way to the hello
   took over 1 s`, with `step` and `took_ms`). The dial itself has 10 s,
   since a proxy that inspects TLS makes a slow one the normal case.
+- The words the hello carries ask nobody else either (step `setup.caps`).
+  One did, on a Windows service: whether a recorder can run here asked the
+  session manager who is signed in at the console, on a runtime thread, and
+  every heartbeat and every poll of the tray asked again. On a guest under
+  that load the step took 5.9, 7.4, 11.8 and 12.7 s in four starts of 0.4.261.
+  A dump of the last one showed two runtime threads in that call, and the
+  timers of the whole daemon stood still with them. It is the console lookup's
+  now, on a thread of its own, and the word never depended on the answer
+  ([recording.md](recording.md), "Who is at the screen, without holding up the
+  daemon").
 - Behind the hello the overlay's start listed the interfaces once more, on
   the same loop. That one is waited for by nothing now
   ([overlay-communication.md](overlay-communication.md), the re-attach).

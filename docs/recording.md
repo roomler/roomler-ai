@@ -614,7 +614,9 @@ flowchart TD
     D["the daemon starts a recorder<br/>(a local Record, a remote one, a listing)"] --> S{"the daemon runs as"}
     S -->|"an ordinary user,<br/>medium integrity"| I["Inherit: launched as the daemon<br/>(a per-user install, a user unit)"]
     S -->|"an elevated user<br/>(the service worker of a<br/>UAC-split administrator)"| R["RestrictedCopy:<br/>a restricted copy of the SAME token"]
-    S -->|"SYSTEM"| C{"someone signed in<br/>at the console?"}
+    S -->|"SYSTEM"| W{"did Windows say who is<br/>signed in, in time?<br/>(3 s at most, #3471)"}
+    W -->|"no answer, or<br/>the call failed"| NK
+    W -->|yes| C{"someone signed in<br/>at the console?"}
     C -->|yes| U["ConsoleUser:<br/>that person's own token"]
     C -->|"no: the console shows<br/>its sign-in screen"| LS["refused: login_screen<br/>(decision 6)"]
     S -->|"root (Linux)"| K{"did the console lookup<br/>answer in time?<br/>(3 s at most, #3830)"}
@@ -671,7 +673,7 @@ into the daemon's log: a service has no stderr of its own to share.
   `Class=user` only, so a display manager's greeter at the login screen is
   nobody to record AS. uid 0 counts as nobody too: the recorder never runs
   as root. When no person is found, a second walk asks whether ANY graphical
-  session is active, reading only `Type` and `Active` (`launch::unix::Seat`):
+  session is active, reading only `Type` and `Active` (`launch::console::Seat`):
   a greeter or root's own desktop is a **login screen** (`NoPerson`), no
   active session is `Empty`, and a `loginctl` that cannot be asked is
   `Unknown`, never "no session". ⚠️ logind's `Display=` is empty on GNOME on
@@ -762,25 +764,35 @@ logind used to stall the daemon's whole async runtime through this lookup. It
 ran on a runtime worker and held a lock while it waited. The heartbeat's
 `record_caps()` then queued behind that lock on the worker that drove the
 timers and the sockets. The daemon logged `runtime canary: a 10 ms timer woke
-late`, and every remote-control session dropped. The lookup is now built so
-that cannot happen:
+late`, and every remote-control session dropped.
+
+A Windows service asks the session manager instead, with one call
+(`WTSQueryUserToken`). It takes milliseconds, and it has no timeout. On a
+computer whose processors belonged to other work the session manager got no
+turn (#3471), and the call held a runtime worker for 12.7 s: one worker for the
+hello, which waited with it, and one for the tray's poll. The timers of the
+whole daemon stood still meanwhile.
+
+The lookup is built so that neither can happen, with one code for both
+(`launch::console`):
 
 ```mermaid
 flowchart LR
-    T["the tray's record_status,<br/>the heartbeat's record_caps()"] -->|"shown: never waits"| M["the last answer<br/>(stamped with when its<br/>lookup began)"]
-    D["a local start, the folder,<br/>a listing, a delete"] -->|"decided: at most 5 s old,<br/>else wait 3 s at most"| F
+    T["the tray's record_status,<br/>the hello's and the<br/>heartbeat's record_caps()"] -->|"shown: never waits"| M["the last answer<br/>(stamped with when its<br/>lookup began)"]
+    D["a local start, the folder,<br/>a listing, a delete"] -->|"decided: wait 3 s at most<br/>(on Linux an answer<br/>at most 5 s old will do)"| F
     P["P1f: a remote start's checks,<br/>the watch over an<br/>unattended recording"] -->|"fresh: wait 3 s at most"| F["the one lookup in flight<br/>(thread console-lookup)"]
     M -.->|"older than 5 s:<br/>start one, wait for nothing"| F
-    F -->|"loginctl walks"| L["logind"]
+    F -->|"Linux: loginctl walks"| L["logind"]
+    F -->|"Windows: WTSQueryUserToken"| S["the session manager"]
     F -->|"the lookup's own thread<br/>stores its answer"| M
 ```
 
 - **It runs on a thread of its own, one lookup at a time**, never on an async
   worker. The recording code uses `one_in_flight::Remembered`
-  (`one_in_flight.rs:290`), over #3796's `OneInFlight` (`launch::unix::CONSOLE`,
-  `recording/launch.rs:1563`). However many callers ask while a lookup hangs,
+  (`one_in_flight.rs:290`), over #3796's `OneInFlight` (`launch::console::HERE`,
+  `recording/launch.rs:743`). However many callers ask while a lookup hangs,
   only that one lookup's thread waits.
-- **No lock is held across `loginctl`.** The lookup's own thread stores its
+- **No lock is held across the lookup.** The lookup's own thread stores its
   answer, stamped with when the lookup began, so a lookup that hung answers
   for the moment it asked. The answer still lands when nobody waits for it
   any more.
@@ -789,38 +801,53 @@ flowchart LR
 
 | Read | Who | Waits | With no answer in time |
 |---|---|---|---|
-| **Shown** (`launch::decide_now`, `recording/launch.rs:328`) | the state the tray and the Recordings view poll (`record_status`); what the device advertises (the hello and the heartbeat's `record_caps()`); the remote precheck | never. It takes the last answer, however old, and starts a lookup when that answer is older than 5 s | the last answer stands. Before the first one, the state reads `available: false` with the words below. The device still advertises `available`, a capability, as at a login screen, so the viewer's Record control does not come and go with logind |
-| **Decided** (`launch::decide`, `recording/launch.rs:339`) | a local start; the folder (`record --where`); a listing and a delete done as the person | an answer at most 5 s old, else the lookup's, 3 s at most | refused with `Refusal::NotKnownYet`: "Could not tell who is signed in at this computer's screen. Try again." The files and the person socket use the same sentence for the same cause |
-| **Fresh** (`launch::decide_fresh`, `recording/launch.rs:364`, P1f) | a remote start's decision; the check before the host is asked; the launch re-check; the watch over an UNATTENDED recording | only a lookup that began after the question, 3 s at most | not confirmed, never "nobody". A start is refused, `unavailable` on the wire with the words. An unattended recording stops `session_changed`, as it does when someone signs in |
+| **Shown** (`launch::decide_now`, `recording/launch.rs:337`) | the state the tray and the Recordings view poll (`record_status`); what the device advertises (the hello and the heartbeat's `record_caps()`); the remote precheck | never. It takes the last answer, however old, and starts a lookup when that answer is older than 5 s | the last answer stands. Before the first one, the state reads `available: false` with the words below. The device still advertises `available`, a capability, as at a login screen, so the viewer's Record control does not come and go with logind |
+| **Decided** (`launch::decide`, `recording/launch.rs:348`) | a local start; the folder (`record --where`); a listing and a delete done as the person | Linux: an answer at most 5 s old, else the lookup's, 3 s at most. Windows: only a lookup that began after the question, 3 s at most, because the person of a moment ago may have signed out or switched away | refused with `Refusal::NotKnownYet`: "Could not tell who is signed in at this computer's screen. Try again." The files and the person socket use the same sentence for the same cause |
+| **Fresh** (`launch::decide_fresh`, `recording/launch.rs:365`, P1f) | a remote start's decision; the check before the host is asked; the launch re-check; the watch over an UNATTENDED recording | only a lookup that began after the question, 3 s at most | not confirmed, never "nobody". A start is refused, `unavailable` on the wire with the words. An unattended recording stops `session_changed`, as it does when someone signs in |
 
 - ⚠️ **A timeout is never "nobody".** `Seat::NotKnownYet`
-  (`recording/launch.rs:1492`) is an answer of its own. The decision table
+  (`recording/launch.rs:714`) is an answer of its own. The decision table
   reads it before the login screen and before "nobody"
-  (`recording/launch.rs:219`), and `shows_a_screen` counts it as a screen
+  (`recording/launch.rs:222`), and `shows_a_screen` counts it as a screen
   someone may be at, whatever the recorder could reach
-  (`recording/launch.rs:1549`). `Seat::Unknown`, a `loginctl` that cannot run
+  (`recording/launch.rs:1854`). `Seat::Unknown`, a `loginctl` that cannot run
   at all, is unchanged. The wait is `CONSOLE_LOOKUP_WAIT`
-  (`recording/launch.rs:1468`).
+  (`recording/launch.rs:683`).
+- ⚠️ **Nor is a call that failed, on Windows** (#3471, `launch::win::signed_in_at`,
+  `recording/launch.rs:1050`). "Nobody is signed in" is one error of
+  `WTSQueryUserToken` (`ERROR_NO_TOKEN`), and every other one says nothing about
+  who is there. It is `Seat::NotKnownYet` too: a start is refused, and the state
+  never shows it as a sign-in screen.
+- **What a Windows service advertises never depended on the answer.** It says
+  `available` with a person signed in, with nobody, and before it knows
+  (`RecordingManager::available_remote`, `recording/manager.rs:284`).
+  So a hello that did not wait owes the server no correction later.
+- **Whoever asks waits longer than the lookup.** The 3 s are the device's wait
+  for one question. A viewer's start and a local client's request have no limit
+  of their own, so the refusal arrives, with its words.
 - **An attended recording is never asked.** The watch over a remote recording
   asks who is signed in only while the recording is unattended: `follow`
-  (`recording/remote.rs:2142`), and `grace_watch` for a detached recording
+  (`recording/remote.rs:2146`), and `grace_watch` for a detached recording
   (`recording/remote.rs:430`). A local recording has no watch at all. So a
   person's own recording, or a recording of their screen with the banner up,
   runs on through a hung logind. logind cannot switch sessions while it hangs.
+  A Windows service never records unattended, so there the watch never asks.
 - **The launch is off the runtime too.** Launching the recorder as the person
   finds their session with the same `loginctl` walk
   (`launch::unix::spawn_session_user`) and their account through NSS
   (`exec::drop_to_std`). So `launch::spawn` runs on a blocking thread, for a
-  start (`recording/manager.rs:705`) and for `record --where`
-  (`recording/manager.rs:1039`). No timeout surrounds it: a recorder spawned
+  start (`recording/manager.rs:709`) and for `record --where`
+  (`recording/manager.rs:1043`). No timeout surrounds it: a recorder spawned
   after its caller had given up would run with nothing holding it. #3855 — the
   account itself is looked up 1.5 s at most, through the one lookup in flight
   for that account that exec and SSH ask too (`docs/roomler-ssh.md`, "The
   blocking callers"), and so is the person's uid when the daemon acts as them
   (`Account::by_uid`). No answer in time refuses the launch with the try-again
   words (`could not launch the recorder: …`), never a launch as anyone else.
+- **A slow answer is a line in the log on Windows**: `Windows took over 1 s to
+  say who is signed in at the console`, with `took_ms`.
 - The answer is primed when the recorder's supervisor is built
-  (`RecordingManager::new`, `recording/manager.rs:176`), so the first status
+  (`RecordingManager::new`, `recording/manager.rs:177`), so the first status
   after a daemon start already has one.
 
 ## 7. roomler-desktop — the Recordings view and the tray (P2b)
@@ -1957,7 +1984,7 @@ the music in the preview.
 | `tests/control_dc_record.rs`, download (P3b-2) | the controller lists its recording, downloads it whole (bytes equal to the file, `sha256` equal to the file's) and resumed from the middle (only the rest sent, the same whole-file `sha256`); `bad_name`, `bad_offset` and `not_found` said by name; both transfers reported `downloaded` with their bytes; a second controller of the same device lists nothing and gets `not_found` for the name | same step, `--test control_dc_record` |
 | `tests/control_dc_record.rs`, unattended (P1f); `tests/recorder.rs`; `recording::launch::unix` | a service with nobody signed in refuses a LOCAL start, then records a remote session with NO indicator surface at all (companion down, session unlisted), says `unattended: true`, and writes into the daemon's own folder (0700 on unix), never the person's `record_dir`. When someone signs in, it stops `session_changed` (red without the watch: it ran on, bannerless), and the controller still lists and downloads it. A fresh ask for who is signed in sees a sign-in the 5 s cache would hide (red when `fresh` is ignored). The identity is decided once: a remote start decided unattended is refused when someone is signed in by the time the recorder launches (red without the check) | "Test the recorder (FR-85)" (`--test control_dc_record`, `--test recorder`) |
 | `tests/control_dc_record.rs`, a login screen (decision 6); `recording::launch` | a device at its login screen still advertises `available` and `remote`, refuses a local start, and refuses a remote one `login_screen` with the words, reported as a refusal, before the host is asked (no prompt stands), and with nothing at all to show a banner still `login_screen`, never an unattended recording, no file anywhere. An unattended recording stops `session_changed` when a login screen comes up, and at that login screen the controller still lists and downloads it. The decision table: SYSTEM or root at a login screen is `LoginScreen`, someone signed in wins over it, an identity that is not the service's never asks. The Linux seat (from review): any ACTIVE graphical session counts, whoever's, read from `loginctl`'s own output (a greeter, a Wayland greeter; not a text console, not an inactive desktop); a `loginctl` that cannot be asked is `Unknown`, never `Empty`; the whole `shows_a_screen` table (a greeter refuses whatever the recorder could reach; an empty or unknown seat refuses with a `DISPLAY` or DRM; the host's own virtual desktop and the synthetic source never refuse). A login screen found at the launch re-check is `StartError::Unavailable(LoginScreen)`, `login_screen` on the wire. Red, each on its own: the login screen read as nobody (it records unattended), the early refusal removed (the prompt stands), the code folded into `unavailable`, the capability tied to who is signed in (nothing advertised), the watch stopping only for a sign-in (it runs on), the unattended folder listed only while unattended recording is possible (the file leaves the list), the reach ignored, the second walk skipped | "Test the recorder (FR-85)" (`--test control_dc_record`, `--test recorder`, `--lib recording::`) |
-| `recording::remote` console-lookup tests and `recording::launch` (#3830), Linux | the `loginctl` walk is stood in (`launch::unix::StandIn`), and the manager decides as a root daemon. With the lookup held: on a two-worker runtime, the status, the caps, a listing, a local start and the fresh check ask again and again while a 10 ms timer still wakes within 500 ms, and one lookup is in flight; the status and the caps answer within 500 ms from a worker, the caps still `available`; after a cached "nobody", the fresh check and the launch re-check answer `NotKnownYet` within their wait, never the cached answer. With a lookup that answers, a person, a greeter and an empty seat decide as before. The table: not told in time refuses `NotKnownYet` ahead of the login screen, with the files' sentence. Red at master on the first three (`a_console_lookup_that_never_answers_delays_no_timer`, `the_status_and_the_caps_answer_while_the_console_lookup_hangs`, `a_fresh_check_with_no_answer_in_time_is_not_confirmed`): the lock held across the lookup on a worker | "Test the recorder (FR-85)" (`--lib recording::`) |
+| `recording::remote` console-lookup tests and `recording::launch` (#3830), Linux and, since #3471, Windows | what the system is asked with is stood in (`launch::console::StandIn`), and the manager decides as a root daemon, or as a Windows service. With the lookup held: on a two-worker runtime, the status, the caps, a listing, a local start and the fresh check ask again and again while a 10 ms timer still wakes within 500 ms, and one lookup is in flight; the status and the caps answer within 500 ms from a worker, the caps still `available`; after a cached "nobody", the fresh check and the launch re-check answer `NotKnownYet` within their wait, never the cached answer. With a lookup that answers, a person, a greeter and an empty seat decide as before. The table: not told in time refuses `NotKnownYet` ahead of the login screen, with the files' sentence. Red at master on the first three (`a_console_lookup_that_never_answers_delays_no_timer`, `the_status_and_the_caps_answer_while_the_console_lookup_hangs`, `a_fresh_check_with_no_answer_in_time_is_not_confirmed`, Linux only): the lock held across the lookup on a worker. #3471: `the_hello_does_not_wait_for_the_console_lookup`, through the real run loop: with the lookup held the hello goes out at once with `available`, a timer beside it keeps time, and the hello after the late answer says the same word. On Windows also `a_start_never_takes_the_person_who_was_signed_in_before_the_hang` (a stored person is shown and never started as) and `a_console_lookup_that_failed_is_not_nobody` | "Test the recorder (FR-85)" (`--lib recording::`); on Windows "Windows recorder identity (FR-85)", part 1 |
 | `one_in_flight` `Remembered` unit tests (#3830), every OS | `now` never waits and starts one lookup, and an answer nobody waited for still lands; past its window the last answer stands while one refresh hangs; `current` takes its window and past it waits for a lookup; `fresh` never takes the stored answer; a hung lookup holds no async worker (a 10 ms timer on a two-worker runtime) | every `--lib` lane (`one_in_flight::`) |
 | `crates/remote_control` | `no_record_key_is_server_pushable_via_desired_config`; `remote_recording_does_not_imply_remote_audio` (equality, an old agent's hello advertises nothing, a newer word is ignored, the wire words are pinned); `a_recorder_being_available_is_not_permission_to_record` (P3c-2); `rc:recording.activity` owned by `remote`. "What the server holds" (§10): `a_recording_activity_row_holds_no_content` and `a_recording_activity_frame_carries_the_claim_and_nothing_else`. Red, each on its own: a field added to the row, an array under an existing key, a field added to the frame | same |
 | `delegate::params_tests` (P1e-mac) | `the_mac_relay_carries_no_sound_choice`: a `microphone` or `audio` written into the frame that hands a session to a Mac's worker is dropped. Red with a `microphone` field added to `DelegatedRecord` | every unfiltered `--lib` run |

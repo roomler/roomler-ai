@@ -287,7 +287,6 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
 /// are statics, so the methods take `&'static self`: the lookup's own thread
 /// stores what it answers.
 #[cfg(any(all(any(target_os = "linux", windows), feature = "recording"), test))]
-#[cfg_attr(windows, allow(dead_code))]
 pub(crate) struct Remembered<T> {
     /// How long an answer counts as current.
     window: Duration,
@@ -299,7 +298,6 @@ pub(crate) struct Remembered<T> {
 }
 
 #[cfg(any(all(any(target_os = "linux", windows), feature = "recording"), test))]
-#[cfg_attr(windows, allow(dead_code))]
 impl<T: Clone + Send + 'static> Remembered<T> {
     /// Lookups on a thread named `thread_name`, each answer current for
     /// `window`.
