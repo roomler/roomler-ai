@@ -331,6 +331,12 @@ impl TunIo for SplitTun {
         self.inner.defend_self_route(self_ip).await
     }
 
+    /// #5308 — the utun's: without it the resolver of a Mac with roomler SSH
+    /// on would take port 53 from macOS again.
+    fn dns_hand_over(&self) -> Option<Arc<crate::overlay::dns_hand_over::DnsHandOver>> {
+        self.inner.dns_hand_over()
+    }
+
     async fn add_cidr_route(&self, cidr: &str) -> std::io::Result<()> {
         self.inner.add_cidr_route(cidr).await
     }
@@ -491,6 +497,10 @@ mod tests {
         ) -> Vec<std::net::IpAddr> {
             pinned.to_vec()
         }
+        /// This device's own, by its address.
+        fn dns_hand_over(&self) -> Option<Arc<crate::overlay::dns_hand_over::DnsHandOver>> {
+            Some(crate::overlay::dns_hand_over::DnsHandOver::new(SELF_IP))
+        }
         /// An answer only this device gives. A shim that kept the trait's
         /// default would answer `Ok` without writing anything.
         async fn defend_subnet_route(&self, cidr: &str) -> std::io::Result<()> {
@@ -508,6 +518,16 @@ mod tests {
         let split = SplitTun::wrap(mock, SELF_IP, 10, 1280, PORT);
         let pinned = [std::net::IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))];
         assert_eq!(split.stale_host_exemptions(&pinned).await, pinned.to_vec());
+    }
+
+    /// #5308 — a Mac that serves SSH has its utun under this shim. With the
+    /// trait's default the resolver would hear of no hand-over and take port
+    /// 53, and that Mac's virtual machines would lose their names.
+    #[tokio::test]
+    async fn the_hand_over_of_port_53_is_the_os_devices() {
+        let (mock, _seen) = mock_os_tun();
+        let split = SplitTun::wrap(mock, SELF_IP, 10, 1280, PORT);
+        assert!(split.dns_hand_over().is_some());
     }
 
     /// #4279 — the route guard's subnet restore reaches the real device. The

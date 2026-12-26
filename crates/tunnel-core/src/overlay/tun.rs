@@ -94,6 +94,16 @@ pub trait TunIo: Send + Sync {
     /// events, so a VPN that re-adds its `/32` loses it again within ~2 s.
     async fn defend_self_route(&self, _self_ip: std::net::Ipv4Addr) {}
 
+    /// #5308 — this device's hand-over of port 53 of its own address to the
+    /// MagicDNS resolver, which then listens on ports of its own
+    /// ([`super::dns_hand_over`]). `None`, the default, is a device whose
+    /// resolver binds port 53 itself: every one but a Mac's utun, and that one
+    /// too where it cannot hand over ([`super::dns_hand_over::gate`]). A
+    /// wrapper device must forward this.
+    fn dns_hand_over(&self) -> Option<std::sync::Arc<super::dns_hand_over::DnsHandOver>> {
+        None
+    }
+
     /// Phase 1 — install an OS route for a subnet `cidr` (e.g. `"192.168.1.0/24"`)
     /// via this device, so LAN behind a router-peer is reachable over the
     /// overlay. Default no-op; best-effort.
@@ -4344,6 +4354,10 @@ mod system {
         /// address, and its count ([`Self::self_delivered`]).
         #[cfg(target_os = "macos")]
         self_delivery: SelfDelivery,
+        /// #5308 — port 53 of this utun's own address, handed to the MagicDNS
+        /// resolver. `None` where the resolver binds port 53 itself.
+        #[cfg(target_os = "macos")]
+        dns_hand_over: Option<std::sync::Arc<crate::overlay::dns_hand_over::DnsHandOver>>,
         /// WFP hard-permit guard. Holds a dynamic WFP session whose `Drop`
         /// reaps the `roomler`-adapter permit filters, so it must live as
         /// long as the device. `None` when disabled
@@ -6285,6 +6299,9 @@ mod system {
             // read once, here, with the kill switch.
             #[cfg(target_os = "macos")]
             let self_delivery = SelfDelivery::at_bring_up(opts.ip, &if_name);
+            // #5308 — it rests on the hand-back above, so it is decided after.
+            #[cfg(target_os = "macos")]
+            let dns_hand_over = utun_dns_hand_over(opts.ip, &if_name, self_delivery.own.is_some());
 
             Ok(Self {
                 dev,
@@ -6306,6 +6323,8 @@ mod system {
                 subnet_held: std::sync::Mutex::new(Vec::new()),
                 #[cfg(target_os = "macos")]
                 self_delivery,
+                #[cfg(target_os = "macos")]
+                dns_hand_over,
                 #[cfg(windows)]
                 _wfp,
                 #[cfg(windows)]
@@ -6451,6 +6470,23 @@ mod system {
         }
 
         async fn write_packet(&self, packet: &[u8]) -> std::io::Result<()> {
+            // #5308 — a peer's query to port 53 of our address goes to the
+            // resolver's second socket. The resolver's own two ports take none:
+            // the ACL's port rules do not apply to a packet for the device itself.
+            #[cfg(target_os = "macos")]
+            let handed;
+            #[cfg(target_os = "macos")]
+            let packet = {
+                use crate::overlay::dns_hand_over::FromMesh;
+                match self.dns_hand_over.as_ref().map(|h| h.from_mesh(packet)) {
+                    None | Some(FromMesh::AsItCame) => packet,
+                    Some(FromMesh::Handed(p)) => {
+                        handed = p;
+                        &handed[..]
+                    }
+                    Some(FromMesh::Refused) => return Ok(()),
+                }
+            };
             self.dev
                 .send(packet)
                 .await
@@ -6460,6 +6496,13 @@ mod system {
 
         fn os_name(&self) -> Option<String> {
             Some(self.if_name.clone())
+        }
+
+        #[cfg(target_os = "macos")]
+        fn dns_hand_over(
+            &self,
+        ) -> Option<std::sync::Arc<crate::overlay::dns_hand_over::DnsHandOver>> {
+            self.dns_hand_over.clone()
         }
 
         /// Add an on-link `/32` for `peer` via the overlay NIC. Windows uses
@@ -8336,6 +8379,38 @@ mod system {
         crate::env::flag("OVERLAY_UTUN_SELF_DELIVERY", true)
     }
 
+    /// #5308 — a utun's hand-over of port 53 of its address `own`
+    /// ([`crate::overlay::dns_hand_over`]), or `None`, said in one INFO, where
+    /// the resolver has to bind port 53 itself as before: asked for with
+    /// `ROOMLERD_MACOS_DNS_PORT=53`, or because a packet to `own` would not
+    /// pass this utun or not come back out of it. Read once, at the bring-up.
+    #[cfg(target_os = "macos")]
+    fn utun_dns_hand_over(
+        own: Ipv4Addr,
+        if_name: &str,
+        self_delivery: bool,
+    ) -> Option<std::sync::Arc<crate::overlay::dns_hand_over::DnsHandOver>> {
+        let args = ["-n".into(), "get".into(), "-inet".into(), own.to_string()];
+        // `None`: `route` did not run, or its answer did not parse. That says
+        // nothing about the route itself, so the INFO below has other words for it.
+        // It is the only look of the daemon's life.
+        let own_route = bsd_route_get_blocking(&args).map(|got| {
+            super::bsd_route_is_ours(Some(&got), std::net::IpAddr::V4(own), 32, if_name)
+        });
+        let asked = crate::env::node_env("MACOS_DNS_PORT");
+        match crate::overlay::dns_hand_over::gate(asked.as_deref(), self_delivery, own_route) {
+            Ok(()) => Some(crate::overlay::dns_hand_over::DnsHandOver::new(own)),
+            Err(why) => {
+                tracing::info!(
+                    utun = %if_name, addr = %own,
+                    "overlay dns: the MagicDNS resolver stays on port 53 of this address ({why}); \
+                     macOS then gives this Mac's virtual machines no names while it runs"
+                );
+                None
+            }
+        }
+    }
+
     /// #4125 — the shortest gap between two DEBUG lines for a failed
     /// hand-back.
     #[cfg(target_os = "macos")]
@@ -8444,8 +8519,13 @@ mod system {
         /// write the kernel does not take at once fails here. A failed write
         /// drops its packet ([`SelfDelivery::note_failed`]), and nothing is
         /// written twice: a hand-back never holds up the read.
+        ///
+        /// #5308 — each packet read passes [`Self::port_53`] first, so a query
+        /// to port 53 of the address goes back to the resolver's port, and the
+        /// resolver's answer leaves from 53, back to the OS or to a peer.
         async fn past_own_packets(&self, buf: &mut [u8], mut n: usize) -> std::io::Result<usize> {
             let sd = &self.self_delivery;
+            self.port_53(&mut buf[..n]);
             while super::utun_hands_back(&buf[..n], sd.own) {
                 // An IPv6 TCP or UDP checksum macOS left for the device to
                 // finish is finished here, or the kernel drops the packet.
@@ -8460,8 +8540,19 @@ mod system {
                     .recv(buf)
                     .await
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
+                self.port_53(&mut buf[..n]);
             }
             Ok(n)
+        }
+
+        /// #5308 — the hand-over's change to one packet this Mac sent, if it
+        /// is one of its two ([`DnsHandOver::from_mac`]).
+        ///
+        /// [`DnsHandOver::from_mac`]: crate::overlay::dns_hand_over::DnsHandOver::from_mac
+        fn port_53(&self, packet: &mut [u8]) {
+            if let Some(h) = &self.dns_hand_over {
+                h.from_mac(packet);
+            }
         }
 
         /// #4125 — how many packets this utun's read path has handed back to
@@ -12488,6 +12579,7 @@ mod macos_kernel_tests {
                 upstream: "127.0.0.1:9".parse().unwrap(),
                 names,
                 answer_aaaa: false,
+                hand_over: None,
             },
             bound_tx,
         ));
@@ -12526,6 +12618,322 @@ mod macos_kernel_tests {
             "the answer is the peer's address: {:02x?}",
             &buf[..n]
         );
+    }
+
+    // #5308 — on a Mac the resolver leaves port 53 to macOS and listens on two
+    // ports of its own; the utun hands port 53 of its address to the second.
+
+    /// The daemon's resolver on `tun`, as the runtime starts it, and whether it
+    /// was bound within a few seconds.
+    async fn resolver_on(tun: &SystemTun, own: Ipv4Addr) -> (tokio::task::JoinHandle<()>, bool) {
+        resolver_with(tun, own, "127.0.0.1:9".parse().unwrap()).await
+    }
+
+    /// [`resolver_on`], with a name server of the organisation behind it.
+    async fn resolver_with(
+        tun: &SystemTun,
+        own: Ipv4Addr,
+        upstream: std::net::SocketAddr,
+    ) -> (tokio::task::JoinHandle<()>, bool) {
+        let names = crate::overlay::dns::NameMap::default();
+        let peer = Ipv4Addr::new(100, 65, 0, 9);
+        names.write().await.insert("peer".to_string(), peer);
+        let (bind, hand_over) =
+            crate::overlay::dns::resolver_at(own, upstream, tun.dns_hand_over());
+        let (bound_tx, mut bound_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(crate::overlay::dns::run(
+            crate::overlay::dns::DnsConfig {
+                bind: bind.into(),
+                magic_domain: "zone.test".to_string(),
+                upstream,
+                names,
+                answer_aaaa: false,
+                hand_over,
+            },
+            bound_tx,
+        ));
+        let bound = tokio::time::timeout(WAIT, bound_rx.wait_for(|b| *b))
+            .await
+            .is_ok_and(|r| r.is_ok());
+        (task, bound)
+    }
+
+    /// Who answers a lookup of the peer's name this Mac sends to `to`; `None`
+    /// when nobody does, or not with the peer's address.
+    async fn answered_from(to: (Ipv4Addr, u16)) -> Option<std::net::SocketAddr> {
+        let client = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .await
+            .unwrap();
+        client
+            .send_to(&dns_query("peer.zone.test"), to)
+            .await
+            .expect("send");
+        let mut buf = [0u8; 512];
+        let (n, from) = tokio::time::timeout(WAIT, client.recv_from(&mut buf))
+            .await
+            .ok()?
+            .ok()?;
+        buf[..n].ends_with(&[100, 65, 0, 9]).then_some(from)
+    }
+
+    /// UDP port 53 on every address with no option set, as macOS takes it for
+    /// its virtual machines' network.
+    async fn port_53_as_macos_takes_it() -> std::io::Result<tokio::net::UdpSocket> {
+        tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 53)).await
+    }
+
+    /// A UDP-over-IPv4 datagram from `src` to `dst`, its checksums computed.
+    fn udp4_datagram(
+        (src, sport): (Ipv4Addr, u16),
+        (dst, dport): (Ipv4Addr, u16),
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let len = (8 + payload.len()) as u16;
+        let mut p = vec![0x45, 0];
+        p.extend_from_slice(&(20 + len).to_be_bytes());
+        p.extend_from_slice(&[0x12, 0x34, 0, 0, 64, 17, 0, 0]);
+        p.extend_from_slice(&src.octets());
+        p.extend_from_slice(&dst.octets());
+        let sum = !ones_sum(&p, 0);
+        p[10..12].copy_from_slice(&sum.to_be_bytes());
+        p.extend_from_slice(&sport.to_be_bytes());
+        p.extend_from_slice(&dport.to_be_bytes());
+        p.extend_from_slice(&len.to_be_bytes());
+        p.extend_from_slice(&[0, 0]);
+        p.extend_from_slice(payload);
+        with_udp_checksum(&p)
+    }
+
+    /// macOS and our resolver each have what they need, whichever is first:
+    /// macOS port 53 on every address, ours its two ports, and a query this
+    /// Mac sends to port 53 of the overlay address is ours, answered from port
+    /// 53. A second copy of the daemon is refused. The derived IPv6 address is
+    /// no part of it: a socket on its port 53 still gets what is sent there.
+    #[tokio::test]
+    async fn macos_and_the_resolver_have_port_53_in_either_order() {
+        if !cfg!(target_os = "macos") {
+            eprintln!("skipping: macOS-only (utun)");
+            return;
+        }
+        if std::env::var("ROOMLER_TUN_KERNEL_TEST").as_deref() != Ok("1") {
+            eprintln!("skipping: set ROOMLER_TUN_KERNEL_TEST=1 (needs root)");
+            return;
+        }
+        let own = Ipv4Addr::new(100, 65, 0, 5);
+        let tun = std::sync::Arc::new(SystemTun::up(own, MASK_22, 1280).expect("utun bring-up"));
+        let _reads = read_utun(tun.clone());
+        for macos_first in [false, true] {
+            let before = match macos_first {
+                true => Some(port_53_as_macos_takes_it().await.expect("port 53 is free")),
+                false => None,
+            };
+            let (resolver, bound) = resolver_on(&tun, own).await;
+            assert!(bound, "ours binds (macOS first: {macos_first})");
+            let macos = match before {
+                Some(s) => s,
+                None => port_53_as_macos_takes_it()
+                    .await
+                    .expect("macOS is refused port 53 beside our resolver"),
+            };
+            for port in [53, 953] {
+                assert_eq!(
+                    answered_from((own, port)).await,
+                    Some((own, port).into()),
+                    "port {port} (macOS first: {macos_first})"
+                );
+            }
+            assert!(
+                !arrives(&macos, std::time::Duration::from_millis(200)).await,
+                "macOS got a query for our address"
+            );
+            let (second, bound) = resolver_on(&tun, own).await;
+            assert!(!bound, "a second copy took the same ports");
+            second.abort();
+
+            let own_v6 = crate::overlay::router::derive_overlay_v6(own);
+            let v6 = bind_port_53(own_v6.into()).await;
+            let c = tokio::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0))
+                .await
+                .unwrap();
+            c.send_to(b"query", v6.local_addr().unwrap()).await.unwrap();
+            assert!(arrives(&v6, WAIT).await, "[{own_v6}]:53 is not reached");
+
+            resolver.abort();
+            let _ = resolver.await;
+        }
+    }
+
+    /// Nobody's program keeps the resolver out by taking one of its ports on
+    /// every address: macOS lets any person's do that, below 1024 too. Ours
+    /// binds beside it and gets what is sent to our address.
+    #[tokio::test]
+    async fn a_program_on_every_address_does_not_keep_the_resolver_out() {
+        if !cfg!(target_os = "macos") {
+            eprintln!("skipping: macOS-only (utun)");
+            return;
+        }
+        if std::env::var("ROOMLER_TUN_KERNEL_TEST").as_deref() != Ok("1") {
+            eprintln!("skipping: set ROOMLER_TUN_KERNEL_TEST=1 (needs root)");
+            return;
+        }
+        let own = Ipv4Addr::new(100, 65, 0, 5);
+        let tun = std::sync::Arc::new(SystemTun::up(own, MASK_22, 1280).expect("utun bring-up"));
+        let _reads = read_utun(tun.clone());
+        for port in [953, 954] {
+            let _theirs = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))
+                .await
+                .expect("the port is free");
+            let (resolver, bound) = resolver_on(&tun, own).await;
+            assert!(bound, "a program on *:{port} keeps ours out");
+            for asked in [53, 953] {
+                assert_eq!(
+                    answered_from((own, asked)).await,
+                    Some((own, asked).into()),
+                    "port {asked}, with a program on *:{port}"
+                );
+            }
+            resolver.abort();
+            let _ = resolver.await;
+        }
+    }
+
+    /// A peer's query to port 53 of our address is answered from port 53, with
+    /// good checksums, and its queries to the resolver's own two ports are not
+    /// answered at all. The utun is where a peer's packets arrive.
+    #[tokio::test]
+    async fn a_peer_is_answered_on_port_53_and_on_neither_port_of_the_resolver() {
+        if !cfg!(target_os = "macos") {
+            eprintln!("skipping: macOS-only (utun)");
+            return;
+        }
+        if std::env::var("ROOMLER_TUN_KERNEL_TEST").as_deref() != Ok("1") {
+            eprintln!("skipping: set ROOMLER_TUN_KERNEL_TEST=1 (needs root)");
+            return;
+        }
+        let own = Ipv4Addr::new(100, 65, 0, 5);
+        let peer = Ipv4Addr::new(100, 65, 0, 9);
+        let tun = std::sync::Arc::new(SystemTun::up(own, MASK_22, 1280).expect("utun bring-up"));
+        tun.add_peer_route(peer).await.expect("the peer's route");
+        let mut reads = read_utun(tun.clone());
+        let (_resolver, bound) = resolver_on(&tun, own).await;
+        assert!(bound, "the resolver binds");
+        let hand_over = tun.dns_hand_over().expect("a hand-over");
+
+        for port in [953, 954] {
+            let q = udp4_datagram((peer, 40000), (own, port), &dns_query("peer.zone.test"));
+            tun.write_packet(&q).await.expect("write");
+            assert_eq!(
+                next_read_to(&mut reads, peer, 4).await,
+                None,
+                "a peer is answered on port {port}"
+            );
+        }
+        let q = udp4_datagram((peer, 40000), (own, 53), &dns_query("peer.zone.test"));
+        tun.write_packet(&q).await.expect("write");
+        let a = next_read_to(&mut reads, peer, 4)
+            .await
+            .expect("a peer's query to port 53 is answered");
+        assert_eq!(a[12..16], own.octets());
+        assert_eq!(a[20..24], [0, 53, 0x9c, 0x40], "from port 53 to port 40000");
+        assert!(a.ends_with(&peer.octets()));
+        assert_eq!(with_udp_checksum(&a), a, "its checksum");
+        assert_eq!(hand_over.counts(), (1, 2), "one handed over, two refused");
+    }
+
+    /// An answer longer than the utun's MTU arrives, and from the port that was
+    /// asked: port 53, which the utun puts back, as port 953, which it leaves.
+    #[tokio::test]
+    async fn an_answer_longer_than_the_utuns_mtu_arrives_from_port_53() {
+        if !cfg!(target_os = "macos") {
+            eprintln!("skipping: macOS-only (utun)");
+            return;
+        }
+        if std::env::var("ROOMLER_TUN_KERNEL_TEST").as_deref() != Ok("1") {
+            eprintln!("skipping: set ROOMLER_TUN_KERNEL_TEST=1 (needs root)");
+            return;
+        }
+        let own = Ipv4Addr::new(100, 65, 0, 5);
+        let tun = std::sync::Arc::new(SystemTun::up(own, MASK_22, 1280).expect("utun bring-up"));
+        let _reads = read_utun(tun.clone());
+        let server = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let upstream = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = server.recv_from(&mut buf).await {
+                let mut long = buf[..n].to_vec();
+                long.resize(1400, 7);
+                let _ = server.send_to(&long, from).await;
+            }
+        });
+        let (_resolver, bound) = resolver_with(&tun, own, upstream).await;
+        assert!(bound, "the resolver binds");
+        for port in [953, 53] {
+            let client = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+                .await
+                .unwrap();
+            client
+                .send_to(&dns_query("a-long-one.example"), (own, port))
+                .await
+                .expect("send");
+            let mut buf = [0u8; 2000];
+            let (n, from) = tokio::time::timeout(WAIT, client.recv_from(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("no answer from port {port}"))
+                .unwrap();
+            assert_eq!((n, from), (1400, (own, port).into()));
+        }
+    }
+
+    /// Where the utun cannot hand port 53 over, or is told not to, the
+    /// resolver is on port 53 itself, as before: nobody is left with a port 53
+    /// that no one answers. `ROOMLERD_MACOS_DNS_PORT=53` is the behaviour
+    /// before #5308 in every part, the refusal macOS then gets included.
+    #[tokio::test]
+    async fn the_switches_leave_the_resolver_on_port_53() {
+        if !cfg!(target_os = "macos") {
+            eprintln!("skipping: macOS-only (utun)");
+            return;
+        }
+        if std::env::var("ROOMLER_TUN_KERNEL_TEST").as_deref() != Ok("1") {
+            eprintln!("skipping: set ROOMLER_TUN_KERNEL_TEST=1 (needs root)");
+            return;
+        }
+        let own = Ipv4Addr::new(100, 65, 0, 5);
+        for (switch, value) in [
+            ("OVERLAY_UTUN_SELF_DELIVERY", "0"),
+            ("OVERLAY_UTUN_BLOCK_ROUTE", "0"),
+            ("MACOS_DNS_PORT", "53"),
+        ] {
+            let _restore = crate::env::test_env::Saved::cleared(switch);
+            // SAFETY: the kernel tests run on one thread; nothing else reads it.
+            unsafe { crate::env::test_env::set(switch, value) };
+            let (logs, _guard) = Logs::start();
+            let tun =
+                std::sync::Arc::new(SystemTun::up(own, MASK_22, 1280).expect("utun bring-up"));
+            assert!(tun.dns_hand_over().is_none(), "{switch}={value}");
+            assert_eq!(
+                logs.lines_with("stays on port 53").len(),
+                1,
+                "one INFO says so:\n{}",
+                logs.text()
+            );
+            if switch != "MACOS_DNS_PORT" {
+                continue;
+            }
+            let _reads = read_utun(tun.clone());
+            let (resolver, bound) = resolver_on(&tun, own).await;
+            assert!(bound, "on port 53");
+            assert_eq!(answered_from((own, 53)).await, Some((own, 53).into()));
+            assert_eq!(answered_from((own, 953)).await, None);
+            assert_eq!(
+                port_53_as_macos_takes_it().await.err().map(|e| e.kind()),
+                Some(std::io::ErrorKind::AddrInUse),
+                "macOS is refused, as before"
+            );
+            resolver.abort();
+        }
     }
 
     /// A TCP listener on `ip`, on a port the kernel picks. A fresh IPv6

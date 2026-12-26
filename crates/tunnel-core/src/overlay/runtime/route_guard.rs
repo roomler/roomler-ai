@@ -636,14 +636,14 @@ pub(super) struct ExitRoutingState {
     /// with it on teardown.
     pub(super) v6_withheld_reason: Option<&'static str>,
     /// S4b — exit-node DNS steering context + state. `dns_magic_domain`: `Some` =
-    /// MagicDNS on (steer "." at the local resolver `dns_target` == self_v4, which
+    /// MagicDNS on (steer "." at the local resolver, `dns_target` on self_v4, which
     /// forwards to the network upstream via the exit); `None` = MagicDNS off (steer
     /// "." at `dns_target` == the public upstream directly). `dns_bound`: the local
-    /// resolver bound :53 (only gates the MagicDNS-on steer — steering at a dead
+    /// resolver bound (only gates the MagicDNS-on steer — steering at a dead
     /// resolver would blackhole ALL DNS). `dns_steered`: the "." catch-all steer is
     /// currently installed (⇒ `split_default_installed`, locked by a debug-assert).
     pub(super) dns_magic_domain: Option<String>,
-    pub(super) dns_target: Option<Ipv4Addr>,
+    pub(super) dns_target: Option<std::net::SocketAddrV4>,
     pub(super) dns_bound: bool,
     pub(super) dns_steered: bool,
     /// The node a NAME selector first resolved to, this process lifetime.
@@ -688,12 +688,12 @@ pub(super) fn warn_subnet_conflicts(
 tokio::task_local! {
     /// A test's stand-in for a DNS change that waits: it hears the target, no
     /// program of the OS runs, and the change never ends.
-    pub(super) static HELD_STEER: mpsc::UnboundedSender<Ipv4Addr>;
+    pub(super) static HELD_STEER: mpsc::UnboundedSender<std::net::SocketAddrV4>;
 }
 
 /// The exit's DNS change. It runs programs of the OS, and it waits for those of
 /// the start before (#3291), so it can take minutes.
-async fn steer_dns(target: Ipv4Addr, magic_domain: Option<&str>) -> bool {
+async fn steer_dns(target: std::net::SocketAddrV4, magic_domain: Option<&str>) -> bool {
     #[cfg(test)]
     if let Ok(held) = HELD_STEER.try_with(Clone::clone) {
         let _ = held.send(target);

@@ -1843,6 +1843,7 @@ sequenceDiagram
     participant S as the show, on the blocking pool
     participant W as session-walk, one in flight
     L->>L: no native panel: the tray's start, started and not awaited
+    Note over L: on Linux with the X11 panel, the consent task starts it (§10.5)
     L->>T: spawn it, with the start's handle
     Note over L: reads its next frame
     T->>T: the tray's verdict (2.5 s at most)
@@ -2201,6 +2202,7 @@ sequenceDiagram
     participant N as the notification's show (Linux)
     L->>L: arm the question, no native panel, write the marker
     L->>S: start_for_prompt: start it, not awaited (3 s at most)
+    Note over L: on Linux with the X11 panel, the marker and this start are the consent task's
     L->>T: spawn it, with the start's handle
     Note over L: reads its next frame
     S-->>T: the tray is up, or not (it failed, or ran out of time)
@@ -2211,6 +2213,12 @@ sequenceDiagram
     Note over T: the prompt's window has run since the request, beside all of this
 ```
 
+Since #2029 the marker and the start are the loop's own steps on Windows and macOS only. On Linux,
+in a build with the daemon's X11 panel, that panel can take 2 s to say that it is not up. So the loop
+only takes the panel's place, and the panel's answer, the marker and the start are the first steps of
+the consent task's surfaces (`beside_the_loop_or_on_it`, `docs/remote-control.md`, "The X11 panel
+connects only while it asks").
+
 Since #4000 the consent task's surfaces run on a task of their own, beside the prompt's window,
 which runs from the request; until then the task waited for them before its first look at the
 prompt started the window (#3888). The task reads their verdict when the question ends, without
@@ -2219,7 +2227,7 @@ window runs from the request").
 
 | Piece | Where | What |
 |---|---|---|
-| the loop's side | `start_for_prompt`, [`companion.rs:1403`](../agents/roomlerd/src/companion.rs#L1403); the hand-off, [`signaling.rs:5800`](../agents/roomlerd/src/signaling.rs#L5800) | starts `ensure_running` on a task of its own, 3 s at most, and returns its handle (`Starting`, [`companion.rs:1421`](../agents/roomlerd/src/companion.rs#L1421)) at once. The loop hands it to the consent task with the question, in `RcSurfaces` ([`signaling.rs:9977`](../agents/roomlerd/src/signaling.rs#L9977)) |
+| the loop's side | `start_for_prompt`, [`companion.rs:1403`](../agents/roomlerd/src/companion.rs#L1403); the hand-off, [`signaling.rs:5800`](../agents/roomlerd/src/signaling.rs#L5800) | starts `ensure_running` on a task of its own, 3 s at most, and returns its handle (`Starting`, [`companion.rs:1421`](../agents/roomlerd/src/companion.rs#L1421)) at once. The loop hands it to the consent task with the question (on Linux with the X11 panel, the way there: #2029, above), in `RcSurfaces` ([`signaling.rs:9977`](../agents/roomlerd/src/signaling.rs#L9977)) |
 | the consent task's side | `rc_surfaces_up`, [`signaling.rs:10007`](../agents/roomlerd/src/signaling.rs#L10007), called at [`:10128`](../agents/roomlerd/src/signaling.rs#L10128) on the task `rc_consent_task` spawns ([`:10167`](../agents/roomlerd/src/signaling.rs#L10167)) | waits for the start's verdict, then for the notification where the tray cannot show the question. Since #4000 that is beside the prompt's window, and `rc_shown_by_now` ([`:10293`](../agents/roomlerd/src/signaling.rs#L10293)) reads it when the question ends; #3888 had it before the first look at the prompt started the window. `have_surface` is the native panel, or the marker with the tray up, or a notification that came up, so a start that failed or ran out of time is still `no_prompt_surface`, never a timeout |
 | a question that ends while the start runs | `ConsentBroker::is_asking`, [`consent.rs:853`](../agents/roomlerd/src/consent.rs#L853) | a `Terminate` the loop reads meanwhile takes the question off the broker's books and finds no notification to take down. The consent task starts none for a question off the books, or whose socket closed, and takes down one started just as it was withdrawn |
 

@@ -1287,7 +1287,7 @@ jobs:
           grep -q "x11-real: ran with idle" /tmp/x11-tests.log
           grep -q "x11-real: Xvfb does not advertise XWAYLAND" /tmp/x11-tests.log
           grep -q "x11-real: an XWAYLAND monitor reads as Xwayland" /tmp/x11-tests.log
-          grep -q "x11-real: a dismissed prompt left the screen" /tmp/x11-tests.log
+          grep -q "x11-real: a dismissed prompt left the screen" /tmp/x11-tests.log; grep -q "x11-real: a click on the panel said what its button says" /tmp/x11-tests.log; grep -q "x11-real: a start connected to nothing" /tmp/x11-tests.log; grep -q "x11-real: the kill switch gave back the connection at the start" /tmp/x11-tests.log; grep -q "x11-real: a Wayland question left a display with no Xwayland alone" /tmp/x11-tests.log; grep -q "x11-real: a panel the X server never put up was not said to be up" /tmp/x11-tests.log
           grep -q "x11-real: the X11 pointer reached the cursor channel" /tmp/x11-tests.log
           grep -q "x11-real: the recorder's pointer read back where it was put" /tmp/x11-tests.log
           grep -q "x11-real: the layouts .* read back, and the switch to de-DE and back took" /tmp/x11-tests.log

@@ -74,6 +74,13 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
   - Its program is started through `run_change`, which puts it on the next start's record while it runs (#5236): a stop can come in the middle of it. The stop then starts a purge that waits for that program (`purge_behind_running_changes`), for no start need follow. Never start that one while a DNS change of this process can still begin: it would take that rule out.
 - ⚠️ An exit reroutes the host's own inbound-reply traffic, so it breaks un-exempted SSH. Never run the exit field-test on a prod cluster node.
 
+#### MagicDNS on a Mac (`docs/magicdns.md`, "macOS: port 53 is the virtual machines'")
+
+- ⚠️ **No socket of ours on UDP port 53, on any address** (#5308): macOS takes that port on every address for its virtual machines' names, leaves no log line we found when it is refused, and never tries again. The guests then have no DNS while we run.
+  - The resolver is on 953 (`ServerPort` in both store keys) and 954, and the utun hands port 53 of our address to 954 (`dns_hand_over.rs`). `/etc/resolv.conf` names an address and no port, so 53 has to stay answered.
+  - The hand-over sits inside `SystemTun`. A peer that sees this device may ask on port 53, as before: the ACL's port rules do not apply to the device itself. A peer's packet to 953 or 954 is dropped there, so there is one door.
+  - A device around the utun forwards `TunIo::dns_hand_over` (`SplitTun`), or the resolver takes port 53 again.
+
 #### Multi-org (`docs/multi-org.md`)
 
 - **ONE multi-tenant daemon**, never N side-by-side installs.

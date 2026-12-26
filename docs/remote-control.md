@@ -247,7 +247,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 
 "Overlay address" is **exact**: every v4 block in the process's footprint registry (`crates/tunnel-core/src/overlay_footprint.rs`), plus the derived-v6 ULA `fd72:6f6f:6d6c::/96`. A daemon's own overlay records each org's `cidrs` there; a process that runs no overlay holds what one that does hands it: a supervised Mac's GUI worker its daemon's push, a two-row Mac's per-user half its root half's status (both below).
 
-**The footprint is known before the address exists (#3359).** Each runtime records its org's blocks when the netmap that names them arrives, *before* it calls its TUN factory, so before the adapter holds an overlay address (`crates/tunnel-core/src/overlay/runtime.rs:2199`). A later full netmap records a block the org has grown since (`runtime.rs:4197`). That holds for the first runtime, a secondary org's and a rebuilt one.
+**The footprint is known before the address exists (#3359).** Each runtime records its org's blocks when the netmap that names them arrives, *before* it calls its TUN factory, so before the adapter holds an overlay address (`crates/tunnel-core/src/overlay/runtime.rs:2199`). A later full netmap records a block the org has grown since (`runtime.rs:4201`). That holds for the first runtime, a secondary org's and a rebuilt one.
 
 **Each filter reads the footprint as it stands (#3359).** All four judge an address by the footprint at the moment they judge it (`overlay_footprint::is_overlay_addr_now`), unioned with the copy the session carried (`RcOverlay.v4_nets`, taken at `rc:request`): `RcOverlay::blocks` (`agents/roomlerd/src/rc_overlay.rs:426`) through `is_overlay_now` (`rc_overlay.rs:830`). A session requested during the daemon's start, before the first netmap, carries an empty copy and still filters by every block recorded after it. The footprint only grows, so a later read only filters more. `auto` decided "stays off the mesh" filters exactly as `off` does.
 
@@ -4591,7 +4591,7 @@ daemon (the config surface notes changes apply on the next start). Making a
 device auto-grant is a device-owner decision the server cannot make for it.
 
 **Prompt surfaces.** A chain, logged per prompt (`native`, `companion`, `notified` and `have_surface` on one line). The X11
-panel connects to its display once, when the daemon starts, and keeps that connection for the process's life (#2029):
+panel connects to its display for a question, never at the daemon's start, and closes the connection after it (#2029, below):
 
 1. **native** — the daemon draws the panel itself. Windows
    (`viewer-indicator`, and `WDA_EXCLUDEFROMCAPTURE` so the requester cannot
@@ -4904,6 +4904,51 @@ is not `native`, so a new word would have a companion that starts late ask the
 question a second time. The helper's D-Bus work runs on a plain thread, because
 zbus's blocking API panics on a runtime thread: the first candidate's helper
 panicked there before it posted anything. Kill switch `ROOMLERD_NOTIFY_CONSENT=0`.
+
+⚠️ **The X11 panel connects only while it asks** (#2029). On GNOME Wayland the X
+server is an Xwayland that starts for its first client and ends some time after
+its last. Until #2029 the panel connected when the daemon started and held that
+connection for the process's life, so every start of a per-user daemon started an
+Xwayland and kept it, and whether a question had this panel depended on how the
+daemon had last started. Now the display is looked at when a question is asked
+(`may_connect`, `agents/roomlerd/src/indicator/x11_ask.rs`):
+
+| Session of the daemon's environment | The display | The question |
+|---|---|---|
+| Wayland (`XDG_SESSION_TYPE`, or a `WAYLAND_DISPLAY` where it says neither `wayland` nor `x11`) | an Xwayland runs on `DISPLAY`, read from `/proc` | the panel |
+| Wayland | none runs, or the read fails | no connect, which would start one: the companion, then the notification |
+| X11, or an environment that says neither | `DISPLAY` is set | the panel |
+| any | no `DISPLAY`, or the daemon's own virtual desktop | no panel, as before |
+
+- One question makes one connection, on a thread of its own, and never a second
+  try. An Xwayland that ends between the look and the connect is started again by
+  that connect, once, for one question.
+- `native = true` means that the X server answered that the drawn window is on
+  the screen. If it has not within 2 s (`UP_WITHIN`), the question goes on to the
+  companion, and a connect that answers later shows nothing and closes. While one
+  connect hangs, no other is made.
+- Those 2 s are not spent on the signalling loop. For remote control and for an
+  exec command, the panel, the marker and what is behind them go up beside the
+  loop where the panel opens for the question
+  (`beside_the_loop_or_on_it`, `agents/roomlerd/src/signaling.rs`). Windows and
+  macOS keep their order: the loop waits for the panel's answer and the marker.
+  The question's window runs from the request either way: those 2 s run beside it,
+  so it ends when it did, before the hub's own timer.
+- A question that ends before its panel is up (answered through `roomlerd
+  consent`, withdrawn, or its socket closed) never comes up, leaves no marker and
+  starts no companion. An SSH session's and a recording's question read an end only
+  once the panel has answered. One withdrawn by then leaves no marker and starts no
+  companion either, and a panel that came up for it is taken down at once.
+- `DISPLAY` is the daemon's own, not the session's: a per-user daemon that a boot
+  started before its environment had one shows no panel until it restarts. Its
+  questions go to the companion, then the notification.
+- `ROOMLERD_CONSENT_PANEL_PER_QUESTION=0` is the kill switch, the behaviour before
+  this change: the panel connects when the daemon starts and holds that connection.
+  The panel is built once, at that start, so a change of the switch takes a restart.
+- An Xwayland that runs later need not be this panel's. The companion runs under
+  Xwayland itself on GNOME (`prefer_x11`), and a session with the clipboard starts
+  the daemon's clipboard worker (`Clipboard::shared`), which connects to X11 and
+  keeps that connection for the daemon's life.
 
 ⚠️ **The X11 panel's unmap must be flushed** (FR-93 P6a). x11rb buffers
 requests, and the panel's loop flushed only when it repainted, which it stops
@@ -11272,7 +11317,7 @@ otherwise keep (§11.16). The reconnect is the same either way.
 | control WS, a failed heartbeat send (`agents/roomlerd/src/signaling.rs:3580`) or read (`:4300`) | the larger of two: the keepalive's overdue time, which is the time since its last tick (`skew_mono`) less its 25 s period, and the remembered pause, the lateness of a tick that already ran at the thaw, kept for about 25 s, until a tick comes on time (`RememberedPause`, `:164`, set at `:2942`). Both are read before the send, or on a read error before the closes (`session_ended`, `:126`) | 2 × 25 s, and never under 30 s (`WS_PAUSE_MIN`, `:104`) | the reconnect's `why=heartbeat send: …: this agent did not run for ~N s before it (frozen or suspended)`, or `why=ws read: …` |
 | the reconnect after any of them (`signaling.rs:2042`) | the session's reason, `AgentDidNotRun` (`:88`), which a suspend's A5 cycle carries too | | `signaling: the session ended while this agent did not run; reconnecting`, not `signaling connect failed` |
 | `/derp` RX deadline (`agents/roomlerd/src/derp.rs:493`) | the keepalive's due instant (`:480`) | 2 × 25 s | `… but this agent did not run for ~N s of it (frozen or suspended): the silence is its own, not the relay's; reconnecting` |
-| direct carrier rx-stale, at 60 s (`crates/tunnel-core/src/overlay/runtime/establish.rs:679`) | the sweep tick's lateness, stored next to `mono_elapsed` (`runtime.rs:3325`, `tick_late_ms`) and read once a sweep (`establish.rs:608`) | 25 s + 2 ticks (`CARRIER_QUIET_WHILE_RUNNING`, `:28`) | `established direct carrier went silent while this agent did not run for ~N s (frozen or suspended): the silence is its own, not the path's …` |
+| direct carrier rx-stale, at 60 s (`crates/tunnel-core/src/overlay/runtime/establish.rs:679`) | the sweep tick's lateness, stored next to `mono_elapsed` (`runtime.rs:3329`, `tick_late_ms`) and read once a sweep (`establish.rs:608`) | 25 s + 2 ticks (`CARRIER_QUIET_WHILE_RUNNING`, `:28`) | `established direct carrier went silent while this agent did not run for ~N s (frozen or suspended): the silence is its own, not the path's …` |
 | relay carrier rx-stale, at 90 s (`crates/tunnel-core/src/overlay/runtime/establish.rs:779`) | the same | the same | `relay carrier went silent while this agent did not run for ~N s (frozen or suspended): the silence is its own, not the relay's …` |
 
 - ⚠️ The slack is what "about as long" means: how quiet the carrier gets

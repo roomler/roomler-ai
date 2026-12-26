@@ -1574,13 +1574,15 @@ impl Handler {
         // natively-prompted question too); without it the companion has
         // nothing to render, so it is part of "could anyone be asked".
         // FR-149 P1 — and read on the session panel's books after it.
+        // #2029 — not written for a session that ended while the panel was
+        // coming up: its question is withdrawn, and no companion is started.
         let marker = match crate::indicator::session_panel::write_marker(
             &self.ctx.consent,
             &prompt_id,
             &prompt,
             &on_screen,
         ) {
-            Ok(_) => true,
+            Ok(written) => written,
             Err(e) => {
                 warn!(%e, native, "record: could not write the .pending consent marker");
                 false
@@ -1600,7 +1602,11 @@ impl Handler {
             have_surface = notified;
             if notified && marker && !self.gone.load(Ordering::Acquire) {
                 prompt.surface = crate::consent::PromptSurface::Notification;
-                if let Err(e) = self.ctx.consent.write_prompt(&prompt_id, &prompt) {
+                let marked = self
+                    .ctx
+                    .consent
+                    .write_prompt_while_asking(&prompt_id, &prompt);
+                if let Err(e) = marked {
                     warn!(%e, "record: could not mark the consent prompt as shown by a notification");
                 }
             }
@@ -2218,6 +2224,98 @@ impl Handler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2029 — a session that ends while an X server hangs under its
+    /// question's panel: the question is withdrawn, so no marker is written
+    /// for it, no companion is started, and the panel never appears. A
+    /// question that stands goes to the companion after those 2 s, with its
+    /// marker, and the answer given there counts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_question_whose_session_ended_while_its_panel_hung_leaves_nothing_behind() {
+        use crate::consent::{ConsentBroker, Decision, Mode};
+        use crate::indicator::ViewerIndicator;
+        use crate::indicator::x11_ask::stand_in::Screens;
+        /// A companion that has to be started first, far longer than the
+        /// panel's 2 s.
+        const STARTS: Duration = Duration::from_secs(20);
+        // The handler holds a channel, which this cell never opens.
+        let config = webrtc::peer_connection::configuration::RTCConfiguration::default();
+        let pc = crate::test_net::api().new_peer_connection(config).await;
+        let pc = pc.unwrap();
+        for ended in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let screens = Screens::default();
+            screens.hang(true);
+            let broker = ConsentBroker::new(Mode::AutoGrant, dir.path().to_path_buf()).unwrap();
+            let window = Duration::from_secs(30);
+            let h = Arc::new(Handler {
+                ctx: SessionCtx {
+                    session_id: ObjectId::new(),
+                    controller_user_id: ObjectId::new(),
+                    controller_name: "Alice".into(),
+                    org: String::new(),
+                    prompt_window: Some(window),
+                    consent: broker.clone(),
+                    indicator: ViewerIndicator::asking_on(screens.clone(), mpsc::channel(4).0),
+                    outbound: mpsc::channel(4).0,
+                    companion: if ended {
+                        Companion::Starting(STARTS)
+                    } else {
+                        Companion::Fixed(true)
+                    },
+                },
+                dc: pc.create_data_channel("record", None).await.unwrap(),
+                starting: AtomicBool::new(false),
+                last_deny: StdMutex::new(None),
+                prompt: StdMutex::new(None),
+                current: StdMutex::new(None),
+                unattended: AtomicBool::new(false),
+                ending: AtomicBool::new(false),
+                gone: AtomicBool::new(false),
+                over: AtomicBool::new(false),
+                replaced: AtomicBool::new(false),
+                transfer: StdMutex::new(None),
+            });
+            let markers = || {
+                let files = std::fs::read_dir(dir.path()).unwrap().flatten();
+                files
+                    .filter(|f| f.path().extension().is_some_and(|e| e == "pending"))
+                    .count()
+            };
+            let soon = async |what: &str, holds: &dyn Fn() -> bool| {
+                let by = Instant::now() + Duration::from_secs(10);
+                while !holds() {
+                    assert!(Instant::now() < by, "not within 10 s: {what}");
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            };
+            let asks = h.clone();
+            let asked = tokio::spawn(async move { asks.ask_host(window, false).await });
+            soon("the panel is on its way", &|| screens.connects() == 1).await;
+            if ended {
+                h.end_session();
+                let at = Instant::now();
+                while !asked.is_finished() {
+                    assert_eq!(markers(), 0, "a marker for a question that is over");
+                    assert!(at.elapsed() < STARTS / 2, "a companion is waited for");
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                assert_eq!(asked.await.unwrap(), (Decision::Cancelled, false));
+                screens.hang(false);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert_eq!(screens.drawn(), Vec::<String>::new(), "drawn");
+                assert_eq!(screens.open(), 0, "its connection stands");
+            } else {
+                soon("the companion has the question", &|| markers() == 1).await;
+                let id = h.prompt.lock().unwrap().clone().expect("registered");
+                assert!(broker.record_decision(&id, true));
+                assert_eq!(asked.await.unwrap(), (Decision::Granted, true));
+                screens.hang(false);
+            }
+            assert_eq!(markers(), 0, "its end takes the marker");
+        }
+        pc.close().await.unwrap();
+    }
 
     fn on() -> Gates {
         Gates {

@@ -5734,8 +5734,9 @@ async fn handle_server_msg(
                 .then(|| consent_broker.request_with_mode(&session_hex, effective_mode));
             // #3857, #3888 — what the consent task below finishes for a
             // prompt: the native panel's verdict, whether the marker landed,
-            // the companion's start this loop started if no panel is up, and
-            // the marker's word for a notification once one is up.
+            // the companion's start if no panel is up, and the marker's word
+            // for a notification once one is up. #2029 — or, on their way,
+            // the panel and the marker too.
             let mut surfaces = None;
             if will_prompt {
                 // FR-27 — NATIVE surface first, companion as the fallback.
@@ -5796,105 +5797,28 @@ async fn handle_server_msg(
                 // FR-149 P1 — on a one-row Mac's root daemon, the screen
                 // worker's panel first, `PANEL_WITHIN` at most: the wait
                 // #4063's probe had here, never added to it.
-                let shown = indicator.show_prompt(view.clone()).await;
-                let native = shown.native;
-                let prompt = crate::consent::PendingPrompt {
-                    kind: crate::consent::PromptKind::RemoteControl,
-                    asked_by: &controller_name,
-                    permissions: permissions.wire_names(),
-                    detail: privacy_line,
-                    // The marker is written EITHER WAY — it is the
-                    // machine-readable record that a decision is outstanding,
-                    // and `roomlerd consent --list` must show a
-                    // natively-prompted session too. This field is what stops
-                    // the companion from ALSO popping a panel and asking the
-                    // same question twice.
-                    surface: if native {
-                        crate::consent::PromptSurface::Native
-                    } else {
-                        crate::consent::PromptSurface::Companion
-                    },
-                    // Multi-org — the desktop modal renders this so the
-                    // operator can tell WHICH organization is asking. On a
-                    // device enrolled in two orgs, "Alice wants to control
-                    // this machine" is not enough to decide on. Absent for a
-                    // single-org device (nothing useful to add).
-                    org: asking_org.clone().unwrap_or_default(),
-                    timeout: host_window,
-                };
-
-                let mut marker = true;
-                // FR-149 P1 — and read on the session panel's books after it
-                // (`session_panel::write_marker`).
-                if let Err(e) = crate::indicator::session_panel::write_marker(
-                    consent_broker,
-                    &session_hex,
-                    &prompt,
-                    &shown,
-                ) {
-                    // Only fatal to the SURFACE when the companion was the
-                    // plan: with a native panel already up, a human can still
-                    // answer — the marker's loss costs the CLI listing, not
-                    // the prompt (`rc_surfaces_up`).
-                    marker = false;
-                    tracing::warn!(session = %session_hex, %e, native, "could not write the .pending consent marker");
-                }
-
-                let mut behind = None;
-                let mut mark_up: Option<Box<dyn FnOnce() + Send>> = None;
-                if !native {
-                    // FR-27 — the marker only helps if something is READING it.
-                    // Nothing used to start the companion, so a device set to
-                    // "Prompt on host" whose operator had quit the menu-bar app
-                    // showed nothing, waited out its window, and reported a deny.
-                    //
-                    // Its verdict is what separates "nobody answered" from
-                    // "there is nobody to ask, and there never was" — two
-                    // outcomes with different fixes, and the caller cannot tell
-                    // them apart afterwards. Bounded so a wedged `launchctl` /
-                    // `systemd-run` cannot eat the prompt window; a timeout
-                    // means we could not confirm a surface, which is the same
-                    // answer as not having one.
-                    //
-                    // #3888 — STARTED here; the consent task's surfaces read its
-                    // verdict, then put up FR-93 P6f's notification where the
-                    // companion cannot show the question (#3857), beside the
-                    // prompt's window, which since #4000 waits for neither. The
-                    // start asks logind, the process list or launchd; we read on.
-                    // #4000 — the window's end: a marker rewritten later keeps it.
-                    let ends = view.expires_at;
-                    behind = Some((crate::companion::start_for_prompt().await, view));
-                    // The marker says so once a notification is up.
-                    mark_up = marker.then(|| {
-                        let (broker, hex) = (consent_broker.clone(), session_hex.clone());
-                        let (asked_by, permissions, detail, org) = (
-                            controller_name.clone(),
-                            prompt.permissions.clone(),
-                            prompt.detail.clone(),
-                            prompt.org.clone(),
-                        );
-                        Box::new(move || {
-                            let shown = crate::consent::PendingPrompt {
-                                kind: crate::consent::PromptKind::RemoteControl,
-                                asked_by: &asked_by,
-                                permissions,
-                                detail,
-                                org,
-                                timeout: ends.saturating_duration_since(std::time::Instant::now()),
-                                surface: crate::consent::PromptSurface::Notification,
-                            };
-                            if let Err(e) = broker.write_prompt_while_asking(&hex, &shown) {
-                                tracing::warn!(session = %hex, %e, "could not mark the consent prompt as shown by a notification");
-                            }
-                        }) as Box<dyn FnOnce() + Send>
-                    });
-                }
-                surfaces = Some(RcSurfaces {
-                    shown,
-                    marker,
-                    behind,
-                    mark_up,
-                });
+                //
+                // #2029 — a panel that opens its display for the question can
+                // take 2 s to say that it is not up, so there the panel, the
+                // marker and what is behind them go up in the consent task's
+                // surfaces, and this loop reads on. The panel's place is
+                // taken here (`start_prompt`). Everywhere else this loop
+                // waits for them, as it did.
+                let going_up = rc_panel_first(
+                    indicator.start_prompt(view.clone()),
+                    view,
+                    controller_name.clone(),
+                    host_window,
+                    indicator.clone(),
+                    consent_broker.clone(),
+                );
+                surfaces = Some(
+                    beside_the_loop_or_on_it(
+                        crate::indicator::panel_opens_for_a_question(),
+                        going_up,
+                    )
+                    .await,
+                );
                 // FR-34 — a LOCKED host has the panel on the (currently
                 // invisible) secure desktop, so the operator must UNLOCK the
                 // machine before they can see and approve it. That is the
@@ -7512,58 +7436,40 @@ async fn handle_server_msg(
                     session_hex: request_id.clone(),
                     title: "Command execution request".into(),
                     lead: format!("{caller} wants to run a command on this device."),
-                    detail: detail.clone(),
+                    detail,
                     permissions: String::new(),
-                    org: org.clone(),
+                    org,
                     expires_at: std::time::Instant::now() + crate::consent::DEFAULT_PROMPT_TIMEOUT,
                 };
                 // FR-149 P1 — the screen worker's panel first on a one-row
-                // Mac's root daemon, as for a screen-control request.
-                let on_screen = indicator.show_prompt(view.clone()).await;
-                let native = on_screen.native;
-                let prompt = crate::consent::PendingPrompt {
-                    kind: crate::consent::PromptKind::Exec,
-                    asked_by: &caller,
-                    permissions: String::new(),
-                    detail,
-                    org,
-                    timeout: crate::consent::DEFAULT_PROMPT_TIMEOUT,
-                    surface: if native {
-                        crate::consent::PromptSurface::Native
-                    } else {
-                        crate::consent::PromptSurface::Companion
-                    },
-                };
-                let marker = match crate::indicator::session_panel::write_marker(
-                    consent_broker,
-                    &request_id,
-                    &prompt,
-                    &on_screen,
-                ) {
-                    Ok(_) => true,
-                    Err(e) => {
-                        tracing::warn!(%request_id, %e, native, "could not write the .pending consent marker for this command");
-                        false
-                    }
-                };
-                if native {
-                    info!(%request_id, native, panel = on_screen.panel(), "consent prompt surface (exec)");
-                    let _ = surface_tx.send(Shown::Yes);
-                } else {
-                    // FR-93 P6f — and where the companion cannot show it, a
-                    // desktop notification. In the background, as the
-                    // companion's start always was here: the command waits on
-                    // the broker below, not on its surfaces, and its answer
-                    // reads what they came to (#3982). The marker is not
-                    // rewritten for the notification, because by the time it
-                    // is up the question may be over, and a marker written
-                    // then would outlive it.
-                    let ind = indicator.clone();
-                    tokio::spawn(async move {
-                        let _ =
-                            surface_tx.send(exec_surfaces_up(marker, &ind, view, on_screen).await);
-                    });
-                }
+                // Mac's root daemon, as for a screen-control request. #2029 —
+                // and beside this loop where one opens its display for the
+                // question, as there.
+                let going_up = panel_and_marker(
+                    indicator.start_prompt(view.clone()),
+                    view.clone(),
+                    crate::consent::PromptKind::Exec,
+                    caller.clone(),
+                    crate::consent::DEFAULT_PROMPT_TIMEOUT,
+                    indicator.clone(),
+                    consent_broker.clone(),
+                );
+                let asked = beside_the_loop_or_on_it(
+                    crate::indicator::panel_opens_for_a_question(),
+                    going_up,
+                )
+                .await;
+                // FR-93 P6f — and where the companion cannot show it, a
+                // desktop notification. In the background, as the companion's
+                // start always was here: the command waits on the broker
+                // below, not on its surfaces, and its answer reads what they
+                // came to (#3982). The marker is not rewritten for the
+                // notification, because by the time it is up the question may
+                // be over, and a marker written then would outlive it.
+                let ind = indicator.clone();
+                tokio::spawn(async move {
+                    let _ = surface_tx.send(exec_surfaces(asked.await, &ind, view).await);
+                });
             }
 
             let outbound = outbound_tx.clone();
@@ -10076,7 +9982,197 @@ async fn end_in_gap<P: TablePeer>(
     indicator.hide_session(sid.to_hex(), crate::lock_on_end::End::AtOnce);
 }
 
-/// #3857, #3888 — what the WS loop hands an RC prompt's consent task: what
+/// #2029 — a question's surfaces from its panel on (`going_up`): `beside` the
+/// WS loop, which gets them unpolled for the question's own task to wait for,
+/// or on the loop, which goes on once they are where they were before #2029
+/// when it did: the panel asked, the marker written, the companion's start
+/// begun. Beside it only where the panel opens its display for the question
+/// ([`crate::indicator::panel_opens_for_a_question`], Linux): on an X server
+/// that hangs that takes 2 s, and this loop serves every session. Windows and
+/// macOS keep the order they had.
+pub(crate) async fn beside_the_loop_or_on_it<T: Send + 'static>(
+    beside: bool,
+    going_up: impl std::future::Future<Output = T> + Send + 'static,
+) -> futures::future::BoxFuture<'static, T> {
+    if beside {
+        Box::pin(going_up)
+    } else {
+        Box::pin(std::future::ready(going_up.await))
+    }
+}
+
+/// What [`panel_and_marker`] came to.
+pub(crate) struct PanelAndMarker {
+    /// Whether a panel is up, and which, or why none.
+    pub(crate) shown: crate::indicator::session_panel::Prompted,
+    /// The `.pending` marker landed: the companion has a question to read.
+    pub(crate) marker: bool,
+    /// The question ended before its marker was written. Nothing of it is
+    /// left on the screen or on the disk, and nothing more goes up for it.
+    pub(crate) over: bool,
+}
+
+/// An RC or an exec question's first surfaces: the panel's answer (`panel`,
+/// [`ViewerIndicator::start_prompt`]), then the marker, which says whether a
+/// panel shows it.
+///
+/// #2029 — beside the WS loop the question can end first: answered through
+/// `roomlerd consent`, withdrawn by a `Terminate` or a cancel, or with its
+/// control socket gone. Whoever ends it takes it off the broker's books and
+/// then hides it, so a panel that came up is taken down here when the
+/// question was off the books by then, and by that hide when it was not yet.
+/// The marker is written only while the question is on the books, and under
+/// their lock, so none is left behind.
+pub(crate) async fn panel_and_marker(
+    panel: futures::future::BoxFuture<'static, crate::indicator::session_panel::Prompted>,
+    view: crate::indicator::PromptView,
+    kind: crate::consent::PromptKind,
+    asked_by: String,
+    window: Duration,
+    indicator: ViewerIndicator,
+    broker: crate::consent::ConsentBroker,
+) -> PanelAndMarker {
+    let shown = panel.await;
+    let id = &view.session_hex;
+    let native = shown.native;
+    // The marker names the question's own end. A panel that took its time to
+    // say that it is not up took it off the window.
+    let left = view
+        .expires_at
+        .saturating_duration_since(std::time::Instant::now());
+    let timeout = if window.saturating_sub(left) < Duration::from_secs(1) {
+        window
+    } else {
+        left
+    };
+    let prompt = crate::consent::PendingPrompt {
+        kind,
+        asked_by: &asked_by,
+        permissions: view.permissions.clone(),
+        // The redacted command for exec, what approving grants for RC.
+        detail: view.detail.clone(),
+        // The marker is written EITHER WAY — it is the machine-readable
+        // record that a decision is outstanding, and `roomlerd consent
+        // --list` must show a natively-prompted session too. This field is
+        // what stops the companion from ALSO popping a panel and asking the
+        // same question twice.
+        surface: if native {
+            crate::consent::PromptSurface::Native
+        } else {
+            crate::consent::PromptSurface::Companion
+        },
+        // Multi-org — the desktop modal renders this so the operator can tell
+        // WHICH organization is asking. On a device enrolled in two orgs,
+        // "Alice wants to control this machine" is not enough to decide on.
+        // Absent for a single-org device (nothing useful to add).
+        org: view.org.clone(),
+        timeout,
+    };
+    // FR-149 P1 — and read on the session panel's books after it
+    // (`session_panel::write_marker`).
+    let (marker, over) = match crate::indicator::session_panel::write_marker(
+        &broker, id, &prompt, &shown,
+    ) {
+        Ok(written) => (written, !written),
+        Err(e) => {
+            // Only fatal to the SURFACE when the companion was the plan: with
+            // a native panel already up, a human can still answer — the
+            // marker's loss costs the CLI listing, not the prompt
+            // (`rc_surfaces_up`).
+            tracing::warn!(session = %id, ?kind, %e, native, "could not write the .pending consent marker");
+            (false, !broker.is_asking(id))
+        }
+    };
+    if over {
+        indicator.hide_prompt(id);
+    }
+    PanelAndMarker {
+        shown,
+        marker,
+        over,
+    }
+}
+
+/// An RC question's surfaces up to the companion's start: its panel and its
+/// marker ([`panel_and_marker`]), then, with no panel up, the companion.
+pub(crate) async fn rc_panel_first(
+    panel: futures::future::BoxFuture<'static, crate::indicator::session_panel::Prompted>,
+    view: crate::indicator::PromptView,
+    asked_by: String,
+    window: Duration,
+    indicator: ViewerIndicator,
+    broker: crate::consent::ConsentBroker,
+) -> RcSurfaces {
+    let PanelAndMarker {
+        shown,
+        marker,
+        over,
+    } = panel_and_marker(
+        panel,
+        view.clone(),
+        crate::consent::PromptKind::RemoteControl,
+        asked_by.clone(),
+        window,
+        indicator,
+        broker.clone(),
+    )
+    .await;
+    let mut behind = None;
+    let mut mark_up: Option<Box<dyn FnOnce() + Send>> = None;
+    if !shown.native && !over {
+        // FR-27 — the marker only helps if something is READING it. Nothing
+        // used to start the companion, so a device set to "Prompt on host"
+        // whose operator had quit the menu-bar app showed nothing, waited out
+        // its window, and reported a deny.
+        //
+        // Its verdict is what separates "nobody answered" from "there is
+        // nobody to ask, and there never was" — two outcomes with different
+        // fixes, and the caller cannot tell them apart afterwards. Bounded so
+        // a wedged `launchctl` / `systemd-run` cannot eat the prompt window;
+        // a timeout means we could not confirm a surface, which is the same
+        // answer as not having one.
+        //
+        // #3888 — STARTED here; the consent task's surfaces read its verdict,
+        // then put up FR-93 P6f's notification where the companion cannot
+        // show the question (#3857), beside the prompt's window, which since
+        // #4000 waits for neither. The start asks logind, the process list or
+        // launchd, and nothing here waits for it.
+        // #4000 — the window's end: a marker rewritten later keeps it.
+        let ends = view.expires_at;
+        // The marker says so once a notification is up.
+        mark_up = marker.then(|| {
+            let (hex, permissions, detail, org) = (
+                view.session_hex.clone(),
+                view.permissions.clone(),
+                view.detail.clone(),
+                view.org.clone(),
+            );
+            Box::new(move || {
+                let shown = crate::consent::PendingPrompt {
+                    kind: crate::consent::PromptKind::RemoteControl,
+                    asked_by: &asked_by,
+                    permissions,
+                    detail,
+                    org,
+                    timeout: ends.saturating_duration_since(std::time::Instant::now()),
+                    surface: crate::consent::PromptSurface::Notification,
+                };
+                if let Err(e) = broker.write_prompt_while_asking(&hex, &shown) {
+                    tracing::warn!(session = %hex, %e, "could not mark the consent prompt as shown by a notification");
+                }
+            }) as Box<dyn FnOnce() + Send>
+        });
+        behind = Some((crate::companion::start_for_prompt().await, view));
+    }
+    RcSurfaces {
+        shown,
+        marker,
+        behind,
+        mark_up,
+    }
+}
+
+/// #3857, #3888 — what an RC prompt's consent task finishes: what
 /// shows the question, and what is still on its way. The rest goes up
 /// ([`rc_surfaces_up`]) beside the prompt's window, which since #4000 does not
 /// wait for it.
@@ -10250,9 +10346,10 @@ pub(crate) async fn notification_shown(
 /// #4000 — an RC prompt's surfaces as its consent task reads them: whether
 /// one showed the question ([`rc_surfaces_up`]), or `true` where none is asked
 /// (an auto-grant, whose answer is ready at once). It owns what it reads, so it
-/// can run on a task of its own.
-async fn rc_surfaces_verdict(
-    surfaces: Option<RcSurfaces>,
+/// can run on a task of its own. #2029 — on Linux the panel and the marker are
+/// among them ([`beside_the_loop_or_on_it`]).
+pub(crate) async fn rc_surfaces_verdict(
+    surfaces: Option<impl std::future::Future<Output = RcSurfaces> + Send>,
     indicator: ViewerIndicator,
     broker: crate::consent::ConsentBroker,
     session_hex: String,
@@ -10262,7 +10359,7 @@ async fn rc_surfaces_verdict(
         return true;
     };
     rc_surfaces_up(
-        surfaces,
+        surfaces.await,
         &indicator,
         || broker.is_asking(&session_hex),
         &session_hex,
@@ -10358,6 +10455,37 @@ pub(crate) async fn rc_consent_task(
     }
 }
 
+/// An exec question's surfaces once its panel has answered (`asked`,
+/// [`panel_and_marker`]): the panel, else what is behind it
+/// ([`exec_surfaces_up`]). A question that ended before a panel showed it
+/// (#2029) starts nothing more, and is said to have been shown by nothing.
+pub(crate) async fn exec_surfaces(
+    asked: PanelAndMarker,
+    indicator: &ViewerIndicator,
+    view: crate::indicator::PromptView,
+) -> Shown {
+    let PanelAndMarker {
+        shown,
+        marker,
+        over,
+    } = asked;
+    if shown.native {
+        info!(
+            request_id = %view.session_hex, native = true, panel = shown.panel(),
+            "consent prompt surface (exec)"
+        );
+        return Shown::Yes;
+    }
+    if over {
+        info!(
+            request_id = %view.session_hex, native = false, have_surface = false,
+            "consent prompt surface (exec), after its question had ended (#2029)"
+        );
+        return Shown::No(shown.why_not_shown(crate::consent::NoSurface::NothingUp));
+    }
+    exec_surfaces_up(marker, indicator, view, shown).await
+}
+
 /// #3982 — the surfaces of an exec question that no native panel showed, in
 /// SSH's order: the desktop companion, started if it is not running
 /// ([`crate::companion::ensure_running_verdict`]), which shows the question
@@ -10422,10 +10550,10 @@ pub(crate) fn shown_by_now(mut verdict: tokio::sync::oneshot::Receiver<Shown>) -
 /// surfaces came to, never waited for. Not known yet (still going up, or a
 /// task that ended with no verdict) counts as shown, so the question reads as
 /// the person's `timeout` and not `no_prompt_surface`. That takes surfaces
-/// slower than the window, which a 30 s or 300 s window and a chain of 11 s at
-/// most never are, and is logged so the field can see it. #4016 — only where a
-/// surface was `asked`: an auto-grant asks none, and its answer is ready before
-/// the task that sends the verdict has run.
+/// slower than a 30 s or 300 s window, which a chain of 13 s at most (#2029's
+/// 2 s for an X server that hangs among them) never is, and it is logged so
+/// the field can see it. #4016 — only where a surface was `asked`: an
+/// auto-grant asks none, and its answer is ready before the verdict's task ran.
 fn rc_shown_by_now(
     mut verdict: tokio::sync::oneshot::Receiver<bool>,
     session_hex: &str,
@@ -11865,6 +11993,48 @@ mod tests {
         );
     }
 
+    /// #2029 — remote control's arm and exec's ask the build whether a
+    /// question's surfaces go up beside the loop, and never answer it
+    /// themselves. A fixed `false` would hold every session's signalling for
+    /// the 2 s of an X server that hangs, and a fixed `true` would take their
+    /// order from Windows and macOS. What each answer does is shown in
+    /// `companion::tray_start_tests`; the arms need a live socket, so they are
+    /// read as source.
+    #[test]
+    fn both_arms_ask_the_build_whether_surfaces_go_up_beside_the_loop() {
+        let code: String = include_str!("signaling.rs")
+            .split("\nmod tests {")
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        for (arm, going_up) in [
+            (
+                "remote control",
+                "letgoing_up=rc_panel_first(indicator.start_prompt(",
+            ),
+            (
+                "exec",
+                "letgoing_up=panel_and_marker(indicator.start_prompt(",
+            ),
+        ] {
+            let after = code.split(going_up).nth(1);
+            let handed_on = after
+                .and_then(|after| after.split("beside_the_loop_or_on_it(").nth(1))
+                .unwrap_or_else(|| panic!("{arm}: its surfaces go up through the one function"));
+            assert!(
+                handed_on.starts_with("crate::indicator::panel_opens_for_a_question(),going_up"),
+                "{arm}: {}",
+                &handed_on[..60]
+            );
+        }
+        assert_eq!(
+            code.matches("beside_the_loop_or_on_it(").count(),
+            2,
+            "a third caller is not read here"
+        );
+    }
+
     /// #4010 — a session of a GUI worker's delegated table that the device ends
     /// logs its end once, before the table ends it, as a direct session's is:
     /// the person's names what asked, and the idle limit's says so. A pump with
@@ -12657,12 +12827,12 @@ mod tests {
             let asked = tokio::time::Instant::now();
             let prompt = broker.request_with_mode(&hex, mode);
             let surfaces_up = rc_surfaces_verdict(
-                Some(RcSurfaces {
+                Some(std::future::ready(RcSurfaces {
                     shown: crate::indicator::session_panel::Prompted::plain(false),
                     marker: true,
                     behind: None,
                     mark_up: None,
-                }),
+                })),
                 ViewerIndicator::disabled(),
                 broker.clone(),
                 hex.clone(),
@@ -12896,7 +13066,7 @@ mod tests {
         let id = bson::oid::ObjectId::new();
         let hex = id.to_hex();
         let (outbound, mut hub) = mpsc::channel::<ClientMsg>(4);
-        let surfaces: Option<RcSurfaces> = None;
+        let surfaces: Option<std::future::Ready<RcSurfaces>> = None;
         let surfaces_asked = surfaces.is_some();
         let surfaces_up = rc_surfaces_verdict(
             surfaces,
@@ -13037,7 +13207,7 @@ mod tests {
                 mark_up: None,
             };
             let verdict = rc_surfaces_verdict(
-                Some(surfaces),
+                Some(std::future::ready(surfaces)),
                 ViewerIndicator::disabled(),
                 broker.clone(),
                 hex.clone(),
