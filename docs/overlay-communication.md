@@ -1326,6 +1326,37 @@ match this node`), and an org-relay grant that needs them is refused.
   down, or for a peer without a floor, only the request goes out. The walk that then
   installs a carrier logs `a walk ended this peer's time without a carrier`, with what
   started it (`trigger`) and how long that was (`bare_ms`).
+* **A relay link is tried beside a `/derp` link that carries** (#5312). "Ready" is one
+  end's word: the end that owns the TURN address is ready when its allocation is, long
+  before anybody dials it. The link took `/derp`'s place all the same, and the pair was
+  dark until the peer's next `/derp` frame brought it back: about 5 s with traffic, up to
+  25 s without, once at every start where both ends are on their floor. Now:
+
+  ```mermaid
+  flowchart TD
+      R["a relay link is ready"] --> D{"does /derp carry the peer?"}
+      D -->|"no /derp link, or a dead one"| I["it goes in at once"]
+      D -->|"yes"| T["tried beside it<br/>/derp keeps the traffic"]
+      T -->|"the peer's WireGuard handshake on it"| M["the pair moves"]
+      T -->|"nobody within its window"| S["the pair stays on /derp<br/>no strike, no second try"]
+      T -->|"a direct probe wants the slot"| S
+      T -->|"/derp unanswered, or down,<br/>15 s after the link was ready"| I
+      style M fill:#d7f8d7
+      style S fill:#d7f8d7
+  ```
+
+  QUIC on the relay is not the proof: coturn lets in by IP address, so another device
+  behind the peer's NAT can complete it. The window is the QUIC rendezvous' 90 s, and a
+  link that met somebody has 45 s more for the handshake. A link without QUIC is asked at
+  once, and has the 45 s. A try costs what the link cost before: one TURN allocation, held
+  for that long, and one address in the node's list. It books nothing against the peer or
+  its paths, and none of `/derp`'s own clocks sees it. The two ends move a moment apart, so
+  for 15 s after it the peer's `/derp` frames are asked about on the new link before this end
+  follows them back
+  ([verify, then follow](overlay-nat-traversal.md#verify-then-follow-the-demote-follow-is-make-before-break-fr-139)).
+  An older release at the other end still goes over at once, and the two agree within a few
+  seconds, on the relay or on `/derp`. The code is `runtime/relay_try.rs`, and the switch is
+  `ROOMLERD_OVERLAY_RELAY_MBB` (§9).
 * **Strategy recompute** — a peer's `srflx_endpoints` arrive on a *later* trickle
   than its join, so during that window a UDP-capable peer briefly looks
   UDP-blocked. The relay coordinator therefore stores the strategy each link was
@@ -2110,6 +2141,7 @@ prefix is still honoured.
 | `…_DERP` | **on** since rc.203 | DERP tier |
 | `…_DERP_FLOOR` | **on** since rc.400 | the always-on floor: every node opens its central `/derp` socket at startup, and DERP carries each fresh pair while better tiers upgrade over it (§6); off = open `/derp` only when UDP-blocked, or when a force-DERP push asks |
 | `…_FOLLOW_MBB` | **on** (FR-139) | a `/derp` frame from a peer held on another carrier is verified on that carrier before the pair follows it onto DERP, and a resume clears the relayed-instead holdoff ([verify, then follow](overlay-nat-traversal.md#verify-then-follow-the-demote-follow-is-make-before-break-fr-139)); off = the follow at once, and a holdoff that outlives a resume. It acts on its own node only |
+| `…_RELAY_MBB` | **on** (#5312) | a relay link that is ready while `/derp` carries the pair is tried beside it, and takes its place on the peer's handshake (§8); off = it takes the place at once, as before. It acts on its own node only |
 | `…_DATA_PROOF` | **on** (#3618) | a direct carrier that never brought a data packet is asked before the one-way count gives it up, and the address of one that answers is passed by for 15 minutes: from its tier's second loss in an hour on, and in place of a direct path that works from the first ([a path that passes handshakes and loses data](overlay-nat-traversal.md#a-path-that-passes-handshakes-and-loses-data)); off = 60 s each time. It acts on its own node only |
 | `…_DERP_QUIET` | **on** (FR-139) | the `/derp` writer drops a carrier frame that was queued before its socket registered, for a carrier a direct one has replaced since: a restart's stray frame, which an older peer follows ([verify, then follow](overlay-nat-traversal.md#verify-then-follow-the-demote-follow-is-make-before-break-fr-139)); off = it goes out |
 | `…_ORG_RELAY` | off | ride a tenant-owned org relay when the server mints a session for a pair (FR-19 P4b); serving is `RELAY_SERVER_ENABLED` |

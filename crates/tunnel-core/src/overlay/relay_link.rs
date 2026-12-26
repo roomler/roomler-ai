@@ -999,6 +999,22 @@ impl RelayCoordinator {
             .or(self.derp_mux.as_ref())
     }
 
+    /// #5312 — is the `/derp` socket that serves `node_id` up?
+    pub fn derp_is_up(&self, node_id: &ObjectId) -> bool {
+        self.mux_for(node_id).is_some_and(|m| m.is_alive())
+    }
+
+    /// #5312 — nobody answered on the relay link that was tried beside the pair's `/derp`
+    /// link, so the pair rests there, as one whose TURN carrier followed its peer back to
+    /// `/derp` always has. The address this end advertised for it goes with the
+    /// allocation; the next trickle leaves it out, and none is sent for that alone. A peer
+    /// that is being coordinated anew keeps what it has.
+    pub fn beside_lost(&mut self, node_id: &ObjectId) {
+        if !self.is_tracking(node_id) {
+            self.forget(node_id);
+        }
+    }
+
     /// P7 — is `node_id` currently force-pinned to DERP (unexpired pin)?
     fn forced_derp_active(&self, node_id: &ObjectId) -> bool {
         self.forced_derp_until

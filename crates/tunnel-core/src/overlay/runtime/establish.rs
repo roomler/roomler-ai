@@ -53,7 +53,7 @@ pub(super) enum SweepCause {
 }
 
 impl SweepCause {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Tick => "tick",
             Self::Latch => "latch",
@@ -363,6 +363,9 @@ pub(super) struct UpgradeProbe {
     /// settles it, not the sweep. It is here from the moment the question is
     /// asked, before its `/derp` carrier exists.
     pub(super) follow: Option<super::follow::Follow>,
+    /// #5312 — this entry is a relay link of this kind, tried beside the `/derp` link
+    /// that carries the pair, and [`OverlayRuntime::drive_beside`] settles it.
+    pub(super) beside: Option<RelayKind>,
 }
 
 impl OverlayRuntime {
@@ -388,6 +391,7 @@ impl OverlayRuntime {
         relay: &mut Option<RelayCoordinator>,
         tun: &Arc<dyn TunIo>,
         relay_refresh_cooldown: &mut HashMap<ObjectId, Instant>,
+        relay_bq: &mut RelayBuildQueue,
         current_peers: &HashMap<ObjectId, NetmapPeer>,
         force_poke: ForcedPoke,
     ) {
@@ -951,6 +955,15 @@ impl OverlayRuntime {
             if let Some(coord) = relay.as_mut() {
                 coord.clear_floor(&nid);
             }
+            // #5312 — a relay link that was tried beside this `/derp` link has nothing to
+            // stand beside any more. The pair starts anew, and the next link it gets goes
+            // in at once.
+            if self.relay_try.on && e.relay_kind == Some(RelayKind::Derp) {
+                relay_bq.invalidate(&nid);
+                if wg.has_relay_probe(&e.pubkey) {
+                    wg.drop_direct_probe(&e.pubkey).await;
+                }
+            }
             // (Re)request the relay now (don't wait for the next netmap). For a
             // relay refresh we first forget the stale allocation so a fresh one
             // is made; a direct→relay fall has no prior allocation to forget.
@@ -1324,6 +1337,7 @@ impl OverlayRuntime {
                 initiated: true,
                 local,
                 follow: None,
+                beside: None,
             },
         );
         let why = if relay
@@ -1922,7 +1936,13 @@ impl OverlayRuntime {
                         // Resolve the best available direct tier's (socket, dst):
                         // LAN > public-NIC > srflx punch — same precedence as the
                         // destructive path. Skip if a probe is already in flight.
-                        let probe_target = if wg.has_direct_probe(&pk) {
+                        // #5312 — a relay link that is tried beside `/derp` is no
+                        // reason to skip: it gives way below.
+                        let probing = wg.has_direct_probe(&pk)
+                            && upgrade_probes
+                                .get(&np.node_id)
+                                .is_none_or(|p| p.beside.is_none());
+                        let probe_target = if probing {
                             None
                         } else if let (Some(ctx), Some((local_ip, dst))) = (direct_ctx, direct_dst)
                         {
@@ -1941,6 +1961,15 @@ impl OverlayRuntime {
                         };
                         if let Some((sock, dst, tier)) = probe_target {
                             record("install_peers:upgrade", path::PathAction::Probe(tier));
+                            self.yield_to_direct(
+                                &np.node_id,
+                                wg,
+                                by_node,
+                                relay,
+                                upgrade_probes,
+                                relay_bq,
+                            )
+                            .await;
                             self.start_upgrade_probe(
                                 wg,
                                 upgrade_probes,
@@ -2413,6 +2442,7 @@ impl OverlayRuntime {
                 initiated: true,
                 local: probe_local,
                 follow: None,
+                beside: None,
             },
         );
         info!(
@@ -2454,8 +2484,9 @@ impl OverlayRuntime {
         let mut settled: Vec<ObjectId> = Vec::new();
         for (nid, p) in upgrade_probes.iter() {
             // FR-139 — a follow's probe answers another question
-            // (`drive_follows`).
-            if p.follow.is_some() {
+            // (`drive_follows`), and so does a relay link beside `/derp`
+            // (#5312, `drive_beside` below).
+            if p.follow.is_some() || p.beside.is_some() {
                 continue;
             }
             // #2820 — a `/derp` probe (the server's DERP stamp on a live TURN
@@ -2636,6 +2667,17 @@ impl OverlayRuntime {
         for nid in settled {
             upgrade_probes.remove(&nid);
         }
+        self.drive_beside(
+            wg,
+            by_node,
+            relay,
+            tun,
+            current_peers,
+            upgrade_probes,
+            relay_bq,
+            cause,
+        )
+        .await;
     }
 
     /// rc.134 — install a peer over the SHARED direct-LAN socket (demuxed by
@@ -2897,7 +2939,9 @@ impl OverlayRuntime {
     }
 
     /// Install a ready carrier as a WG peer, add its `/32` route, and record
-    /// it (pubkey + IP) for later removal.
+    /// it (pubkey + IP) for later removal. #5312 — a relay link for a peer that is on
+    /// `/derp` is tried beside that instead (`runtime/relay_try.rs`): "ready" is this
+    /// end's word, not the peer's.
     pub(super) async fn install_ready(
         &self,
         wg: &mut WgDevice,
@@ -2906,7 +2950,14 @@ impl OverlayRuntime {
         link: ReadyLink,
         relay_bq: &mut RelayBuildQueue,
     ) {
-        self.open_relay_link(&link).await;
+        let ready = Instant::now();
+        let beside = link.relay_kind != RelayKind::Derp
+            && self.derp_holds(wg, by_node, &link.node_id, ready, true);
+        if beside {
+            self.open_beside(by_node, &link).await;
+        } else {
+            self.open_relay_link(&link).await;
+        }
         // Phase D — a single-relay link FORCES the QUIC carrier, ignoring the
         // `OVERLAY_QUIC` opt-in: a raw `Carrier::Relay` discards the recv source
         // (wg.rs recv), so the anchor would reply to the dialer's ADVERTISED
@@ -2923,10 +2974,7 @@ impl OverlayRuntime {
         // raw (A2). The gate below is belt-and-suspenders: a DERP link already
         // sets `single_relay: None` + `supports_quic: false`, but the explicit
         // `Turn` check keeps a future field-add from silently upgrading it.
-        let want_quic = link.relay_parts.is_some()
-            && link.relay_kind == RelayKind::Turn
-            && (link.single_relay.is_some() || (overlay_quic_enabled() && link.supports_quic));
-        if want_quic {
+        if wants_quic(&link) {
             // rc.211 — the QUIC-over-TURN rendezvous (up to QUIC_BUILD_TIMEOUT
             // = 8 s) runs OFF-LOOP: awaiting it here head-of-line-blocked the
             // `tun.read_packet()` arm for its full duration — the field-proven
@@ -2965,7 +3013,13 @@ impl OverlayRuntime {
             // newer build) landed meanwhile.
             let raw_first = super::super::direct::quic_async_enabled();
             let bg_link = link.clone();
-            if raw_first {
+            let window = self.relay_try.window;
+            // #5312 — a build that met nobody says so: its slot kept the walk from
+            // coordinating the pair again, for as long as the pair had no direct path.
+            let says_so = self.relay_try.on;
+            if beside {
+                self.overdue_later(epoch, &link, ready, &tx);
+            } else if raw_first {
                 self.install_built(wg, by_node, tun, link, None).await;
             }
             tokio::spawn(async move {
@@ -2985,7 +3039,7 @@ impl OverlayRuntime {
                     // The SERVER holds one continuous accept for the whole
                     // window; the CLIENT retries connect attempts inside it,
                     // so any single overlap suffices.
-                    let deadline = tokio::time::Instant::now() + QUIC_UPGRADE_DEADLINE;
+                    let deadline = tokio::time::Instant::now() + window;
                     let mut last_err: Option<anyhow::Error> = None;
                     loop {
                         let window = if am_server {
@@ -3020,12 +3074,13 @@ impl OverlayRuntime {
                         tokio::time::sleep(QUIC_UPGRADE_RETRY_GAP).await;
                     }
                     .or_else(|| {
-                        // Raw is ALREADY live — this is a missed upgrade, not
-                        // a fallback: one line at the end of the window, with
-                        // the last attempt's rendezvous diagnostics.
+                        // Raw is ALREADY live, or `/derp` still is (#5312) — this
+                        // is a missed upgrade, not a fallback: one line at the end of
+                        // the window, with the last attempt's rendezvous diagnostics.
+                        let on = if beside { "/derp" } else { "raw relay" };
                         info!(peer = %link.node_id, single_relay = ?link.single_relay, am_server,
                               e = %last_err.map(|e| e.to_string()).unwrap_or_default(),
-                              "overlay: QUIC upgrade did not rendezvous within the window — staying on raw relay");
+                              "overlay: QUIC upgrade did not rendezvous within the window — staying on {on}");
                         None
                     })
                 } else {
@@ -3068,12 +3123,34 @@ impl OverlayRuntime {
                 // Raw-first: only a SUCCESSFUL upgrade needs a commit — the
                 // raw carrier is already installed, and re-sending it would
                 // re-install (re-handshake) the peer for nothing.
-                if raw_first && quic.is_none() {
-                    return;
-                }
+                let what = match quic {
+                    None if raw_first && !says_so => return,
+                    None if raw_first => Built::Unanswered,
+                    quic => Built::Carrier(quic),
+                };
                 // Receiver dropped ⇒ runtime exited; the build is moot.
-                let _ = tx.send(BuiltRelay { epoch, link, quic }).await;
+                let _ = tx
+                    .send(BuiltRelay {
+                        epoch,
+                        link,
+                        ready,
+                        what,
+                    })
+                    .await;
             });
+            return;
+        }
+        if beside {
+            // Its raw carrier is all there is, so that is what the peer is asked on.
+            let epoch = relay_bq.stamp(link.node_id);
+            self.overdue_later(epoch, &link, ready, &relay_bq.tx);
+            let raw = BuiltRelay {
+                epoch,
+                link,
+                ready,
+                what: Built::Carrier(None),
+            };
+            report_after(Duration::ZERO, raw, &relay_bq.tx);
             return;
         }
         self.install_built(wg, by_node, tun, link, None).await;
@@ -3132,10 +3209,13 @@ impl OverlayRuntime {
         // A promotion is therefore given a grace period: comfortably longer
         // than the observed latch, short enough that a peer which genuinely
         // stays on the relay is still followed within a sweep or two.
-        if by_node
-            .get(&nid)
-            .is_some_and(|e| e.is_direct && e.since.elapsed() < PROMOTE_FOLLOW_GRACE)
-        {
+        //
+        // #5312 — a relay link that took `/derp`'s place has the same few moments, and
+        // is ASKED in them (`begin_follow`). With that switched off it is left alone.
+        if by_node.get(&nid).is_some_and(|e| {
+            (e.is_direct && e.since.elapsed() < PROMOTE_FOLLOW_GRACE)
+                || (!self.follow_mbb && e.fresh_from_derp())
+        }) {
             debug!(
                 peer = %nid,
                 "overlay relay: /derp frame within the promote grace — the peer is still \
@@ -3188,7 +3268,7 @@ impl OverlayRuntime {
                 // A direct one has the slot. Its verdict comes first, and this
                 // frame is answered when it is in: the next one can be a
                 // keepalive interval away.
-                Some(_) if e.is_direct => {
+                Some(_) if e.is_direct || e.fresh_from_derp() => {
                     e.follow_owed = true;
                     return false;
                 }
@@ -3342,8 +3422,13 @@ impl OverlayRuntime {
         }
         // 2. Probes on RELAY peers also ride the old sockets — drop them
         //    without a verdict (the plane vanished under them; that says
-        //    nothing about the tier).
-        let probe_nids: Vec<ObjectId> = upgrade_probes.keys().copied().collect();
+        //    nothing about the tier). #5312 — a relay link that is tried beside
+        //    `/derp` has a socket of its own, and stays.
+        let probe_nids: Vec<ObjectId> = upgrade_probes
+            .iter()
+            .filter(|(_, p)| p.beside.is_none())
+            .map(|(nid, _)| *nid)
+            .collect();
         for nid in probe_nids {
             if let Some(p) = upgrade_probes.remove(&nid) {
                 wg.drop_direct_probe(&p.pubkey).await;

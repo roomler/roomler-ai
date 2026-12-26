@@ -703,6 +703,8 @@ sequenceDiagram
 - **A relay carrier is not asked.** A pair on TURN or an org relay is probed at once
   and moves on the latch: a relay-to-relay move splits no pair and books no strike.
   Until the latch the old relay keeps the traffic, where it used to be dropped first.
+  One that took a `/derp` link's place less than 15 s ago **is** asked (#5312): the peer
+  goes over a moment later than this end, and its `/derp` frames until then are no move.
 - **A follow is about one carrier**, the one installed when the frame came
   (`Installed::since`). If another replaced it, the follow ends with no verdict. A
   direct initiation from the peer takes the probe slot from a follow.

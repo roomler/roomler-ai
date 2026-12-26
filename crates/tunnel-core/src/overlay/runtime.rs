@@ -60,9 +60,11 @@ use roomler_ai_remote_control::signaling::{ClientMsg, IceServer, NetmapPeer, Ove
 mod establish;
 mod follow;
 mod inbound;
+mod relay_try;
 mod route_guard;
 
 use establish::*;
+use relay_try::*;
 // Path-compat re-export: `tun.rs` purge names these as
 // `crate::overlay::runtime::SPLIT_DEFAULT_V4`/`_V6`.
 use route_guard::*;
@@ -399,6 +401,13 @@ struct Installed {
     /// FR-139 — a `/derp` frame of the peer's came while a direct probe had the
     /// slot a follow needs (`start_owed_follows`).
     follow_owed: bool,
+    /// #5312 — on a `/derp` link: the two addresses of the relay link that is tried
+    /// beside it (`runtime/relay_try.rs`). An exit-node client must reach that relay by its
+    /// own way out while the try goes on, not only once the link is installed.
+    trying: Option<(Option<SocketAddr>, SocketAddr)>,
+    /// #5312 — a relay link that took a `/derp` link's place when the peer answered on it
+    /// ([`Self::fresh_from_derp`]).
+    over_derp: bool,
     /// The `Rpf(NoRoute)` subset of [`Self::rx_denied`] — sources NO installed
     /// peer owns, whose replies this node cannot route back (the multi-org
     /// wrong-source signature). Snapshotted beside it.
@@ -507,8 +516,16 @@ impl Installed {
             follow_asked: None,
             data_asked: None,
             follow_owed: false,
+            trying: None,
+            over_derp: false,
             tier,
         }
+    }
+
+    /// #5312 — it took a `/derp` link's place a moment ago. The two ends do not go over at
+    /// the same instant, so a `/derp` frame of the peer's is no proof yet that it left.
+    fn fresh_from_derp(&self) -> bool {
+        self.over_derp && self.since.elapsed() < PROMOTE_FOLLOW_GRACE
     }
 }
 
@@ -624,14 +641,26 @@ fn warn_if_slow(stage: &'static str, t0: Instant) {
     }
 }
 
-/// rc.211 — a finished OFF-LOOP QUIC-over-TURN carrier build (see
-/// [`RelayBuildQueue`]). `quic: None` = the QUIC handshake failed/timed out →
-/// the commit installs the link's already-built raw relay carrier (today's
-/// fallback semantics, unchanged — just no longer blocking the loop).
+/// rc.211 — a report of an OFF-LOOP QUIC-over-TURN carrier build (see
+/// [`RelayBuildQueue`]). `OverlayRuntime::settle_built` acts on it.
 struct BuiltRelay {
     epoch: u64,
     link: ReadyLink,
-    quic: Option<Arc<Carrier>>,
+    /// When the link was ready: for an end that owns the TURN address, long before
+    /// anybody dials it.
+    ready: Instant,
+    what: Built,
+}
+
+/// What a build has to say.
+enum Built {
+    /// The carrier to go on. `None`: the link's own raw one, which was built with it
+    /// (the QUIC handshake failed, or the link never asks for one).
+    Carrier(Option<Arc<Carrier>>),
+    /// #5312 — the link was ready `RelayTry::derp_mute` ago, beside a `/derp` link.
+    Overdue,
+    /// #5312 — nobody met it in its whole window.
+    Unanswered,
 }
 
 /// P2 (rc.211 + rc.218 merged) — epoch-token ABA bookkeeping for OFF-LOOP work,
@@ -1373,6 +1402,8 @@ pub struct OverlayRuntime {
     /// ([`follow_mbb_enabled`](crate::overlay::direct::follow_mbb_enabled), read
     /// once at construction).
     follow_mbb: bool,
+    /// #5312 — how a relay link is tried beside a `/derp` link that carries.
+    relay_try: RelayTry,
     /// #3618 — the sweep asks before it gives a carrier up that never brought data
     /// ([`data_proof_enabled`](crate::overlay::direct::data_proof_enabled), read once
     /// at construction).
@@ -1604,6 +1635,7 @@ impl OverlayRuntime {
             disco_paths: std::sync::Mutex::new(Vec::new()),
             tick_late_ms: std::sync::atomic::AtomicU64::new(0),
             follow_mbb: crate::overlay::direct::follow_mbb_enabled(),
+            relay_try: RelayTry::from_env(),
             data_proof: crate::overlay::direct::data_proof_enabled(),
             #[cfg(test)]
             test_netmap_stall_ms: Arc::default(),
@@ -1646,6 +1678,7 @@ impl OverlayRuntime {
             disco_paths: std::sync::Mutex::new(Vec::new()),
             tick_late_ms: std::sync::atomic::AtomicU64::new(0),
             follow_mbb: crate::overlay::direct::follow_mbb_enabled(),
+            relay_try: RelayTry::from_env(),
             data_proof: crate::overlay::direct::data_proof_enabled(),
             #[cfg(test)]
             test_netmap_stall_ms: Arc::default(),
@@ -3134,16 +3167,15 @@ impl OverlayRuntime {
                 built = built_rx.recv() => {
                     if let Some(built) = built {
                         let t_arm = Instant::now();
-                        if relay_bq.take_if_current(&built.link.node_id, built.epoch) && current_peers.contains_key(&built.link.node_id) {
-                            let BuiltRelay { link, quic, .. } = built;
-                            self.install_built(&mut wg, &mut by_node, &tun, link, quic).await;
+                        if self.settle_built(
+                            &mut wg, &mut by_node, &mut relay, &tun, &current_peers,
+                            &mut upgrade_probes, &mut relay_bq, built,
+                        ).await {
                             // Same tail as a synchronous relay install: a new
                             // coturn worker may need an exit exemption, and the
                             // LocalAPI view must reflect the new carrier.
                             self.reconcile_exit_routing(&mut wg, &tun, &by_node, &current_peers, &mut exit_state).await;
                             self.publish_view(&self_ip, &by_node, &current_peers, &upgrade_probes, exit_node_status(self.exit_node.as_deref(), &exit_state), &wg);
-                        } else {
-                            debug!(peer = %built.link.node_id, "overlay: dropping stale off-loop carrier build (peer removed/superseded mid-build)");
                         }
                         warn_if_slow("arm:relay_build_commit", t_arm);
                     }
@@ -3567,7 +3599,7 @@ impl OverlayRuntime {
                     // a type, not a bool: see `ForcedPoke`.
                     self.sweep_carrier_health(
                         &mut wg, &mut by_node, &mut relay, &tun,
-                        &mut relay_refresh_cooldown, &current_peers,
+                        &mut relay_refresh_cooldown, &mut relay_bq, &current_peers,
                         if std::mem::take(&mut netchange_poke_due) {
                             ForcedPoke::AddrIface
                         } else {
@@ -3872,7 +3904,7 @@ impl OverlayRuntime {
                                 let t0 = Instant::now();
                                 self.sweep_carrier_health(
                                     &mut wg, &mut by_node, &mut relay, &tun,
-                                    &mut relay_refresh_cooldown, &current_peers,
+                                    &mut relay_refresh_cooldown, &mut relay_bq, &current_peers,
                                     ForcedPoke::Major,
                                 ).await;
                                 warn_if_slow("sweep_carrier_health(net-change)", t0);
@@ -4646,6 +4678,11 @@ impl OverlayRuntime {
                             // stale AllocDone must not resurrect a TURN link
                             // inside the forced window.
                             alloc_q.invalidate(&peer_node_id);
+                            // #5312 — nor a relay link that is tried beside `/derp`.
+                            self.end_try_for_pin(
+                                &peer_node_id, &mut wg, &mut by_node, r,
+                                &mut upgrade_probes, &mut relay_bq,
+                            ).await;
                             let mut link = r.force_derp(peer_node_id, Duration::from_millis(ttl_ms), derp_url.as_deref());
                             // rc.222 — stamp-only + an INSTALLED TURN relay for
                             // the pair: tear it down NOW and rebuild under the
@@ -5434,6 +5471,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::No,
         )
@@ -5535,6 +5573,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::No,
         )
@@ -5620,6 +5659,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::No,
         )
@@ -5637,6 +5677,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::Major,
         )
@@ -5661,6 +5702,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::AddrIface,
         )
@@ -6120,6 +6162,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::Major,
         )
@@ -6200,6 +6243,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::No,
         )
@@ -6223,6 +6267,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::No,
         )
@@ -6271,6 +6316,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::No,
         )
@@ -6372,6 +6418,7 @@ mod tests {
                     &mut self.relay,
                     &self.tun,
                     &mut self.cooldown,
+                    &mut test_relay_bq(),
                     &self.peers,
                     ForcedPoke::No,
                 )
@@ -7753,6 +7800,7 @@ mod tests {
                 initiated: true,
                 local: None,
                 follow: None,
+                beside: None,
             },
         );
         (rt, wg, tun_mock, by_node, upgrade_probes, nid, pk)
@@ -8251,6 +8299,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::No,
         )
@@ -8342,6 +8391,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::No,
         )
@@ -8428,6 +8478,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::No,
         )
@@ -8446,6 +8497,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::No,
         )
@@ -9127,6 +9179,7 @@ mod tests {
             initiated: true,
             local: None,
             follow: None,
+            beside: None,
         };
         probes.insert(r, dummy_probe());
         probes.insert(d, dummy_probe());
@@ -10607,6 +10660,20 @@ mod tests {
         assert!(set.contains(&"5.9.157.226".parse::<IpAddr>().unwrap())); // relay_dst
         // Exactly the 3 server (2×A + 1×AAAA) + 2 relay IPs; direct added nothing.
         assert_eq!(set.len(), 5);
+
+        // #5312 — a relay link that is tried beside a `/derp` one: both of its workers,
+        // and not the `/derp` link's own placeholders.
+        let own = "127.1.2.3:5".parse().unwrap();
+        let mut on_derp = inst(false, Some((own, own)));
+        on_derp.trying = Some((
+            Some("203.0.113.75:1".parse().unwrap()),
+            "198.51.100.227:2".parse().unwrap(),
+        ));
+        by_node.insert(exit_oid(3), on_derp);
+        let set = exit_exemption_set(&server, &by_node);
+        assert!(set.contains(&"203.0.113.75".parse::<IpAddr>().unwrap()));
+        assert!(set.contains(&"198.51.100.227".parse::<IpAddr>().unwrap()));
+        assert_eq!(set.len(), 7);
     }
 
     /// Phase A never-self-wedge: a PUBLIC-DIRECT carrier's peer IP MUST be
