@@ -235,7 +235,7 @@ export const useWsStore = defineStore('ws', () => {
 
   // Pending one-shot message waiters (resolve on first matching message)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const pendingWaiters = new Map<string, { resolve: (data: any) => void; reject: (err: Error) => void }>()
+  const pendingWaiters = new Map<string, { resolve: (data: any) => void; reject: (err: Error) => void; heard?: Error }>()
 
   // Persistent media message handlers
   const mediaHandlers = new Map<string, MediaMessageHandler>()
@@ -354,6 +354,9 @@ export const useWsStore = defineStore('ws', () => {
       old.onerror = null
       socket = null
       cleanup()
+      // #5302 — the old socket's id goes with it, as at every other close: who
+      // needs an id waits for the new one (`waitForConnectionId`).
+      connectionId.value = null
       try {
         old.close()
       } catch {
@@ -946,11 +949,14 @@ export const useWsStore = defineStore('ws', () => {
   function waitForMessage(type: string, timeoutMs = 10000): Promise<any> {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        pendingWaiters.delete(type)
-        reject(new Error(`Timeout waiting for ${type}`))
+        // #5302 — another wait for the same message may have replaced this one.
+        if (pendingWaiters.get(type) === waiter) pendingWaiters.delete(type)
+        console.warn('[WS] no answer in time:', type)
+        // The person reads this one: "Failed to join call: …".
+        reject(waiter.heard ?? new Error('The server did not answer in time — please try again'))
       }, timeoutMs)
 
-      pendingWaiters.set(type, {
+      const waiter: NonNullable<ReturnType<typeof pendingWaiters.get>> = {
         resolve: (data) => {
           clearTimeout(timer)
           resolve(data)
@@ -959,8 +965,24 @@ export const useWsStore = defineStore('ws', () => {
           clearTimeout(timer)
           reject(err)
         },
-      })
+      }
+      pendingWaiters.set(type, waiter)
     })
+  }
+
+  /** #5302 — end the wait for a message that is not coming, with the reason. */
+  function failWait(type: string, reason: Error) {
+    const waiter = pendingWaiters.get(type)
+    if (!waiter) return
+    pendingWaiters.delete(type)
+    waiter.reject(reason)
+  }
+
+  /** #5302 — what the server said while the page waits for a message: the wait
+   *  goes on, and if nothing comes it ends with this. */
+  function noteWait(type: string, reason: Error) {
+    const waiter = pendingWaiters.get(type)
+    if (waiter) waiter.heard = reason
   }
 
   /**
@@ -1106,6 +1128,8 @@ export const useWsStore = defineStore('ws', () => {
     sendRaw,
     sendTyping,
     waitForMessage,
+    failWait,
+    noteWait,
     waitForConnectionId,
     onMediaMessage,
     offMediaMessage,

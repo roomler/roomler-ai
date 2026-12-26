@@ -36,6 +36,16 @@ export interface RoomClosed {
   reason?: string
 }
 
+/** The messages this page waits for after a command, by the command (#5302). */
+const ANSWERS_TO: Record<string, string[]> = {
+  'media:join': ['media:router_capabilities', 'media:transport_created'],
+  'media:produce': ['media:produce_result'],
+  'media:consume': ['media:consumer_created'],
+}
+
+/** The server's word that a command failed (`media:error` with its name): its answer will not come. */
+class CommandFailed extends Error {}
+
 interface RemoteStream {
   userId: string
   connectionId: string
@@ -220,6 +230,7 @@ export const useConferenceStore = defineStore('conference', () => {
     ws.onMediaMessage('media:peer_left', handlePeerLeft)
     ws.onMediaMessage('media:producer_closed', handleProducerClosed)
     ws.onMediaMessage('media:producer_paused', handleProducerPaused)
+    ws.onMediaMessage('media:error', handleMediaError)
 
     let capabilitiesPromise = ws.waitForMessage('media:router_capabilities')
     let transportPromise = ws.waitForMessage('media:transport_created')
@@ -247,8 +258,7 @@ export const useConferenceStore = defineStore('conference', () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let transportMsg: any
     try {
-      capsMsg = await capabilitiesPromise
-      transportMsg = await transportPromise
+      ;[capsMsg, transportMsg] = await Promise.all([capabilitiesPromise, transportPromise])
     } catch (e) {
       // Field 2026-08-04: a join sent into a half-dead socket ("Connection
       // reset without closing handshake" — mobile radio blips, pod rolls)
@@ -275,8 +285,7 @@ export const useConferenceStore = defineStore('conference', () => {
       capabilitiesPromise = ws.waitForMessage('media:router_capabilities')
       transportPromise = ws.waitForMessage('media:transport_created')
       ws.send('media:join', joinData)
-      capsMsg = await capabilitiesPromise
-      transportMsg = await transportPromise
+      ;[capsMsg, transportMsg] = await Promise.all([capabilitiesPromise, transportPromise])
       console.warn('[conference] join retry succeeded on the reconnected socket')
     }
     stopIfLeft()
@@ -458,6 +467,24 @@ export const useConferenceStore = defineStore('conference', () => {
   }
 
   /**
+   * #5302 — the server says that a command failed, and why. One that names the
+   * command (`request`) ends the wait for its answer now, with the server's
+   * words, and not at the end of the page's 10 s with none. One that names
+   * nothing (an older server, a join refused, too many frames) is logged, and
+   * the page waits on. If a join gets no other answer, these are its words.
+   */
+  function handleMediaError(data: { message?: string; request?: string } | undefined) {
+    console.warn('[conference] the server answered with an error:', data)
+    const why = new CommandFailed(data?.message || 'The media server refused the command')
+    const ws = useWsStore()
+    const request = data?.request
+    for (const answer of ANSWERS_TO[request || 'media:join'] ?? []) {
+      if (request) ws.failWait(answer, why)
+      else ws.noteWait(answer, why)
+    }
+  }
+
+  /**
    * The page's join sends the person's camera and microphone. #5280 — the
    * browser's question can stay open for minutes, and the socket can come back
    * meanwhile. The rejoin that follows it leaves the camera to this join, which
@@ -567,19 +594,30 @@ export const useConferenceStore = defineStore('conference', () => {
     connectionId: string,
     source: string,
   ) {
-    if (!recvTransport.value || !device.value) return
+    const transport = recvTransport.value
+    if (!transport || !device.value) return
 
     const ws = useWsStore()
-    const resultPromise = ws.waitForMessage('media:consumer_created')
-    ws.send('media:consume', {
-      room_id: roomId.value,
-      producer_id: producerId,
-      rtp_capabilities: device.value.rtpCapabilities,
+    const { rtpCapabilities } = device.value
+    const ask = () => {
+      const answer = ws.waitForMessage('media:consumer_created')
+      ws.send('media:consume', {
+        room_id: roomId.value,
+        producer_id: producerId,
+        rtp_capabilities: rtpCapabilities,
+      })
+      return answer
+    }
+    // #5302 — a track the server gave up is asked for once more, as a join is:
+    // without it this person has no sound or no picture for the rest of the
+    // call. Not after silence, whose answer can still come and would bring the
+    // track twice, and not once the media it was for has closed.
+    const result = await ask().catch((e) => {
+      if (!(e instanceof CommandFailed) || recvTransport.value !== transport) throw e
+      return ask()
     })
 
-    const result = await resultPromise
-
-    const consumer = await recvTransport.value.consume({
+    const consumer = await transport.consume({
       id: result.id,
       producerId: result.producer_id,
       kind: result.kind as msTypes.MediaKind,
@@ -634,7 +672,9 @@ export const useConferenceStore = defineStore('conference', () => {
     const connectionId = data.connection_id || data.user_id
     consumeChain = consumeChain
       .then(() => consumeProducer(data.producer_id, data.user_id, connectionId, source))
-      .catch((err) => console.error('[conference] consumeProducer failed:', err))
+      .catch((err) =>
+        console.error("[conference] another person's track did not come:", err),
+      )
   }
 
   function handlePeerLeft(data: { user_id: string; connection_id?: string }) {
@@ -896,6 +936,7 @@ export const useConferenceStore = defineStore('conference', () => {
     ws.offMediaMessage('media:peer_left')
     ws.offMediaMessage('media:producer_closed')
     ws.offMediaMessage('media:producer_paused')
+    ws.offMediaMessage('media:error')
 
     // The screen share's producer closed with the rest: sharing again needs
     // the person's own click (`getDisplayMedia` asks for a gesture).

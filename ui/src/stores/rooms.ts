@@ -4,6 +4,7 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { api } from '@/api/client'
 import { alreadyDeleted } from '@/utils/alreadyDeleted'
+import { useConferenceStore } from './conference'
 import { useWsStore } from './ws'
 
 export interface Room {
@@ -287,7 +288,9 @@ export const useRoomStore = defineStore('rooms', () => {
 
   async function leaveCall(tenantId: string, roomId: string) {
     await api.post(`/tenant/${tenantId}/room/${roomId}/call/leave`, callSessionBody())
-    participants.value = []
+    // #5302 — the answer can come late, and the page be in a call again by
+    // then. The list gives that call's tiles their names.
+    if (!useConferenceStore().isInCall) participants.value = []
   }
 
   async function endCall(tenantId: string, roomId: string) {

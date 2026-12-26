@@ -742,6 +742,22 @@ function sayJoinFailed(error: Error) {
   }
 }
 
+/** How long the Join button waits for the leave of a join that failed. */
+const LEAVE_WAIT_MS = 5_000
+
+/** Whether `work` is done within `ms`. Its own failure is thrown. */
+async function doneWithin(work: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms)
+  })
+  try {
+    return await Promise.race([work.then(() => true), late])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /**
  * #5274 — a join that failed leaves the call: the camera and the microphone
  * stop first, then the page says why (`say`), then the server is told. Neither
@@ -769,7 +785,16 @@ async function leaveFailedJoin(
   for (const again of [2_000, null]) {
     if (sessionEnded() || !wsStore.connectionId) return
     try {
-      await roomStore.leaveCall(tid, rid)
+      if (await doneWithin(roomStore.leaveCall(tid, rid), LEAVE_WAIT_MS)) return
+      // #5302 — no answer, and it may still arrive. It names this page's
+      // connection, so the page takes a new one: the server ends the old one's
+      // part of the call at its close, and the next join waits for the new id,
+      // which the late leave does not name. Only from this page: a person who
+      // went on to another one can be joining another call on this socket, or
+      // be in a remote-control session that is signalled over it.
+      if (sessionEnded() || pageGone) return
+      console.warn('[call] leaving after a failed join was not answered: the page takes a new socket')
+      wsStore.forceRedial()
       return
     } catch (e) {
       console.warn('[call] leaving after a failed join failed', e)

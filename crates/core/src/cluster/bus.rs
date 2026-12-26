@@ -37,7 +37,7 @@ use tracing::{debug, info, warn};
 
 use super::identity::PodIdentity;
 
-/// Default RPC deadline. Media ops that create routers/transports use
+/// Default RPC deadline. The media ops the owner asks its media worker for use
 /// [`PodBus::request_with_deadline`] and 5 s.
 pub const RPC_DEADLINE: Duration = Duration::from_secs(2);
 
