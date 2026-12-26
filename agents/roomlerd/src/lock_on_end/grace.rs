@@ -364,14 +364,29 @@ impl Tracker {
     }
 }
 
-/// The call that locks the computer; a cell hands in one that counts.
-pub(super) type LockCall = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+/// Which session the screen shows now, where this platform names one.
+pub(super) type Shown = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// What a call that locks came to, when it did not fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fell {
+    /// The computer is locked, or will be in a moment.
+    Locked,
+    /// The session the lock was for has signed out, so nothing is left to
+    /// lock: whatever the screen shows is somebody else's.
+    SignedOut,
+}
+
+/// The call that locks a session, or, given none, the one the screen shows
+/// then. A cell hands in one that locks nothing.
+pub(super) type LockCall = Arc<dyn Fn(Option<&str>) -> Result<Fell, String> + Send + Sync>;
 
 /// The [`Tracker`], the call that locks, and the wait between them.
 pub(super) struct Keeper {
     tracker: Mutex<Tracker>,
     /// A wait ended early.
     changed: Condvar,
+    shown: Shown,
     lock: LockCall,
 }
 
@@ -388,10 +403,11 @@ impl Settling {
 }
 
 impl Keeper {
-    pub(super) fn new(grace: Duration, lock: LockCall) -> Arc<Self> {
+    pub(super) fn new(grace: Duration, shown: Shown, lock: LockCall) -> Arc<Self> {
         Arc::new(Self {
             tracker: Mutex::new(Tracker::new(grace)),
             changed: Condvar::new(),
+            shown,
             lock,
         })
     }
@@ -428,6 +444,13 @@ impl Keeper {
             self.changed.notify_all();
         }
         meets
+    }
+
+    /// Whether the wait that runs has read what it will lock. For the cells.
+    #[cfg(test)]
+    fn knows_what_was_left(&self) -> bool {
+        // Nothing is read yet, so there is nothing to wait for.
+        true
     }
 
     /// Take a lock that waits, on a thread of its own, for a caller about to
@@ -530,8 +553,8 @@ impl Keeper {
     /// be locked.
     pub(super) fn take(&self, session: Option<ObjectId>, why: &'static str) -> bool {
         let session = session.map_or_else(|| "-".into(), |s| s.to_hex());
-        match (self.lock)() {
-            Ok(()) => {
+        match (self.lock)(None) {
+            Ok(_) => {
                 info!(%session, why, "lock_on_end: the last session ended; the computer is locked");
                 true
             }
@@ -545,6 +568,7 @@ impl Keeper {
 
 #[cfg(test)]
 mod tests {
+    use super::super::start_after;
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1092,9 +1116,10 @@ mod tests {
         let call = Arc::clone(&locks);
         let keeper = Keeper::new(
             grace,
-            Arc::new(move || {
+            Arc::new(|| None),
+            Arc::new(move |_| {
                 call.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                Ok(Fell::Locked)
             }),
         );
         (keeper, locks)
@@ -1194,14 +1219,253 @@ mod tests {
         let (stuck, let_go) = crate::lock_state::stand_in::Stuck::new();
         let keeper = Keeper::new(
             secs(600),
-            Arc::new(move || {
+            Arc::new(|| None),
+            Arc::new(move |_| {
                 stuck.wait();
-                Ok(())
+                Ok(Fell::Locked)
             }),
         );
         let s = goes_live(&keeper, &somebody());
         keeper.ended(s, End::Dropped(Instant::now()));
         assert!(!keeper.stop().wait(Duration::from_millis(50)));
         drop(let_go);
+    }
+
+    // ── Which session a waiting lock is for ─────────────────────────────────
+
+    /// A Linux seat: the session its screen shows, which a switch to another
+    /// console changes, and what the lock was called for. A lock for no named
+    /// session takes the one shown then, as `loginctl`'s does.
+    #[derive(Default)]
+    struct Seat {
+        shows: Mutex<Option<&'static str>>,
+        looks: AtomicUsize,
+        locked: Mutex<Vec<Option<String>>>,
+    }
+
+    impl Seat {
+        fn showing(session: &'static str) -> Arc<Self> {
+            let seat = Arc::<Self>::default();
+            seat.switches_to(Some(session));
+            seat
+        }
+
+        fn switches_to(&self, session: Option<&'static str>) {
+            *self.shows.lock().unwrap() = session;
+        }
+
+        fn shown(&self) -> Option<String> {
+            self.shows.lock().unwrap().map(str::to_owned)
+        }
+
+        fn keeper(self: &Arc<Self>, grace: Duration) -> Arc<Keeper> {
+            let (looked, locked) = (Arc::clone(self), Arc::clone(self));
+            Keeper::new(
+                grace,
+                Arc::new(move || {
+                    looked.looks.fetch_add(1, Ordering::SeqCst);
+                    looked.shown()
+                }),
+                Arc::new(move |left| {
+                    let session = left.map(str::to_owned).or_else(|| locked.shown());
+                    locked.locked.lock().unwrap().push(session);
+                    Ok(Fell::Locked)
+                }),
+            )
+        }
+
+        /// The one session that was locked, once a lock fell.
+        #[track_caller]
+        fn the_one_locked(&self) -> Option<String> {
+            let until = Instant::now() + WITHIN;
+            while self.locked.lock().unwrap().is_empty() {
+                assert!(Instant::now() < until, "nothing was locked");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let mut locked = self.locked.lock().unwrap();
+            assert_eq!(locked.len(), 1, "locked once: {locked:?}");
+            locked.pop().unwrap()
+        }
+    }
+
+    /// `who`'s session goes live and is dropped, and the wait has read which
+    /// session it left on the screen.
+    fn drops_and_waits(keeper: &Arc<Keeper>, who: &Controller) {
+        let s = goes_live(keeper, who);
+        keeper.ended(s, End::Dropped(Instant::now()));
+        let until = Instant::now() + WITHIN;
+        while !keeper.knows_what_was_left() {
+            assert!(
+                Instant::now() < until,
+                "the wait did not read what was left"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The controller was dropped from session `c1`, and inside the wait
+    /// somebody at the computer switches the screen to a console of its own
+    /// (`tty3`). However that wait's lock is then taken, it is taken on
+    /// `c1`, which one key press brings back: not on what the screen shows.
+    #[test]
+    fn a_lock_that_waited_is_for_the_session_the_drop_left() {
+        type Out = fn(&Arc<Keeper>, &Controller);
+        const LONG: Duration = Duration::from_secs(600);
+        let ways: [(&str, Duration, Out); 8] = [
+            ("nobody back", Duration::from_millis(400), |_, _| {}),
+            ("another controller's start", LONG, |k, _| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap();
+                let start = runtime.block_on(start_after(
+                    k,
+                    WITHIN,
+                    (LockOnEnd::Never, None, Some(somebody())),
+                    |_| async { true },
+                    async { (HERE, "-", "-") },
+                ));
+                assert!(!start.in_grace);
+            }),
+            (
+                "another controller, past their start's reading",
+                LONG,
+                |k, _| {
+                    let began = Began {
+                        who: Some(somebody()),
+                        policy: LockOnEnd::Never,
+                        found: HERE,
+                        in_grace: false,
+                    };
+                    k.started(ObjectId::new(), began);
+                },
+            ),
+            ("a Disconnect during the redial", LONG, |k, who| {
+                let s = ObjectId::new();
+                let began = Began {
+                    who: Some(who.clone()),
+                    policy: LockOnEnd::Never,
+                    found: HERE,
+                    in_grace: true,
+                };
+                k.started(s, began);
+                k.ended(s, End::AtOnce);
+            }),
+            ("an exit", LONG, |k, _| {
+                assert!(k.settle("test").wait(WITHIN));
+            }),
+            ("a stop", LONG, |k, _| assert!(k.stop().wait(WITHIN))),
+            ("a sleep", LONG, |k, _| assert!(k.sleep(true).wait(WITHIN))),
+            ("the switch turned off", LONG, |k, _| k.set_on(false)),
+        ];
+        let mut wrong = Vec::new();
+        for (name, grace, way_out) in ways {
+            let seat = Seat::showing("c1");
+            let keeper = seat.keeper(grace);
+            let who = somebody();
+            drops_and_waits(&keeper, &who);
+            seat.switches_to(Some("tty3"));
+            way_out(&keeper, &who);
+            let locked = seat.the_one_locked();
+            if locked.as_deref() != Some("c1") {
+                wrong.push((name, locked));
+            }
+        }
+        assert!(wrong.is_empty(), "locked something else: {wrong:?}");
+    }
+
+    /// Another controller's start waits until the session that is LOCKED reads
+    /// locked, whatever the screen shows by then. Where that one has signed
+    /// out nothing is owed any more: the start waits for nothing, and its own
+    /// end decides by what it found.
+    #[tokio::test]
+    async fn another_controllers_start_watches_the_session_that_is_locked() {
+        let seat = Seat::showing("c1");
+        let keeper = seat.keeper(secs(600));
+        drops_and_waits(&keeper, &somebody());
+        seat.switches_to(Some("tty3"));
+        let watched = Mutex::new(Vec::new());
+        let ask = (LockOnEnd::Auto, None, Some(somebody()));
+        let start = start_after(
+            &keeper,
+            WITHIN,
+            ask.clone(),
+            |left| {
+                let mut watched = watched.lock().unwrap();
+                watched.push(left);
+                let reads_locked = watched.len() == 3;
+                async move { reads_locked }
+            },
+            async { (HERE, "unlocked", "hint") },
+        )
+        .await;
+        let watched = watched.into_inner().unwrap();
+        assert_eq!(watched, vec![Some("c1".to_owned()); 3]);
+        assert!(!start.in_grace, "it fell, so nothing is owed");
+
+        let gone = Keeper::new(
+            secs(600),
+            Arc::new(|| Some("c1".into())),
+            Arc::new(|_| Ok(Fell::SignedOut)),
+        );
+        drops_and_waits(&gone, &somebody());
+        let start = start_after(
+            &gone,
+            WITHIN,
+            ask,
+            |left| async move { panic!("waited for {left:?}, which has signed out") },
+            async { (HERE, "unlocked", "hint") },
+        )
+        .await;
+        assert!(!start.in_grace, "nothing is owed");
+    }
+
+    /// Dropped, back, on to another session, dropped again: the lock is for
+    /// what the SECOND drop left.
+    #[test]
+    fn a_second_drops_lock_is_for_what_it_left_itself() {
+        let seat = Seat::showing("c1");
+        let keeper = seat.keeper(secs(600));
+        let who = somebody();
+        drops_and_waits(&keeper, &who);
+        seat.switches_to(Some("c2"));
+        drops_and_waits(&keeper, &who);
+        seat.switches_to(Some("tty3"));
+        assert!(keeper.stop().wait(WITHIN));
+        assert_eq!(seat.the_one_locked().as_deref(), Some("c2"));
+    }
+
+    /// A lock that does not wait is for the session the screen shows when it
+    /// is called, as before #4853, and nothing is read for it: an end, a
+    /// return's own end, and a drop with the switch off. So is one that waited
+    /// where nothing could be read when its wait began.
+    #[test]
+    fn any_other_lock_is_for_the_screen_as_it_is() {
+        let who = somebody();
+        let seat = Seat::showing("c1");
+        let keeper = seat.keeper(secs(600));
+        let s = goes_live(&keeper, &who);
+        seat.switches_to(Some("c2"));
+        keeper.ended(s, End::AtOnce);
+        assert_eq!(seat.the_one_locked().as_deref(), Some("c2"));
+        keeper.set_on(false);
+        let s = goes_live(&keeper, &who);
+        seat.switches_to(Some("c3"));
+        keeper.ended(s, End::Dropped(Instant::now()));
+        assert_eq!(seat.the_one_locked().as_deref(), Some("c3"));
+        assert_eq!(seat.looks.load(Ordering::SeqCst), 0, "read for no wait");
+        keeper.set_on(true);
+        drops_and_waits(&keeper, &who);
+        let back = goes_live(&keeper, &who);
+        seat.switches_to(Some("c4"));
+        keeper.ended(back, End::AtOnce);
+        assert_eq!(seat.the_one_locked().as_deref(), Some("c4"));
+        let s = goes_live(&keeper, &who);
+        seat.switches_to(None);
+        keeper.ended(s, End::Dropped(Instant::now()));
+        comes_to(&seat.looks, 2);
+        seat.switches_to(Some("c5"));
+        assert!(keeper.stop().wait(WITHIN));
+        assert_eq!(seat.the_one_locked().as_deref(), Some("c5"));
     }
 }

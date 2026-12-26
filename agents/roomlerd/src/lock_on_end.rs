@@ -47,7 +47,7 @@ use tracing::{info, warn};
 
 mod grace;
 
-use grace::{Began, Keeper, Meets};
+use grace::{Began, Fell, Keeper, Meets};
 pub use grace::{Controller, End, GRACE, Held, Settling, by_server};
 
 /// No local input for this long reads as nobody at the computer.
@@ -335,7 +335,7 @@ pub async fn read_start(session: ObjectId, ask: Option<LockOnEnd>, who: Option<C
         keeper(),
         LOCK_FIRST_BOUND,
         (policy, ask, who),
-        || async { read_auto(LockOnEnd::Auto).await.0.locked },
+        |_| async { read_auto(LockOnEnd::Auto).await.0.locked },
         read_auto(policy),
     )
     .await;
@@ -356,7 +356,7 @@ async fn start_after<L, F, R>(
     read: R,
 ) -> Start
 where
-    L: Fn() -> F,
+    L: Fn(Option<String>) -> F,
     F: std::future::Future<Output = bool>,
     R: std::future::Future<Output = (Found, &'static str, &'static str)>,
 {
@@ -401,7 +401,7 @@ fn take_start(session: &ObjectId) -> Option<Start> {
 /// failed says so ([`Keeper::take`]): the session is not held up for either.
 async fn lock_first<L, F>(keeper: &Arc<Keeper>, bound: Duration, reads_locked: L)
 where
-    L: Fn() -> F,
+    L: Fn(Option<String>) -> F,
     F: std::future::Future<Output = bool>,
 {
     let until = tokio::time::Instant::now() + bound;
@@ -413,7 +413,7 @@ where
         if !call.await.unwrap_or(false) {
             return;
         }
-        while !reads_locked().await {
+        while !reads_locked(None).await {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
@@ -429,7 +429,7 @@ where
 
 fn keeper() -> &'static Arc<Keeper> {
     static KEEPER: OnceLock<Arc<Keeper>> = OnceLock::new();
-    KEEPER.get_or_init(|| Keeper::new(GRACE, Arc::new(lock_now)))
+    KEEPER.get_or_init(|| Keeper::new(GRACE, Arc::new(session_shown), Arc::new(lock_now)))
 }
 
 /// #4853 — the kill switch as this process resolves it, in one place:
@@ -598,12 +598,12 @@ fn found_with(lock: crate::lock_state::LockedOrSecure) -> (Found, &'static str, 
 }
 
 #[cfg(all(target_os = "windows", not(test)))]
-fn lock_now() -> Result<(), String> {
+fn lock_now(_: Option<&str>) -> Result<Fell, String> {
     use windows_sys::Win32::System::Shutdown::LockWorkStation;
     // SAFETY: no arguments; fails (FALSE) where there is no interactive
     // session to lock, which is reported, never retried.
     if unsafe { LockWorkStation() } != 0 {
-        Ok(())
+        Ok(Fell::Locked)
     } else {
         Err(format!(
             "LockWorkStation failed: {}",
@@ -621,6 +621,20 @@ pub(crate) fn linux_active_session() -> Option<String> {
         .ok()?;
     let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.status.success() && !id.is_empty()).then_some(id)
+}
+
+/// The session the screen shows now, for a lock that waits (#4853): seat0's
+/// active one on Linux. `None` on Windows, whose lock is this process's own
+/// session's, on macOS, and in a cell.
+fn session_shown() -> Option<String> {
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        linux_active_session()
+    }
+    #[cfg(not(all(target_os = "linux", not(test))))]
+    {
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -656,19 +670,32 @@ fn probe_found() -> (Found, &'static str, &'static str) {
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
-fn lock_now() -> Result<(), String> {
-    let id = linux_active_session().ok_or("seat0 has no active session to lock")?;
-    let out = std::process::Command::new("loginctl")
-        .args(["lock-session", &id])
-        .output()
-        .map_err(|e| format!("loginctl: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "loginctl lock-session {id}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
+fn lock_now(left: Option<&str>) -> Result<Fell, String> {
+    lock_session(left, linux_active_session, |args| {
+        let out = std::process::Command::new("loginctl")
+            .args(args)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    })
+}
+
+/// Lock the session the screen shows, through `loginctl`, which gives what
+/// the call printed, or why it failed.
+#[cfg(any(target_os = "linux", test))]
+fn lock_session(
+    _left: Option<&str>,
+    shown: impl FnOnce() -> Option<String>,
+    loginctl: impl Fn(&[&str]) -> Result<String, String>,
+) -> Result<Fell, String> {
+    let id = shown().ok_or("seat0 has no active session to lock")?;
+    match loginctl(&["lock-session", &id]) {
+        Ok(_) => Ok(Fell::Locked),
+        Err(e) => Err(format!("loginctl lock-session {id}: {e}")),
     }
 }
 
@@ -678,7 +705,7 @@ fn probe_found() -> (Found, &'static str, &'static str) {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", test)))]
-fn lock_now() -> Result<(), String> {
+fn lock_now(_: Option<&str>) -> Result<Fell, String> {
     Err("locking the screen is not supported on this platform yet".into())
 }
 
@@ -686,8 +713,8 @@ fn lock_now() -> Result<(), String> {
 /// indicator's cells end theirs) takes this stand-in, which locks nothing,
 /// whatever the owner's policy reads while it runs (another cell sets it).
 #[cfg(test)]
-fn lock_now() -> Result<(), String> {
-    Ok(())
+fn lock_now(_: Option<&str>) -> Result<Fell, String> {
+    Ok(Fell::Locked)
 }
 
 #[cfg(test)]
@@ -947,7 +974,7 @@ mod tests {
                 keeper,
                 bound,
                 (LockOnEnd::Auto, None, Some(who.clone())),
-                || async move { screen.locked() },
+                |_| async move { screen.locked() },
                 async {
                     screen.did("read");
                     let locked = screen.locked();
@@ -975,7 +1002,8 @@ mod tests {
         who: &Controller,
         lock: impl Fn() -> Result<(), String> + Send + Sync + 'static,
     ) -> Arc<Keeper> {
-        let keeper = Keeper::new(Duration::from_secs(600), Arc::new(lock));
+        let lock = Arc::new(move |_: Option<&str>| lock().map(|()| Fell::Locked));
+        let keeper = Keeper::new(Duration::from_secs(600), Arc::new(|| None), lock);
         let s = ObjectId::new();
         let began = Began {
             who: Some(who.clone()),
@@ -1085,10 +1113,132 @@ mod tests {
         let start = screen.start(&keeper, Duration::from_secs(10), &who).await;
         assert_eq!(screen.order(), ["read"]);
         assert!(start.in_grace, "the grace ran while it was read");
-        let keeper = Keeper::new(Duration::from_secs(600), Arc::new(lock));
+        let keeper = Keeper::new(
+            Duration::from_secs(600),
+            Arc::new(|| None),
+            Arc::new(move |_| lock().map(|()| Fell::Locked)),
+        );
         let start = screen.start(&keeper, Duration::from_secs(10), &who).await;
         assert_eq!(screen.order(), ["read", "read"]);
         assert!(!start.in_grace);
+    }
+
+    /// #4853 — a lock another controller's start called for that did not fall
+    /// is still owed: the call failed, or the console never read locked inside
+    /// the bound. That start reads the screen the first controller left open,
+    /// so its own end locks, though `auto` alone found nothing to restore. So
+    /// it is where the call is still on its way.
+    #[tokio::test]
+    async fn a_lock_that_did_not_fall_for_the_next_start_falls_at_its_end() {
+        use crate::lock_state::stand_in::Stuck;
+        const BOUND: Duration = Duration::from_millis(200);
+        type Call = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
+        let (stuck, let_go) = Stuck::new();
+        let calls: [(&str, Call); 3] = [
+            ("failed", Box::new(|| Err("no session to lock".into()))),
+            ("never read locked", Box::new(|| Ok(()))),
+            (
+                "still on its way",
+                Box::new(move || {
+                    stuck.wait();
+                    Ok(())
+                }),
+            ),
+        ];
+        let mut lost = Vec::new();
+        for (name, call) in calls {
+            let screen = Screen::default();
+            let keeper = dropped(&somebody(), {
+                let screen = screen.clone();
+                move || {
+                    screen.did("lock");
+                    call()
+                }
+            });
+            let who = somebody();
+            let start = screen.start(&keeper, BOUND, &who).await;
+            assert!(!start.found.locked, "{name}");
+            let s = ObjectId::new();
+            let began = Began {
+                who: Some(who),
+                policy: start.policy,
+                found: start.found,
+                in_grace: start.in_grace,
+            };
+            keeper.started(s, began);
+            keeper.connected(s);
+            keeper.ended(s, End::AtOnce);
+            let until = Instant::now() + Duration::from_secs(2);
+            while screen.order() != ["lock", "read", "lock"] {
+                if Instant::now() > until {
+                    lost.push((name, screen.order()));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        drop(let_go);
+        assert!(lost.is_empty(), "no lock at that session's end: {lost:?}");
+    }
+
+    /// #4853 — Linux: the session a dropped one left is the one that is locked,
+    /// by its name, whatever the screen shows by then. Where it has signed out
+    /// (logind does not know it any more, or keeps it `closing` for a process
+    /// that stayed) nobody else's is locked in its place. A state that cannot
+    /// be read holds no lock back, and a lock that fails says for which one.
+    #[test]
+    fn a_session_that_was_left_is_locked_by_name_and_no_other_in_its_place() {
+        type Answer = Result<&'static str, &'static str>;
+        const GONE: Answer = Err("Failed to lock session: No session 'c1' known");
+        const SLOW: Answer = Err("Connection timed out");
+        let run = |left: Option<&str>, shown: Option<&str>, state: Answer, lock: Answer| {
+            let asked = Mutex::new(Vec::new());
+            let done = lock_session(
+                left,
+                || shown.map(str::to_owned),
+                |args| {
+                    asked.lock().unwrap().push(args.join(" "));
+                    let answer = if args[0] == "lock-session" {
+                        lock
+                    } else {
+                        state
+                    };
+                    answer.map(str::to_owned).map_err(str::to_owned)
+                },
+            );
+            (done, asked.into_inner().unwrap())
+        };
+        let lock_of = |id: &str| format!("lock-session {id}");
+        let stranger = Some("c9");
+        for (state, lock, want) in [
+            // Still there, on the screen or not, or its state not to be read.
+            (Ok("online"), Ok(""), Ok(Fell::Locked)),
+            (Ok("active"), Ok(""), Ok(Fell::Locked)),
+            (SLOW, Ok(""), Ok(Fell::Locked)),
+            // Signed out.
+            (Ok("closing"), Ok(""), Ok(Fell::SignedOut)),
+            (GONE, GONE, Ok(Fell::SignedOut)),
+            (Ok("online"), GONE, Ok(Fell::SignedOut)),
+            // The lock failed.
+            (
+                SLOW,
+                SLOW,
+                Err("loginctl lock-session c1: Connection timed out".to_owned()),
+            ),
+        ] {
+            let (done, asked) = run(Some("c1"), stranger, state, lock);
+            assert_eq!(done, want, "{state:?} {lock:?}: {asked:?}");
+            assert!(asked.iter().all(|a| !a.contains("c9")), "{asked:?}");
+            if want == Ok(Fell::Locked) {
+                assert!(asked.contains(&lock_of("c1")), "{asked:?}");
+            }
+        }
+        // None was read: the one the screen shows, in one call, as before.
+        let (done, asked) = run(None, stranger, GONE, Ok(""));
+        assert_eq!((done, asked), (Ok(Fell::Locked), vec![lock_of("c9")]));
+        let (done, asked) = run(None, None, GONE, Ok(""));
+        assert_eq!(done, Err("seat0 has no active session to lock".into()));
+        assert!(asked.is_empty(), "{asked:?}");
     }
 
     /// FR-164 — `auto`'s start reads the lock off the runtime's threads: the
