@@ -235,7 +235,7 @@ export const useWsStore = defineStore('ws', () => {
 
   // Pending one-shot message waiters (resolve on first matching message)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const pendingWaiters = new Map<string, { resolve: (data: any) => void; reject: (err: Error) => void }>()
+  const pendingWaiters = new Map<string, { resolve: (data: any) => void; reject: (err: Error) => void; heard?: Error }>()
 
   // Persistent media message handlers
   const mediaHandlers = new Map<string, MediaMessageHandler>()
@@ -949,13 +949,14 @@ export const useWsStore = defineStore('ws', () => {
   function waitForMessage(type: string, timeoutMs = 10000): Promise<any> {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        pendingWaiters.delete(type)
+        // #5302 — another wait for the same message may have replaced this one.
+        if (pendingWaiters.get(type) === waiter) pendingWaiters.delete(type)
         console.warn('[WS] no answer in time:', type)
         // The person reads this one: "Failed to join call: …".
-        reject(new Error('The server did not answer in time — please try again'))
+        reject(waiter.heard ?? new Error('The server did not answer in time — please try again'))
       }, timeoutMs)
 
-      pendingWaiters.set(type, {
+      const waiter: NonNullable<ReturnType<typeof pendingWaiters.get>> = {
         resolve: (data) => {
           clearTimeout(timer)
           resolve(data)
@@ -964,7 +965,8 @@ export const useWsStore = defineStore('ws', () => {
           clearTimeout(timer)
           reject(err)
         },
-      })
+      }
+      pendingWaiters.set(type, waiter)
     })
   }
 
@@ -974,6 +976,13 @@ export const useWsStore = defineStore('ws', () => {
     if (!waiter) return
     pendingWaiters.delete(type)
     waiter.reject(reason)
+  }
+
+  /** #5302 — what the server said while the page waits for a message: the wait
+   *  goes on, and if nothing comes it ends with this. */
+  function noteWait(type: string, reason: Error) {
+    const waiter = pendingWaiters.get(type)
+    if (waiter) waiter.heard = reason
   }
 
   /**
@@ -1120,6 +1129,7 @@ export const useWsStore = defineStore('ws', () => {
     sendTyping,
     waitForMessage,
     failWait,
+    noteWait,
     waitForConnectionId,
     onMediaMessage,
     offMediaMessage,

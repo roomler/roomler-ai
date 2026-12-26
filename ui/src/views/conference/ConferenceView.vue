@@ -789,10 +789,12 @@ async function leaveFailedJoin(
       // #5302 — no answer, and it may still arrive. It names this page's
       // connection, so the page takes a new one: the server ends the old one's
       // part of the call at its close, and the next join waits for the new id,
-      // which the late leave does not name. Not under a call the page is in by
-      // now, which is another room's or another page's.
+      // which the late leave does not name. Only from this page: a person who
+      // went on to another one can be joining another call on this socket, or
+      // be in a remote-control session that is signalled over it.
+      if (sessionEnded() || pageGone) return
       console.warn('[call] leaving after a failed join was not answered: the page takes a new socket')
-      if (!sessionEnded() && !conferenceStore.roomId) wsStore.forceRedial()
+      wsStore.forceRedial()
       return
     } catch (e) {
       console.warn('[call] leaving after a failed join failed', e)

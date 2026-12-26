@@ -465,7 +465,7 @@ describe("#5302: another person's track is given up", () => {
     expect(asked()).toEqual(['p1', 'p1', 'p2'])
     expect(heard()).toEqual(['c9'])
     expect(vi.mocked(console.error).mock.calls.map(([line]) => line)).toEqual([
-      "[conference] another person's track did not come, and the call goes on without it:",
+      "[conference] another person's track did not come:",
     ])
   })
 
