@@ -6,8 +6,9 @@
 //! On a Wayland desktop the X server is Xwayland, and GNOME starts it on
 //! demand, for the first client that connects. So a read that connects can
 //! itself be what starts one, and a connection somebody holds is what keeps
-//! it. The desktop brief's prediction (`input::reach::predicted`) asks here
-//! first whether one runs already.
+//! it. Two readers ask here first whether one runs already: the desktop
+//! brief's prediction (`input::reach::predicted`), and the X11 consent panel
+//! at each question (`indicator::x11`).
 
 /// Whether the session an environment describes is a Wayland one, from its
 /// `XDG_SESSION_TYPE` and `WAYLAND_DISPLAY`. A session that says X11 is X11,
@@ -28,7 +29,10 @@ pub(crate) fn wayland_session(session_type: Option<&str>, wayland_display: Optio
 /// `":0"` / `":0.0"` / `"unix:1"` → the display number. `None` for anything
 /// else (a TCP display is never Xwayland's).
 #[cfg_attr(
-    not(all(target_os = "linux", feature = "enigo-input")),
+    not(all(
+        target_os = "linux",
+        any(feature = "enigo-input", feature = "viewer-indicator-x11")
+    )),
     allow(dead_code)
 )]
 pub(crate) fn display_number(display: &str) -> Option<&str> {
@@ -42,7 +46,10 @@ pub(crate) fn display_number(display: &str) -> Option<&str> {
 
 /// Does a NUL-separated command line serve display `:number`?
 #[cfg_attr(
-    not(all(target_os = "linux", feature = "enigo-input")),
+    not(all(
+        target_os = "linux",
+        any(feature = "enigo-input", feature = "viewer-indicator-x11")
+    )),
     allow(dead_code)
 )]
 pub(crate) fn cmdline_serves(cmdline: &[u8], number: &str) -> bool {
@@ -53,7 +60,10 @@ pub(crate) fn cmdline_serves(cmdline: &[u8], number: &str) -> bool {
 /// Is an Xwayland process serving display `:number`? Read from `/proc` (its
 /// `comm` and command line, which a sandboxed daemon may read), never by
 /// connecting. A `/proc` that cannot be read counts as none running.
-#[cfg(all(target_os = "linux", feature = "enigo-input"))]
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "enigo-input", feature = "viewer-indicator-x11")
+))]
 pub(crate) fn xwayland_serves(number: &str) -> bool {
     let Ok(procs) = std::fs::read_dir("/proc") else {
         return false;

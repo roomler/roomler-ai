@@ -19,7 +19,10 @@
 //!
 //! ## Where it does and does not appear
 //!
-//! The probe is a real `x11rb::connect`, not a `DISPLAY` sniff, because the
+//! Asked at each question, and never at the daemon's start (#2029,
+//! [`super::x11_ask`]): the panel connects to the display for a question,
+//! shows it, and closes the connection after it. Whether it is up is what the
+//! X server says of the drawn window, not a `DISPLAY` sniff, because the
 //! question is "can this process actually put a window up", and the two
 //! diverge constantly:
 //!
@@ -30,8 +33,10 @@
 //!   the companion, which is started INTO the user's session. Correct: a root
 //!   process reaching into someone's X session is not something to arrange by
 //!   accident.
-//! - **Wayland** — XWayland gives us a connection, and an override-redirect
-//!   window on it maps as a normal XWayland surface. It shows; it just cannot
+//! - **Wayland** — only through an Xwayland that already runs, because
+//!   connecting would start one (#2029). With none running there is no panel,
+//!   and the question goes to the companion. An override-redirect window on an
+//!   Xwayland maps as a normal XWayland surface. It shows; it just cannot
 //!   guarantee stacking above native Wayland clients. The protocol that could
 //!   (`wlr-layer-shell`) is a Wayland one: mutter offers none, and KWin offers
 //!   `zwlr_layer_shell_v1` only to a native Wayland client, never to an X11
@@ -43,6 +48,10 @@
 //! X protocol that would make it so. It is drawn ONLY while a prompt is
 //! outstanding — before any media flows for that session — so the exposure is
 //! bounded to a concurrent second session already in progress.
+//!
+//! `ROOMLERD_CONSENT_PANEL_PER_QUESTION=0` is the kill switch: the panel as
+//! before #2029, connected when the daemon starts and for as long as it runs
+//! ([`AtStart`]).
 
 #![cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
 
@@ -55,10 +64,11 @@ use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
     AtomEnum, ChangeGCAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, Drawable, EventMask,
-    Gcontext, ImageFormat, PropMode, Rectangle, Window, WindowClass,
+    Gcontext, ImageFormat, MapState, PropMode, Rectangle, Window, WindowClass,
 };
 use x11rb::wrapper::ConnectionExt as _;
 
+use super::x11_ask::{Asking, Panel, Question, Surface, may_connect};
 use super::{ConsentSender, PromptView};
 
 /// Panel geometry, in pixels. X11 core fonts are bitmap and DPI-naive, so
@@ -147,27 +157,66 @@ const DENY: u32 = 0x00FF3333;
 /// mean a prompt could not be raised from another thread.
 const TICK: Duration = Duration::from_millis(120);
 
-#[derive(Default)]
-struct Shared {
-    prompt: Option<PromptView>,
-    /// Set by [`Inner::dismiss`] / a click, read by the loop.
-    dirty: bool,
+/// This panel, one of two ways (the module's kill switch).
+#[derive(Clone)]
+pub(super) enum Inner {
+    PerQuestion(Panel<Display>),
+    AtStart(AtStart),
 }
 
-impl super::Slot for Shared {
-    fn holds(&self) -> bool {
-        self.prompt.is_some()
+impl Inner {
+    pub(super) fn new(consent_tx: ConsentSender) -> Result<Self> {
+        Self::on(
+            Display::ours(),
+            super::panel_opens_for_a_question(),
+            consent_tx,
+        )
     }
-    fn fill(&mut self, view: PromptView) {
-        self.prompt = Some(view);
-        self.dirty = true;
+
+    /// The panel on `display`, connecting for each question or, as before
+    /// #2029, now.
+    fn on(display: Display, per_question: bool, consent_tx: ConsentSender) -> Result<Self> {
+        if display_is_our_own_virtual_desktop() {
+            anyhow::bail!(
+                "this host's X display is the daemon's own virtual desktop — \
+                 its only viewer is a remote controller, so it is not a place \
+                 to ask for consent"
+            );
+        }
+        if !per_question {
+            return AtStart::new(display, consent_tx).map(Self::AtStart);
+        }
+        tracing::info!(
+            "x11 consent panel: the display is asked for at each question, and nothing is \
+             connected until then (#2029)"
+        );
+        Ok(Self::PerQuestion(Panel::new(display, consent_tx)))
+    }
+
+    /// Put `view` up, or say why not ([`Asking::answer`]). Nothing here waits.
+    pub(super) fn start(&self, view: PromptView) -> Asking {
+        match self {
+            Self::PerQuestion(panel) => panel.start(view),
+            Self::AtStart(panel) => Asking::Told(panel.prompt(view)),
+        }
+    }
+
+    pub(super) fn dismiss(&self, session_hex: &str) {
+        match self {
+            Self::PerQuestion(panel) => panel.dismiss(session_hex),
+            Self::AtStart(panel) => panel.dismiss(session_hex),
+        }
     }
 }
 
-/// The X display the panel connects to, as this environment names it.
+/// The X display a question's panel connects to, as this environment names
+/// it: read at each question.
 pub(super) struct Display {
-    var: Box<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    var: Var,
 }
+
+/// One variable of an environment, by its name.
+type Var = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 impl Display {
     fn ours() -> Self {
@@ -181,8 +230,106 @@ impl Display {
     }
 }
 
+impl Surface for Display {
+    type Screen = (x11rb::rust_connection::RustConnection, usize);
+
+    fn open(&self) -> Result<Self::Screen, String> {
+        let display = self.name();
+        may_connect(
+            (self.var)("XDG_SESSION_TYPE").as_deref(),
+            (self.var)("WAYLAND_DISPLAY").as_deref(),
+            display.as_deref(),
+            crate::xwayland::xwayland_serves,
+        )?;
+        x11rb::connect(display.as_deref())
+            .map_err(|e| format!("connecting to the X display failed: {e}"))
+    }
+
+    fn show(&self, (conn, screen_num): &Self::Screen, question: &Question) -> Result<(), String> {
+        run(conn, *screen_num, question).map_err(|e| format!("{e:#}"))
+    }
+}
+
+/// Whose questions [`run`] draws.
+trait Asks {
+    /// One question, whose connection ends with it, or every question the
+    /// daemon asks for as long as it runs.
+    const ONE: bool;
+    /// The question to show now, and whether to paint it again.
+    fn now(&self) -> (Option<PromptView>, bool);
+    /// The person's click.
+    fn answered(&self, allow: bool);
+    /// The question is on the screen. `false`: take it down again.
+    fn up(&self) -> bool;
+}
+
+impl Asks for Question {
+    const ONE: bool = true;
+    fn now(&self) -> (Option<PromptView>, bool) {
+        (self.view(), false)
+    }
+    fn answered(&self, allow: bool) {
+        Question::answered(self, allow);
+    }
+    fn up(&self) -> bool {
+        Question::up(self)
+    }
+}
+
+/// Every question of a panel that connected at the daemon's start.
+struct ForLife {
+    shared: Arc<Mutex<Shared>>,
+    consent_tx: ConsentSender,
+}
+
+impl Asks for ForLife {
+    const ONE: bool = false;
+    fn now(&self) -> (Option<PromptView>, bool) {
+        let mut s = self.shared.lock().unwrap();
+        let dirty = std::mem::take(&mut s.dirty);
+        (s.prompt.clone(), dirty)
+    }
+    fn answered(&self, allow: bool) {
+        // Take the id and clear the prompt in ONE borrow, so a double-click
+        // cannot answer twice.
+        let session = {
+            let mut s = self.shared.lock().unwrap();
+            s.dirty = true;
+            match s.prompt.take() {
+                Some(v) => v.session_hex,
+                None => return,
+            }
+        };
+        // Report, never resolve: the broker is the single decision point, and
+        // it applies the live-prompt gate.
+        let _ = self.consent_tx.try_send((session, allow));
+    }
+    fn up(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    prompt: Option<PromptView>,
+    /// Set by [`AtStart::dismiss`] / a click, read by the loop.
+    dirty: bool,
+}
+
+impl super::Slot for Shared {
+    fn holds(&self) -> bool {
+        self.prompt.is_some()
+    }
+    fn fill(&mut self, view: PromptView) {
+        self.prompt = Some(view);
+        self.dirty = true;
+    }
+}
+
+/// The panel as before #2029 (`ROOMLERD_CONSENT_PANEL_PER_QUESTION=0`): it
+/// connects when the daemon starts, and keeps that connection for its life.
 #[derive(Clone)]
-pub(super) struct Inner {
+pub(super) struct AtStart {
     shared: Arc<Mutex<Shared>>,
     /// Whether the X thread is up. A dead thread must report no panel from
     /// `prompt` so the caller falls through to the companion rather than
@@ -229,25 +376,8 @@ fn display_is_our_own_virtual_desktop() -> bool {
     crate::virtual_desktop::requested()
 }
 
-impl Inner {
-    pub(super) fn new(consent_tx: ConsentSender) -> Result<Self> {
-        Self::on(
-            Display::ours(),
-            super::panel_opens_for_a_question(),
-            consent_tx,
-        )
-    }
-
-    /// The panel on `display`. #2029 — whether it opens for a question is not
-    /// heard yet.
-    fn on(display: Display, _per_question: bool, consent_tx: ConsentSender) -> Result<Self> {
-        if display_is_our_own_virtual_desktop() {
-            anyhow::bail!(
-                "this host's X display is the daemon's own virtual desktop — \
-                 its only viewer is a remote controller, so it is not a place \
-                 to ask for consent"
-            );
-        }
+impl AtStart {
+    fn new(display: Display, consent_tx: ConsentSender) -> Result<Self> {
         // Probe by CONNECTING. `DISPLAY` being set proves nothing (a stale
         // value in a service environment is common) and its absence is the
         // normal state for the root daemon, where falling back is right.
@@ -256,12 +386,15 @@ impl Inner {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let alive = Arc::new(AtomicBool::new(true));
 
-        let shared_for_thread = shared.clone();
+        let questions = ForLife {
+            shared: shared.clone(),
+            consent_tx,
+        };
         let alive_for_thread = alive.clone();
         std::thread::Builder::new()
             .name("roomler-consent-x11".into())
             .spawn(move || {
-                if let Err(e) = run(conn, screen_num, shared_for_thread, consent_tx) {
+                if let Err(e) = run(&conn, screen_num, &questions) {
                     tracing::warn!(error = %format!("{e:#}"), "x11 consent panel exited");
                 }
                 // Say so, so the NEXT prompt takes the companion path instead
@@ -276,16 +409,11 @@ impl Inner {
 
     /// #4164 — busy while another question is up, no panel once the X thread
     /// has ended, whatever it held ([`super::panel_takes`]).
-    pub(super) fn prompt(&self, view: PromptView) -> Result<(), super::NotShown> {
+    fn prompt(&self, view: PromptView) -> Result<(), super::NotShown> {
         super::panel_takes(|| self.alive.load(Ordering::SeqCst), &self.shared, view)
     }
 
-    #[cfg(test)]
-    fn start(&self, view: PromptView) -> super::x11_ask::Asking {
-        super::x11_ask::Asking::Told(self.prompt(view))
-    }
-
-    pub(super) fn dismiss(&self, session_hex: &str) {
+    fn dismiss(&self, session_hex: &str) {
         let mut s = self.shared.lock().unwrap();
         if s.prompt.as_ref().map(|p| p.session_hex.as_str()) != Some(session_hex) {
             return;
@@ -313,17 +441,15 @@ fn hit(r: (i16, i16, u16, u16), x: i16, y: i16) -> bool {
     x >= r.0 && x < r.0 + r.2 as i16 && y >= r.1 && y < r.1 + r.3 as i16
 }
 
-fn run<C: Connection + Send + 'static>(
-    conn: C,
-    screen_num: usize,
-    shared: Arc<Mutex<Shared>>,
-    consent_tx: ConsentSender,
-) -> Result<()> {
+/// Draw `asks`' questions on `conn`, one window for all of them: until the one
+/// question is over ([`Asks::ONE`]), whose caller then closes the connection, or
+/// for as long as the connection holds.
+fn run<C: Connection, A: Asks>(conn: &C, screen_num: usize, asks: &A) -> Result<()> {
     let screen = &conn.setup().roots[screen_num];
     let win: Window = conn.generate_id()?;
     // FR-93 P6i — the panel at the desktop's scale: the same 1× drawing,
     // shown k× (see `scale`).
-    let k = display_scale(&conn, screen.root);
+    let k = display_scale(conn, screen.root);
     let depth = screen.root_depth;
 
     // `override_redirect` keeps the window manager out of it entirely: no
@@ -376,7 +502,7 @@ fn run<C: Connection + Send + 'static>(
         );
     }
 
-    let font = open_font(&conn)?;
+    let font = open_font(conn)?;
     let gc: Gcontext = conn.generate_id()?;
     conn.create_gc(
         gc,
@@ -404,6 +530,7 @@ fn run<C: Connection + Send + 'static>(
     conn.flush()?;
 
     let mut mapped = false;
+    let mut said_up = false;
     let mut last_secs = u64::MAX;
     loop {
         // Drain X events first — a click must not wait out a tick.
@@ -423,29 +550,13 @@ fn run<C: Connection + Send + 'static>(
                     } else {
                         continue;
                     };
-                    // Take the id and clear the prompt in ONE borrow, so a
-                    // double-click cannot answer twice.
-                    let session = {
-                        let mut s = shared.lock().unwrap();
-                        s.dirty = true;
-                        match s.prompt.take() {
-                            Some(v) => v.session_hex,
-                            None => continue,
-                        }
-                    };
-                    // Report, never resolve: the broker is the single decision
-                    // point, and it applies the live-prompt gate.
-                    let _ = consent_tx.try_send((session, allow));
+                    asks.answered(allow);
                 }
                 _ => {}
             }
         }
 
-        let (view, dirty) = {
-            let mut s = shared.lock().unwrap();
-            let d = std::mem::take(&mut s.dirty);
-            (s.prompt.clone(), d)
-        };
+        let (view, dirty) = asks.now();
 
         match (&view, mapped) {
             (Some(_), false) => {
@@ -483,11 +594,35 @@ fn run<C: Connection + Send + 'static>(
             // 8 fps to show the same number is flicker for nothing.
             if secs != last_secs || dirty {
                 last_secs = secs;
-                paint(&conn, canvas.unwrap_or(win), gc, v, secs)?;
+                paint(conn, canvas.unwrap_or(win), gc, v, secs)?;
                 if let Some(pm) = canvas {
-                    blit(&conn, pm, win, gc, k, depth)?;
+                    blit(conn, pm, win, gc, k, depth)?;
                 }
                 conn.flush()?;
+            }
+        }
+
+        if A::ONE {
+            // #2029 — the question is over, and its panel off the screen: the
+            // connection closes with it.
+            if view.is_none() {
+                return Ok(());
+            }
+            // And the panel counts as up once the server says that the drawn
+            // window is on the screen, not once it was asked for.
+            if !said_up {
+                let window = conn.get_window_attributes(win)?.reply()?;
+                if window.map_state != MapState::VIEWABLE {
+                    return Err(anyhow!(
+                        "the X server did not put the panel's window on the screen"
+                    ));
+                }
+                said_up = true;
+                if !asks.up() {
+                    conn.unmap_window(win)?;
+                    conn.flush()?;
+                    return Ok(());
+                }
             }
         }
 
@@ -648,6 +783,7 @@ fn paint<C: Connection>(
 #[cfg(test)]
 mod tests {
     use super::{Display, Inner, display_is_our_own_virtual_desktop};
+    use std::io::{Read, Write};
     use std::os::linux::net::SocketAddrExt as _;
     use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
     use std::sync::Arc;
@@ -765,9 +901,19 @@ mod tests {
         }
     }
 
+    /// What is behind a [`Socket`].
+    #[derive(Clone, Copy, PartialEq)]
+    enum Behind {
+        /// The lane's X server.
+        TheLane,
+        /// The same, which never hears that a window is to be put up.
+        TheLaneWithoutMaps,
+        /// Nothing: a server that takes a connection and never answers.
+        Nobody,
+    }
+
     /// A display of a test's own, by its number: a socket that counts the
-    /// connections made and open. In front of the lane's server, or with
-    /// nothing behind it: a server that takes a connection and never answers.
+    /// connections made and open.
     struct Socket {
         number: u32,
         made: Arc<AtomicUsize>,
@@ -775,8 +921,8 @@ mod tests {
     }
 
     impl Socket {
-        fn new(answers: bool) -> Self {
-            let lane = answers.then(lanes_socket);
+        fn new(behind: Behind) -> Self {
+            let lane = (behind != Behind::Nobody).then(lanes_socket);
             // An abstract name, which an X client tries first: it needs no file
             // in `/tmp/.X11-unix`, and it ends with the process.
             let (number, listener) = (20_000..60_000)
@@ -804,7 +950,11 @@ mod tests {
                             let (mut from, mut to) =
                                 (server.try_clone().unwrap(), client.try_clone().unwrap());
                             std::thread::spawn(move || std::io::copy(&mut from, &mut to));
-                            let _ = std::io::copy(&mut client, &mut &server);
+                            if behind == Behind::TheLaneWithoutMaps {
+                                let _ = without_maps(&mut client, &mut &server);
+                            } else {
+                                let _ = std::io::copy(&mut client, &mut &server);
+                            }
                             let _ = server.shutdown(std::net::Shutdown::Both);
                         } else {
                             let _ = std::io::copy(&mut client, &mut std::io::sink());
@@ -824,6 +974,32 @@ mod tests {
         /// The connections made, and the ones open.
         fn count(&self) -> (usize, usize) {
             (self.made.load(SeqCst), self.open.load(SeqCst))
+        }
+    }
+
+    /// A client's requests, each `MapWindow` as a `NoOperation` of its length,
+    /// so every other request keeps its number and its answer.
+    fn without_maps(from: &mut impl Read, to: &mut impl Write) -> std::io::Result<()> {
+        const MAP_WINDOW: u8 = 8;
+        const NO_OPERATION: u8 = 127;
+        let len = |b: &[u8]| usize::from(u16::from_ne_bytes([b[0], b[1]]));
+        // The setup: 12 bytes, then the cookie's name and data, each padded.
+        let mut setup = [0; 12];
+        from.read_exact(&mut setup)?;
+        let cookie = len(&setup[6..]).next_multiple_of(4) + len(&setup[8..]).next_multiple_of(4);
+        to.write_all(&setup)?;
+        std::io::copy(&mut from.take(cookie as u64), to)?;
+        loop {
+            // The opcode, a byte of data, and the length in words of four.
+            let mut head = [0; 4];
+            from.read_exact(&mut head)?;
+            let words = len(&head[2..]);
+            assert_ne!(words, 0, "the panel sends no BIG-REQUESTS");
+            if head[0] == MAP_WINDOW {
+                head[0] = NO_OPERATION;
+            }
+            to.write_all(&head)?;
+            std::io::copy(&mut from.take(words as u64 * 4 - 4), to)?;
         }
     }
 
@@ -927,7 +1103,7 @@ mod tests {
             return;
         }
         let admitted = Admitted::new();
-        let socket = Socket::new(true);
+        let socket = Socket::new(Behind::TheLane);
         let panel = started(socket.display("x11"), true).expect("the panel starts");
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(socket.count(), (0, 0), "the start connected");
@@ -957,7 +1133,7 @@ mod tests {
             return;
         }
         let admitted = Admitted::new();
-        let socket = Socket::new(true);
+        let socket = Socket::new(Behind::TheLane);
         // A daemon's start on this socket's display, its switch as `set`. Its
         // connect at the start asks nothing about the session.
         let start = |set: Option<&str>| {
@@ -1001,7 +1177,7 @@ mod tests {
             ("wayland", Err(crate::indicator::NotShown::NoPanel), 0),
             ("x11", Ok(()), 1),
         ] {
-            let socket = Socket::new(true);
+            let socket = Socket::new(Behind::TheLane);
             let panel = started(socket.display(session_type), true).expect("the panel starts");
             assert_eq!(ask(&panel, question("a")), answer, "{session_type}");
             assert_eq!(socket.count().0, made, "{session_type}");
@@ -1016,12 +1192,33 @@ mod tests {
         println!("x11-real: a Wayland question left a display with no Xwayland alone");
     }
 
+    /// #2029 — a panel is up once the X server says that its window is on the
+    /// screen, not once it was asked for: where the server never puts it there,
+    /// the question has no panel and goes to the next surface, and the log
+    /// never says that one showed it.
+    #[test]
+    fn a_panel_the_x_server_never_put_up_is_not_said_to_be_up() {
+        if !on_the_x11_lane() {
+            return;
+        }
+        let admitted = Admitted::new();
+        let socket = Socket::new(Behind::TheLaneWithoutMaps);
+        let panel = started(socket.display("x11"), true).expect("the panel starts");
+        assert_eq!(
+            ask(&panel, question("a")),
+            Err(crate::indicator::NotShown::NoPanel)
+        );
+        assert!(!admitted.0.sees_the_panel());
+        assert!(soon(|| socket.count() == (1, 0)), "its connection stands");
+        println!("x11-real: a panel the X server never put up was not said to be up");
+    }
+
     /// #2029 — an X server that takes the connection and never answers it
     /// holds neither the daemon's start nor a question past its 2 s, and a
     /// second question makes no second connection to it.
     #[test]
     fn a_server_that_never_answers_holds_no_start_and_no_question() {
-        let socket = Socket::new(false);
+        let socket = Socket::new(Behind::Nobody);
         let panel = started(socket.display("x11"), true).expect("the start hung with the server");
         for (id, within) in [("a", 3), ("b", 1)] {
             let asked = Instant::now();
@@ -1044,6 +1241,7 @@ mod tests {
     /// busy panel as no panel at all.
     #[test]
     fn the_x11_panel_says_busy_for_a_second_question_and_no_panel_once_gone() {
+        use super::AtStart;
         use crate::indicator::NotShown;
         use std::sync::atomic::{AtomicBool, Ordering};
         let question = |id: &str| crate::indicator::PromptView {
@@ -1055,7 +1253,7 @@ mod tests {
             org: String::new(),
             expires_at: Instant::now() + Duration::from_secs(30),
         };
-        let panel = Inner {
+        let panel = AtStart {
             shared: Default::default(),
             alive: Arc::new(AtomicBool::new(true)),
         };

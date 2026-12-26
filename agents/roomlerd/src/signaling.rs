@@ -9983,14 +9983,22 @@ async fn end_in_gap<P: TablePeer>(
 }
 
 /// #2029 — a question's surfaces from its panel on (`going_up`): `beside` the
-/// WS loop, or on it. Today always on it: the loop goes on once the panel was
-/// asked, the marker written and the companion's start begun.
+/// WS loop, which gets them unpolled for the question's own task to wait for,
+/// or on the loop, which goes on once they are where they were before #2029
+/// when it did: the panel asked, the marker written, the companion's start
+/// begun. Beside it only where the panel opens its display for the question
+/// ([`crate::indicator::panel_opens_for_a_question`], Linux): on an X server
+/// that hangs that takes 2 s, and this loop serves every session. Windows and
+/// macOS keep the order they had.
 pub(crate) async fn beside_the_loop_or_on_it<T: Send + 'static>(
     beside: bool,
     going_up: impl std::future::Future<Output = T> + Send + 'static,
 ) -> futures::future::BoxFuture<'static, T> {
-    let _ = beside;
-    Box::pin(std::future::ready(going_up.await))
+    if beside {
+        Box::pin(going_up)
+    } else {
+        Box::pin(std::future::ready(going_up.await))
+    }
 }
 
 /// What [`panel_and_marker`] came to.
@@ -9999,13 +10007,22 @@ pub(crate) struct PanelAndMarker {
     pub(crate) shown: crate::indicator::session_panel::Prompted,
     /// The `.pending` marker landed: the companion has a question to read.
     pub(crate) marker: bool,
-    /// The question ended before its marker was written: not looked at.
+    /// The question ended before its marker was written. Nothing of it is
+    /// left on the screen or on the disk, and nothing more goes up for it.
     pub(crate) over: bool,
 }
 
 /// An RC or an exec question's first surfaces: the panel's answer (`panel`,
 /// [`ViewerIndicator::start_prompt`]), then the marker, which says whether a
 /// panel shows it.
+///
+/// #2029 — beside the WS loop the question can end first: answered through
+/// `roomlerd consent`, withdrawn by a `Terminate` or a cancel, or with its
+/// control socket gone. Whoever ends it takes it off the broker's books and
+/// then hides it, so a panel that came up is taken down here when the
+/// question was off the books by then, and by that hide when it was not yet.
+/// The marker is written only while the question is on the books, and under
+/// their lock, so none is left behind.
 pub(crate) async fn panel_and_marker(
     panel: futures::future::BoxFuture<'static, crate::indicator::session_panel::Prompted>,
     view: crate::indicator::PromptView,
@@ -10018,6 +10035,16 @@ pub(crate) async fn panel_and_marker(
     let shown = panel.await;
     let id = &view.session_hex;
     let native = shown.native;
+    // The marker names the question's own end. A panel that took its time to
+    // say that it is not up took it off the window.
+    let left = view
+        .expires_at
+        .saturating_duration_since(std::time::Instant::now());
+    let timeout = if window.saturating_sub(left) < Duration::from_secs(1) {
+        window
+    } else {
+        left
+    };
     let prompt = crate::consent::PendingPrompt {
         kind,
         asked_by: &asked_by,
@@ -10039,20 +10066,26 @@ pub(crate) async fn panel_and_marker(
         // "Alice wants to control this machine" is not enough to decide on.
         // Absent for a single-org device (nothing useful to add).
         org: view.org.clone(),
-        timeout: window,
+        timeout,
     };
     // FR-149 P1 — and read on the session panel's books after it
     // (`session_panel::write_marker`).
-    let written = crate::indicator::session_panel::write_marker(&broker, id, &prompt, &shown);
-    if let Err(e) = &written {
-        // Only fatal to the SURFACE when the companion was the plan: with
-        // a native panel already up, a human can still answer — the
-        // marker's loss costs the CLI listing, not the prompt
-        // (`rc_surfaces_up`).
-        tracing::warn!(session = %id, ?kind, %e, native, "could not write the .pending consent marker");
+    let (marker, over) = match crate::indicator::session_panel::write_marker_while_asking(
+        &broker, id, &prompt, &shown,
+    ) {
+        Ok(written) => (written, !written),
+        Err(e) => {
+            // Only fatal to the SURFACE when the companion was the plan: with
+            // a native panel already up, a human can still answer — the
+            // marker's loss costs the CLI listing, not the prompt
+            // (`rc_surfaces_up`).
+            tracing::warn!(session = %id, ?kind, %e, native, "could not write the .pending consent marker");
+            (false, !broker.is_asking(id))
+        }
+    };
+    if over {
+        indicator.hide_prompt(id);
     }
-    let (marker, over) = (written.is_ok(), false);
-    drop(indicator);
     PanelAndMarker {
         shown,
         marker,

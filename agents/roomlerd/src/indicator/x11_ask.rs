@@ -1,139 +1,438 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
-//! #2029 — the X11 consent panel as it is today, behind the interface that is
-//! to open its connection for a question and close it after it: connected when
-//! the daemon starts, holding that connection for its life, and `Ok` as soon
-//! as it has taken the question. The cells below say what it must do instead,
-//! and most are red against it.
+//! #2029 — the X11 consent panel's connection: opened for one question, and
+//! closed after it.
+//!
+//! Until #2029 the panel connected once, when the daemon started, and held
+//! that connection for its life. On GNOME Wayland the X server is an Xwayland
+//! that starts for its first client, so every start of a per-user daemon
+//! started one and kept it, and which surface a question got depended on how
+//! the daemon last started.
+//!
+//! ## The rule
+//!
+//! - **A start connects to nothing.** The display is looked at when a question
+//!   is asked ([`may_connect`]): in a Wayland session only an Xwayland that
+//!   already runs is connected to, on X11 the session's own server.
+//! - **One question, one thread, one connection.** It closes once the question
+//!   is answered, withdrawn or out of time, so nothing the daemon holds keeps
+//!   an Xwayland between questions. An Xwayland that ends between the look and
+//!   the connect is started again by that connect, once: no question connects
+//!   twice.
+//! - **`Ok` says that the panel is on the screen**: the surface says
+//!   [`Question::up`] after it drew the question, and nothing before that
+//!   counts. Whoever asks waits [`UP_WITHIN`] at most, then goes on to the
+//!   next surface.
+//! - **The books decide, and nothing comes up late.** The place on the screen
+//!   is taken when the question is asked ([`Panel::start`], which waits for
+//!   nothing), so a question that ends meanwhile leaves the books at once, and
+//!   the connect that answers afterwards finds nothing to show.
+//!
+//! What draws is a [`Surface`]: the X11 panel (`super::x11`), or a test's own,
+//! so these cells run on every lane.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use tokio::sync::watch;
+
 use super::{ConsentSender, NotShown, PromptView};
 
-/// How long a question is to wait for its panel.
+/// How long a question waits for its panel, from the look at the display to
+/// the drawn window. An X server on this host answers in milliseconds, and one
+/// that hangs must not hold the question from the next surface.
 pub(super) const UP_WITHIN: Duration = Duration::from_secs(2);
 
-/// Whether a question may connect to this process's X display. Today: to any.
+/// Why a question that ended while its panel was coming up has none.
+const ENDED: &str = "the question ended while its panel was coming up";
+
+/// Whether a question may connect to this process's X display, or why not.
+///
+/// In a Wayland session the server is an Xwayland, which a connect can start:
+/// only one that runs already is connected to (`xwayland_serves`, asked with
+/// the display's number; a read of it that fails is `false`). Any other
+/// session is taken for X11, whose server runs as long as the session does.
+/// That holds for an environment that names neither: losing the panel there
+/// would be worse than one Xwayland for one question.
 pub(super) fn may_connect(
-    _session_type: Option<&str>,
-    _wayland_display: Option<&str>,
+    session_type: Option<&str>,
+    wayland_display: Option<&str>,
     display: Option<&str>,
-    _xwayland_serves: impl FnOnce(&str) -> bool,
+    xwayland_serves: impl FnOnce(&str) -> bool,
 ) -> Result<(), String> {
-    display
-        .map(drop)
-        .ok_or("this process has no DISPLAY".into())
+    let Some(display) = display.map(str::trim).filter(|d| !d.is_empty()) else {
+        return Err("this process has no DISPLAY".into());
+    };
+    if !crate::xwayland::wayland_session(session_type, wayland_display) {
+        return Ok(());
+    }
+    if crate::xwayland::display_number(display).is_some_and(xwayland_serves) {
+        return Ok(());
+    }
+    Err(format!(
+        "a Wayland session with no Xwayland running on DISPLAY {display}, and connecting would \
+         start one"
+    ))
 }
 
-/// What puts a question on a screen.
+/// What puts a question on a screen: one connection a question.
 pub(super) trait Surface: Send + Sync + 'static {
     /// The open connection. Dropping it closes it.
     type Screen;
+    /// Look at the display, and connect. On the question's own thread, which
+    /// it may block.
     fn open(&self) -> Result<Self::Screen, String>;
+    /// Draw the question on `screen`, say [`Question::up`] once it is there,
+    /// and take it down when it is over ([`Question::view`] is `None`), or at
+    /// once when `up` says that nobody waits for it any more.
     fn show(&self, screen: &Self::Screen, question: &Question) -> Result<(), String>;
 }
 
-/// The panel: connected from its start, one question at a time.
+/// How far a question's panel has come. It is settled once: `Up` or `Not`,
+/// whichever is said first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Coming {
+    Yet,
+    Up,
+    Not(String),
+}
+
+/// The question that has the screen.
+#[derive(Clone)]
+pub(super) struct Held {
+    view: PromptView,
+    coming: Arc<watch::Sender<Coming>>,
+}
+
+impl Held {
+    /// Settle it as `to`. `false`: it was settled before.
+    fn settle(&self, to: Coming) -> bool {
+        self.coming.send_if_modified(|now| {
+            let yet = *now == Coming::Yet;
+            if yet {
+                *now = to;
+            }
+            yet
+        })
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    held: Option<Held>,
+    /// When the connect that runs now began: one at a time, whichever
+    /// question it was for.
+    connecting: Option<Instant>,
+}
+
+impl super::Slot for Slot {
+    fn holds(&self) -> bool {
+        self.held.is_some()
+    }
+    fn fill(&mut self, view: PromptView) {
+        self.held = Some(Held {
+            view,
+            coming: Arc::new(watch::Sender::new(Coming::Yet)),
+        });
+    }
+}
+
+#[derive(Default)]
+struct Books {
+    slot: Mutex<Slot>,
+    /// Wakes a question that waits for an earlier one's connect to end.
+    connected: Condvar,
+}
+
+impl Books {
+    fn slot(&self) -> MutexGuard<'_, Slot> {
+        self.slot.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether `held` still has the screen.
+    fn asks(&self, held: &Held) -> bool {
+        asks(&self.slot(), held)
+    }
+
+    /// Take `held` off the books, if it still has the screen.
+    fn let_go(&self, held: &Held) -> bool {
+        let mut slot = self.slot();
+        let had = asks(&slot, held);
+        if had {
+            slot.held = None;
+        }
+        had
+    }
+}
+
+fn asks(slot: &Slot, held: &Held) -> bool {
+    slot.held
+        .as_ref()
+        .is_some_and(|now| Arc::ptr_eq(&now.coming, &held.coming))
+}
+
+/// The panel: at most one question on the screen (#4164's rule,
+/// [`super::panel_takes`]), and no connection while there is none.
 pub(super) struct Panel<S> {
-    shared: Arc<Mutex<Option<PromptView>>>,
-    alive: Arc<AtomicBool>,
-    surface: std::marker::PhantomData<fn() -> S>,
+    surface: Arc<S>,
+    books: Arc<Books>,
+    consent_tx: ConsentSender,
 }
 
 impl<S> Clone for Panel<S> {
     fn clone(&self) -> Self {
         Self {
-            shared: self.shared.clone(),
-            alive: self.alive.clone(),
-            surface: std::marker::PhantomData,
+            surface: self.surface.clone(),
+            books: self.books.clone(),
+            consent_tx: self.consent_tx.clone(),
         }
     }
 }
 
 impl<S: Surface> Panel<S> {
+    /// Connects to nothing.
     pub(super) fn new(surface: S, consent_tx: ConsentSender) -> Self {
-        let shared: Arc<Mutex<Option<PromptView>>> = Arc::default();
-        let alive = Arc::new(AtomicBool::new(true));
-        let (weak, up) = (Arc::downgrade(&shared), alive.clone());
-        std::thread::spawn(move || {
-            if let Ok(screen) = surface.open() {
-                while let Some(shared) = weak.upgrade() {
-                    let view = shared.lock().unwrap().clone();
-                    let shown = view.map(|view| {
-                        let consent_tx = consent_tx.clone();
-                        let question = Question {
-                            view,
-                            shared,
-                            consent_tx,
-                        };
-                        surface.show(&screen, &question)
-                    });
-                    if let Some(Err(_)) = shown {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-            }
-            up.store(false, Ordering::SeqCst);
-        });
         Self {
-            shared,
-            alive,
-            surface: std::marker::PhantomData,
+            surface: Arc::new(surface),
+            books: Arc::default(),
+            consent_tx,
         }
     }
 
+    /// Put `view` up. The place on the screen is taken here, in the order the
+    /// questions are asked, and nothing here waits: the connect runs on a
+    /// thread of the question's own, and [`Asking::answer`] says what came of
+    /// it. From here on [`Self::dismiss`] keeps it off the screen, however far
+    /// it has got.
     pub(super) fn start(&self, view: PromptView) -> Asking {
-        let alive = || self.alive.load(Ordering::SeqCst);
-        Asking::Told(super::panel_takes(alive, &self.shared, view))
+        let by = Instant::now() + UP_WITHIN;
+        let session = view.session_hex.clone();
+        let taken = super::panel_takes(|| true, &self.books.slot, view);
+        let held = self.books.slot().held.clone();
+        if let Err(refused) = taken {
+            return match held {
+                Some(first) => Asking::Behind { first, by },
+                None => Asking::Told(Err(refused)),
+            };
+        }
+        // Dismissed already, by another thread.
+        let Some(held) = held.filter(|h| h.view.session_hex == session) else {
+            return Asking::Told(Err(NotShown::NoPanel));
+        };
+        let claim = Claim {
+            held: held.clone(),
+            books: self.books.clone(),
+            by,
+        };
+        let question = Question {
+            held,
+            books: self.books.clone(),
+            consent_tx: self.consent_tx.clone(),
+        };
+        let surface = self.surface.clone();
+        // A thread and not the blocking pool: the panel may stand for the
+        // whole of a five-minute window.
+        let started = std::thread::Builder::new()
+            .name("roomler-consent-x11".into())
+            .spawn(move || question.run(&*surface));
+        if let Err(e) = started {
+            claim
+                .held
+                .settle(Coming::Not(format!("its thread did not start: {e}")));
+        }
+        Asking::Coming(claim)
     }
 
+    /// Take question `session_hex` off the screen, or keep it from coming up.
     pub(super) fn dismiss(&self, session_hex: &str) {
-        let mut shared = self.shared.lock().unwrap();
-        if shared
-            .as_ref()
-            .is_some_and(|v| v.session_hex == session_hex)
-        {
-            *shared = None;
+        let held = {
+            let mut slot = self.books.slot();
+            if slot
+                .held
+                .as_ref()
+                .is_none_or(|h| h.view.session_hex != session_hex)
+            {
+                return;
+            }
+            slot.held.take()
+        };
+        if let Some(held) = held {
+            held.settle(Coming::Not(ENDED.into()));
         }
     }
 }
 
-/// What [`Panel::start`] came to.
+/// What [`Panel::start`] came to so far.
 pub(super) enum Asking {
+    /// Known already.
     Told(Result<(), NotShown>),
+    /// The panel is coming up for this question.
+    Coming(Claim),
+    /// Another question has the screen, or its panel is still coming up.
+    Behind { first: Held, by: Instant },
 }
 
 impl Asking {
+    /// Whether the panel shows the question, within [`UP_WITHIN`] of its
+    /// start. A question behind another is busy once that one is on the
+    /// screen (#4164), and has no panel when it did not come up either: it is
+    /// not tried a second time, and the words for its caller stay true.
     pub(super) async fn answer(self) -> Result<(), NotShown> {
-        let Self::Told(answer) = self;
-        answer
+        match self {
+            Self::Told(answer) => answer,
+            Self::Behind { first, by } => match settled(&first, by).await {
+                Coming::Up => Err(NotShown::Busy),
+                Coming::Yet | Coming::Not(_) => Err(NotShown::NoPanel),
+            },
+            Self::Coming(claim) => {
+                let mut came = settled(&claim.held, claim.by).await;
+                if came == Coming::Yet {
+                    // Out of time, unless it came up just now.
+                    let why = format!("the X server did not show it within {UP_WITHIN:?}");
+                    claim.held.settle(Coming::Not(why));
+                    came = claim.held.coming.borrow().clone();
+                }
+                match came {
+                    Coming::Up => Ok(()),
+                    Coming::Yet => Err(NotShown::NoPanel),
+                    Coming::Not(why) => {
+                        tracing::info!(
+                            session = %claim.held.view.session_hex, %why,
+                            "no x11 consent panel for this question: it goes to the next surface (#2029)"
+                        );
+                        Err(NotShown::NoPanel)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What `held` is settled as by `by`, or [`Coming::Yet`].
+async fn settled(held: &Held, by: Instant) -> Coming {
+    let mut coming = held.coming.subscribe();
+    let settled = tokio::time::timeout_at(by.into(), coming.wait_for(|c| *c != Coming::Yet)).await;
+    match settled {
+        Ok(Ok(came)) => came.clone(),
+        _ => Coming::Yet,
+    }
+}
+
+/// The asker's hold on a question whose panel is coming up. Dropped with the
+/// panel not up, by its asker going away too, it takes the question off the
+/// books: nobody would take it down later.
+pub(super) struct Claim {
+    held: Held,
+    books: Arc<Books>,
+    by: Instant,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.held.settle(Coming::Not("nobody waits for it".into()));
+        if *self.held.coming.borrow() != Coming::Up {
+            self.books.let_go(&self.held);
+        }
     }
 }
 
 /// One question, as its [`Surface`] sees it.
 pub(super) struct Question {
-    view: PromptView,
-    shared: Arc<Mutex<Option<PromptView>>>,
+    held: Held,
+    books: Arc<Books>,
     consent_tx: ConsentSender,
 }
 
 impl Question {
+    /// The question while it is asked, `None` once it is over.
     pub(super) fn view(&self) -> Option<PromptView> {
-        let shared = self.shared.lock().unwrap();
-        shared
-            .clone()
-            .filter(|v| v.session_hex == self.view.session_hex)
+        self.books.asks(&self.held).then(|| self.held.view.clone())
     }
+
+    /// The panel is on the screen. `false`: nobody waits for it any more, the
+    /// question ended or went to the next surface, so it comes down at once.
     pub(super) fn up(&self) -> bool {
-        true
+        self.books.asks(&self.held) && self.held.settle(Coming::Up)
     }
+
+    /// The person's answer, once: the first one takes the question off the
+    /// screen, so a double click cannot answer twice. Reported, never
+    /// resolved: the broker is the single decision point.
     pub(super) fn answered(&self, allow: bool) {
-        if let Some(view) = self.shared.lock().unwrap().take() {
-            let _ = self.consent_tx.try_send((view.session_hex, allow));
+        if self.books.let_go(&self.held) {
+            let session = self.held.view.session_hex.clone();
+            let _ = self.consent_tx.try_send((session, allow));
         }
+    }
+
+    /// The question's thread, from the look at the display to the close.
+    fn run<S: Surface>(self, surface: &S) {
+        // The connection closes with the closure, before the place is given up.
+        let ended = self
+            .open(surface)
+            .and_then(|screen| surface.show(&screen, &self));
+        let stood = self.books.let_go(&self.held);
+        let Err(why) = ended else { return };
+        if self.held.settle(Coming::Not(why.clone())) {
+            return; // It never came up, and its asker hears why.
+        }
+        if stood && *self.held.coming.borrow() == Coming::Up {
+            tracing::warn!(
+                session = %self.held.view.session_hex, error = %why,
+                "x11 consent panel exited while its question stood: nothing shows it now, and it \
+                 stands its window for `roomlerd consent`"
+            );
+        }
+    }
+
+    /// Connect, one at a time: a question asked while an earlier one's connect
+    /// still runs waits for its end, and one asked once that connect is
+    /// [`UP_WITHIN`] old, on a server that hangs, waits for nothing.
+    fn open<S: Surface>(&self, surface: &S) -> Result<S::Screen, String> {
+        let mut slot = self.books.slot();
+        while let Some(began) = slot.connecting {
+            let left = UP_WITHIN.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                return Err("an earlier connect to the X server has not answered yet".into());
+            }
+            slot = self
+                .books
+                .connected
+                .wait_timeout(slot, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        if !asks(&slot, &self.held) {
+            return Err(ENDED.into());
+        }
+        slot.connecting = Some(Instant::now());
+        drop(slot);
+        let connect = Connect(&self.books);
+        let screen = surface.open()?;
+        drop(connect);
+        if !self.books.asks(&self.held) {
+            return Err(ENDED.into());
+        }
+        Ok(screen)
+    }
+}
+
+impl Drop for Question {
+    fn drop(&mut self) {
+        // Settled and off the books already, unless the thread unwound.
+        self.held
+            .settle(Coming::Not("its thread ended with no answer".into()));
+        self.books.let_go(&self.held);
+    }
+}
+
+/// The connect that runs now, over when dropped.
+struct Connect<'a>(&'a Books);
+
+impl Drop for Connect<'_> {
+    fn drop(&mut self) {
+        self.0.slot().connecting = None;
+        self.0.connected.notify_all();
     }
 }
 
