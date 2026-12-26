@@ -2529,7 +2529,7 @@ sequenceDiagram
     M->>D: SpareInstalledFiles, deferred, as LocalSystem
     D->>P: the delete of a file that stays taken out
     M->>D: DropNeedlessRestart, after InstallFinalize
-    D-->>M: nothing waits, so no restart is asked for (#5216), exit 0
+    D-->>M: nothing waits, so no restart is asked for, exit 0
     B->>P: runs what is left, and roomlerd.exe stays
 ```
 
