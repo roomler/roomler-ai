@@ -215,8 +215,8 @@ sequenceDiagram
 - **After a drop the lock waits up to 20 seconds** ([below](#a-dropped-session-the-lock-waits-20-seconds-4853)).
 - **Windows** locks with `LockWorkStation()` from the process that runs the session. On a service install
   that process is SYSTEM in the console session, and the spec's P0 measured the call locking from there
-  (§8 row 11). **Linux** locks seat0's active session with `loginctl lock-session`. **macOS** has no
-  mechanism yet: an end that should lock logs that it could not.
+  (§8 row 11). **Linux** locks seat0's active session with `loginctl lock-session`; after a wait, the one the
+  controller left (below). **macOS** has no mechanism yet: an end that should lock logs that it could not.
 - The key is the device's own. It is set over the LocalAPI only by the person at the console, whose screen
   it locks, and no server can push it. An admin can ask for stricter (below).
 - **The default is `never`, except on a new Windows service install, which starts at `auto`** (P3c, the
@@ -262,7 +262,11 @@ stateDiagram-v2
 - **The lock stays owed.** The session that came back locks at its own end, whatever `auto` found when it began: the
   screen it found is the one the wait left open. Under `never` nothing is owed and nothing waits.
 - **Another controller's session makes the lock fall first**, before its answer leaves the device, and is held up for
-  2 seconds at most. Its own start then reads the screen as it is after the lock.
+  2 seconds at most. Its own start then reads the screen as it is after the lock. A lock that failed, or that nobody saw
+  fall in that time, stays owed: that session's own end locks.
+- **On Linux the lock is for the session the controller left**: seat0's active one when the wait began, whatever ends
+  the wait. Somebody who switches the screen to a text console inside the 20 seconds does not keep the desktop open.
+  Where that session has signed out by then, nothing is locked: what the screen shows is somebody else's.
 - **The 20 seconds run from the moment the device learnt of the loss.** A session FR-138 kept while the device's socket
   was away has had that time already, so the lock waits only for what is left, or not at all. Setting the clock changes
   nothing.
@@ -273,17 +277,28 @@ stateDiagram-v2
   seconds later. To lock at once, press **Disconnect** first.
 - ⚠️ **A daemon that crashes or is killed within the wait does not lock**, as one that dies while a session is live
   never did. A Windows service also kills its worker outright when the console moves to another Windows session (a user
-  switch, a sign-out). A stop, a restart and an update are no kill: each takes the lock first.
-- When two controllers are dropped together, the lock waits for the one whose session ended last.
+  switch, a sign-out), and when a machine whose worker runs the signed-in person's own enrollment is enrolled itself: a
+  drop less than 20 seconds before that leaves this person's screen open. That is accepted, because asking the worker to
+  stop first would take an ephemeral enrollment out of its organization. A stop, a restart and an update are no kill:
+  each takes the lock first.
+- When two controllers are dropped together, the lock waits for the one whose session ended last. When the other one is
+  back first, it falls before their session begins, as for any other controller.
+- A controller whose access is taken away during the wait cannot come back, and the screen locks when the 20 seconds are
+  over.
+- On Linux, where the sleep cannot be held up for it (no logind inhibitor), the computer may be asleep before the lock,
+  which then falls after the wake.
 - **The kill switch** is the device's own key `lock_on_end_grace` (on by default, live, never pushed; over the
   LocalAPI only the person at the console sets it). `roomler config set lock_on_end_grace false` locks at every end
-  at once, and takes a lock that waits. `ROOMLERD_LOCK_ON_END_GRACE=0` wins when set, in a process whose own
-  environment carries it.
+  at once, and takes a lock that waits. Off is not exactly the behaviour before #4853: two locks that were lost then are
+  still taken (one owed while another session was only being set up, and one of a live session whose new answer could not
+  leave). `ROOMLERD_LOCK_ON_END_GRACE=0` wins when set, in a process whose own environment carries it.
 
 In the log: `lock_on_end: the last session was dropped; the lock waits for its controller to come back` (`wait_ms=`),
 then either `lock_on_end: the controller of the dropped session is back; …` or `lock_on_end: the last session ended;
 the computer is locked` with `why=`: `nobody_back`, `another_controller`, `stopping`, `sleep`, `switch_off`, the
-exit's own name, or `ended` for a lock that did not wait.
+exit's own name, or `ended` for a lock that did not wait. After a wait on Linux `left=` names the session that was
+locked, or, in `lock_on_end: the session the dropped one left has signed out; no other session is locked`, the one that
+is gone.
 
 ### An admin can ask for stricter (P3b)
 
