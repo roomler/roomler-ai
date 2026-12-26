@@ -226,6 +226,18 @@ impl<T: Clone + Send + 'static> OneInFlight<T> {
         drop(self.join_or_start(lookup));
     }
 
+    /// #3471 — how long the lookup running now has been out: `None` when none
+    /// runs. For whoever says in the log that one hangs.
+    #[cfg(any(all(any(target_os = "linux", windows), feature = "recording"), test))]
+    fn out_for(&self) -> Option<Duration> {
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|flight| flight.is_running())
+            .map(|flight| flight.began.elapsed())
+    }
+
     /// The lookup running now, when it began before `asked`.
     fn running_from_before(&self, asked: Instant) -> Option<Arc<Flight<T>>> {
         self.last
@@ -349,6 +361,11 @@ impl<T: Clone + Send + 'static> Remembered<T> {
         F: FnOnce() -> T + Send + 'static,
     {
         self.lookups.ask(wait, self.storing(lookup)).await
+    }
+
+    /// [`OneInFlight::out_for`].
+    pub(crate) fn out_for(&self) -> Option<Duration> {
+        self.lookups.out_for()
     }
 
     /// The stored answer and when its lookup began.

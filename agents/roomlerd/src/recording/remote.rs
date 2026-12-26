@@ -2877,7 +2877,7 @@ mod tests {
 
 /// #3830, #3471 — the console lookup held up: what the daemon shows, decides
 /// and watches while logind, or Windows' session manager, does not answer. What
-/// the system is asked with is stood in (`launch::console::StandIn`) and the
+/// the system is asked with is stood in (`launch::Decider::service_over`) and the
 /// manager decides as a Linux root daemon, or as a Windows service; everything
 /// above that is the daemon's own. Each probe runs as a task on a multi-thread
 /// runtime like the daemon's and is waited for from the test's own thread, so a
@@ -2885,7 +2885,8 @@ mod tests {
 #[cfg(all(test, any(target_os = "linux", windows)))]
 mod console_lookup_tests {
     use super::*;
-    use crate::recording::launch::console::{Seat, StandIn};
+    use crate::recording::launch::Decider;
+    use crate::recording::launch::console::Seat;
     use std::cell::Cell;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicUsize;
@@ -3010,7 +3011,7 @@ mod console_lookup_tests {
                 PathBuf::from("does-not-exist-so-a-spawn-would-fail"),
                 PathBuf::from("does-not-exist.toml"),
             )
-            .with_console_stand_in(StandIn::new(lookup, WAIT)),
+            .with_console_stand_in(Decider::service_over(lookup, WAIT)),
         )))
     }
 
@@ -3298,14 +3299,18 @@ mod console_lookup_tests {
         let rt = runtime();
         let bound = WAIT + Duration::from_secs(1);
         let failed = || {
-            signed_in_at(Some(3), |session| -> anyhow::Result<Option<()>> {
+            let console = || Some(3);
+            signed_in_at(Some(3), console, |session| -> anyhow::Result<Option<()>> {
                 anyhow::bail!("WTSQueryUserToken({session}) failed (err 5)")
             })
         };
+        // The console is not the session this service serves.
+        let another = || signed_in_at(Some(3), || Some(5), |_| Ok(Some(())));
         let words = Refusal::NotKnownYet.message();
         for (how, m) in [
             ("the call failed", manager_over(failed)),
             ("it broke", manager_over(|| panic!("the lookup broke"))),
+            ("another session's console", manager_over(another)),
         ] {
             let (who, _) =
                 on_a_worker(&rt, bound, fresh_remote_identity(m)).expect("a check: answered");
@@ -3329,16 +3334,56 @@ mod console_lookup_tests {
             );
         }
         // Beside it, what is an answer: someone, and nobody.
-        assert_eq!(signed_in_at(Some(3), |_| Ok(Some(()))), Seat::Person(3));
+        let at_3 = |who: Option<()>| signed_in_at(Some(3), || Some(3), |_| Ok(who));
+        assert_eq!(at_3(Some(())), Seat::Person(3));
+        assert_eq!(at_3(None), Seat::NoPerson);
+    }
+
+    /// #3471 — a request decides who is signed in ONCE, and acts as that person: a
+    /// remote controller's list and download, a local list and a delete. The
+    /// first question is answered here and any after it hangs. Red when a request
+    /// asks again: with the person's folder in hand it could no longer read it as
+    /// them, and answered with an empty list and no reason.
+    ///
+    /// Linux answers the second question from the first one's answer, 5 s long,
+    /// so there it only holds.
+    #[test]
+    fn a_request_decides_who_is_signed_in_once() {
+        let rt = runtime();
+        let bound = WAIT * 2 + Duration::from_secs(2);
+        let folder = tempfile::tempdir().expect("a folder");
+        let dir = folder.path().to_path_buf();
+        let asked_once = || {
+            let held = Held::default();
+            let m = manager_over(held.lookup(1, Seat::Person(1000), Seat::NoPerson));
+            m.knows_the_folder(THE_PERSON, &dir);
+            (OpenedAtTheEnd(held.clone()), held, m)
+        };
+
+        let (_opened, held, m) = asked_once();
+        let (places, _) = on_a_worker(&rt, bound, m.remote_places()).expect("the places");
         assert_eq!(
-            signed_in_at(Some(3), |_| anyhow::Ok(None::<()>)),
-            Seat::NoPerson
+            places.first(),
+            Some(&(dir.clone(), THE_PERSON)),
+            "the person's folder, read as them: {places:?}"
         );
-        assert_eq!(
-            signed_in_at(None, |_| anyhow::Ok(Some(()))),
-            Seat::NoPerson,
-            "no console session: nobody is asked for"
+        assert_eq!(held.began(), 1, "a remote list or download");
+
+        let (_opened, held, m) = asked_once();
+        let (listed, _) = on_a_worker(&rt, bound, m.list()).expect("the list");
+        assert!(
+            matches!(listed, Response::Recordings(ref l) if l.dir == dir.to_string_lossy()),
+            "{listed:?}"
         );
+        assert_eq!(held.began(), 1, "a local list");
+
+        let (_opened, held, m) = asked_once();
+        let (deleted, _) = on_a_worker(&rt, bound, m.delete("none.mp4")).expect("the delete");
+        assert!(
+            matches!(deleted, Response::RecordingDeleted { ok: false, .. }),
+            "{deleted:?}"
+        );
+        assert_eq!(held.began(), 1, "a delete");
     }
 
     /// #3471 — the device's hello, through its real run loop, while the console
@@ -3362,12 +3407,13 @@ mod console_lookup_tests {
         let opened = OpenedAtTheEnd(held.clone());
         let m = manager_over(held.lookup(0, Seat::NoPerson, Seat::Person(1000)));
         RECORDER.set(Some(m));
+        // It may wait for another cell's loop: the hang is timed from here.
+        let probe = crate::encode::caps::loop_fixture();
         // Red, the hello holds this very thread: only another one lets it go.
         let _lets_go = std::thread::spawn(move || {
             std::thread::sleep(HANGS);
             drop(opened);
         });
-        let probe = crate::encode::caps::loop_fixture();
         probe.block_on(async {
             let timer = TimerBeside::start();
             let began = Instant::now();

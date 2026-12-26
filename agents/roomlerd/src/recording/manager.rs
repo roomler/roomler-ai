@@ -13,7 +13,7 @@
 //! normal integrity ([`super::launch`]): an elevated worker hands it a
 //! restricted medium copy of its token, a SYSTEM one the console user's. The
 //! daemon's own work in the recordings folder (listing, deleting, serving a
-//! download) runs as that same identity ([`RecordingManager::as_user`]), and
+//! download) runs as that same identity ([`RecordingManager::as_identity`]), and
 //! the folder is decided by the recorder, as the recorder (`record --where`).
 
 use std::ffi::OsString;
@@ -127,7 +127,7 @@ pub struct RecordingManager {
     config_path: PathBuf,
     state: Arc<StdMutex<RecordingState>>,
     active: Mutex<Option<Active>>,
-    /// Set by a test; `None` = decide from this process ([`launch::decide`]).
+    /// Set by a test; `None` = decide by [`Self::who`].
     identity_override: StdMutex<Option<Result<Identity, Refusal>>>,
     /// `ROOMLERD_RECORDING=0`, read once at start like every `ROOMLERD_*`
     /// kill switch: the whole recording surface answers "switched off".
@@ -154,10 +154,10 @@ pub struct RecordingManager {
     /// ms ([`GRACE_POLL`]). A test lengthens it to put a second recording
     /// between two looks, which the grace must never stop.
     grace_poll_ms: AtomicU64,
-    /// #3830 (tests) — decide as a Linux root daemon, or a Windows service,
-    /// whose console lookup is this stand-in ([`launch::console::StandIn`]).
-    #[cfg(all(test, any(target_os = "linux", windows)))]
-    console_stand_in: Option<launch::console::StandIn>,
+    /// Who a recorder launched now would run as: this process's own answer
+    /// ([`launch::HERE`]), or a test's service whose console lookup is stood in
+    /// (#3830, [`launch::Decider::service_over`]).
+    who: &'static launch::Decider,
 }
 
 /// FR-85 P3b-3 — how often the grace looks at a detached recording.
@@ -174,7 +174,7 @@ impl RecordingManager {
         // #3830 — a service (a Linux system install, a Windows one since
         // #3471) starts its first console lookup now, off the async runtime, so
         // the first status already has an answer.
-        launch::prime();
+        launch::HERE.prime();
         Self {
             exe,
             config_path,
@@ -190,17 +190,26 @@ impl RecordingManager {
             unattended_dir: None,
             reattach_grace: REATTACH_GRACE,
             grace_poll_ms: AtomicU64::new(GRACE_POLL.as_millis() as u64),
-            #[cfg(all(test, any(target_os = "linux", windows)))]
-            console_stand_in: None,
+            who: &launch::HERE,
         }
     }
 
-    /// #3830 — decide as a Linux root daemon, or a Windows service, whose
-    /// console lookup is `stand_in`: the tests that hold a lookup up.
+    /// #3830 — decide as `service`, a Linux root daemon or a Windows service
+    /// whose console lookup is stood in: the tests that hold a lookup up.
     #[cfg(all(test, any(target_os = "linux", windows)))]
-    pub(crate) fn with_console_stand_in(mut self, stand_in: launch::console::StandIn) -> Self {
-        self.console_stand_in = Some(stand_in);
+    pub(crate) fn with_console_stand_in(mut self, service: &'static launch::Decider) -> Self {
+        self.who = service;
         self
+    }
+
+    /// (Tests) The recorder of `identity` said that its folder is `dir`.
+    #[cfg(all(test, any(target_os = "linux", windows)))]
+    pub(crate) fn knows_the_folder(&self, identity: Identity, dir: &Path) {
+        let choice = folder::FolderChoice {
+            dir: dir.to_path_buf(),
+            reason: None,
+        };
+        self.remember_folder(identity, None, choice);
     }
 
     /// FR-85 P3b-3 — how often the grace looks at a detached recording.
@@ -315,9 +324,7 @@ impl RecordingManager {
     /// be recorded (decision 6) but what was made stays its controller's.
     pub async fn remote_places(&self) -> Vec<(PathBuf, Identity)> {
         let mut out = Vec::new();
-        if let Ok(identity) = self.identity().await
-            && let Ok(choice) = self.folder_choice().await
-        {
+        if let Ok((identity, choice)) = self.whose_folder().await {
             out.push((choice.dir, identity));
         }
         if self.available_remote() {
@@ -335,8 +342,12 @@ impl RecordingManager {
         out
     }
 
-    /// Run blocking `f` as `identity` on a blocking thread (see
-    /// [`Self::as_user`], which is this for the current identity).
+    /// Run blocking work in the recordings folder AS `identity` (P1e), on a
+    /// blocking thread. The folder is the person's to rearrange: a junction or
+    /// a hard link in it is followed with THEIR rights, never this daemon's — an
+    /// elevated or SYSTEM reader, lister or deleter in a user-writable folder is
+    /// the primitive the identity rule exists to avoid. `None` when the identity
+    /// could not be taken on.
     pub async fn as_identity<R: Send + 'static>(
         &self,
         identity: Identity,
@@ -364,45 +375,34 @@ impl RecordingManager {
     /// person. For a service who is signed in is asked off the async runtime
     /// and waited for 3 s at most (on Linux an answer at most 5 s old will do;
     /// Windows is asked each time, #3471); no answer in that time is
-    /// [`Refusal::NotKnownYet`] ([`launch::decide`]).
+    /// [`Refusal::NotKnownYet`] ([`launch::Decider::decide`]).
     pub async fn identity(&self) -> Result<Identity, Refusal> {
         if let Some(decided) = self.decided_already() {
             return decided;
         }
-        #[cfg(all(test, any(target_os = "linux", windows)))]
-        if let Some(stand_in) = &self.console_stand_in {
-            return stand_in.decide().await;
-        }
-        launch::decide().await
+        self.who.decide().await
     }
 
     /// #3830 — [`Self::identity`] from what is known NOW, never waiting on
     /// the system: for a service, the console lookup's last answer, however
     /// old, and [`Refusal::NotKnownYet`] before the first
-    /// ([`launch::decide_now`]). For what is SHOWN: the state's `available`,
-    /// what the device advertises. The tray polls it, and the hello and the
-    /// heartbeat read it, on async workers.
+    /// ([`launch::Decider::decide_now`]). For what is SHOWN: the state's
+    /// `available`, what the device advertises. The tray polls it, and the hello
+    /// and the heartbeat read it, on async workers.
     pub fn identity_now(&self) -> Result<Identity, Refusal> {
         if let Some(decided) = self.decided_already() {
             return decided;
         }
-        #[cfg(all(test, any(target_os = "linux", windows)))]
-        if let Some(stand_in) = &self.console_stand_in {
-            return stand_in.decide_now();
-        }
-        launch::decide_now()
+        self.who.decide_now()
     }
 
-    /// Who is signed in, asked of the system now ([`launch::decide_fresh`]).
+    /// Who is signed in, asked of the system now
+    /// ([`launch::Decider::decide_fresh`]).
     async fn identity_fresh(&self) -> Result<Identity, Refusal> {
         if let Some(decided) = self.decided_already() {
             return decided;
         }
-        #[cfg(all(test, any(target_os = "linux", windows)))]
-        if let Some(stand_in) = &self.console_stand_in {
-            return stand_in.decide_fresh().await;
-        }
-        launch::decide_fresh().await
+        self.who.decide_fresh().await
     }
 
     /// What answers before any fact: the kill switch, then a test's override.
@@ -975,15 +975,25 @@ impl RecordingManager {
     /// `None` when it cannot be resolved: never a fallback directory, which
     /// would be a folder of files this device did not decide to serve.
     pub async fn folder(&self) -> Option<PathBuf> {
-        self.folder_choice().await.ok().map(|c| c.dir)
+        self.whose_folder().await.ok().map(|(_, c)| c.dir)
     }
 
-    /// The folder the NEXT recording would go to, decided the way the
-    /// recorder decides it — by the recorder, as the recorder (P1e): a SYSTEM
-    /// daemon's own answer would be SYSTEM's Videos folder, and its write
-    /// probe would pass where the person's would not.
-    async fn folder_choice(&self) -> Result<folder::FolderChoice, String> {
+    /// Whose recordings this request is about, and their folder.
+    ///
+    /// #3471 — decided ONCE for a request, which then acts as this identity. Who
+    /// is signed in is a question of its own each time, and the second answer may
+    /// be another one, or none in time: the right folder, read as nobody, was a
+    /// list with nothing in it and no reason.
+    async fn whose_folder(&self) -> Result<(Identity, folder::FolderChoice), String> {
         let identity = self.identity().await.map_err(|r| r.message().to_string())?;
+        Ok((identity, self.folder_of(identity).await?))
+    }
+
+    /// The folder the NEXT recording of `identity` would go to, decided the way
+    /// the recorder decides it — by the recorder, as the recorder (P1e): a
+    /// SYSTEM daemon's own answer would be SYSTEM's Videos folder, and its write
+    /// probe would pass where the person's would not.
+    async fn folder_of(&self, identity: Identity) -> Result<folder::FolderChoice, String> {
         let configured = self.configured_dir();
         if identity == Identity::Inherit {
             return tokio::task::spawn_blocking(move || folder::resolve(configured.as_deref()))
@@ -1087,24 +1097,10 @@ impl RecordingManager {
         }
     }
 
-    /// Run blocking work in the recordings folder AS the recorder's identity
-    /// (P1e). The folder is the person's to rearrange: a junction or a hard
-    /// link in it is followed with THEIR rights, never this daemon's — an
-    /// elevated or SYSTEM reader, lister or deleter in a user-writable folder
-    /// is the primitive the identity rule exists to avoid. `None` when no
-    /// recorder can run here, or the identity could not be taken on.
-    pub async fn as_user<R: Send + 'static>(
-        &self,
-        f: impl FnOnce() -> R + Send + 'static,
-    ) -> Option<R> {
-        let identity = self.identity().await.ok()?;
-        self.as_identity(identity, f).await
-    }
-
     /// The folder recordings go to, and the finished recordings in it.
     pub async fn list(&self) -> Response {
-        let choice = match self.folder_choice().await {
-            Ok(c) => c,
+        let (identity, choice) = match self.whose_folder().await {
+            Ok(theirs) => theirs,
             Err(reason) => {
                 return Response::Recordings(RecordingsListing {
                     dir: String::new(),
@@ -1115,7 +1111,7 @@ impl RecordingManager {
         };
         let dir = choice.dir.clone();
         let items = self
-            .as_user(move || list_recordings(&dir))
+            .as_identity(identity, move || list_recordings(&dir))
             .await
             .unwrap_or_default();
         Response::Recordings(RecordingsListing {
@@ -1133,8 +1129,8 @@ impl RecordingManager {
                 message: Some(message),
             };
         }
-        let dir = match self.folder_choice().await {
-            Ok(c) => c.dir,
+        let (identity, dir) = match self.whose_folder().await {
+            Ok((identity, c)) => (identity, c.dir),
             Err(reason) => {
                 return Response::RecordingDeleted {
                     ok: false,
@@ -1152,7 +1148,7 @@ impl RecordingManager {
             };
         }
         let result = self
-            .as_user(move || delete_recording(&path))
+            .as_identity(identity, move || delete_recording(&path))
             .await
             .unwrap_or_else(|| Err("could not act as the recorder's identity".into()));
         match result {
