@@ -3222,7 +3222,7 @@ describe('routeKeyEvent / applyKeyRoute — one owner per key (#2888)', () => {
       // On the stage a dead key is forwarded as the HID usage of its position,
       // as before: nothing composes there, and the host's own layout does.
       expect(route(stage, { key: 'Dead', code: 'Backquote' })).toMatchObject({ kind: 'key', code: 0x35, down: true })
-      expect(route(stage, { key: 'Dead', code: 'Backquote' }, false)).toMatchObject({ kind: 'key', code: 0x35, down: false })
+      expect(route(stage, { key: 'Dead', code: 'Backquote' }, false, { hostHolds: () => true })).toMatchObject({ kind: 'key', code: 0x35, down: false })
       expect(route(document.body, { key: 'Dead', code: 'Quote' })).toMatchObject({ kind: 'key', code: 0x34 })
     })
 
@@ -3266,7 +3266,7 @@ describe('routeKeyEvent / applyKeyRoute — one owner per key (#2888)', () => {
         stopPropagation: true,
         mirrorClipboard: true,
       })
-      expect(route(soft, K.ctrlC, false)).toMatchObject({ kind: 'key', down: false, mirrorClipboard: false })
+      expect(route(soft, K.ctrlC, false, { hostHolds: () => true })).toMatchObject({ kind: 'key', down: false, mirrorClipboard: false })
     })
 
     it('Ctrl+V is the deferral\'s — never preventDefault (the paste event must fire), propagation stopped, the up swallowed', () => {
@@ -3394,10 +3394,10 @@ describe('routeKeyEvent / applyKeyRoute — one owner per key (#2888)', () => {
   })
 
   describe('a chord let go in any order leaves nothing down on the host (#3316)', () => {
-    /** One keyboard over the stage and the host's view of it: what was sent,
-     *  and what the host then holds. */
+    /** One keyboard over the stage, or `on` another element, and the host's view
+     *  of it: what was sent, and what the host then holds. */
     function keyboard(opts: { cmdHidesKeyUp?: boolean; ctrlAsCmd?: boolean; altGraph?: boolean } = {}) {
-      const { stage } = page()
+      const at = page()
       const tracker = createHeldInputTracker()
       const sub = { ctrlHeldAsCmd: false }
       const sent: Record<string, unknown>[] = []
@@ -3417,14 +3417,14 @@ describe('routeKeyEvent / applyKeyRoute — one owner per key (#2888)', () => {
         deferPaste: () => {},
         mirrorClipboard: () => {},
       }
-      const key = (init: KeyboardEventInit, isDown: boolean) => {
+      const key = (init: KeyboardEventInit, isDown: boolean, on: 'stage' | 'soft' | 'body' = 'stage') => {
         const ev = new KeyboardEvent(isDown ? 'keydown' : 'keyup', { cancelable: true, ...init })
         const verdict = route(
-          stage,
+          at[on],
           init,
           isDown,
           {
-            pointerInside: true,
+            pointerInside: on === 'stage',
             hostHolds: (code) => tracker.hasKey(code),
             cmdHidesKeyUp: opts.cmdHidesKeyUp ?? false,
           },
@@ -3432,7 +3432,7 @@ describe('routeKeyEvent / applyKeyRoute — one owner per key (#2888)', () => {
         )
         applyKeyRoute(verdict, ev, fx)
       }
-      return { key, sent, down }
+      return { key, sent, down, tracker }
     }
     const frame = (code: number, isDown: boolean, mods: number) => ({ t: 'key', code, down: isDown, mods })
 
@@ -3492,6 +3492,110 @@ describe('routeKeyEvent / applyKeyRoute — one owner per key (#2888)', () => {
       k.key({ key: 'Meta', code: 'MetaLeft', metaKey: true }, true)
       k.key({ key: 'Shift', code: 'ShiftLeft', metaKey: true, shiftKey: true }, true)
       expect([...k.down]).toEqual([0xe3, 0xe1])
+    })
+
+    // An OS keyboard may keep a release to itself: Chrome for Android with Gboard
+    // reports a hardware Backspace's press and never its release, and the host
+    // repeated the key until something else let go of it.
+    describe("a key aimed at the soft keyboard's field is let go at its press", () => {
+      const BACKSPACE = { key: 'Backspace', code: 'Backspace' }
+      const CTRL = { key: 'Control', code: 'ControlLeft' }
+      const tap = (code: number, mods = 0) => [frame(code, true, mods), frame(code, false, mods)]
+      const nothingDown = (k: ReturnType<typeof keyboard>) => expect([[...k.down], k.tracker.size()]).toEqual([[], 0])
+
+      it('a Backspace whose release never comes leaves nothing down', () => {
+        const k = keyboard()
+        k.key(BACKSPACE, true, 'soft')
+        expect(k.sent).toEqual(tap(0x2a))
+        nothingDown(k)
+      })
+
+      it('a release that does come sends nothing more, in the field or after the keyboard closed', () => {
+        for (const on of ['soft', 'body', 'stage'] as const) {
+          const k = keyboard()
+          k.key({ key: 'Delete', code: 'Delete' }, true, 'soft')
+          k.key({ key: 'Delete', code: 'Delete' }, false, on)
+          expect(k.sent, on).toEqual(tap(0x4c))
+        }
+      })
+
+      it('the release of a key that was never down sends nothing', () => {
+        for (const on of ['soft', 'body', 'stage'] as const) {
+          const k = keyboard()
+          k.key({ key: 'Enter', code: 'Enter' }, false, on)
+          expect(k.sent, on).toEqual([])
+        }
+      })
+
+      it('a key held on purpose is one press for each repeat of the browser, and stops with them', () => {
+        const k = keyboard()
+        k.key(BACKSPACE, true, 'soft')
+        k.key({ ...BACKSPACE, repeat: true }, true, 'soft')
+        k.key({ ...BACKSPACE, repeat: true }, true, 'soft')
+        expect(k.sent).toEqual([...tap(0x2a), ...tap(0x2a), ...tap(0x2a)])
+        nothingDown(k)
+      })
+
+      it("the phone's own Backspace held, 32 pairs of press and release, stays 32 presses", () => {
+        const k = keyboard()
+        for (let i = 0; i < 32; i++) {
+          k.key(BACKSPACE, true, 'soft')
+          k.key(BACKSPACE, false, 'soft')
+        }
+        expect(k.sent).toEqual(Array.from({ length: 32 }, () => tap(0x2a)).flat())
+        nothingDown(k)
+      })
+
+      it('Ctrl+Backspace has Ctrl down around it, whether the Backspace is let go first, last or never', () => {
+        for (const order of ['first', 'last', 'never']) {
+          for (const ctrlAsCmd of [false, true]) {
+            const ctrl = ctrlAsCmd ? 0xe3 : 0xe0
+            const k = keyboard({ ctrlAsCmd })
+            k.key({ ...CTRL, ctrlKey: true }, true, 'soft')
+            k.key({ ...BACKSPACE, ctrlKey: true }, true, 'soft')
+            if (order === 'first') k.key({ ...BACKSPACE, ctrlKey: true }, false, 'soft')
+            k.key(CTRL, false, 'soft')
+            if (order === 'last') k.key(BACKSPACE, false, 'soft')
+            expect(k.sent, order).toEqual([frame(ctrl, true, 1), ...tap(0x2a, 1), frame(ctrl, false, 0)])
+            nothingDown(k)
+          }
+        }
+      })
+
+      it('a modifier stays down until its own release', () => {
+        for (const code of ['ControlLeft', 'ShiftLeft', 'AltLeft', 'MetaLeft', 'ControlRight', 'ShiftRight', 'AltRight', 'MetaRight']) {
+          const k = keyboard()
+          const key = code.replace(/Left|Right/, '')
+          k.key({ key, code }, true, 'soft')
+          expect([...k.down], code).toHaveLength(1)
+          k.key({ key, code }, false, 'soft')
+          expect(k.sent.map((m) => m.down), code).toEqual([true, false])
+          nothingDown(k)
+        }
+      })
+
+      it('a key pressed over the picture before the keyboard opened comes up once, by its release or by its next repeat', () => {
+        const k = keyboard()
+        k.key({ key: 'ArrowLeft', code: 'ArrowLeft' }, true, 'stage')
+        k.key({ key: 'ArrowLeft', code: 'ArrowLeft' }, false, 'soft')
+        expect(k.sent).toEqual(tap(0x50))
+        nothingDown(k)
+        const r = keyboard()
+        r.key({ key: 'ArrowLeft', code: 'ArrowLeft' }, true, 'stage')
+        r.key({ key: 'ArrowLeft', code: 'ArrowLeft', repeat: true }, true, 'soft')
+        nothingDown(r)
+      })
+
+      it('over the picture nothing changes: down at the press, up at the release', () => {
+        const k = keyboard()
+        k.key(BACKSPACE, true, 'stage')
+        k.key({ ...BACKSPACE, repeat: true }, true, 'stage')
+        expect(k.sent).toEqual([frame(0x2a, true, 0), frame(0x2a, true, 0)])
+        expect([...k.down]).toEqual([0x2a])
+        k.key(BACKSPACE, false, 'stage')
+        expect(k.sent.slice(2)).toEqual([frame(0x2a, false, 0)])
+        nothingDown(k)
+      })
     })
 
     it('browserHidesKeyUpUnderCmd: Macs and iPads, and nobody else', () => {
