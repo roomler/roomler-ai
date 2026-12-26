@@ -394,7 +394,8 @@ link loop gone quiet with this climbing is rule (b) (`peer.rs:5637`, `:10906`).
 
 On a constrained (relayed) session the AIMD runs under a ceiling (which pairs
 count as relayed is the carrier rule's word, a relay learnt as peer-reflexive
-included since #5099: [remote-control.md §11.9](remote-control.md#119-the-carrier-a-session-rides-fr-102-p9c)),
+included since #5099, and one seen at its signalled port at another address since
+#5290: [remote-control.md §11.9](remote-control.md#119-the-carrier-a-session-rides-fr-102-p9c)),
 and that ceiling used to be a fleet constant: `relay_max_bps` = 3 Mbps (`mod.rs:960`,
 env `ROOMLERD_RELAY_MAX_KBPS`), the encoder opened at 85 % of it. One constant
 cannot be right for the fleet. The real `neo16 → CORPLAP-2` DERP path, measured
@@ -9294,6 +9295,7 @@ All keys live in the agent config (`roomler config set …`) with
 | `idle_refine_settle_constrained_ms` | 1200 | Up-flip settle on relay when a rung exists |
 | `gpu_scale` / `scale_threads` | on / 1 | HW-downscale Phase A/B levers (only active when something scales) |
 | `ROOMLERD_RELAY_MAX_KBPS` | 3000 | The constrained-transport ceiling clamp (the nominal the learner grows above) |
+| `rc_relay_behind_nat` / `ROOMLERD_RC_RELAY_BEHIND_NAT` | on | #5290 — a relay the device sees at another address than the one it hands out counts as a relay by its port. At each 5 s re-check the viewer's newest report confirms that or lifts it. Off ⇒ only its exact address counts ([remote-control.md §11.9](remote-control.md#119-the-carrier-a-session-rides-fr-102-p9c)) |
 | `relay_ceiling_learn` / `ROOMLERD_RELAY_CEILING_LEARN` | on | FR-35 — the constrained ceiling learns the pair; off ⇒ the fixed clamp and no rate memory ([§ The ceiling learner](#the-ceiling-learner-fr-35-p1--growth-above-the-nominal)) |
 | `relay_max_hi_kbps` / `ROOMLERD_RELAY_MAX_HI_KBPS` | 8000 | FR-35 — the ceiling the learned rate may reach; `0` = nominal only (= `relay_ceiling_learn` off) |
 | `measured_evidence` / `ROOMLERD_MEASURED_EVIDENCE` | on | FR-79 V5b — only a measurement is evidence about the rate; off ⇒ V5a's rules ([§ V5b](#v5b--only-a-measurement-is-evidence-about-the-rate)) |

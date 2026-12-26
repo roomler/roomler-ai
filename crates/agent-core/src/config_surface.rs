@@ -1697,6 +1697,14 @@ const KEYS: &[KeyMeta] = &[
         description: "Clamp media bitrate when the overlay carrier under a nominated pair is relay-tier. Built-in default: on. Env: ROOMLERD_OVERLAY_TIER_DETECT.",
     },
     KeyMeta {
+        key: "rc_relay_behind_nat",
+        group: Group::RemoteDesktop,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "#5290 - run a remote desktop session with the relay's rate control when its relay is seen at another address than the one it hands out (a relay behind a 1:1 NAT, with this device beside it): by the relay's port, which the viewer's own report confirms or lifts. Off: only a relay at its exact address counts. Built-in default: on. Env: ROOMLERD_RC_RELAY_BEHIND_NAT. Restart required.",
+    },
+    KeyMeta {
         key: "overlay_rtt_q",
         group: Group::NetworkCarriers,
         tier: Tier::Advanced,
@@ -2260,6 +2268,7 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "ice_warm_standby" => cfg.ice_warm_standby.map(fmt_bool),
         "ice_overlay_host_deprioritize" => cfg.ice_overlay_host_deprioritize.map(fmt_bool),
         "overlay_tier_detect" => cfg.overlay_tier_detect.map(fmt_bool),
+        "rc_relay_behind_nat" => cfg.rc_relay_behind_nat.map(fmt_bool),
         "overlay_rtt_q" => cfg.overlay_rtt_q.map(fmt_bool),
         "overlay_upward_probe" => cfg.overlay_upward_probe.map(fmt_bool),
         "relay_probe" => cfg.relay_probe.map(fmt_bool),
@@ -2880,6 +2889,7 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
             cfg.ice_overlay_host_deprioritize = parse_tribool(value)?
         }
         "overlay_tier_detect" => cfg.overlay_tier_detect = parse_tribool(value)?,
+        "rc_relay_behind_nat" => cfg.rc_relay_behind_nat = parse_tribool(value)?,
         "overlay_rtt_q" => cfg.overlay_rtt_q = parse_tribool(value)?,
         "overlay_upward_probe" => cfg.overlay_upward_probe = parse_tribool(value)?,
         "relay_probe" => cfg.relay_probe = parse_tribool(value)?,
@@ -5618,6 +5628,26 @@ mod tests {
         );
         apply(&mut cfg, "caps_learn_deny", None).unwrap();
         assert_eq!(cfg.caps_learn_deny, None);
+    }
+
+    /// #5290 — and so does the switch over a relay seen at another address.
+    #[test]
+    fn rc_relay_behind_nat_is_a_tribool_that_bridges() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(
+            entry_for(&cfg, "rc_relay_behind_nat").unwrap().kind,
+            "tribool"
+        );
+        apply(&mut cfg, "rc_relay_behind_nat", Some("off")).unwrap();
+        assert_eq!(cfg.rc_relay_behind_nat, Some(false));
+        assert!(
+            crate::config::env_bridge_bools(&cfg)
+                .iter()
+                .any(|(s, v)| *s == "RC_RELAY_BEHIND_NAT" && *v == Some(false)),
+            "the kill switch must reach the daemon through the S2 bridge"
+        );
+        apply(&mut cfg, "rc_relay_behind_nat", None).unwrap();
+        assert_eq!(cfg.rc_relay_behind_nat, None);
     }
 
     /// #3280 — and so does the retry's.

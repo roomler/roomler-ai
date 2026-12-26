@@ -1487,6 +1487,12 @@ pub struct AgentConfig {
     /// (`ROOMLERD_OVERLAY_TIER_DETECT`). Built-in default: on.
     #[serde(default)]
     pub overlay_tier_detect: Option<bool>,
+    /// #5290 — a remote desktop session through a relay that the device
+    /// reaches at another address than the one it hands out runs with the
+    /// relay's rate control (`ROOMLERD_RC_RELAY_BEHIND_NAT`). Built-in
+    /// default: on (kill switch).
+    #[serde(default)]
+    pub rc_relay_behind_nat: Option<bool>,
     /// B1 — feed the 15 s overlay RTT probes into the PathMonitor's
     /// quality plane (`ROOMLERD_OVERLAY_RTT_Q`). Q-only — never
     /// eligibility. Built-in default: on (kill switch).
@@ -3283,6 +3289,7 @@ pub fn test_fixture() -> AgentConfig {
         ice_warm_standby: None,
         ice_overlay_host_deprioritize: None,
         overlay_tier_detect: None,
+        rc_relay_behind_nat: None,
         overlay_rtt_q: None,
         relay_probe: None,
         text_mod_neutralize: None,
@@ -3424,7 +3431,7 @@ mod derived_port_tests {
     }
 }
 
-pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 100] {
+pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 101] {
     [
         ("SHARED_ENCODER", cfg.shared_encoder),
         ("AREA_MIN_BITRATE", cfg.area_min_bitrate),
@@ -3534,6 +3541,7 @@ pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 100
         ("AUTO_UPDATE", cfg.auto_update),
         ("LOGS_UPLOAD_DISABLED", cfg.logs_upload_disabled),
         ("OVERLAY_TIER_DETECT", cfg.overlay_tier_detect),
+        ("RC_RELAY_BEHIND_NAT", cfg.rc_relay_behind_nat),
         ("OVERLAY_RTT_Q", cfg.overlay_rtt_q),
         ("OVERLAY_UPWARD_PROBE", cfg.overlay_upward_probe),
         ("RELAY_PROBE", cfg.relay_probe),

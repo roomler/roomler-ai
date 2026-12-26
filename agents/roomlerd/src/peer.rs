@@ -2132,6 +2132,7 @@ impl Drop for AgentPeer {
 async fn detect_constrained_transport(
     pc: &Arc<RTCPeerConnection>,
     session_id: bson::oid::ObjectId,
+    viewer: &crate::encode::viewer_rate::ViewerFeedback,
 ) -> bool {
     if crate::encode::transport_is_constrained() {
         return true;
@@ -2144,6 +2145,9 @@ async fn detect_constrained_transport(
         if let Some(pair) = ice.get_selected_candidate_pair().await {
             // FR-148 P4 — a ranked-last pair waits up to 1.5 s for the move; never under `route`.
             let (pair, opening) = crate::carrier_rank::opening_pair(pc, ice, pair).await;
+            // #5290 — the re-checks hear only the viewer's reports from here on.
+            let key = crate::session_carrier::pair_key(&pair);
+            viewer.leg.opened_on(&key);
             // Loopback-TURN corp-relay (Phase 3): a relay candidate at a
             // loopback/overlay address is the local agent's own fast TURN (the
             // loopback-TURN), NOT the capped far coturn — so it must not count
@@ -2193,6 +2197,11 @@ async fn nominated_remote_ip(pc: &Arc<RTCPeerConnection>) -> Option<String> {
 /// succeeds, or direct→relay on a path failure) updates the bitrate clamp
 /// LIVE instead of staying pinned to the guess made at pump start.
 /// `None` = no pair currently nominated (transient) — keep the last value.
+///
+/// #5290 — where only a relay's port shows the relay, the viewer's newest report
+/// of its own end confirms or lifts that (`viewer`,
+/// [`crate::session_carrier::PairView::relay_by`]), and the line names what
+/// showed the relay (`relay_by`).
 #[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
 const TRANSPORT_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -2259,7 +2268,9 @@ async fn current_pair_is_relay(
     pc: &Arc<RTCPeerConnection>,
     session_id: bson::oid::ObjectId,
     previous: bool,
+    viewer: &crate::encode::viewer_rate::ViewerFeedback,
 ) -> Option<bool> {
+    use crate::session_carrier::RelayBy;
     let sctp = pc.sctp();
     let dtls = sctp.transport();
     let ice = dtls.ice_transport();
@@ -2269,11 +2280,16 @@ async fn current_pair_is_relay(
     // The opening's rule (`detect_constrained_transport`), the device's own fast
     // TURN included. `None` keeps the pump's last value: the remote is
     // peer-reflexive and the relays the far end signalled could not be read at
-    // once (#5099). A flip on a read that knows nothing would lift a relayed
-    // session's clamp for 5 s.
+    // once (#5099), or it is at a relay's port alone and its viewer stopped
+    // reporting (#5290). A flip on a read that knows nothing would lift a
+    // relayed session's clamp for 5 s.
     let view = crate::session_carrier::view_on_a_pumps_path(ice, &pair, Duration::ZERO).await;
-    let relay = view.on_a_far_relay()?;
-    let relay = relay || overlay_remote_is_relay_tier(&remote.address, session_id).await;
+    let key = crate::session_carrier::pair_key(&pair);
+    let mut by = view.relay_by(viewer.leg.about(&key))?;
+    if !by.is_relay() && overlay_remote_is_relay_tier(&remote.address, session_id).await {
+        by = RelayBy::Mesh;
+    }
+    let relay = by.is_relay();
     if relay != previous {
         info!(
             %session_id,
@@ -2282,6 +2298,7 @@ async fn current_pair_is_relay(
             local_addr = %format!("{}:{}", local.address, local.port),
             remote_typ = ?remote.typ,
             remote_addr = %format!("{}:{}", remote.address, remote.port),
+            relay_by = %by.as_str(),
             "transport path changed mid-session — updating bitrate clamp (relay-escape)"
         );
     }
@@ -4197,9 +4214,9 @@ async fn media_pump_vp9_444_dc(
     // default) and, per Change D, trip AIMD at a shallower 256 KiB buffered
     // watermark so we shed BEFORE the relay's tiny pipe backs up seconds deep.
     // Adaptive bitrate (A1) — detect THIS session's actual ICE path rather
-    // than reading the process-wide env flag. The env flag still wins as an
-    // explicit override (see `detect_constrained_transport`).
-    let mut constrained_transport = detect_constrained_transport(&pc, session_id).await;
+    // than reading the process-wide env flag, which still wins as an override.
+    let mut constrained_transport =
+        detect_constrained_transport(&pc, session_id, &viewer_report).await;
     let lanes = crate::media_deadline::Pump::start(session_id, &pc, delivery.deadline()).await;
     // FR-74 P3 — the worst quality libvpx may pick on a DIRECT transport
     // (`rc_max_quantizer`; relay keeps the uncapped 63). Resolved once: the
@@ -4584,43 +4601,43 @@ async fn media_pump_vp9_444_dc(
             last_transport_check = std::time::Instant::now();
             delivery.on_pair_check(&pc, &mut governor).await; // FR-148 D46, P3-1
             lanes.read(&pc).await; // FR-148 P4b-3: the class, under every override
-            if !crate::encode::transport_is_constrained() {
-                let relay_now = current_pair_is_relay(&pc, session_id, constrained_transport).await;
-                if let Some(relay) = relay_now
-                    && relay != constrained_transport
-                {
-                    constrained_transport = relay;
-                    bitrate_cap = if relay {
-                        crate::encode::relay_max_bps()
+            if !crate::encode::transport_is_constrained()
+                && let Some(relay) =
+                    current_pair_is_relay(&pc, session_id, constrained_transport, &viewer_report)
+                        .await
+                && relay != constrained_transport
+            {
+                constrained_transport = relay;
+                bitrate_cap = if relay {
+                    crate::encode::relay_max_bps()
+                } else {
+                    u32::MAX
+                };
+                dc_buffered_high = if relay {
+                    256 * 1024
+                } else {
+                    DC_BUFFERED_HIGH_BYTES
+                };
+                // FR-74 P3 — the worst-quality cap follows the transport:
+                // uncapped on a relay (the rate cap rules there), capped
+                // on a direct path.
+                if let Some(h) = encoder.as_mut() {
+                    let q = if relay {
+                        crate::encode::libvpx::VP9_MAX_Q_UNCAPPED
                     } else {
-                        u32::MAX
+                        vp9_direct_max_q
                     };
-                    dc_buffered_high = if relay {
-                        256 * 1024
-                    } else {
-                        DC_BUFFERED_HIGH_BYTES
-                    };
-                    // FR-74 P3 — the worst-quality cap follows the transport:
-                    // uncapped on a relay (the rate cap rules there), capped
-                    // on a direct path.
-                    if let Some(h) = encoder.as_mut() {
-                        let q = if relay {
-                            crate::encode::libvpx::VP9_MAX_Q_UNCAPPED
-                        } else {
-                            vp9_direct_max_q
-                        };
-                        h.with(move |e| e.set_max_quantizer(q)).await;
-                        info!(
-                            %session_id,
-                            relay,
-                            max_q = q,
-                            "FR-74 P3: VP9-444 worst-quality cap re-applied after a transport flip"
-                        );
-                    }
-                    // Badge-truth: refresh the browser badge with the new
-                    // transport via the retry block below.
-                    video_info_sent = false;
+                    h.with(move |e| e.set_max_quantizer(q)).await;
+                    info!(
+                        %session_id,
+                        relay,
+                        max_q = q,
+                        "FR-74 P3: VP9-444 worst-quality cap re-applied after a transport flip"
+                    );
                 }
+                // Badge-truth: refresh the browser badge with the new
+                // transport via the retry block below.
+                video_info_sent = false;
             }
         }
 
@@ -6976,7 +6993,7 @@ async fn media_pump_ffmpeg_dc(
     // briefly polls; the AIMD converges regardless of the initial guess.
     // Relay-escape: `mut` — the loop re-checks the selected pair periodically
     // and follows a mid-session renomination (see the block at the loop top).
-    let mut constrained = detect_constrained_transport(&pc, session_id).await;
+    let mut constrained = detect_constrained_transport(&pc, session_id, &viewer_report).await;
     let lanes = crate::media_deadline::Pump::start(session_id, &pc, delivery.deadline()).await;
     let probe =
         crate::media_probe::start(entry, &pc, &control_dc, &mut delivery, constrained).await;
@@ -8315,12 +8332,12 @@ async fn media_pump_ffmpeg_dc(
             delivery.on_pair_check(&pc, &mut governor).await; // FR-148 D46, P3-1
             lanes.read(&pc).await; // FR-148 P4b-3: the class, under every override
             if !crate::encode::transport_is_constrained() {
-                // FR-65 — a stats read, not a free predicate: it walks the
-                // stats graph under locks the ICE agent and SCTP association
-                // also take, so it is slowest exactly when the session is
-                // busiest. Timed so it stops hiding in `other_ms`.
+                // FR-65 — not a free predicate: it takes the ICE gatherer's lock,
+                // and for a remote on the mesh it asks the LocalAPI, 400 ms at
+                // most. Timed so it stops hiding in `other_ms`.
                 let stats_start = watch.start();
-                let relay_now = current_pair_is_relay(&pc, session_id, constrained).await;
+                let relay_now =
+                    current_pair_is_relay(&pc, session_id, constrained, &viewer_report).await;
                 PassWatch::stop(stats_start, &mut stats_us);
                 if let Some(relay) = relay_now {
                     if relay != constrained {
@@ -12052,10 +12069,12 @@ fn attach_control_handler(
                     // under `off`). A change of the session's carrier writes the
                     // reconciled line; then one `rc:session.stats` (FR-102 P9d's
                     // road), and `rc:carrier` back on this channel.
-                    if carrier.note(
-                        session_id,
-                        crate::media_deadline::ViewerRelay::of_decodestat(&val),
-                    ) {
+                    //
+                    // #5290 — and the pumps' own copy, for the 5 s look at their
+                    // transport: there a report that names no relay is a word too.
+                    let own_relay = crate::media_deadline::ViewerRelay::of_decodestat(&val);
+                    viewer_report.leg.note(own_relay);
+                    if carrier.note(session_id, own_relay) {
                         let _ = stats_now.try_send(session_id);
                         if let Some(dc) = dc_for_reply.upgrade() {
                             send_carrier(&carrier, &dc).await;

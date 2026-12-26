@@ -259,7 +259,8 @@ impl CarrierClass {
 
 /// FR-148 P4b-3b (D58) — what carries the viewer's own relay, as its
 /// `rc:decodestat` reports it in `relay`: the `relayProtocol` of the local
-/// candidate of the pair the browser selected, when that candidate is a relay.
+/// candidate of the pair the browser selected, when that candidate is a relay,
+/// or a peer-reflexive one learnt through a relay (#5290).
 /// The agent cannot read the far end's leg itself ([`class_of`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewerRelay {
@@ -5128,7 +5129,8 @@ mod tests {
             ] {
                 assert_eq!(body.matches(call).count(), n, "{name} {call}");
             }
-            let detect = body.find("detect_constrained_transport(&pc, session_id).await");
+            let detect =
+                body.find("detect_constrained_transport(&pc, session_id, &viewer_report).await");
             let start = body.find("Pump::start(").unwrap();
             assert!(detect.unwrap() < start && start < body.find("lanes.lane(").unwrap());
             let task = &body[body.find(frame).unwrap()..];
@@ -5145,7 +5147,7 @@ mod tests {
             let recheck = "if last_transport_check.elapsed() >= TRANSPORT_RECHECK_INTERVAL {";
             let recheck = &body[body.find(recheck).unwrap()..];
             let read = recheck.find("lanes.read(&pc).await").unwrap();
-            let arm = recheck.find("if !crate::encode::transport_is_constrained() {");
+            let arm = recheck.find("if !crate::encode::transport_is_constrained()");
             assert!(read < arm.unwrap(), "{name}: read under every override");
         }
     }
