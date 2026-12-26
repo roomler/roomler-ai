@@ -1689,6 +1689,21 @@ jobs:
         run: |
           cargo test -p roomlerd --lib --features clipboard,enigo-input -- macos_supervisor:: input::layout_mac:: apps:: macos_spawn:: thread_dump:: encode::clock:: exec::tests::a_command_keeps_only_its_standard_streams exec::mac_console_lookup_tests companion::tray_start_tests:: power:: consent_relay:: person_socket::machine_reply_tests:: one_row:: one_row_home:: helper_gate:: indicator::panel_gate:: indicator::console_watch:: indicator::exit_net:: daemon_error:: app::no_enrollment_exit_tests:: app::config_at_start:: indicator::session_panel:: delegate::tests::a_panel_question_is_read_on_the_attached_channel_only delegate::tests::the_panel_word_is_kept_by_equality localapi_state::tests::a_session_panel_click_on_the_roots_question_takes_the_apps_road consent::tests:: instance_lock:: credential_rotation:: key_order:: signaling::key_order_tests:: remote_config::tests::a_key_order_changes_an_overlay_off_orgs_entry probe_target:: capture::pace:: media_window:: post_install::mac_record:: capture::stage::tests::a_staged_frame_counts_every_frame_it_replaced_past_the_motion_s_cap capture::stage::tests::a_reopen_counts_every_frame_it_drains_from_the_slot
 
+      # #4054 — a root daemon's own steps of the menu-bar app's start: it opens
+      # the app on a one-row Mac alone, and reads the bundle's owner and mode
+      # from the file system. The step above's build, run under sudo:
+      # ROOMLERD_TEST_REQUIRE_ROOT turns the test's skip into a failure, and the
+      # count says that it ran.
+      - name: "The menu-bar app's start on a Mac, as root (#4054)"
+        if: matrix.part == 1
+        run: |
+          set -euo pipefail
+          cargo test -p roomlerd --lib --features clipboard,enigo-input --no-run --message-format=json > /tmp/as-root.json
+          BIN=$(jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | .executable' /tmp/as-root.json | head -1)
+          if [ -z "$BIN" ]; then echo "::error::no roomlerd lib test binary in the build output"; exit 1; fi
+          sudo ROOMLERD_TEST_REQUIRE_ROOT=1 "$BIN" companion::tray_start_tests::as_root_ 2>&1 | tee /tmp/as-root.log
+          grep -q "^test result: ok. 1 passed" /tmp/as-root.log || { echo "::error::the test did not run"; exit 1; }
+
       # FR-135 R12 (FR-167 #4996) — the vendored scrap's tests on the Mac, whose
       # capturer waits in `FrameSlot` for its stream's delivery: the slot's
       # wait returns within its budget with nothing put, a put wakes it, and

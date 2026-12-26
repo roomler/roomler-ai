@@ -2073,14 +2073,15 @@ on the worker that polled it, and the callers' 3 s budget could not fire. There 
 a thread named `tray-start`), its 2.5 s wait (`TRAY_START_WAIT`) and its failure
 (`started_in_time`: `the tray's start did not finish within 2.5s: it was still waiting on <step>`).
 Each OS has only its own steps: `TrayStep` (what a refusal names), `TraySteps` (the seams a test
-stands in, `TraySteps::real` the daemon's) and `start_tray` (the steps in the order the start always
-took them, each recorded as it begins).
+stands in, `TraySteps::real` the daemon's) and `start_tray` (each step recorded as it begins, in the
+order the start always took them; on macOS whose tray it is has come before the tray check since
+#4054).
 
 ```mermaid
 flowchart LR
     P(["a prompt: ensure_running_inner,<br/>one for the three OSes"]) --> F["TRAY_STARTS: one start in flight<br/>on the tray-start thread, a 2.5 s wait"]
     F --> W["Windows: the tray check, the install path,<br/>the daemon's own token, start_desktop"]
-    F --> M["macOS: the app, pgrep, stat /dev/console,<br/>id -u, launchctl kickstart"]
+    F --> M["macOS: the app, who owns /dev/console,<br/>pgrep -u for that person, launchctl kickstart,<br/>else, on one row, open in their session"]
     F --> L["Linux: §10.2's steps"]
     F -->|"no answer in 2.5 s"| E["an error naming the step<br/>the start was still waiting on"]
 ```
@@ -2091,11 +2092,12 @@ flowchart LR
 | | the install path | `installed_desktop`: the companion beside the daemon | `the companion's install path` |
 | | the daemon's own token | `respawn_context_for_self`: is this the SYSTEM service? | `the daemon's own token (…)` |
 | | the start | `start_desktop`, #3848's, with its session choice: the SYSTEM service starts the tray in the console session as its person (`WTSQueryUserToken`, `CreateEnvironmentBlock`, `CreateProcessAsUserW`), the person's own daemon a plain `CreateProcessW` in its session; since #3887 with `--for-prompt` (§10.6) | `the start in the console session (…)`, or `the start in the daemon's own session (…)` |
-| macOS: `start_tray`, [`companion.rs:2145`](../agents/roomlerd/src/companion.rs#L2145); `TrayStep`, [`:2062`](../agents/roomlerd/src/companion.rs#L2062) | the app | `/Applications/Roomler.app` exists | `the companion's app bundle (…)` |
-| | the tray check | `pgrep -x roomler-desktop` | `the process list (pgrep)` |
-| | the console's owner | `console_user_name`: `stat -f %Su /dev/console`, the way the pkg's postinstall reads it | `the console's owner (stat /dev/console)` |
-| | the uid | `account_uid`: `id -u <user>`, from the account database | `the account database (id -u, …)` |
-| | the start | `launchctl kickstart -k gui/<uid>/com.roomler.desktop`: launchd starts the LaunchAgent in the console user's GUI domain, with no argument (the companion asks why it came, §10.6) | `launchd (launchctl kickstart)` |
+| macOS: `start_tray`, [`companion.rs:2340`](../agents/roomlerd/src/companion.rs#L2340), then `start_persons_tray`, [`:2384`](../agents/roomlerd/src/companion.rs#L2384); `TrayStep`, [`:2154`](../agents/roomlerd/src/companion.rs#L2154) | the app | `/Applications/Roomler.app` exists | `the companion's app bundle (…)` |
+| | whose tray (#4054) | `person_at_the_screen`: the uid that owns `/dev/console`, one `stat` in the daemon. At the login window there is nobody, and a daemon that runs as a person counts only that person | `the console's owner (/dev/console)` |
+| | the tray check | `companion_running_for_uid`: `pgrep -x -u <uid> roomler-desktop`, that person's app and nobody else's | `the process list (pgrep)` |
+| | the account | `a_persons_account`: a system account that holds the console (Setup Assistant's) gets no app. Asked only for a start | `the account database (…)` |
+| | the start | `launchctl kickstart -k gui/<uid>/com.roomler.desktop`: launchd starts the LaunchAgent in the console user's GUI domain, with no argument (the companion asks why it came, §10.6). A one-row Mac's root daemon asks once more after 0.5 s where launchd knows no such service (#4054): at a login the screen is the person's before launchd has loaded their LaunchAgents | `launchd (launchctl kickstart)` |
+| | the opening, only where launchd still knows no such service (`no_such_service`: exit 113, or its words) and this is a one-row Mac's root daemon (#4054) | `open_the_app`, once who is at the screen has been read again and is the same person, and the bundle is root's own and nobody else can write it (`bundle_refusal`): `launchctl asuser <uid> sudo -n -H -u '#<uid>' open -g -a /Applications/Roomler.app --args --for-prompt`, with the daemon's environment emptied | `the app's opening in the person's session (…)` |
 
 - **`Started` only when the process was created.** On Windows `started_outcome` (#3824) reads
   `start_desktop`'s answer: nobody signed in, or a refused `CreateProcessAsUserW`, is an error in its
@@ -2105,6 +2107,43 @@ flowchart LR
   `launchctl kickstart gui/<uid>/com.roomler.desktop failed: …`). `ensure_running` logs either kind
   as `could not start the desktop companion`, and the prompt has no surface. FR-93 P6f's
   notification (§10.3) is Linux's alone; on Windows and macOS the next surface is the CLI.
+- **On a Mac the app of a person who has switched away does not count (#4054).** The tray check asked
+  for anybody's app, as FR-93 P6b had already stopped doing on Linux. With one person's app running and
+  another at the screen after a fast user switch, the question went to "the app", none was started for
+  the person at the screen, and it was on no screen there. Read on 0.4.260 with the session panel
+  switched off; by the code a question that panel does not take goes the same way. The app of the one
+  who left could not have answered a root daemon's question: the person socket serves whoever is at the
+  screen, and asks the seat again before it takes an answer (§12.3). A daemon that runs as a person has
+  a socket of its own, which asks no seat. It counts its own person's app, and only while they are the
+  one at the screen.
+- **The answer is about whoever is at the screen when the start ends (#4054).** When somebody else has
+  come meanwhile, whatever the start came to for the one who left, it starts over for the one who is
+  there, once. A question is theirs by then, and an app of theirs that runs already shows it. The other
+  way out, to call such a start "late", would leave their app unstarted.
+- **A person who never installed the app gets it for the question, on a one-row Mac (#4054).** The
+  package puts the app's LaunchAgent into the home of whoever was at the screen when it was installed,
+  and launchd refuses to start it for anybody else (`Could not find service`, exit 113, read on macOS
+  15.8.3). A one-row Mac's root daemon then opens the installed app in that person's session, as them,
+  the way the supervisor starts their screen worker. On Windows and Linux the daemon's start needs no
+  login item either.
+  - The app is told that it is for a prompt, so its tour waits (§10.6). The daemon writes nothing into
+    their home, and a login starts no app for them, as before.
+  - Root opens the bundle only when it is root's own and nobody else can write it. The package installs
+    it so (`0:0`, folders and the program `755`, `Info.plist` `644`), and the installer's CI job checks
+    that. The rule is the one `one-row` starts a person's child by (`one_row::not_roots_alone`).
+  - Two rows open nothing. A person with no LaunchAgent has no per-user half there, so their app would
+    have no daemon to ask (§10.8.1), and the question is said to have no surface.
+  - Any other refusal of launchd's, an owner of the console that is not a person, a person who has left
+    since, and a daemon that is not root open nothing either.
+  - The app stays until that person quits it or logs out. An update stops only the app of the person at
+    the screen, so one that was opened for somebody else stays on the old version until then.
+- **A `launchctl` of the start is stopped after 5 s (`LAUNCHCTL_WITHIN`, #4054)**, the opening among
+  them. One start is in flight for everybody, so one that hung held the next person's start too.
+- Two readings of "the app is up" on a Mac to know. For up to 5 s after a switch the road to the app is
+  still the one of the person who left (§10.8), so a question counts as shown while the next person's
+  worker is not attached yet: their app shows it once it is. And a daemon that runs as a person who works in a
+  second session (Screen Sharing beside somebody at the screen) counts no app, though theirs could show
+  the question: its own panel is asked first.
 - Unchanged: who the tray is started for (the console session's person on Windows, the console's
   owner on macOS), #3848's start and session choice, the launchctl domain, the callers and their
   3 s budget, and the 20 s verdict (`ENSURE_COOLDOWN`; since #3884 a failed start's verdict
@@ -2116,7 +2155,9 @@ flowchart LR
   `on_mac`): a held step fails the start within 2.5 s naming it, a 10 ms timer on a two-worker
   runtime stays on time while prompts ask, and asks at once and in a row share one start. Each OS
   keeps its control, `a_start_in_time_works_as_today` (the systemd-run argv, the start's context,
-  path and arguments, the launchctl argv). Linux's tests keep their names. They run in "Windows
+  path and arguments, the launchctl argv). On a Mac `the_daemons_own_steps_read_this_mac` reads the
+  steps that the others stand in, and one test runs as root (`as_root_…`, #4054). Linux's tests keep
+  their names. They run in "Windows
   agent unit tests" (the whole `--lib` suite), in the macOS job's "cargo test the agent's
   Mac-only units" (`companion::tray_start_tests::`), and on Linux as in §10.2. Field cells: the
   control on a per-Machine Windows lab guest and a lab Mac, and a start held there (a thread frozen
@@ -2136,7 +2177,7 @@ long as it can stay true (`EnsureVerdicts`, [`companion.rs:1304`](../agents/room
 
 | Verdict | Stands | Why |
 |---|---|---|
-| the tray is up (`AlreadyRunning`, `Started`) | 20 s, `ENSURE_COOLDOWN` ([`companion.rs:1287`](../agents/roomlerd/src/companion.rs#L1287)) | a tray that started is visible within a second |
+| the tray is up (`AlreadyRunning`, `Started`) | 20 s, `ENSURE_COOLDOWN` ([`companion.rs:1287`](../agents/roomlerd/src/companion.rs#L1287)); on a Mac for the person the start looked at (`VerdictsByPerson`, #4054), who can be another than the one at the screen when it was asked, so the next person there is asked about afresh | a tray that started is visible within a second |
 | no companion on this host (`Unsupported`) | 20 s | it changes only with an install, so no prompt in those 20 s starts anything |
 | the start failed, or ran out of its wait | 2 s, `ENSURE_RETRY_AFTER_ERROR` ([`companion.rs:1298`](../agents/roomlerd/src/companion.rs#L1298)) | it can change at once: a late tray, a person who signed in. Still a rate limit: the prompts in those 2 s are answered from it with no start of their own, and one that asks while a start still hangs joins that start (`TRAY_STARTS`, one in flight), never a second |
 
@@ -2227,7 +2268,8 @@ Now the start says what it is for, and the tour waits for the person's own start
 | The start | Made by | Its argument | The tour, while it is not done |
 |---|---|---|---|
 | for a question or a banner, Windows and Linux | the daemon's `start_tray`: Windows [`companion.rs:2007`](../agents/roomlerd/src/companion.rs#L2007), Linux [`:2431`](../agents/roomlerd/src/companion.rs#L2431) | `--for-prompt` (`FOR_PROMPT_ARG`, `crates/agent-core/src/companion_autostart.rs:36`) | held back: the companion stays in the tray, and the question's or the banner's own window shows as before |
-| for a question, macOS | the daemon's `launchctl kickstart` ([`companion.rs:2145`](../agents/roomlerd/src/companion.rs#L2145)) | none: launchd's start carries none | the companion asks the daemon why it came (below), and holds the tour back when there is a question |
+| for a question, macOS | the daemon's `launchctl kickstart` ([`companion.rs:2384`](../agents/roomlerd/src/companion.rs#L2384)) | none: launchd's start carries none | the companion asks the daemon why it came (below), and holds the tour back when there is a question |
+| for a question, macOS, a person with no LaunchAgent of the app (#4054) | a one-row Mac's root daemon's opening of the app in their session (§10.4) | `--for-prompt` | held back, as on Windows and Linux |
 | at login | the `Run` value, the XDG entry, the LaunchAgent | `--autostart` (macOS: none) | shows |
 | after install | `launch_once` | `--first-run` | shows |
 | a person's own | a double-click, the Start or applications menu, Finder | none | shows |

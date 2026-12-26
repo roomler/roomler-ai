@@ -3849,6 +3849,19 @@ jobs:
           # the user gets a Dock tile for something that has no main window.
           [ "$(plutil -extract LSUIElement raw /Applications/Roomler.app/Contents/Info.plist)" = "true" ] \
             || { echo "::error::the companion is not marked LSUIElement"; exit 1; }
+          # A root daemon opens this app for a person with no LaunchAgent of it
+          # only when it is root's own and nobody else can write it (#4054,
+          # `companion::bundle_refusal`). Put down any other way, it would be
+          # opened nowhere, so what the package installed is read here.
+          for p in "" /Contents /Contents/Info.plist /Contents/MacOS /Contents/MacOS/roomler-desktop; do
+            f="/Applications/Roomler.app$p"
+            got=$(stat -f '%u:%g %Lp %HT' "$f")
+            echo "  $got  $f"
+            case "$got" in
+              0:*' '[0-7][0145][0145]' Directory' | 0:*' '[0-7][0145][0145]' Regular File') ;;
+              *) echo "::error::$f is not root's own with nobody else to write it: $got"; exit 1 ;;
+            esac
+          done
           console_user=$(stat -f "%Su" /dev/console 2>/dev/null || echo "")
           if [ -n "$console_user" ] && [ "$console_user" != root ]; then
             home=$(dscl . -read /Users/"$console_user" NFSHomeDirectory | awk '{print $2}')

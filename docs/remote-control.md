@@ -4845,7 +4845,8 @@ P6b). A root daemon starts a system transient unit as the session's user
 manager, which waited on polkit and failed after 25 s (*"Failed to start
 transient service unit: Connection timed out"*), so a per-user host whose
 native panel could not open had no prompt at all. "Already running" now means
-the session user's own companion (`pgrep -u`), not anyone's.
+the session user's own companion (`pgrep -u`), not anyone's, and since #4054 on
+a Mac that of the person at the screen (`docs/desktop-companion.md` §10.4).
 
 ⚠️ The `.pending` marker is written in ALL cases, because it is also what
 `roomlerd consent --list` reads. `ConsentRequest.surface` is what stops the

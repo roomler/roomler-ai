@@ -32,7 +32,8 @@ pub struct LaunchArgs {
     /// `--first-run`: the daemon's one-shot post-install launch.
     pub first_run: bool,
     /// `--for-prompt`: the daemon's start to show a consent question or a
-    /// banner (#3887). On macOS, where launchd's start carries no argument,
+    /// banner (#3887). On macOS only a root daemon's opening of the app
+    /// carries it (#4054). launchd's start carries no argument, so there it is
     /// set from the daemon's answer instead ([`asks_the_daemon`]).
     pub for_prompt: bool,
 }

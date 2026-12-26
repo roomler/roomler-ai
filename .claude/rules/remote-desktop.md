@@ -126,6 +126,11 @@ Moved from CLAUDE.md's Known Issues; the full field log is in `docs/fr/FR-27-con
   - Never turn that `false` into a deny or an accept.
   - Never restart the daemon to bring the panel back: a restart ends every live session on the Mac.
   - Drawing from the person's own session is FR-149 (#4054).
+- ⚠️ On a Mac the app that counts for a question is the app of the person at the screen, and nobody else's (#4054, `companion::start_tray`): `/dev/console`'s owner first, then `pgrep -u` for that uid.
+  - Never ask the process list without the uid: `pgrep -x` alone finds the app of a person who has switched away, and the question is then on no screen.
+  - "The app is up" is kept for the person the start looked at, not for the one at the screen when the question came.
+  - For a person with no LaunchAgent of the app, a one-row Mac's root daemon opens it, and no other daemon does: on two rows that app has no daemon to ask.
+  - Root opens the bundle only when it is root's own and nobody else can write it (`bundle_refusal`). The rule is `one_row::not_roots_alone`, which `one-row` starts a person's child by: never a second one beside it, and never an opening without it.
 - ⚠️ A native panel's refusal says why (#4164, `indicator::NotShown`):
   - `Busy` while it shows another question;
   - `NoPanel` where it cannot reach the screen, whatever it holds (`panel_takes`: no panel first, read with no lock held, then busy).
