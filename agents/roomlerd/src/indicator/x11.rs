@@ -236,6 +236,10 @@ struct Server {
     own: u32,
 }
 
+/// The kernel's word for every account that this user namespace has no number
+/// for (`/proc/sys/kernel/overflowuid`), so it is no account's own.
+const OVERFLOW_UID: u32 = 65534;
+
 impl Server {
     fn ours() -> Self {
         Self {
@@ -251,7 +255,7 @@ impl Server {
     /// whose account cannot be read is not.
     fn is_ours(&self, connection: &UnixStream) -> Result<(), String> {
         match (self.uid)(connection) {
-            Ok(uid) if uid == self.own || uid == 0 => Ok(()),
+            Ok(uid) if uid == 0 || (uid == self.own && uid != OVERFLOW_UID) => Ok(()),
             Ok(uid) => Err(format!("the server of this X display runs as uid {uid}")),
             Err(e) => Err(format!(
                 "whom the server of this X display runs as could not be read: {e}"
