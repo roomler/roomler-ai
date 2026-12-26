@@ -1041,6 +1041,7 @@ mod tests {
             magic_domain: "myorg.roomler.net".into(),
             resolver_bound: false,
             os_steer_active: true,
+            os_steer_due: false,
             upstream: "1.1.1.1:53".into(),
             answer_aaaa: true,
             os_steer_bypassed: None,

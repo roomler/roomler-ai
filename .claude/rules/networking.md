@@ -65,15 +65,18 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 
 - **An admin approval writes `is_exit_node` and adds `/0` to `approved_routes`.** The route list is the data-plane signal, not the flag alone.
 - **Core invariant = never self-wedge**: pin `/32`/`/128` carrier + control exemptions first, then install the split-default, else WITHHOLD.
-  - ⚠️ The task that reads the adapter and its pump start before the first `reconcile_exit_routing` (#5255). That call puts the default route into the adapter and then waits for a DNS change, for minutes on a busy PC.
+  - ⚠️ The task that reads the adapter and its pump start before the first `reconcile_exit_routing` (#5255). That call puts the default route into the adapter and then makes a DNS change, for minutes on a busy PC.
 - ⚠️ **What must be undone on a stop starts with the stop, never in a `Drop` the runtime runs** (#5050): the runtime is let go within 3 s and the service host ends the worker at 8 s, so a Windows router's revert behind the DNS reverts never came. The stop's PowerShell outlives a worker that is ended, so it clears the ledger itself, and it gives way to the next start by the RUN in the record: the names in the two records are the same.
   - A new step a Windows router takes on the host enters `STOP` (`overlay/nat/stop.rs`) and is in the host ledger BEFORE it changes anything. One recorded after reads as the administrator's own setting to the next start, and stays on for good.
   - ⚠️ Its script outlives the daemon, so it looks for the daemon before each change, and a read-back that fails is never "nothing left": the ledger keeps the entry. Nor is an adapter with no IPv4 interface: unplugged, it still has an index, and it may forward again once it is back.
 - ⚠️ **A DNS rule of ours on Windows is known by its comment, never by its namespace** (#5223, `overlay/dns/ours.rs`, `docs/overlay-exit-nodes.md`): another program's rule can be for the same one.
   - The purge starts its `powershell` only where the registry shows such a rule. Whatever does not read is a doubt, and a doubt runs it: never turn an error there into "nothing left".
   - A new change of the rules holds `ours::CHANGES` while its program runs, and none starts once a stop has begun: a late one outlives the daemon and works against the next start's.
+  - ⚠️ **None begins beside a purge, and nobody waits for one** (#3291): the overlay's bring-up and its loop are among the callers. `run_cmd` says `Step::NotStarted`, and `changes_go_on` pulls the tick that makes the change.
   - Its program is started through `run_change`, which puts it on the next start's record while it runs (#5236): a stop can come in the middle of it. The stop then starts a purge that waits for that program (`purge_behind_running_changes`), for no start need follow. Never start that one while a DNS change of this process can still begin: it would take that rule out.
 - ⚠️ An exit reroutes the host's own inbound-reply traffic, so it breaks un-exempted SSH. Never run the exit field-test on a prod cluster node.
+
+- ⚠️ **A step whose program was not started has not happened** (`start::Step::is_due`, or an error of `output_kept`): its record stays, no log line says it was done, and somebody in this process tries it again (`start::Again`, `start::later`, `nat::try_again_later`). A new caller that throws that answer away drops the only record of what is still on the host.
 
 #### MagicDNS on a Mac (`docs/magicdns.md`, "macOS: port 53 is the virtual machines'")
 
@@ -207,7 +210,9 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 ⚠️ **On Windows our program never waits for another program that has a file open** (`crates/no-wait/src/lib.rs`).
 
 - An open in the machine folder, and one of our own program's file, goes through `no_wait` or `HeldPath`. It answers at once or by its deadline, and "held" is an answer of its own: never "absent", "refused" or a failure that counts.
-- ⚠️ **A start of a program opens its file first (`no_wait::keep`) and keeps it open across the start.**
+- ⚠️ **What a file is read, written or appended through is open twice (`no_wait::Twice`, `beside`), and a delete, a rename or a DACL set by its handle goes through `no_wait::change`.** One of those that is "held" has left the file as it was. Drop the second open before a change: it counts as another program's there.
+- ⚠️ **A start of a program, ours or not, opens its file first and keeps it open across the start** (`no_wait::spawn_kept`, `output_kept`, or `no_wait::keep` around another call), so the program is named by its full path (`no_wait::windows_tool` for one of Windows). In `tunnel-core` that is `crate::start`: `system_command` with `output_kept` or `spawn_kept`.
+- ⚠️ **The service host keeps `roomlerd.exe` and its libraries open while it runs (`supervisor/our_program.rs`, `no_wait::keep_open`), and those opens share everything.** One that did not share deletion would leave an update waiting for a restart of Windows. A library that the package brings goes into `held_files::PROGRAM_FILES`, and is kept with the others.
 - ⚠️ A test that has such a file open itself calls what it tests through `test_support::within`, which has a time limit.
 
 #### Request bounds

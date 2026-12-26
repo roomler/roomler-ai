@@ -17,7 +17,11 @@ use std::time::Duration;
 /// left of its 8 s behind the runtime's 3 s. An ephemeral device asks the server for
 /// its removal before that, up to 3 s: there the service can end in the wait, and the
 /// block stays as after a kill.
-const WAIT: Duration = Duration::from_secs(1);
+pub(super) const WAIT: Duration = Duration::from_secs(1);
+
+/// A file that somebody else is at is asked for again inside the second of the two
+/// ([`super::last_pass`]), which gets no longer by it.
+const _: () = assert!(super::AT_THE_END.as_millis() < WAIT.as_millis());
 
 /// What this process knows of a hosts file without a look at it. Never held over a
 /// read or a write of the file, so an exit can always ask.

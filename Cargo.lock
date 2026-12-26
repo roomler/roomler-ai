@@ -8603,6 +8603,7 @@ dependencies = [
  "roomler-ai-remote-control",
  "roomler-localapi",
  "roomler-log-capture",
+ "roomler-no-wait",
  "rustls",
  "serde",
  "serde_json",

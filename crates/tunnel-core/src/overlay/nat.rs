@@ -69,6 +69,10 @@ pub struct SubnetRouterGuard {
     /// an interface we turned on switches it back off.
     #[cfg(target_os = "windows")]
     forwarding: Vec<super::host_ledger::FwdTarget>,
+    /// The WinNAT instances this router relies on, in [`HELD_NAT`]: made by its
+    /// setup, or found.
+    #[cfg(target_os = "windows")]
+    nat: Vec<String>,
     /// FR-97 P1b — the pf serve `Drop` stops: our anchor, our pf references,
     /// and forwarding as found.
     #[cfg(target_os = "macos")]
@@ -85,6 +89,28 @@ static FORWARDING: std::sync::Mutex<super::host_ledger::ForwardingHolds> =
 /// here, and the daemon's stop closes it ([`note_stopping`]).
 #[cfg(target_os = "windows")]
 static STOP: stop::StopGate = stop::StopGate::new();
+
+/// The WinNAT instances of ours that are still to be taken out, because the program
+/// that does it was not started. In the ledger too. [`undo_what_is_owed`] takes them
+/// out, unless a setup has the name again.
+#[cfg(target_os = "windows")]
+static OWED_NAT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Those of which it is said that they are still to be taken out: once, until they
+/// are, or until a router has them.
+#[cfg(target_os = "windows")]
+static SAID_NAT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The WinNAT instances that this process's routers rely on, a name once for each of
+/// them. The names are the same for every org and runtime, so a router's end leaves
+/// alone what another has.
+#[cfg(target_os = "windows")]
+static HELD_NAT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Read by a setup for as long as it runs, and written by [`undo_what_is_owed`]:
+/// that never undoes under a router that is being set up.
+#[cfg(target_os = "windows")]
+static SETUPS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 /// Enable forwarding + NAT for `overlay_cidr` when `advertised_routes` is
 /// non-empty. Returns a guard that reverts on `Drop`. A no-op (inert guard) when
@@ -116,7 +142,7 @@ pub async fn enable(
         );
     }
     #[cfg(target_os = "windows")]
-    let (outcome, forwarding) = setup(if_name, overlay_cidrs, advertised_routes).await;
+    let (outcome, forwarding, nat) = setup(if_name, overlay_cidrs, advertised_routes).await;
     #[cfg(target_os = "macos")]
     let (outcome, pf) = super::pf::serve(if_name, overlay_cidrs).await;
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -149,6 +175,8 @@ pub async fn enable(
             active,
             #[cfg(target_os = "windows")]
             forwarding,
+            #[cfg(target_os = "windows")]
+            nat,
             #[cfg(target_os = "macos")]
             pf,
         },
@@ -166,6 +194,8 @@ impl SubnetRouterGuard {
             active: false,
             #[cfg(target_os = "windows")]
             forwarding: Vec::new(),
+            #[cfg(target_os = "windows")]
+            nat: Vec::new(),
             #[cfg(target_os = "macos")]
             pf: None,
         }
@@ -174,10 +204,39 @@ impl SubnetRouterGuard {
 
 /// FR-97 P0b — what a node offers its peers: every route it was configured
 /// to advertise, or none, with the reason it cannot serve them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RouteOffer {
     pub routes: Vec<String>,
     pub withheld: Option<String>,
+    /// The routes it was configured to advertise, where the host could not be asked yet
+    /// whether it can serve them. None of them is offered: the runtime asks again
+    /// ([`OfferTracker`]).
+    pub unasked: Vec<String>,
+}
+
+/// Why this host is not known to forward and NAT for the overlay ([`probe`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Unproven {
+    /// It said that it cannot, and why.
+    CannotServe(String),
+    /// It was not asked: another program has the file open that asks it. That says
+    /// nothing about the host, so it is asked again.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    NotAsked,
+}
+
+impl Unproven {
+    /// What the node says while it has not been asked.
+    const NOT_ASKED: &str = "another program has Windows' PowerShell in use, so this device \
+        could not check yet whether it can forward and NAT for its peers; it checks again";
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn explained(self, why: impl FnOnce(String) -> String) -> Self {
+        match self {
+            Self::CannotServe(e) => Self::CannotServe(why(e)),
+            Self::NotAsked => Self::NotAsked,
+        }
+    }
 }
 
 /// FR-97 P0b — offer `/0` and subnet routes only where this host can forward
@@ -217,32 +276,57 @@ pub const NETSTACK_FORWARDS_NOTHING: &str =
 /// to offer: the probe decides. Pure.
 fn netstack_offer(advertised: &[String], netstack: bool) -> Option<RouteOffer> {
     (netstack && !advertised.is_empty()).then(|| RouteOffer {
-        routes: Vec::new(),
         withheld: Some(NETSTACK_FORWARDS_NOTHING.to_string()),
+        ..Default::default()
     })
 }
 
 async fn gate_offer_with(
     advertised: Vec<String>,
     unprobed: bool,
-    probe: impl std::future::Future<Output = Result<(), String>>,
+    probe: impl std::future::Future<Output = Result<(), Unproven>>,
 ) -> RouteOffer {
-    if advertised.is_empty() || unprobed {
-        return RouteOffer {
-            routes: advertised,
-            withheld: None,
-        };
-    }
-    match probe.await {
+    let serves = advertised.is_empty() || unprobed;
+    match if serves { Ok(()) } else { probe.await } {
         Ok(()) => RouteOffer {
             routes: advertised,
-            withheld: None,
+            ..Default::default()
         },
-        Err(why) => RouteOffer {
-            routes: Vec::new(),
+        Err(Unproven::CannotServe(why)) => RouteOffer {
             withheld: Some(why),
+            ..Default::default()
+        },
+        Err(Unproven::NotAsked) => RouteOffer {
+            withheld: Some(Unproven::NOT_ASKED.into()),
+            unasked: advertised,
+            ..Default::default()
         },
     }
+}
+
+/// What a retry of a node's offer came to ([`try_again`]).
+#[derive(Debug)]
+pub(crate) enum Retried {
+    /// The host was asked again, and did not say that it can.
+    Unproven(Unproven),
+    /// The setup ran, for routes that the host can serve.
+    SetUp(SetupOutcome),
+}
+
+/// One retry for [`OfferTracker`]: the setup of `routes`, behind the probe where the
+/// host was not `asked` yet, as at a start.
+pub(crate) async fn try_again(
+    if_name: &str,
+    overlay_cidrs: &[String],
+    routes: &[String],
+    asked: bool,
+) -> (SubnetRouterGuard, Retried) {
+    if !asked && let Err(e) = probe().await {
+        let nothing = SubnetRouterGuard::inert(if_name, overlay_cidrs);
+        return (nothing, Retried::Unproven(e));
+    }
+    let (guard, outcome) = enable(if_name, overlay_cidrs, routes).await;
+    (guard, Retried::SetUp(outcome))
 }
 
 // ---- #3562: the offer follows what setup did, and the exit states IPv6 ----
@@ -347,8 +431,8 @@ pub(crate) fn offer_after_setup(
     Some(match &outcome.v4 {
         Err(f) => SetupOffer {
             offer: RouteOffer {
-                routes: Vec::new(),
                 withheld: Some(f.reason()),
+                ..Default::default()
             },
             exit_serves_v6: None,
             failed_step: Some(f.step),
@@ -356,7 +440,7 @@ pub(crate) fn offer_after_setup(
         Ok(()) => SetupOffer {
             offer: RouteOffer {
                 routes: serve_routes.to_vec(),
-                withheld: None,
+                ..Default::default()
             },
             exit_serves_v6: (state_v6 && offers_exit(serve_routes)).then_some(outcome.v6),
             failed_step: None,
@@ -392,10 +476,15 @@ pub(crate) fn nat_retry_delay(attempt: u32, jitter: f64) -> std::time::Duration 
 /// join, then each setup's, and when setup runs again. The runtime feeds it
 /// the outcomes and the clock; it says when the server's copy went stale.
 /// Pure.
+///
+/// A host that could not be asked at the start ([`Unproven::NotAsked`]) offers nothing
+/// and is asked again, by the schedule of every step that was not started. The setup and
+/// the offer follow its yes, as at a start. Its no is what the probe's always was.
 #[derive(Debug, Clone)]
 pub(crate) struct OfferTracker {
     serve_routes: Vec<String>,
     offer: RouteOffer,
+    asks: crate::start::Again,
     exit_serves_v6: Option<bool>,
     failed_step: Option<SetupStep>,
     attempt: u32,
@@ -415,6 +504,7 @@ impl OfferTracker {
         OfferTracker {
             serve_routes: probed.routes.clone(),
             offer: probed,
+            asks: Default::default(),
             exit_serves_v6,
             failed_step: None,
             attempt: 0,
@@ -445,9 +535,76 @@ impl OfferTracker {
         self.failed_step.is_some()
     }
 
-    /// Is a retry of the failed setup due?
+    /// Has the host said whether it can serve?
+    fn asked(&self) -> bool {
+        self.offer.unasked.is_empty()
+    }
+
+    /// Does the offer wait for a retry, of the probe or of the setup?
+    pub(crate) fn tries_again(&self) -> bool {
+        self.withdrawn() || !self.asked()
+    }
+
+    /// Is that retry due?
     pub(crate) fn retry_due(&self, now: std::time::Instant) -> bool {
-        self.retry_at.is_some_and(|t| now >= t)
+        if self.asked() {
+            self.retry_at.is_some_and(|t| now >= t)
+        } else {
+            self.asks.due(now)
+        }
+    }
+
+    /// What [`try_again`] is given: the routes, and whether the host was asked.
+    pub(crate) fn to_try(&self) -> (Vec<String>, bool) {
+        let asked = self.asked();
+        let routes = if asked {
+            &self.serve_routes
+        } else {
+            &self.offer.unasked
+        };
+        (routes.clone(), asked)
+    }
+
+    /// What a retry that did not finish came to: no setup ran for a host that may not
+    /// have been asked.
+    pub(crate) fn unfinished(&self, detail: String) -> Retried {
+        if !self.asked() {
+            return Retried::Unproven(Unproven::NotAsked);
+        }
+        let step = SetupStep::Task;
+        Retried::SetUp(SetupOutcome {
+            v4: Err(SetupFailure { step, detail }),
+            v6: false,
+        })
+    }
+
+    /// A retry ran. `true` = the offer the server holds is stale: re-join.
+    pub(crate) fn on_retry(
+        &mut self,
+        retried: Retried,
+        now: std::time::Instant,
+        jitter: f64,
+    ) -> bool {
+        match retried {
+            Retried::Unproven(Unproven::NotAsked) => {
+                self.asks.not_started(now, crate::start::Again::MOST);
+                false
+            }
+            Retried::Unproven(Unproven::CannotServe(why)) => {
+                self.offer = RouteOffer {
+                    withheld: Some(why),
+                    ..Default::default()
+                };
+                true
+            }
+            Retried::SetUp(outcome) => {
+                let unasked = std::mem::take(&mut self.offer.unasked);
+                if !unasked.is_empty() {
+                    self.serve_routes = unasked;
+                }
+                self.on_setup(&outcome, now, jitter)
+            }
+        }
     }
 
     /// A setup ran (at start or as a retry). `true` = the offer the server
@@ -692,24 +849,27 @@ fn read_proc(path: &str) -> String {
 
 /// Can this host forward and NAT for the overlay? `Err` says why not.
 #[cfg(target_os = "linux")]
-async fn probe() -> Result<(), String> {
+async fn probe() -> Result<(), Unproven> {
     // `setup` writes its MASQUERADE and FORWARD rules with iptables, so a host
     // where iptables cannot use the nat table (no binary, not root, no
     // NET_ADMIN in a container) cannot serve. A per-user daemon is the common
     // case.
     probe_cmd(&["iptables", "-t", "nat", "-S", "POSTROUTING"])
         .await
-        .map_err(|e| {
-            format!(
-                "iptables cannot use the nat table ({e}), so this host cannot forward or NAT \
-                 for its peers"
-            )
+        .map_err(|no| {
+            no.explained(|e| {
+                format!(
+                    "iptables cannot use the nat table ({e}), so this host cannot forward or NAT \
+                     for its peers"
+                )
+            })
         })
 }
 
-/// Can this host forward and NAT for the overlay? `Err` says why not.
+/// Can this host forward and NAT for the overlay? `Err` says why not, or that it could
+/// not be asked.
 #[cfg(target_os = "windows")]
-async fn probe() -> Result<(), String> {
+async fn probe() -> Result<(), Unproven> {
     // `setup` creates a WinNAT instance. The class that manages WinNAT comes
     // with the Hyper-V feature, not with the edition: Windows Home cannot
     // install Hyper-V (`Invalid class`), and Pro or Enterprise without it
@@ -725,12 +885,14 @@ async fn probe() -> Result<(), String> {
          catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }",
     ])
     .await
-    .map_err(|e| {
-        format!(
-            "WinNAT is not available ({e}): Windows provides it with the Hyper-V feature, \
-             which Windows Home cannot install and Pro or Enterprise leave off by default, \
-             so this device cannot be an exit node or a subnet router"
-        )
+    .map_err(|no| {
+        no.explained(|e| {
+            format!(
+                "WinNAT is not available ({e}): Windows provides it with the Hyper-V feature, \
+                 which Windows Home cannot install and Pro or Enterprise leave off by default, \
+                 so this device cannot be an exit node or a subnet router"
+            )
+        })
     })
 }
 
@@ -738,56 +900,59 @@ async fn probe() -> Result<(), String> {
 /// kill switch, a pf this daemon cannot drive (a per-user daemon), or a main
 /// ruleset that does not evaluate `com.apple/*` (FR-97 P1b).
 #[cfg(target_os = "macos")]
-async fn probe() -> Result<(), String> {
+async fn probe() -> Result<(), Unproven> {
     tokio::task::spawn_blocking(super::pf::probe)
         .await
         .unwrap_or_else(|e| Err(format!("the probe task failed: {e}")))
+        .map_err(Unproven::CannotServe)
 }
 
 /// Can this host forward and NAT for the overlay? Not on this platform.
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-async fn probe() -> Result<(), String> {
-    Err(
+async fn probe() -> Result<(), Unproven> {
+    Err(Unproven::CannotServe(
         "this platform has no NAT for the overlay, so it cannot be an exit node or a \
          subnet router"
             .into(),
-    )
+    ))
 }
 
-/// `args` as a command. On Windows it gets a console of its own with no window,
-/// whatever console this process has (#5098).
+/// `args` as a command of the system's, to be started as [`crate::start`] says.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn hidden_command(args: &[String]) -> std::process::Command {
-    let mut cmd = std::process::Command::new(&args[0]);
+    let mut cmd = crate::start::system_command(&args[0]);
     cmd.args(&args[1..]);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
     cmd
 }
 
 /// Run a probe off the reactor, hidden on Windows. `Err` carries the first
-/// line of its stderr (bounded: it travels into the status and the join).
+/// line of its stderr (bounded: it travels into the status and the join). A probe
+/// whose program was in use has said nothing.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-async fn probe_cmd(args: &[&str]) -> Result<(), String> {
+async fn probe_cmd(args: &[&str]) -> Result<(), Unproven> {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    tokio::task::spawn_blocking(move || match hidden_command(&args).output() {
-        Ok(o) if o.status.success() => Ok(()),
-        Ok(o) => {
-            let text = String::from_utf8_lossy(&o.stderr);
-            let line = text.lines().map(str::trim).find(|l| !l.is_empty());
-            Err(match line {
-                Some(l) => l.chars().take(200).collect(),
-                None => format!("{} exited with {}", args[0], o.status),
-            })
-        }
-        Err(e) => Err(format!("{} could not start: {e}", args[0])),
+    crate::start::blocking(move || {
+        let why = match crate::start::output_kept(&mut hidden_command(&args)) {
+            Ok(o) if o.status.success() => return Ok(()),
+            Ok(o) => {
+                let text = String::from_utf8_lossy(&o.stderr);
+                let line = text.lines().map(str::trim).find(|l| !l.is_empty());
+                match line {
+                    Some(l) => l.chars().take(200).collect(),
+                    None => format!("{} exited with {}", args[0], o.status),
+                }
+            }
+            #[cfg(target_os = "windows")]
+            Err(e) if roomler_no_wait::is_held(&e) => return Err(Unproven::NotAsked),
+            Err(e) => format!("{} could not start: {e}", args[0]),
+        };
+        Err(Unproven::CannotServe(why))
     })
     .await
-    .unwrap_or_else(|e| Err(format!("the probe task failed: {e}")))
+    .unwrap_or_else(|e| {
+        let why = format!("the probe task failed: {e}");
+        Err(Unproven::CannotServe(why))
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -984,7 +1149,11 @@ async fn setup(
     if_name: &str,
     overlay_cidrs: &[String],
     advertised_routes: &[String],
-) -> (SetupOutcome, Vec<super::host_ledger::FwdTarget>) {
+) -> (
+    SetupOutcome,
+    Vec<super::host_ledger::FwdTarget>,
+    Vec<String>,
+) {
     // P5/S3b — WinNAT (`New-NetNat`) has NO IPv6 API, so a Windows exit node
     // cannot NAT v6. #3562 — it says so (`exit_serves_v6: false`), and its
     // clients keep IPv6 fail-closed instead of sending it here to be dropped.
@@ -992,6 +1161,11 @@ async fn setup(
     info!(
         "overlay: IPv6 exit NAT unavailable on Windows (WinNAT is v4-only); this exit says so, and its clients keep v6 fail-closed"
     );
+    // What an earlier router of ours still has on the host goes first.
+    if !(nat_to_take_out().is_empty() && owed_forwarding(stop::if_index_of).is_empty()) {
+        let _ = crate::start::blocking(|| undo_what_is_owed(stop::if_index_of)).await;
+    }
+    let _setup = SETUPS.read().await;
     // Forwarding on the overlay NIC **and on the EGRESS NIC for each advertised
     // route**.
     //
@@ -1038,14 +1212,14 @@ async fn setup(
     // historical `roomler` literal. Quote-sanitized like `targets` (the name
     // comes from our own constants/config, but a `'` must never break out).
     let alias = if_name.trim().replace('\'', "");
-    let (fwd_ok, report, forwarding) = turn_forwarding_on(vec![
+    let (ran, report, forwarding) = turn_forwarding_on(vec![
         "powershell".into(),
         "-NoProfile".into(),
         "-Command".into(),
         forwarding_script(&alias, &targets, std::process::id()),
     ])
     .await;
-    if !fwd_ok {
+    if ran != Ok(true) {
         warn!(
             "overlay: could not enable IPv4 forwarding on the overlay NIC and/or an \
              advertised route's egress NIC — the subnet router will accept packets and \
@@ -1054,10 +1228,10 @@ async fn setup(
     }
     // #3562 — withdraw only when the exit's IPv4 is dead; a subnet whose
     // egress alone refused stays degraded, as before.
-    let fwd = match (fwd_ok, windows_forwarding_dead(&report, advertised_routes)) {
-        (true, _) | (false, None) => Ok(()),
-        (false, Some(dead)) => Err(dead),
-    };
+    let fwd = ran.and_then(|ok| {
+        let dead = || windows_forwarding_dead(&report, advertised_routes);
+        (!ok).then(dead).flatten().map_or(Ok(()), Err)
+    });
     // Create the NAT only if no existing WinNAT covers this prefix (Docker
     // Desktop / WSL2 also use WinNAT and overlapping prefixes are rejected).
     //
@@ -1071,12 +1245,20 @@ async fn setup(
     // Every name of ours, created now or found from an earlier run: only an
     // instance with OUR name is ever removed, never the one Docker or WSL
     // made for the same prefix.
+    let mut held = Vec::new();
     let record = |names: &[String]| {
         if let Some(_step) = STOP.enter() {
+            // One that is still to be taken out is this router's from here on.
+            owed_nat().retain(|n| !names.contains(n));
             super::host_ledger::record_nat(names);
+            held_nat().extend_from_slice(names);
+            held = names.to_vec();
         }
     };
     let failures = create_nat(overlay_cidrs, &names, record, run_step).await;
+    // One that WinNAT refused is not this router's: another may have that name.
+    let_go_of_refused(&mut held, overlay_cidrs, &names, &failures);
+    nat_is_settled(&held);
     // #3562 — a refused block that another ACTIVE WinNAT already translates
     // is served; read them (read-only) only when something was refused.
     let nat = if failures.is_empty() {
@@ -1093,7 +1275,7 @@ async fn setup(
         .await;
         winnat_uncovered(failures, &active)
     };
-    (windows_outcome(fwd, nat), forwarding)
+    (windows_outcome(fwd, nat), forwarding, held)
 }
 
 /// The Windows setup's forwarding script, for the overlay adapter `alias` and
@@ -1198,53 +1380,319 @@ fn nat_names(blocks: usize) -> Vec<String> {
 
 /// FR-97 P0b-2c — the WinNAT half of [`super::host_ledger::purge`]: remove
 /// the instances a router of ours left (by name, and only names like ours).
-/// No-op off Windows, and for an empty list.
-pub(crate) fn remove_nat_instances(names: &[String]) {
+/// Returns those that are still to be taken out ([`OWED_NAT`]): the ledger keeps
+/// them. No-op off Windows, and for an empty list.
+pub(crate) fn remove_nat_instances(names: &[String]) -> Vec<String> {
     #[cfg(target_os = "windows")]
     {
         let names: Vec<String> = names
             .iter()
             .filter(|n| super::host_ledger::is_nat_name(n))
-            .map(|n| format!("'{n}'"))
+            .cloned()
             .collect();
         if names.is_empty() {
-            return;
+            return names;
         }
         warn!(
             instances = ?names,
             "overlay: a router left its WinNAT instance (an exit that skipped its revert) — \
              removing it"
         );
-        let _ = hidden_powershell(&format!(
-            "foreach ($n in @({})) {{ Remove-NetNat -Name $n -Confirm:$false \
-             -ErrorAction SilentlyContinue }}",
-            names.join(",")
-        ));
+        if let Err(e) = take_nat_out(&names) {
+            owe_nat(&names, &e);
+            return names;
+        }
+        nat_is_settled(&names);
+        Vec::new()
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = names;
+    {
+        let _ = names;
+        Vec::new()
+    }
 }
 
-/// FR-169 — `powershell -NoProfile -Command <script>`, waited for, in a console
-/// of its own with no window, whatever console this process has: a console
-/// program started from a process with none opens one on the signed-in person's
-/// screen. The caller decides what its result means.
+/// Take the instances `names` out. An error where the program was not started, so
+/// they are still there.
+#[cfg(target_os = "windows")]
+fn take_nat_out(names: &[String]) -> std::io::Result<()> {
+    let quoted: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
+    let ran = hidden_powershell(&format!(
+        "foreach ($n in @({})) {{ Remove-NetNat -Name $n -Confirm:$false \
+         -ErrorAction SilentlyContinue }}",
+        quoted.join(",")
+    ));
+    ran.map(drop)
+}
+
+#[cfg(target_os = "windows")]
+fn owed_nat() -> std::sync::MutexGuard<'static, Vec<String>> {
+    OWED_NAT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(target_os = "windows")]
+fn held_nat() -> std::sync::MutexGuard<'static, Vec<String>> {
+    HELD_NAT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A router no longer relies on these.
+#[cfg(target_os = "windows")]
+fn let_go_of_nat(names: &[String]) {
+    let mut held = held_nat();
+    for name in names {
+        if let Some(at) = held.iter().position(|n| n == name) {
+            held.swap_remove(at);
+        }
+    }
+}
+
+/// A setup lets go of the instances in `held` that WinNAT refused it.
+#[cfg(target_os = "windows")]
+fn let_go_of_refused(
+    held: &mut Vec<String>,
+    overlay_cidrs: &[String],
+    names: &[String],
+    failures: &[(String, String)],
+) {
+    for (cidr, name) in overlay_cidrs.iter().zip(names) {
+        if failures.iter().any(|(refused, _)| refused == cidr) && held.contains(name) {
+            held.retain(|n| n != name);
+            let_go_of_nat(std::slice::from_ref(name));
+        }
+    }
+}
+
+/// The instances that are still to be taken out, but for those a router has again:
+/// that one's end has them.
+#[cfg(target_os = "windows")]
+fn nat_to_take_out() -> Vec<String> {
+    let mut names = owed_nat().clone();
+    names.retain(|n| !held_nat().contains(n));
+    names
+}
+
+/// Nothing of these instances is still to be taken out: they are gone, or a router
+/// relies on them.
+#[cfg(target_os = "windows")]
+fn nat_is_settled(names: &[String]) {
+    owed_nat().retain(|n| !names.contains(n));
+    said_nat().retain(|n| !names.contains(n));
+}
+
+#[cfg(target_os = "windows")]
+fn said_nat() -> std::sync::MutexGuard<'static, Vec<String>> {
+    SAID_NAT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// These instances are still to be taken out: `e` says why.
+#[cfg(target_os = "windows")]
+fn owe_nat(names: &[String], e: &std::io::Error) {
+    let first = {
+        let mut said = said_nat();
+        let before = said.len();
+        for name in names {
+            if !said.contains(name) {
+                said.push(name.clone());
+            }
+        }
+        said.len() > before
+    };
+    if first {
+        warn!(instances = ?names, %e, "overlay: our WinNAT instances are still to be taken out; this is tried again");
+    }
+    {
+        let mut owed = owed_nat();
+        owed.retain(|n| !names.contains(n));
+        owed.extend(names.iter().cloned());
+    }
+    try_again_later();
+}
+
+/// IPv4 forwarding off on `identities`, which the ledger keeps until then: off now,
+/// or [`try_again_later`]. Returns whether it is off.
+#[cfg(target_os = "windows")]
+fn switch_off_or_owe(identities: &[String]) -> bool {
+    let holds = || FORWARDING.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut holds = holds();
+        holds.owe(identities);
+        super::host_ledger::record_forwarding(holds.forwarding_guids());
+    }
+    if let Err(e) = restore_forwarding(identities) {
+        say_forwarding_stays(identities, &e);
+        try_again_later();
+        return false;
+    }
+    let mut holds = holds();
+    holds.settle(identities);
+    super::host_ledger::record_forwarding(holds.forwarding_guids());
+    true
+}
+
+/// FR-97 P0b-2c — our own adapter `if_index` came up forwarding, with no router yet:
+/// a run that ended without its router's revert. Off again, now or as soon as it can
+/// be. Returns whether it is off now.
+#[cfg(target_os = "windows")]
+pub(crate) fn adapter_came_up_forwarding(if_index: u32, guid: &str) -> bool {
+    let id = if super::host_ledger::is_guid(guid) {
+        format!("guid:{guid}")
+    } else {
+        format!("if:{if_index}")
+    };
+    // By its index where it has one: that is there at once.
+    let now = if if_index != 0 {
+        format!("if:{if_index}")
+    } else {
+        id.clone()
+    };
+    let off = restore_forwarding(&[now]);
+    let ids = [id];
+    {
+        // The purge before this did not find the adapter, and may owe it.
+        let mut holds = FORWARDING.lock().unwrap_or_else(|e| e.into_inner());
+        if off.is_ok() {
+            holds.settle(&ids);
+        } else {
+            holds.owe(&ids);
+        }
+        super::host_ledger::record_forwarding(holds.forwarding_guids());
+    }
+    if let Err(e) = &off {
+        say_forwarding_stays(&ids, e);
+        try_again_later();
+    }
+    off.is_ok()
+}
+
+/// Said once, not at each later try.
+#[cfg(target_os = "windows")]
+fn say_forwarding_stays(identities: &[String], e: &std::io::Error) {
+    warn!(
+        interfaces = ?identities, %e,
+        "overlay: IPv4 forwarding is still to be switched back off where the router had \
+         turned it on; this is tried again"
+    );
+}
+
+/// The interfaces that are still to be switched off and are there now. One that is
+/// away waits for the next purge or stop.
+#[cfg(target_os = "windows")]
+fn owed_forwarding(if_index_of: impl Fn(&str) -> Option<u32>) -> Vec<String> {
+    let mut owed = FORWARDING.lock().unwrap_or_else(|e| e.into_inner()).owed();
+    owed.retain(|id| {
+        let here = stop::here_and_gone(std::slice::from_ref(id), &if_index_of).0;
+        !here.is_empty()
+    });
+    owed
+}
+
+/// Once more what a revert could not start. Not while a router is being set up, and
+/// not once a stop has begun, whose own revert has it all.
+#[cfg(target_os = "windows")]
+fn undo_what_is_owed(if_index_of: impl Fn(&str) -> Option<u32>) {
+    let Ok(_no_setup) = SETUPS.try_write() else {
+        return;
+    };
+    let nat = nat_to_take_out();
+    if !nat.is_empty() {
+        let Some(_step) = STOP.enter() else {
+            return;
+        };
+        if take_nat_out(&nat).is_ok() {
+            nat_is_settled(&nat);
+            super::host_ledger::forget_nat(&nat);
+            info!(instances = ?nat, "overlay: our WinNAT instances are taken out now");
+        }
+    }
+    // Entered for each program: a stop's own revert has one of them before it at most.
+    let Some(_step) = STOP.enter() else {
+        return;
+    };
+    let here = owed_forwarding(if_index_of);
+    if !here.is_empty() && restore_forwarding(&here).is_ok() {
+        let mut holds = FORWARDING.lock().unwrap_or_else(|e| e.into_inner());
+        holds.settle(&here);
+        super::host_ledger::record_forwarding(holds.forwarding_guids());
+    }
+}
+
+/// Something of a router is still to be undone ([`OWED_NAT`], `ForwardingHolds::owe`):
+/// one thread tries it again, less often each time ([`crate::start::Again`]), until it
+/// is done or the daemon stops. Returns at once.
+///
+/// One that is at work starts from the first wait again: what is owed now is new.
+#[cfg(target_os = "windows")]
+fn try_again_later() {
+    let mut now = undoing();
+    if now.is_some() {
+        *now = Some(true);
+        return;
+    }
+    let begun = crate::start::later("router-undo", |waits| {
+        undo_until_none_is_owed(stop::if_index_of, waits);
+    });
+    *now = begun.then_some(false);
+}
+
+/// The thread of [`try_again_later`]: `None` where none is at work, and whether
+/// something is newly owed since it looked.
+#[cfg(target_os = "windows")]
+fn undoing() -> std::sync::MutexGuard<'static, Option<bool>> {
+    static UNDOING: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+    UNDOING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(target_os = "windows")]
+fn undo_until_none_is_owed(
+    if_index_of: impl Fn(&str) -> Option<u32>,
+    waits: impl Fn(std::time::Duration),
+) {
+    use std::time::{Duration, Instant};
+    /// How soon this sees that something is newly owed.
+    const LOOKS_EVERY: Duration = Duration::from_secs(5);
+    let most = crate::start::Again::MOST;
+    let mut again = crate::start::Again::default();
+    loop {
+        let mut left = again.not_started(Instant::now(), most);
+        while !left.is_zero() {
+            let part = left.min(LOOKS_EVERY);
+            waits(part);
+            left -= part;
+            if undoing().replace(false) == Some(true) {
+                again.over();
+                left = again.not_started(Instant::now(), most);
+            }
+        }
+        undo_what_is_owed(&if_index_of);
+        // ⚠️ Before the lock below, never inside it: a router's end has a step while
+        // it asks for that lock.
+        let stopping = STOP.enter().is_none();
+        // Asked under the lock: what is owed from here on finds this thread still at
+        // work, or none.
+        let mut now = undoing();
+        let none = nat_to_take_out().is_empty() && owed_forwarding(&if_index_of).is_empty();
+        if none || stopping {
+            *now = None;
+            return;
+        }
+    }
+}
+
+/// FR-169 — `powershell -NoProfile -Command <script>`, waited for, with no window
+/// ([`crate::start`]). The caller decides what its result means.
 #[cfg(target_os = "windows")]
 fn hidden_powershell(script: &str) -> std::io::Result<std::process::Output> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
+    let mut powershell = crate::start::system_command("powershell");
+    crate::start::output_kept(powershell.args(["-NoProfile", "-Command", script]))
 }
 
 /// FR-97 P0b-2b — switch IPv4 forwarding back off on the given interfaces:
 /// GUID identities through their adapter, `if:` ones by index. Synchronous,
 /// because `Drop` and the boot purge both call it with no runtime. Also the
 /// adapter bring-up's (P0b-2c), for an adapter that came up forwarding.
+/// An error where the program for it was not started, which leaves them as they are.
 #[cfg(target_os = "windows")]
-pub(crate) fn restore_forwarding(identities: &[String]) {
+fn restore_forwarding(identities: &[String]) -> std::io::Result<()> {
     let guids: Vec<String> = identities
         .iter()
         .filter_map(|id| id.strip_prefix("guid:"))
@@ -1258,7 +1706,7 @@ pub(crate) fn restore_forwarding(identities: &[String]) {
         .map(|i| i.to_string())
         .collect();
     if guids.is_empty() && indexes.is_empty() {
-        return;
+        return Ok(());
     }
     let script = format!(
         "foreach ($g in @({guids})) {{ \
@@ -1274,26 +1722,43 @@ pub(crate) fn restore_forwarding(identities: &[String]) {
         guids = guids.join(","),
         indexes = indexes.join(","),
     );
-    let _ = hidden_powershell(&script);
+    hidden_powershell(&script)?;
     info!(
         interfaces = identities.len(),
         "overlay: IPv4 forwarding switched back off where the router had turned it on"
     );
+    Ok(())
 }
 
 /// FR-97 P0b-2b — the forwarding half of [`super::host_ledger::purge`]:
 /// switch forwarding back off on every adapter (by GUID) the ledger says a
-/// run turned on and never released. Returns those whose adapter is not there
-/// (#5050): the ledger keeps them, and the holds too, since every router's
+/// run turned on and never released. Returns those that are still to be switched
+/// off, because their adapter is not there (#5050) or because the program was not
+/// started: the ledger keeps them, and the holds too, since every router's
 /// record is written from those. No-op off Windows, and for an empty list.
 pub(crate) fn restore_forwarding_guids(guids: &[String]) -> Vec<String> {
     #[cfg(target_os = "windows")]
+    return restore_forwarding_by(guids, stop::if_index_of);
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = guids;
+        Vec::new()
+    }
+}
+
+/// [`restore_forwarding_guids`], with the adapters' indexes given.
+#[cfg(target_os = "windows")]
+fn restore_forwarding_by(
+    guids: &[String],
+    if_index_of: impl Fn(&str) -> Option<u32>,
+) -> Vec<String> {
     {
         if guids.is_empty() {
             return Vec::new();
         }
         let ids: Vec<String> = guids.iter().map(|g| format!("guid:{g}")).collect();
-        let (here, away) = stop::here_and_gone(&ids, stop::if_index_of);
+        let (here, away) = stop::here_and_gone(&ids, if_index_of);
+        let mut left = away.clone();
         if !here.is_empty() {
             warn!(
                 interfaces = ?here,
@@ -1301,7 +1766,10 @@ pub(crate) fn restore_forwarding_guids(guids: &[String]) -> Vec<String> {
                  switching it back off"
             );
             let here: Vec<String> = here.iter().map(|i| format!("if:{i}")).collect();
-            restore_forwarding(&here);
+            if let Err(e) = restore_forwarding(&here) {
+                say_forwarding_stays(&here, &e);
+                left = guids.to_vec();
+            }
         }
         if !away.is_empty() {
             info!(
@@ -1310,16 +1778,15 @@ pub(crate) fn restore_forwarding_guids(guids: &[String]) -> Vec<String> {
                  ledger keeps it until it is back (#5050)"
             );
         }
-        FORWARDING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keep_away(away.clone());
-        away
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = guids;
-        Vec::new()
+        let owed: Vec<String> = left.iter().map(|g| format!("guid:{g}")).collect();
+        let mut holds = FORWARDING.lock().unwrap_or_else(|e| e.into_inner());
+        holds.settle(&ids);
+        holds.owe(&owed);
+        drop(holds);
+        if left.len() > away.len() {
+            try_again_later();
+        }
+        left
     }
 }
 
@@ -1430,30 +1897,40 @@ impl Drop for SubnetRouterGuard {
             // FR-47 P5e — remove one instance per block, matching `setup`'s
             // naming (first unsuffixed, later ones `-1`, `-2`, …). Removing an
             // absent NAT is a no-op, so a partial setup still reverts.
-            let names = nat_names(self.overlay_cidrs.len());
-            for name in &names {
-                let _ = hidden_powershell(&format!(
-                    "Remove-NetNat -Name {name} -Confirm:$false -ErrorAction SilentlyContinue"
-                ));
+            //
+            // One that another router of ours has stays: that one's end takes it out.
+            let_go_of_nat(&self.nat);
+            let mut names = nat_names(self.overlay_cidrs.len());
+            names.retain(|n| !held_nat().contains(n));
+            let nat_out = if names.is_empty() {
+                Ok(())
+            } else {
+                take_nat_out(&names)
+            };
+            // FR-97 P0b-2c — gone, so the boot purge has none to remove. One that
+            // is not gone stays recorded, and is tried again.
+            match &nat_out {
+                Ok(()) => {
+                    nat_is_settled(&names);
+                    super::host_ledger::forget_nat(&names);
+                }
+                Err(e) => owe_nat(&names, e),
             }
-            // FR-97 P0b-2c — gone, so the boot purge has none to remove.
-            super::host_ledger::forget_nat(&names);
             // FR-97 P0b-2b — then forwarding: this router's holds go, and the
             // last holder of an interface we turned on switches it back off
-            // (#2077, defect 2). The ledger follows, so a crash after this
-            // point has nothing left to restore.
+            // (#2077, defect 2). The ledger follows once it is off, so a crash
+            // after that has nothing left to restore.
             let restore: Vec<String> = {
                 let mut holds = FORWARDING.lock().unwrap_or_else(|e| e.into_inner());
-                let ids = self
-                    .forwarding
+                self.forwarding
                     .iter()
                     .filter(|t| holds.release(&t.identity))
                     .map(|t| t.identity.clone())
-                    .collect();
-                super::host_ledger::record_forwarding(holds.forwarding_guids());
-                ids
+                    .collect()
             };
-            restore_forwarding(&restore);
+            if !(switch_off_or_owe(&restore) && nat_out.is_ok()) {
+                return;
+            }
         }
         info!(
             if_name = %self.if_name,
@@ -1476,13 +1953,13 @@ async fn run(args: Vec<String>) -> bool {
 /// (`probe_cmd`), so a withdrawal names the failing command's own words.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 async fn run_step(args: Vec<String>) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
+    crate::start::blocking(move || {
         #[cfg(target_os = "windows")]
         let Some(_step) = STOP.enter() else {
             return Err(STOPPING.into());
         };
         let prog = args[0].clone();
-        match hidden_command(&args).output() {
+        match crate::start::output_kept(&mut hidden_command(&args)) {
             Ok(o) if o.status.success() => Ok(()),
             Ok(o) => {
                 let stderr = String::from_utf8_lossy(&o.stderr);
@@ -1511,9 +1988,9 @@ async fn run_step(args: Vec<String>) -> Result<(), String> {
 /// FORWARD chain's policy with it.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 async fn run_capture(args: Vec<String>) -> (bool, String) {
-    tokio::task::spawn_blocking(move || {
+    crate::start::blocking(move || {
         let prog = args[0].clone();
-        match hidden_command(&args).output() {
+        match crate::start::output_kept(&mut hidden_command(&args)) {
             Ok(o) => {
                 if !o.status.success() {
                     warn!(%prog, stderr = %String::from_utf8_lossy(&o.stderr).trim(),
@@ -1542,16 +2019,20 @@ const STOPPING: &str = "the daemon is stopping";
 /// interface is held and recorded as the script names it, which is before it
 /// turns it on, so whatever ends the daemon after that finds it in the ledger.
 /// Held whether or not it ends up Enabled: a partial setup still needs its
-/// partial revert. Returns whether the script left with 0, what it wrote, and
-/// what is held.
+/// partial revert. Returns whether the script left with 0, or why it did not
+/// run, what it wrote, and what is held.
 #[cfg(target_os = "windows")]
 async fn turn_forwarding_on(
     args: Vec<String>,
-) -> (bool, String, Vec<super::host_ledger::FwdTarget>) {
-    tokio::task::spawn_blocking(move || {
+) -> (
+    Result<bool, String>,
+    String,
+    Vec<super::host_ledger::FwdTarget>,
+) {
+    crate::start::blocking(move || {
         let Some(_step) = STOP.enter() else {
             info!(why = STOPPING, "overlay: IPv4 forwarding not turned on");
-            return (false, String::new(), Vec::new());
+            return (Err(STOPPING.into()), String::new(), Vec::new());
         };
         let mut held = Vec::new();
         let run = stop::run_by_line(hidden_command(&args), |line| {
@@ -1562,23 +2043,27 @@ async fn turn_forwarding_on(
                 held.push(t);
             }
         });
-        let (ok, report) = match run {
+        let (ran, report) = match run {
             Ok((ok, report, stderr)) => {
                 if !ok {
                     warn!(prog = %args[0], stderr = %stderr.trim(),
                         "overlay: subnet-router command failed");
                 }
-                (ok, report)
+                (Ok(ok), report)
             }
             Err(e) => {
                 warn!(prog = %args[0], %e, "overlay: subnet-router command spawn failed");
-                (false, String::new())
+                let why = format!("{} could not start: {e}", args[0]);
+                (Err(why), String::new())
             }
         };
-        (ok, report, held)
+        (ran, report, held)
     })
     .await
-    .unwrap_or_default()
+    .unwrap_or_else(|e| {
+        let why = format!("the setup task failed: {e}");
+        (Err(why), String::new(), Vec::new())
+    })
 }
 
 /// #5050 — the daemon is stopping, and every router of this process ends with
@@ -1618,13 +2103,284 @@ pub(crate) fn wait_for_stop_revert() -> bool {
     undone
 }
 
+/// A router's end while the program that undoes it cannot be started. Stand-ins
+/// alone: no program of the system runs, and the ledger is this process's.
+#[cfg(all(test, target_os = "windows"))]
+pub(super) mod owed_tests {
+    use super::super::host_ledger::{self, FwdTarget};
+    use super::*;
+    use crate::start::stand_ins::{each_runs, held_for, none_starts};
+    use crate::start::{STAND_IN, WAITS};
+    use std::time::{Duration, Instant};
+
+    const A: &str = "{4D36E972-E325-11CE-BFC1-08002BE10318}";
+    const B: &str = "{4D36E972-E325-11CE-BFC1-08002BE10319}";
+
+    /// The routers' statics, by one test at a time, and empty.
+    pub(in crate::overlay) fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        owed_nat().clear();
+        said_nat().clear();
+        held_nat().clear();
+        *FORWARDING.lock().unwrap_or_else(|e| e.into_inner()) = host_ledger::ForwardingHolds::new();
+        host_ledger::forget_routers(&host_ledger::recorded_nat(), Vec::new());
+        one
+    }
+
+    fn recorded() -> (Vec<String>, Vec<String>) {
+        (
+            host_ledger::recorded_nat(),
+            host_ledger::recorded_forwarding(),
+        )
+    }
+
+    fn found(guid: &str, was_disabled: bool) -> FwdTarget {
+        FwdTarget {
+            identity: format!("guid:{guid}"),
+            if_index: 7,
+            was_disabled,
+        }
+    }
+
+    /// A router of two blocks that turned forwarding on for the adapter [`A`]. Only
+    /// inside a stand-in's scope: its end runs the system's programs.
+    fn router() -> SubnetRouterGuard {
+        let t = found(A, true);
+        let mut holds = FORWARDING.lock().unwrap();
+        holds.hold(&t);
+        host_ledger::record_forwarding(holds.forwarding_guids());
+        host_ledger::record_nat(&nat_names(2));
+        held_nat().extend(nat_names(2));
+        let mut router = SubnetRouterGuard::inert("roomler", &["a".into(), "b".into()]);
+        router.forwarding.push(t);
+        router.nat = nat_names(2);
+        router.active = true;
+        router
+    }
+
+    #[test]
+    fn a_routers_end_that_was_not_started_stays_recorded_and_is_made_later() {
+        let _alone = alone();
+        let all = (nat_names(2), vec![A.to_string()]);
+        let (none, asked) = none_starts();
+        STAND_IN.sync_scope(none.clone(), || {
+            let _router = router();
+            assert_eq!(recorded(), all);
+        });
+        assert_eq!(asked.lock().unwrap().len(), 2, "{asked:?}");
+        assert_eq!(recorded(), all, "nothing of it has happened");
+
+        let here = |_: &str| Some(7);
+        STAND_IN.sync_scope(none, || undo_what_is_owed(here));
+        assert_eq!(recorded(), all, "nor now");
+        let (runs, asked) = each_runs();
+        {
+            let _setup = SETUPS.try_read().expect("no undoing is at work");
+            STAND_IN.sync_scope(runs.clone(), || undo_what_is_owed(here));
+            assert!(asked.lock().unwrap().is_empty(), "not beside a setup");
+        }
+        STAND_IN.sync_scope(runs, || undo_what_is_owed(here));
+        assert_eq!(recorded(), (vec![], vec![]));
+        let asked = asked.lock().unwrap().join("\n");
+        for name in nat_names(2) {
+            assert!(asked.contains(&format!("'{name}'")), "{asked}");
+        }
+        assert!(asked.contains(A), "{asked}");
+    }
+
+    /// The next router of this process finds the adapter forwarding: that is our
+    /// doing, and its own end switches it off.
+    #[test]
+    fn a_later_router_takes_over_what_an_earlier_one_left() {
+        let _alone = alone();
+        let (none, _) = none_starts();
+        STAND_IN.sync_scope(none, || drop(router()));
+        let mut holds = FORWARDING.lock().unwrap();
+        holds.hold(&found(A, false));
+        assert_eq!(holds.forwarding_guids(), [A]);
+        assert!(holds.release(&format!("guid:{A}")), "ours to switch off");
+    }
+
+    /// Every org's router has the same names. The first one's end leaves the
+    /// instances to the second, and neither the end nor a later try takes them out
+    /// under it. The last one's end does.
+    #[test]
+    fn an_instance_that_another_router_has_stays() {
+        let _alone = alone();
+        let (runs, asked) = each_runs();
+        STAND_IN.sync_scope(runs.clone(), || {
+            let second = router();
+            drop(router());
+            assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+            assert_eq!(recorded().0, nat_names(2));
+            // Owed by an end whose program did not start while this one was set up.
+            owed_nat().extend(nat_names(1));
+            undo_what_is_owed(|_| None);
+            assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+            drop(second);
+        });
+        assert!(
+            asked
+                .lock()
+                .unwrap()
+                .join("\n")
+                .contains("'roomler-overlay'")
+        );
+        assert_eq!(recorded(), (vec![], vec![]));
+        assert!(owed_nat().is_empty() && held_nat().is_empty());
+    }
+
+    /// An instance that WinNAT refused a router is not that router's.
+    #[test]
+    fn a_router_lets_go_of_what_was_refused() {
+        let _alone = alone();
+        let (cidrs, names) = (["a", "b"].map(String::from), nat_names(2));
+        held_nat().extend(names.clone());
+        held_nat().extend(names.clone());
+        let mut held = names.clone();
+        let refused = [("a".to_string(), "it overlaps".to_string())];
+        let_go_of_refused(&mut held, &cidrs, &names, &refused);
+        assert_eq!(held, names[1..]);
+        let left = |name: &String| held_nat().iter().filter(|n| *n == name).count();
+        assert_eq!((left(&names[0]), left(&names[1])), (1, 2));
+    }
+
+    /// A router that is refused again and again says once that its instances are still
+    /// to be taken out, and once more when that was over in between.
+    #[test]
+    fn what_a_router_leaves_is_said_once_until_it_is_over() {
+        let _alone = alone();
+        let (lines, _log) = super::super::said::Lines::start();
+        let said = || lines.with("are still to be taken out").len();
+        let refused = || STAND_IN.sync_scope(none_starts().0, || drop(router()));
+        refused();
+        refused();
+        assert_eq!(said(), 1, "it is not over");
+        STAND_IN.sync_scope(each_runs().0, || undo_what_is_owed(|_| Some(7)));
+        refused();
+        assert_eq!(said(), 2, "it was over");
+        nat_is_settled(&nat_names(2));
+        refused();
+        assert_eq!(said(), 3, "a router had them");
+    }
+
+    /// The thread itself: a router's end whose program is in use is made as soon as
+    /// that is free, and the thread ends with it.
+    #[test]
+    fn a_routers_end_is_made_by_a_thread() {
+        let _alone = alone();
+        let (held, asked) = held_for(5);
+        WAITS.sync_scope(Duration::from_millis(1), || {
+            STAND_IN.sync_scope(held, || drop(router()));
+        });
+        let from = Instant::now();
+        while undoing().is_some() {
+            assert!(from.elapsed() < Duration::from_secs(20), "{asked:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(recorded().0, Vec::<String>::new(), "{asked:?}");
+        assert!(owed_nat().is_empty());
+        // Two of its own, and the thread's until one ran.
+        assert!(asked.lock().unwrap().len() >= 6, "{asked:?}");
+    }
+
+    /// What is newly owed does not wait for the end of a long ladder.
+    #[test]
+    fn what_is_newly_owed_is_tried_soon() {
+        let _alone = alone();
+        let (none, asked) = none_starts();
+        let waited = std::cell::RefCell::new(Vec::new());
+        owed_nat().extend(nat_names(1));
+        *undoing() = Some(false);
+        let waits = |w: Duration| {
+            let mut waited = waited.borrow_mut();
+            waited.push(w.as_secs());
+            // The third wait is long, and in its midst another router ends. The
+            // program is free again then.
+            match waited.len() {
+                4 => *undoing() = Some(true),
+                5 => owed_nat().clear(),
+                _ => {}
+            }
+        };
+        STAND_IN.sync_scope(none, || undo_until_none_is_owed(|_| None, waits));
+        // 5 s, 10 s, the first 5 s of 20 s, and then the first wait again.
+        assert_eq!(*waited.borrow(), [5; 5]);
+        assert_eq!(asked.lock().unwrap().len(), 2, "{asked:?}");
+        assert!(undoing().is_none(), "it says that it has ended");
+    }
+
+    #[test]
+    fn a_routers_end_that_ran_leaves_nothing_recorded() {
+        let _alone = alone();
+        let (runs, _) = each_runs();
+        STAND_IN.sync_scope(runs, || drop(router()));
+        assert_eq!(recorded(), (vec![], vec![]));
+        assert!(owed_nat().is_empty());
+    }
+
+    #[test]
+    fn a_purge_that_was_not_started_leaves_the_router_to_the_ledger() {
+        let _alone = alone();
+        let both = [A, B].map(String::from);
+        let here = |g: &str| (g == A).then_some(7);
+        let (none, _) = none_starts();
+        STAND_IN.sync_scope(none, || {
+            assert_eq!(remove_nat_instances(&nat_names(1)), nat_names(1));
+            assert_eq!(restore_forwarding_by(&both, here), both);
+        });
+        // And it is there for the next router's record.
+        let holds = || FORWARDING.lock().unwrap().forwarding_guids();
+        assert_eq!((owed_nat().clone(), holds()), (nat_names(1), both.to_vec()));
+        let (runs, _) = each_runs();
+        STAND_IN.sync_scope(runs, || {
+            assert!(remove_nat_instances(&nat_names(1)).is_empty());
+            assert_eq!(restore_forwarding_by(&both, here), [B], "it is away");
+        });
+        assert_eq!(holds(), [B]);
+    }
+
+    /// The purge of a start does not find the adapter, which comes back with this
+    /// run. Switched off as it came up, it is nobody's debt any more: a setup has
+    /// nothing to undo first.
+    #[test]
+    fn an_adapter_that_was_owed_and_is_switched_off_costs_the_setup_nothing() {
+        let _alone = alone();
+        let (runs, asked) = each_runs();
+        STAND_IN.sync_scope(runs, || {
+            assert_eq!(restore_forwarding_by(&[A.into()], |_| None), [A]);
+            assert!(asked.lock().unwrap().is_empty(), "it is not there");
+            assert!(adapter_came_up_forwarding(7, A));
+        });
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        assert!(owed_forwarding(|_| Some(7)).is_empty(), "nothing to undo");
+        assert!(recorded().1.is_empty());
+    }
+
+    #[test]
+    fn an_adapter_that_came_up_forwarding_is_switched_off_later() {
+        let _alone = alone();
+        let (none, _) = none_starts();
+        let off = STAND_IN.sync_scope(none, || adapter_came_up_forwarding(7, A));
+        assert!(!off);
+        assert_eq!(recorded().1, [A], "the next start knows of it");
+        let (runs, asked) = each_runs();
+        STAND_IN.sync_scope(runs.clone(), || undo_what_is_owed(|_| Some(7)));
+        assert!(recorded().1.is_empty());
+        assert!(STAND_IN.sync_scope(runs, || adapter_came_up_forwarding(7, A)));
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        assert!(recorded().1.is_empty());
+    }
+}
+
 #[cfg(test)]
 mod offer_tests {
     use super::{
-        NETSTACK_FORWARDS_NOTHING, OfferTracker, RouteOffer, SetupFailure, SetupOutcome, SetupStep,
-        forward_policy_accepts, gate_offer_with, has_v6_uplink, linux_v4_outcome, linux_v6_outcome,
-        nat_retry_delay, netstack_offer, offer_after_setup, sysctl_flag, windows_forwarding_dead,
-        windows_outcome, winnat_uncovered,
+        NETSTACK_FORWARDS_NOTHING, OfferTracker, Retried, RouteOffer, SetupFailure, SetupOutcome,
+        SetupStep, Unproven, forward_policy_accepts, gate_offer_with, has_v6_uplink,
+        linux_v4_outcome, linux_v6_outcome, nat_retry_delay, netstack_offer, offer_after_setup,
+        sysctl_flag, windows_forwarding_dead, windows_outcome, winnat_uncovered,
     };
     use std::time::{Duration, Instant};
 
@@ -1635,8 +2391,8 @@ mod offer_tests {
         assert_eq!(
             netstack_offer(&routes(&["0.0.0.0/0", "10.1.0.0/24"]), true),
             Some(RouteOffer {
-                routes: Vec::new(),
                 withheld: Some(NETSTACK_FORWARDS_NOTHING.to_string()),
+                ..Default::default()
             })
         );
         assert_eq!(netstack_offer(&[], true), None);
@@ -1648,7 +2404,7 @@ mod offer_tests {
     }
 
     /// A probe that must never run: polling it fails the test.
-    async fn never() -> Result<(), String> {
+    async fn never() -> Result<(), Unproven> {
         panic!("probed a node that offers nothing, or with the probe switched off")
     }
 
@@ -1662,7 +2418,7 @@ mod offer_tests {
             offer,
             RouteOffer {
                 routes: routes(&["10.1.0.0/24", "0.0.0.0/0"]),
-                withheld: None
+                ..Default::default()
             }
         );
     }
@@ -1670,27 +2426,89 @@ mod offer_tests {
     #[tokio::test]
     async fn a_host_that_cannot_serve_offers_nothing_and_says_why() {
         let offer = gate_offer_with(routes(&["0.0.0.0/0"]), false, async {
-            Err("Invalid class".to_string())
+            Err(Unproven::CannotServe("Invalid class".to_string()))
         })
         .await;
         assert!(offer.routes.is_empty(), "nothing it cannot serve");
         assert_eq!(offer.withheld.as_deref(), Some("Invalid class"));
+        assert!(offer.unasked.is_empty(), "it was asked");
+    }
+
+    /// A host that was not asked offers nothing and says that it is asked again, never
+    /// that it cannot. It is asked soon and then less often. The setup and the offer
+    /// follow its yes, a no is as a start's, and a retry that did not finish sets
+    /// nothing up that was not asked for.
+    #[tokio::test]
+    async fn a_host_that_was_not_asked_is_asked_again() {
+        let configured = routes(&["10.1.0.0/24", "0.0.0.0/0"]);
+        let not_asked = async { Err(Unproven::NotAsked) };
+        let offer = gate_offer_with(configured.clone(), false, not_asked).await;
+        assert!(offer.routes.is_empty(), "nothing that was not asked for");
+        let said = offer.withheld.clone().expect("it says why");
+        assert!(said.contains("in use") && said.contains("again"), "{said}");
+        assert!(!said.contains("Home") && !said.contains("WinNAT"), "{said}");
+        assert!(said.chars().count() <= super::REASON_MAX, "{said}");
+
+        let at = |s: u64| Duration::from_secs(s);
+        let t0 = Instant::now();
+        let mut t = OfferTracker::new(offer.clone(), true, false);
+        assert!(!t.on_setup(&served(false), t0, 0.5), "no setup ran");
+        assert_eq!((t.serve_routes(), t.exit_serves_v6()), (&[][..], None));
+        assert!(t.tries_again() && t.retry_due(t0) && !t.withdrawn());
+        assert_eq!(t.to_try(), (configured.clone(), false));
+        for (now, next) in [(0, 5), (5, 15), (15, 35)] {
+            let retried = t.unfinished("the task ended".into());
+            assert!(!t.on_retry(retried, t0 + at(now), 0.5), "nothing new");
+            assert!(!t.retry_due(t0 + at(next) - at(1)) && t.retry_due(t0 + at(next)));
+        }
+        assert_eq!(t.offer(), &offer);
+
+        let mut no = t.clone();
+        let why = "WinNAT is not available".to_string();
+        let retried = Retried::Unproven(Unproven::CannotServe(why.clone()));
+        assert!(no.on_retry(retried, t0, 0.5), "the server is told");
+        assert_eq!(no.offer().withheld.as_ref(), Some(&why));
+        assert!(no.offer().routes.is_empty() && !no.tries_again());
+
+        let mut failed = t.clone();
+        assert!(failed.on_retry(Retried::SetUp(nat_failure("no")), t0, 0.5));
+        assert!(failed.offer().routes.is_empty() && failed.withdrawn());
+        assert_eq!(failed.to_try(), (configured.clone(), true));
+
+        assert!(t.on_retry(Retried::SetUp(served(false)), t0, 0.5));
+        assert_eq!(t.offer().routes, configured);
+        assert_eq!(t.offer().withheld, None);
+        assert_eq!(t.exit_serves_v6(), Some(false), "as a start's");
+        assert!(!t.tries_again());
+    }
+
+    /// The program that asks the host is in use. That is not the host's answer.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn a_probe_whose_program_is_in_use_was_not_asked() {
+        use crate::start::{STAND_IN, stand_ins};
+        for (stand_in, says) in [
+            (stand_ins::none_starts().0, Err(Unproven::NotAsked)),
+            (stand_ins::each_runs().0, Ok(())),
+        ] {
+            assert_eq!(STAND_IN.scope(stand_in, super::probe()).await, says);
+        }
+        let (stand_in, _) = stand_ins::none_is_there();
+        let no = STAND_IN.scope(stand_in, super::probe()).await;
+        assert!(matches!(no, Err(Unproven::CannotServe(_))), "{no:?}");
     }
 
     #[tokio::test]
     async fn nothing_to_offer_or_the_probe_switched_off_never_probes() {
         assert_eq!(
             gate_offer_with(Vec::new(), false, never()).await,
-            RouteOffer {
-                routes: Vec::new(),
-                withheld: None
-            }
+            RouteOffer::default()
         );
         assert_eq!(
             gate_offer_with(routes(&["0.0.0.0/0"]), true, never()).await,
             RouteOffer {
                 routes: routes(&["0.0.0.0/0"]),
-                withheld: None
+                ..Default::default()
             },
             "ROOMLERD_ROUTE_OFFER_UNPROBED=1 offers as before"
         );
@@ -1730,7 +2548,7 @@ mod offer_tests {
         let mut t = OfferTracker::new(
             RouteOffer {
                 routes: configured.clone(),
-                withheld: None,
+                ..Default::default()
             },
             true,
             false,
@@ -1765,7 +2583,7 @@ mod offer_tests {
             t.offer(),
             &RouteOffer {
                 routes: configured,
-                withheld: None
+                ..Default::default()
             }
         );
         assert_eq!(t.exit_serves_v6(), Some(false));
@@ -1782,7 +2600,7 @@ mod offer_tests {
         let mut t = OfferTracker::new(
             RouteOffer {
                 routes: routes(&["0.0.0.0/0"]),
-                withheld: None,
+                ..Default::default()
             },
             true,
             false,
@@ -1832,7 +2650,7 @@ mod offer_tests {
         let mut t = OfferTracker::new(
             RouteOffer {
                 routes: configured.clone(),
-                withheld: None,
+                ..Default::default()
             },
             true,
             true,
@@ -1849,8 +2667,8 @@ mod offer_tests {
     #[test]
     fn a_probe_that_withheld_has_nothing_to_set_up() {
         let probed = RouteOffer {
-            routes: Vec::new(),
             withheld: Some("WinNAT is not available".into()),
+            ..Default::default()
         };
         let mut t = OfferTracker::new(probed.clone(), true, false);
         assert_eq!(t.exit_serves_v6(), None);
