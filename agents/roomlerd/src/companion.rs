@@ -1257,13 +1257,19 @@ impl TrayVerdict {
 /// is up, started if it was not, within the start's own wait, and kept as
 /// [`EnsureVerdicts`] keeps it. The road to the tray ([`reaches_the_tray`]) is
 /// the other half, asked after it.
+///
+/// #4054 — on a Mac it is kept for the person the start looked at, who can be
+/// another than the one at the screen when this asked: a start in flight is
+/// waited out first, and the screen can change hands meanwhile. Kept for the
+/// one who asked, it answered for them after they came back.
 async fn tray_up() -> bool {
-    let verdicts = ensure_verdicts();
-    if let Some(up) = verdicts.standing() {
+    let asked_for = person_asked_for();
+    if let Some(up) = verdicts_of(asked_for).standing() {
         return up;
     }
 
-    let (up, stands) = match ensure_running_inner().await {
+    let StartOf { whose, answer } = ensure_running_inner().await;
+    let (up, stands) = match answer {
         Ok(EnsureOutcome::AlreadyRunning) => {
             tracing::debug!("desktop companion is already running");
             (true, ENSURE_COOLDOWN)
@@ -1289,7 +1295,7 @@ async fn tray_up() -> bool {
             (false, ENSURE_RETRY_AFTER_ERROR)
         }
     };
-    verdicts.keep(up, stands);
+    verdicts_of(whose.unwrap_or(asked_for)).keep(up, stands);
     up
 }
 
@@ -1350,6 +1356,20 @@ impl EnsureVerdicts {
     }
 }
 
+/// #4054 — whose a verdict is: on a Mac the uid of the person at the screen,
+/// `None` where nobody is; off a Mac always `None`, nobody's by name.
+type Person = Option<u32>;
+
+/// #4054 — a start's answer, and whose tray it is about.
+#[derive(Debug, Clone)]
+struct StartOf<E> {
+    /// On a Mac, who was at the screen when the start last looked (`Some(None)`:
+    /// nobody). `None`: it did not look (no app installed), it gave no answer in
+    /// time, or this is no Mac, where the tray is the host's.
+    whose: Option<Person>,
+    answer: std::result::Result<EnsureOutcome, E>,
+}
+
 /// #4054 — [`ensure_running`]'s verdicts, each person's apart: on a Mac "the
 /// tray is up" is said of the person at the screen, and it stands
 /// [`ENSURE_COOLDOWN`]. Kept for the process, it answered for the next person
@@ -1357,7 +1377,7 @@ impl EnsureVerdicts {
 /// entry, nobody's by name, as before. One small entry an account that was ever
 /// at the screen, for the process's life.
 struct VerdictsByPerson(
-    std::sync::Mutex<std::collections::BTreeMap<Option<u32>, &'static EnsureVerdicts>>,
+    std::sync::Mutex<std::collections::BTreeMap<Person, &'static EnsureVerdicts>>,
 );
 
 impl VerdictsByPerson {
@@ -1367,7 +1387,7 @@ impl VerdictsByPerson {
 
     /// `person`'s own verdicts. `None`: nobody at the screen, a look that
     /// failed, and every daemon off a Mac.
-    fn of(&self, person: Option<u32>) -> &'static EnsureVerdicts {
+    fn of(&self, person: Person) -> &'static EnsureVerdicts {
         let mut kept = self
             .0
             .lock()
@@ -1377,21 +1397,33 @@ impl VerdictsByPerson {
     }
 }
 
-/// The verdicts [`ensure_running`] keeps: the daemon's, or under a test's
-/// stand-in ([`tray_stand_in`]) that test's own. #4054 — on a Mac, those of the
-/// person at the screen now: one `stat` of a device node, which waits on no
-/// other process.
-fn ensure_verdicts() -> &'static EnsureVerdicts {
+/// The verdicts [`ensure_running`] keeps for `person`: the daemon's, or under a
+/// test's stand-in ([`tray_stand_in`]) that test's own.
+fn verdicts_of(person: Person) -> &'static EnsureVerdicts {
     static VERDICTS: VerdictsByPerson = VerdictsByPerson::new();
     #[cfg(all(test, any(target_os = "windows", unix)))]
     if let Some(stood) = tray_stand_in::now() {
-        return stood.verdicts.of(stood.person());
+        return stood.verdicts.of(person);
+    }
+    VERDICTS.of(person)
+}
+
+/// #4054 — whose verdict a question asks for: on a Mac that of the person at
+/// the screen now, by one `stat` of a device node, which waits on no other
+/// process.
+fn person_asked_for() -> Person {
+    #[cfg(all(test, any(target_os = "windows", unix)))]
+    if let Some(stood) = tray_stand_in::now() {
+        return stood.person();
     }
     #[cfg(target_os = "macos")]
-    let person = person_at_the_screen().ok();
+    {
+        person_at_the_screen().ok()
+    }
     #[cfg(not(target_os = "macos"))]
-    let person = None;
-    VERDICTS.of(person)
+    {
+        None
+    }
 }
 
 /// #3983 — the companion's verdict for a consent question: read beside the
@@ -1947,7 +1979,7 @@ enum EnsureOutcome {
 /// the account database or `launchctl` on macOS), and the callers' 3 s timeout
 /// could not fire.
 #[cfg(any(target_os = "windows", unix))]
-async fn ensure_running_inner() -> Result<EnsureOutcome> {
+async fn ensure_running_inner() -> StartOf<anyhow::Error> {
     // A test stands the steps in for its own task, with starts in flight of
     // its own.
     #[cfg(test)]
@@ -2160,8 +2192,8 @@ impl TrayStep {
 /// the app is installed, whose tray it is (who owns the console), whether that
 /// person's tray runs (the process list), whether the account is a person's
 /// (the account database) and launchd's start of the LaunchAgent, or the app's
-/// opening for a person who has none. Each is a seam a test stands in; the
-/// daemon's are [`TraySteps::real`].
+/// opening for a person who has none, once the bundle is seen to be root's own.
+/// Each is a seam a test stands in; the daemon's are [`TraySteps::real`].
 #[cfg(target_os = "macos")]
 #[derive(Clone)]
 struct TraySteps {
@@ -2170,9 +2202,16 @@ struct TraySteps {
     running: std::sync::Arc<RunningStep>,
     account: std::sync::Arc<AccountStep>,
     launchctl: std::sync::Arc<LaunchctlStep>,
+    bundle: std::sync::Arc<BundleStep>,
     /// Whether this daemon is root, which alone may open the app in another
     /// person's session ([`open_the_app`]).
     as_root: bool,
+    /// Whether it is a one-row Mac's root daemon
+    /// ([`crate::consent_relay::one_row`]), whose worker answers the app of
+    /// whoever is at the screen. A two-row Mac's root half opens none: the app
+    /// of a person with no per-user half has no daemon there to ask, so it
+    /// could not show the question.
+    one_row: bool,
 }
 
 /// Whether the app bundle is installed.
@@ -2187,10 +2226,13 @@ type RunningStep = dyn Fn(u32) -> bool + Send + Sync;
 /// Why the account with this uid is not a person's, if it is not.
 #[cfg(target_os = "macos")]
 type AccountStep = dyn Fn(u32) -> Result<()> + Send + Sync;
-/// launchctl, run.
+/// launchctl, run, and stopped where it hangs.
 #[cfg(target_os = "macos")]
 type LaunchctlStep =
     dyn Fn(std::process::Command) -> std::io::Result<std::process::Output> + Send + Sync;
+/// Why root does not open the installed app, if it does not.
+#[cfg(target_os = "macos")]
+type BundleStep = dyn Fn() -> Option<String> + Send + Sync;
 
 #[cfg(target_os = "macos")]
 impl TraySteps {
@@ -2201,21 +2243,84 @@ impl TraySteps {
             console: std::sync::Arc::new(person_at_the_screen),
             running: std::sync::Arc::new(companion_running_for_uid),
             account: std::sync::Arc::new(a_persons_account),
-            launchctl: std::sync::Arc::new(|mut cmd: std::process::Command| cmd.output()),
+            launchctl: std::sync::Arc::new(|mut cmd: std::process::Command| {
+                tunnel_core::child::output_bounded(&mut cmd, LAUNCHCTL_WITHIN)
+            }),
+            bundle: std::sync::Arc::new(|| bundle_refusal(owner_and_mode)),
             // SAFETY: `geteuid` reads the caller's own credentials; it cannot fail.
             as_root: unsafe { libc::geteuid() } == 0,
+            one_row: crate::consent_relay::one_row(),
         }
     }
 }
 
-/// Where the package puts the app, one for every account of the Mac.
+/// #4054 — how long one `launchctl` of the start may take, the app's opening
+/// among them: twice what a question waits for the start ([`TRAY_START_WAIT`]).
+/// One start is in flight for everybody, so one that hangs would hold the next
+/// person's start for as long as it hung.
 #[cfg(target_os = "macos")]
+const LAUNCHCTL_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Where the package puts the app, one for every account of the Mac.
+#[cfg(any(target_os = "macos", test))]
 const MAC_BUNDLE: &str = "/Applications/Roomler.app";
 
+/// #4054 — the parts of [`MAC_BUNDLE`] that say which program its opening runs.
+#[cfg(any(target_os = "macos", test))]
+const MAC_BUNDLE_PARTS: [(&str, crate::one_row::Expected); 5] = {
+    use crate::one_row::Expected::{File, Folder};
+    [
+        ("", Folder),
+        ("/Contents", Folder),
+        ("/Contents/Info.plist", File),
+        ("/Contents/MacOS", Folder),
+        ("/Contents/MacOS/roomler-desktop", File),
+    ]
+};
+
+/// #4054 — why root does not open the installed app, if it does not: root opens
+/// the bundle only when it is root's own and nobody else can write it. Each of
+/// [`MAC_BUNDLE_PARTS`], as `lstat` reads it (its owner and full mode), by the
+/// rule root starts a person's program by ([`crate::one_row::not_roots_alone`]).
+/// The package installs it so, and CI's install of it checks that.
+#[cfg(any(target_os = "macos", test))]
+fn bundle_refusal(lstat: impl Fn(&str) -> std::io::Result<(u32, u32)>) -> Option<String> {
+    MAC_BUNDLE_PARTS.iter().find_map(|(part, want)| {
+        let path = format!("{MAC_BUNDLE}{part}");
+        crate::one_row::not_roots_alone(&path, *want, lstat(&path))
+    })
+}
+
+/// `path`'s owner and full mode, the path's own: a link is not followed.
+#[cfg(target_os = "macos")]
+fn owner_and_mode(path: &str) -> std::io::Result<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).map(|m| (m.uid(), m.mode()))
+}
+
 /// What `launchctl` exits with when launchd knows no such service in the domain
-/// it was asked about (`Could not find service`).
+/// it was asked about (`Could not find service`). Read of a `kickstart` on macOS
+/// 15.8.3; 112 is another answer there, a person with no session (`Could not
+/// find domain`).
 #[cfg(target_os = "macos")]
 const NO_SUCH_SERVICE: i32 = 113;
+
+/// #4054 — whether launchd knows no such service, by [`NO_SUCH_SERVICE`] or by
+/// its words, as the package's post-install script reads it.
+#[cfg(target_os = "macos")]
+fn no_such_service(out: &std::process::Output) -> bool {
+    out.status.code() == Some(NO_SUCH_SERVICE)
+        || (!out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("Could not find service"))
+}
+
+/// #4054 — how long after launchd knew no such service it is asked once more,
+/// before the app is opened by root. While a person signs in, the console is
+/// theirs before launchd has loaded their LaunchAgents. An app opened in that
+/// gap is started a second time by launchd, and an app that is started again
+/// shows its window, over the question.
+#[cfg(target_os = "macos")]
+const LAUNCHD_ASKED_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// The macOS tray's start, blocking, on the start in flight's thread: its
 /// steps in order, each recorded in `at` as it begins. `Started` only when
@@ -2225,23 +2330,62 @@ const NO_SUCH_SERVICE: i32 = 113;
 /// comes first, and the process list is asked for their app alone. Asked for
 /// anybody's, it found the app of a person who had switched away. The person at
 /// the screen then got no app of their own, and their question was on no screen.
+///
+/// Whoever is at the screen when the start ends is whom the question is for. So
+/// when somebody else has come meanwhile, it starts over for them, once: an
+/// answer about the person who left, a refusal among them, says nothing of the
+/// app of the one who is there.
 #[cfg(target_os = "macos")]
-fn start_tray(
-    steps: &TraySteps,
-    at: &std::sync::atomic::AtomicU8,
-) -> std::result::Result<EnsureOutcome, String> {
-    const LABEL: &str = "com.roomler.desktop";
+fn start_tray(steps: &TraySteps, at: &std::sync::atomic::AtomicU8) -> StartOf<String> {
     let step = |now: TrayStep| at.store(now as u8, std::sync::atomic::Ordering::SeqCst);
     step(TrayStep::Bundle);
     if !(steps.installed)() {
         // Not an error, for the same reason as the Windows arm: a daemon-only
         // install is a supported shape, and the caller reports
         // `no_prompt_surface` either way. Saying WHICH keeps the log honest.
-        return Ok(EnsureOutcome::Unsupported);
+        return StartOf {
+            whose: None,
+            answer: Ok(EnsureOutcome::Unsupported),
+        };
     }
-    let nobody = |e: anyhow::Error| format!("resolving the console user: {e:#}");
-    step(TrayStep::Console);
-    let uid = (steps.console)().map_err(nobody)?;
+    let mut started_over = false;
+    loop {
+        step(TrayStep::Console);
+        let uid = match (steps.console)() {
+            Ok(uid) => uid,
+            Err(e) => {
+                return StartOf {
+                    whose: Some(None),
+                    answer: Err(no_console_user(e)),
+                };
+            }
+        };
+        let answer = start_persons_tray(uid, steps, step);
+        if !started_over && matches!((steps.console)(), Ok(now) if now != uid) {
+            started_over = true;
+            continue;
+        }
+        return StartOf {
+            whose: Some(Some(uid)),
+            answer,
+        };
+    }
+}
+
+/// Why there is nobody to start the tray for, in the start's words.
+#[cfg(target_os = "macos")]
+fn no_console_user(e: anyhow::Error) -> String {
+    format!("resolving the console user: {e:#}")
+}
+
+/// [`start_tray`] for `uid`, the person at the screen.
+#[cfg(target_os = "macos")]
+fn start_persons_tray(
+    uid: u32,
+    steps: &TraySteps,
+    step: impl Fn(TrayStep),
+) -> std::result::Result<EnsureOutcome, String> {
+    const LABEL: &str = "com.roomler.desktop";
     step(TrayStep::Running);
     if (steps.running)(uid) {
         return Ok(EnsureOutcome::AlreadyRunning);
@@ -2249,16 +2393,24 @@ fn start_tray(
     // Only a start asks the account database, so a tray that runs is found
     // while a directory service hangs.
     step(TrayStep::Account);
-    (steps.account)(uid).map_err(nobody)?;
+    (steps.account)(uid).map_err(no_console_user)?;
     // The companion is a LaunchAgent in the console user's GUI domain. Ask
     // launchd rather than spawning it ourselves: the daemon half runs as root,
     // and a root-spawned GUI app would land in the wrong session with the
     // wrong TCC identity. `kickstart` is also idempotent.
     let target = format!("gui/{uid}/{LABEL}");
-    let mut kickstart = std::process::Command::new("launchctl");
-    kickstart.args(["kickstart", "-k", &target]);
+    let kickstart = || {
+        let mut cmd = std::process::Command::new("launchctl");
+        cmd.args(["kickstart", "-k", &target]);
+        (steps.launchctl)(cmd).map_err(|e| format!("running launchctl kickstart {target}: {e}"))
+    };
     step(TrayStep::Launchctl);
-    let out = (steps.launchctl)(kickstart).map_err(|e| format!("spawning launchctl: {e}"))?;
+    let mut out = kickstart()?;
+    let opens = steps.as_root && steps.one_row;
+    if opens && no_such_service(&out) {
+        std::thread::sleep(LAUNCHD_ASKED_AGAIN_AFTER);
+        out = kickstart()?;
+    }
     if out.status.success() {
         return Ok(EnsureOutcome::Started);
     }
@@ -2266,7 +2418,7 @@ fn start_tray(
         "launchctl kickstart {target} failed: {}",
         String::from_utf8_lossy(&out.stderr).trim()
     );
-    if !steps.as_root || out.status.code() != Some(NO_SUCH_SERVICE) {
+    if !opens || !no_such_service(&out) {
         return Err(refused);
     }
     // They may have left since the first look, and an app opened for somebody
@@ -2277,8 +2429,11 @@ fn start_tray(
             "{refused}; the app was not opened, as uid {uid} is not at the screen any more"
         ));
     }
+    if let Some(why) = (steps.bundle)() {
+        return Err(format!("{refused}; the app was not opened: {why}"));
+    }
     let out = (steps.launchctl)(open_the_app(uid))
-        .map_err(|e| format!("{refused}; spawning launchctl to open the app: {e}"))?;
+        .map_err(|e| format!("{refused}; opening the app for uid {uid}: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "{refused}; opening the app for uid {uid} failed: {}",
@@ -2403,7 +2558,7 @@ static TRAY_STARTS: TrayStarts = TrayStarts::new("tray-start");
 /// One start in flight, and the step it is at.
 #[cfg(any(target_os = "windows", unix))]
 struct TrayStarts {
-    flight: crate::one_in_flight::OneInFlight<std::result::Result<EnsureOutcome, String>>,
+    flight: crate::one_in_flight::OneInFlight<StartOf<String>>,
     /// The step the running start (or the last one) is at, a [`TrayStep`]
     /// (each OS's own): what a prompt that ran out of time says it was
     /// waiting on.
@@ -2428,14 +2583,27 @@ impl TrayStarts {
         &'static self,
         steps: TraySteps,
         wait: std::time::Duration,
-    ) -> Result<EnsureOutcome> {
+    ) -> StartOf<anyhow::Error> {
+        use crate::one_in_flight::Asked;
         let at = &self.at;
-        let asked = self.flight.ask(wait, move || start_tray(&steps, at)).await;
-        started_in_time(
-            asked,
-            wait,
-            TrayStep::from_u8(at.load(std::sync::atomic::Ordering::SeqCst)),
-        )
+        #[cfg(target_os = "macos")]
+        let start = move || start_tray(&steps, at);
+        // The tray is the host's here, whoever is at the screen.
+        #[cfg(not(target_os = "macos"))]
+        let start = move || StartOf {
+            whose: None,
+            answer: start_tray(&steps, at),
+        };
+        let (whose, asked) = match self.flight.ask(wait, start).await {
+            Asked::Answer(started) => (started.whose, Asked::Answer(started.answer)),
+            Asked::Failed(why) => (None, Asked::Failed(why)),
+            Asked::OutOfTime => (None, Asked::OutOfTime),
+        };
+        let at = TrayStep::from_u8(at.load(std::sync::atomic::Ordering::SeqCst));
+        StartOf {
+            whose,
+            answer: started_in_time(asked, wait, at),
+        }
     }
 }
 
@@ -2696,9 +2864,9 @@ mod tray_stand_in {
             }
         }
 
-        /// #4054 — whose verdicts are kept: on a Mac the person's at the screen
-        /// now, by the steps' own look; elsewhere nobody's by name.
-        pub(super) fn person(&self) -> Option<u32> {
+        /// #4054 — whose verdict a question asks for: on a Mac the person's at
+        /// the screen now, by the steps' own look; elsewhere nobody's by name.
+        pub(super) fn person(&self) -> super::Person {
             #[cfg(target_os = "macos")]
             {
                 (self.steps.console)().ok()
@@ -2713,7 +2881,7 @@ mod tray_stand_in {
         pub(super) fn on_one_row(self, road: crate::consent_relay::stand_in::Road) -> Self {
             Self {
                 road: Some(road),
-                ..self
+                ..self.on_rows(true)
             }
         }
 
@@ -2722,8 +2890,19 @@ mod tray_stand_in {
         pub(super) fn on_two_rows(self, road: crate::consent_relay::stand_in::Announced) -> Self {
             Self {
                 two_rows: Some(road),
-                ..self
+                ..self.on_rows(false)
             }
+        }
+
+        /// #4054 — a Mac's start knows which of the two it is, as
+        /// [`TraySteps::real`] does.
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut, unused_variables))]
+        fn on_rows(mut self, one_row: bool) -> Self {
+            #[cfg(target_os = "macos")]
+            {
+                self.steps.one_row = one_row;
+            }
+            self
         }
     }
 
@@ -2912,7 +3091,8 @@ mod tray_start_tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let asked = Instant::now();
         rt.spawn(asking(stood.clone(), async move {
-            let started = ensure_running_inner().await.map_err(|e| format!("{e:#}"));
+            let started = ensure_running_inner().await.answer;
+            let started = started.map_err(|e| format!("{e:#}"));
             let _ = tx.send((started, asked.elapsed()));
         }));
         rx.recv_timeout(bound)
@@ -3029,7 +3209,8 @@ mod tray_start_tests {
         for _ in 0..4 {
             let tx = tx.clone();
             rt.spawn(asking(stood.clone(), async move {
-                let _ = tx.send(ensure_running_inner().await.map_err(|e| format!("{e:#}")));
+                let started = ensure_running_inner().await.answer;
+                let _ = tx.send(started.map_err(|e| format!("{e:#}")));
             }));
         }
         for _ in 0..4 {
@@ -4112,6 +4293,8 @@ mod tray_start_tests {
         let mut refused = steps(None, &held, &ran);
         refused.as_root = false;
         refused.launchctl = {
+            // Asked once: the second ask is for the daemon that would open the
+            // app.
             let ran = ran.clone();
             Arc::new(
                 move |cmd: std::process::Command| -> std::io::Result<std::process::Output> {
@@ -4253,7 +4436,11 @@ mod tray_start_tests {
         };
         mac.at_the_screen(BEN);
         assert_eq!(ask(), Ok(EnsureOutcome::Started));
-        assert_eq!(mac.kickstarted(), ["gui/502/com.roomler.desktop"], "first");
+        assert_eq!(
+            mac.kickstarted(),
+            ["gui/502/com.roomler.desktop"; 2],
+            "launchd first, and once more"
+        );
         assert_eq!(
             mac.opened(),
             [
@@ -4270,9 +4457,10 @@ mod tray_start_tests {
 
     /// #4054 — root opens the app for the person at the screen and nobody else,
     /// and only where launchd knows no such service: not for a kickstart that
-    /// failed any other way, not once they have left (somebody else at the
-    /// screen, or the login window), and never from a daemon that runs as a
-    /// person. An opening that fails is no start, and says both reasons.
+    /// failed any other way (a person with no session among them), not once
+    /// they have left (somebody else at the screen, or the login window), not
+    /// from a bundle that is not root's own, and never from a daemon that runs
+    /// as a person. An opening that fails is no start, and says both reasons.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_app_is_opened_for_nobody_else() {
@@ -4287,16 +4475,29 @@ mod tray_start_tests {
         };
         let no_agent = || TwoPeople::with_the_app_of(ANA).only_with_a_launch_agent(ANA);
 
-        let mac = no_agent();
-        let mut other = mac.steps();
-        other.launchctl = Arc::new(
-            |_: std::process::Command| -> std::io::Result<std::process::Output> {
-                Ok(exited(125, "Domain does not support specified action\n"))
-            },
-        );
-        let why = ask(&mac, other);
-        assert!(why.ends_with("does not support specified action"), "{why}");
+        for (code, says) in [
+            (125, "Domain does not support specified action"),
+            (112, "Could not find domain for user gui: 502"),
+        ] {
+            let mac = no_agent();
+            let ran = Ran::default();
+            let mut other = mac.steps();
+            other.launchctl = {
+                let ran = ran.clone();
+                Arc::new(
+                    move |cmd: std::process::Command| -> std::io::Result<std::process::Output> {
+                        ran.record(&cmd);
+                        Ok(exited(code, says))
+                    },
+                )
+            };
+            let why = ask(&mac, other);
+            assert!(why.ends_with(says), "{why}");
+            assert_eq!(ran.argvs().len(), 1, "one kickstart, no opening");
+        }
 
+        // Somebody else in their place, or the login window. (Whose question it
+        // is then: `a_start_goes_over_once_to_the_person_who_came_meanwhile`.)
         for next in [ANA, 0] {
             let mac = no_agent();
             let mut left = mac.steps();
@@ -4307,13 +4508,27 @@ mod tray_start_tests {
                     Ok(())
                 })
             };
-            let why = ask(&mac, left);
+            mac.at_the_screen(BEN);
+            let at = std::sync::atomic::AtomicU8::new(0);
+            let step = |now: TrayStep| at.store(now as u8, SeqCst);
+            let why = start_persons_tray(BEN, &left, step).expect_err("no start");
             assert!(
                 why.contains("uid 502 is not at the screen any more"),
                 "{why}"
             );
             assert!(mac.opened().is_empty(), "{next}");
         }
+
+        let mac = no_agent();
+        let mut not_roots = mac.steps();
+        not_roots.bundle = Arc::new(|| Some("the bundle is not root's".into()));
+        let why = ask(&mac, not_roots);
+        assert!(
+            why.contains("Could not find service")
+                && why.ends_with("the app was not opened: the bundle is not root's"),
+            "{why}"
+        );
+        assert!(mac.opened().is_empty());
 
         let mac = no_agent();
         let mut as_a_person = mac.steps();
@@ -4492,6 +4707,187 @@ mod tray_start_tests {
         assert!(took < Duration::from_secs(20), "stopped after {took:?}");
     }
 
+    /// #4054 — root opens the installed app only when it is root's own and
+    /// nobody else can write it: the bundle and each part of it that says which
+    /// program runs. One case for each refusal, at each part, and each names its
+    /// path and its reason. As the package installs it, it is opened.
+    #[test]
+    fn the_app_is_opened_only_where_it_is_roots_own() {
+        use std::cell::RefCell;
+        const PARTS: [&str; 5] = [
+            "/Applications/Roomler.app",
+            "/Applications/Roomler.app/Contents",
+            "/Applications/Roomler.app/Contents/Info.plist",
+            "/Applications/Roomler.app/Contents/MacOS",
+            "/Applications/Roomler.app/Contents/MacOS/roomler-desktop",
+        ];
+        // As 0.4.260's package installed it on macOS 15.8.3.
+        let installed = |path: &str| match path {
+            _ if path.ends_with("/Info.plist") => 0o100644,
+            _ if path.ends_with("/roomler-desktop") => 0o100755,
+            _ => 0o040755,
+        };
+        let read = RefCell::new(Vec::new());
+        let as_installed = bundle_refusal(|path| {
+            read.borrow_mut().push(path.to_string());
+            Ok((0, installed(path)))
+        });
+        assert_eq!(as_installed, None);
+        assert_eq!(*read.borrow(), PARTS);
+
+        for part in PARTS {
+            let mode = installed(part);
+            let other_kind = if mode == 0o040755 { 0o100755 } else { 0o040755 };
+            for (says, found) in [
+                ("is a link", Some((0, 0o120755))),
+                ("is not a", Some((0, other_kind))),
+                ("is uid 501's, not root's", Some((501, mode))),
+                ("is writable by group or others", Some((0, mode | 0o020))),
+                ("is writable by group or others", Some((0, mode | 0o002))),
+                ("could not be read", None),
+            ] {
+                let why = bundle_refusal(|path| match found {
+                    _ if path != part => Ok((0, installed(path))),
+                    Some(found) => Ok(found),
+                    None => Err(std::io::ErrorKind::NotFound.into()),
+                });
+                let why = why.unwrap_or_else(|| panic!("{part} {says}: opened"));
+                assert!(why.starts_with(&format!("{part} {says}")), "{why}");
+            }
+        }
+    }
+
+    /// #4054 — the process list is asked for one person's app, by its exact
+    /// name. Without the uid it answers for anybody's, which is what #4054 was.
+    #[cfg(unix)]
+    #[test]
+    fn the_process_list_is_asked_for_one_persons_app() {
+        let pgrep = companion_of(502);
+        assert_eq!(pgrep.get_program(), "pgrep");
+        let args: Vec<_> = pgrep.get_args().collect();
+        assert_eq!(args, ["-x", "-u", "502", "roomler-desktop"]);
+    }
+
+    /// #4054 — launchd's answer about a service it does not know is read by its
+    /// number or by its words, and nothing else is: not a person with no
+    /// session, whose words begin the same way.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launchds_no_such_service_is_its_number_or_its_words() {
+        const SERVICE: &str =
+            "Could not find service \"com.roomler.desktop\" in domain for user gui: 502\n";
+        const DOMAIN: &str = "Could not find domain for user gui: 502\n";
+        assert!(no_such_service(&exited(113, "")));
+        assert!(no_such_service(&exited(3, SERVICE)));
+        assert!(!no_such_service(&exited(112, DOMAIN)));
+        assert!(!no_such_service(&exited(125, "Domain does not support\n")));
+        assert!(!no_such_service(&exited(0, SERVICE)));
+    }
+
+    /// #4054 — the daemon's own steps, which the cells above stand in, on this
+    /// Mac: whose verdict a question asks for, the account database, and
+    /// `launchctl`'s own answers. A hosted Mac has somebody at its screen, so
+    /// under `CI` a look that finds nobody fails. A developer's Mac at its login
+    /// window has nothing to read.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_daemons_own_steps_read_this_mac() {
+        let stat = std::process::Command::new("/usr/bin/stat")
+            .args(["-f", "%u", "/dev/console"])
+            .output()
+            .expect("stat runs");
+        let owner: Option<u32> = String::from_utf8_lossy(&stat.stdout).trim().parse().ok();
+        // SAFETY: `geteuid` reads the caller's own credentials; it cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if owner != Some(me) {
+            assert!(std::env::var_os("CI").is_none(), "at the screen: {owner:?}");
+            println!("this Mac's screen is somebody else's: nothing to read");
+            return;
+        }
+        assert_eq!(person_asked_for(), Some(me), "whose verdict");
+        let real = TraySteps::real();
+        assert_eq!((real.console)().expect("the console's owner"), me);
+        (real.account)(me).expect("this account is a person's");
+        let why = (real.account)(248).expect_err("Setup Assistant's, on every Mac");
+        let why = why.to_string();
+        assert!(why.contains("system account _mbsetupuser"), "{why}");
+
+        let kickstart = |uid: u32| {
+            let mut cmd = std::process::Command::new("launchctl");
+            cmd.args(["kickstart", "-k"])
+                .arg(format!("gui/{uid}/com.roomler.no-such-service"));
+            (real.launchctl)(cmd).expect("launchctl runs")
+        };
+        let unknown = kickstart(me);
+        assert_eq!(unknown.status.code(), Some(NO_SUCH_SERVICE), "{unknown:?}");
+        let words = String::from_utf8_lossy(&unknown.stderr);
+        assert!(words.contains("Could not find service"), "{words}");
+        let no_session = kickstart(599);
+        assert!(!no_session.status.success(), "{no_session:?}");
+        assert!(!no_such_service(&no_session), "{no_session:?}");
+    }
+
+    /// #4054 — a root daemon's own steps: it opens the app on a one-row Mac
+    /// alone, and reads the bundle's owner and mode as this Mac's file system
+    /// has them. CI's macOS lane runs it by its name under sudo, alone in its
+    /// process, which it makes a one-row Mac's daemon, with
+    /// `ROOMLERD_TEST_REQUIRE_ROOT` set; without that there is nothing to run.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn as_root_the_daemon_opens_the_app_on_one_row_alone() {
+        use std::os::unix::fs::{PermissionsExt, chown, symlink};
+        if std::env::var_os("ROOMLERD_TEST_REQUIRE_ROOT").is_none() {
+            return;
+        }
+        // SAFETY: `geteuid` reads the caller's own credentials; it cannot fail.
+        assert_eq!(unsafe { libc::geteuid() }, 0, "not running as root");
+        let two_rows = TraySteps::real();
+        assert_eq!((two_rows.as_root, two_rows.one_row), (true, false));
+        crate::consent_relay::register(&crate::delegate::DelegateHost::new());
+        let one_row = TraySteps::real();
+        assert_eq!((one_row.as_root, one_row.one_row), (true, true));
+        let refused = (one_row.bundle)();
+        if std::path::Path::new(MAC_BUNDLE).exists() {
+            assert_eq!(refused, None, "as the package installed it");
+        } else {
+            let why = refused.expect("no app here to open");
+            assert!(why.contains("could not be read"), "{why}");
+        }
+
+        let folder = tempfile::tempdir().expect("a folder");
+        let app = folder.path().join("Roomler.app");
+        let (inside, program) = (app.join("Contents/MacOS"), "Contents/MacOS/roomler-desktop");
+        std::fs::create_dir_all(&inside).expect("the bundle's folders");
+        for file in ["Contents/Info.plist", program] {
+            std::fs::write(app.join(file), "x").expect("a file in it");
+        }
+        let mode = |path: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        for path in ["", "Contents", "Contents/MacOS", program] {
+            mode(&app.join(path), 0o755);
+        }
+        mode(&app.join("Contents/Info.plist"), 0o644);
+        let here = app.to_string_lossy().into_owned();
+        let refusal = || bundle_refusal(|p| owner_and_mode(&p.replacen(MAC_BUNDLE, &here, 1)));
+        let says = |why: &str| {
+            let refused = refusal().unwrap_or_else(|| panic!("{why}: opened"));
+            assert!(refused.contains(why), "{refused}");
+        };
+        assert_eq!(refusal(), None, "root's own, and nobody else can write it");
+        mode(&inside, 0o775);
+        says("Contents/MacOS is writable by group or others");
+        mode(&inside, 0o755);
+        chown(&app, Some(501), None).expect("chown");
+        says("Roomler.app is uid 501's, not root's");
+        chown(&app, Some(0), None).expect("chown");
+        assert_eq!(refusal(), None, "as before");
+        let program = app.join(program);
+        std::fs::remove_file(&program).expect("removed");
+        symlink("/usr/bin/true", &program).expect("a link");
+        says("Contents/MacOS/roomler-desktop is a link");
+    }
+
     /// #4054 — each person's verdicts are a store of their own, the same one at
     /// every ask, and so is nobody's, which is the one every daemon off a Mac
     /// keeps: a stand-in's there is nobody's too, whoever asks.
@@ -4503,8 +4899,14 @@ mod tray_start_tests {
         }
         assert!(!std::ptr::eq(kept.of(Some(501)), kept.of(Some(502))));
         assert!(!std::ptr::eq(kept.of(None), kept.of(Some(501))));
+        // The daemon's own, with nothing stood in.
+        assert!(std::ptr::eq(verdicts_of(Some(501)), verdicts_of(Some(501))));
+        assert!(!std::ptr::eq(verdicts_of(None), verdicts_of(Some(501))));
         #[cfg(not(target_os = "macos"))]
-        assert_eq!(StandIn::new(host_steps(&Host::default())).person(), None);
+        {
+            assert_eq!(person_asked_for(), None);
+            assert_eq!(StandIn::new(host_steps(&Host::default())).person(), None);
+        }
     }
 
     /// Linux's steps, stood in.
@@ -4772,7 +5174,9 @@ mod tray_start_tests {
                         Ok(exited(0, ""))
                     },
                 ),
+                bundle: Arc::new(|| None),
                 as_root: true,
+                one_row: true,
             }
         }
 
@@ -4812,7 +5216,9 @@ mod tray_start_tests {
                         Ok(exited(0, ""))
                     },
                 ),
+                bundle: Arc::new(|| None),
                 as_root: true,
+                one_row: true,
             }
         }
 
@@ -4908,7 +5314,8 @@ mod tray_start_tests {
                     .collect()
             }
 
-            /// A root daemon's start there, with the app installed.
+            /// A one-row Mac's root daemon's start there, with the app
+            /// installed as the package installs it.
             pub(super) fn steps(&self) -> TraySteps {
                 let (at_console, at_running, at_launchctl) =
                     (self.clone(), self.clone(), self.clone());
@@ -4935,7 +5342,9 @@ mod tray_start_tests {
                             Ok(exited(0, ""))
                         },
                     ),
+                    bundle: Arc::new(|| None),
                     as_root: true,
+                    one_row: true,
                 }
             }
         }
@@ -5710,11 +6119,20 @@ fn systemd_run_command_with(
 /// merely mentions the binary cannot fool.
 #[cfg(unix)]
 pub(crate) fn companion_running_for_uid(uid: u32) -> bool {
-    std::process::Command::new("pgrep")
-        .args(["-x", "-u", &uid.to_string(), "roomler-desktop"])
+    companion_of(uid)
         .output()
         .map(|o| o.status.success() && !o.stdout.is_empty())
         .unwrap_or(false)
+}
+
+/// What [`companion_running_for_uid`] asks the process list: `uid`'s own
+/// `roomler-desktop`, by its exact name.
+#[cfg(unix)]
+fn companion_of(uid: u32) -> std::process::Command {
+    let mut pgrep = std::process::Command::new("pgrep");
+    pgrep.args(["-x", "-u"]).arg(uid.to_string());
+    pgrep.arg("roomler-desktop");
+    pgrep
 }
 
 /// ⚠️ `pub(crate)` because FR-45's portal helper needs the same answer: the
@@ -6080,8 +6498,11 @@ fn session_account(id: &str, session: &str) -> Result<(String, Option<u32>)> {
 }
 
 #[cfg(not(any(target_os = "windows", unix)))]
-async fn ensure_running_inner() -> Result<EnsureOutcome> {
-    Ok(EnsureOutcome::Unsupported)
+async fn ensure_running_inner() -> StartOf<anyhow::Error> {
+    StartOf {
+        whose: None,
+        answer: Ok(EnsureOutcome::Unsupported),
+    }
 }
 
 /// Entry point — spawn-and-forget from daemon startup. Never fails the

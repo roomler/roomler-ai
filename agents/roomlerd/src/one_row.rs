@@ -1755,24 +1755,49 @@ pub fn spawn_plan(account: &Account, verb: crate::one_row_home::Verb) -> SpawnPl
     }
 }
 
-/// FR-147 D1 — why root does not start [`PERSON_PROGRAM`], as `lstat` read it
-/// (owner and full mode): a link, not a regular file, not uid 0's, or
-/// writable by group or others. `None`: it may be started.
-pub fn program_refusal(lstat: std::io::Result<(u32, u32)>) -> Option<String> {
+/// #4054 — what [`not_roots_alone`] expects at a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expected {
+    File,
+    Folder,
+}
+
+/// FR-147 D1, #4054 — why `path`, as `lstat` read it (owner and full mode), is
+/// not root's own with nobody else to write it: a link, something other than
+/// `want`, not uid 0's, or writable by group or others. `None`: it is. The one
+/// rule for what root starts for a person: this package's program
+/// ([`program_refusal`]), and on a Mac the menu-bar app
+/// (`companion::bundle_refusal`).
+pub fn not_roots_alone(
+    path: &str,
+    want: Expected,
+    lstat: std::io::Result<(u32, u32)>,
+) -> Option<String> {
     let (uid, mode) = match lstat {
         Ok(stat) => stat,
-        Err(e) => return Some(format!("{PERSON_PROGRAM} could not be read: {e}")),
+        Err(e) => return Some(format!("{path} could not be read: {e}")),
+    };
+    let (kind, wanted) = match want {
+        Expected::File => (0o100000, "a regular file"),
+        Expected::Folder => (0o040000, "a folder"),
     };
     let why = match mode & 0o170000 {
         0o120000 => "is a link".to_string(),
-        0o100000 if uid != 0 => format!("is uid {uid}'s, not root's"),
-        0o100000 if mode & 0o022 != 0 => "is writable by group or others".to_string(),
-        0o100000 => return None,
-        _ => "is not a regular file".to_string(),
+        found if found != kind => format!("is not {wanted}"),
+        _ if uid != 0 => format!("is uid {uid}'s, not root's"),
+        _ if mode & 0o022 != 0 => "is writable by group or others".to_string(),
+        _ => return None,
     };
+    Some(format!("{path} {why} (mode {:o})", mode & 0o7777))
+}
+
+/// FR-147 D1 — why root does not start [`PERSON_PROGRAM`], as `lstat` read it
+/// (owner and full mode), by [`not_roots_alone`]'s rule. `None`: it may be
+/// started.
+pub fn program_refusal(lstat: std::io::Result<(u32, u32)>) -> Option<String> {
+    let why = not_roots_alone(PERSON_PROGRAM, Expected::File, lstat)?;
     Some(format!(
-        "{PERSON_PROGRAM} {why} (mode {:o}), so no process of a person's is started from it",
-        mode & 0o7777
+        "{why}, so no process of a person's is started from it"
     ))
 }
 
