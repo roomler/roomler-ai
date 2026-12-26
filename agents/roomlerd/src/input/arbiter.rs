@@ -2271,16 +2271,22 @@ struct WorkerHere {
     held_back: HeldBack,
     rt: tokio::runtime::Runtime,
     reached: Arc<std::sync::Mutex<Vec<InputMsg>>>,
+    /// What the machine made of it.
+    machine: Arc<std::sync::Mutex<front_tests::Machine>>,
     /// The host's lock, as the watch for the end of a hold reads it.
     host: tokio::sync::watch::Sender<Observed>,
 }
 
 #[cfg(test)]
-struct Keeps(Arc<std::sync::Mutex<Vec<InputMsg>>>);
+struct Keeps(
+    Arc<std::sync::Mutex<Vec<InputMsg>>>,
+    Arc<std::sync::Mutex<front_tests::Machine>>,
+);
 
 #[cfg(test)]
 impl super::InputInjector for Keeps {
     fn inject(&mut self, event: InputMsg) -> anyhow::Result<()> {
+        self.1.lock().unwrap().takes(&event);
         self.0.lock().unwrap().push(event);
         Ok(())
     }
@@ -2306,19 +2312,22 @@ impl WorkerHere {
         let reached = Arc::new(std::sync::Mutex::new(Vec::new()));
         // One the worker opens again (another test's live capture makes this
         // one stale on Linux) keeps in the same list.
-        let list = reached.clone();
-        tests::STAND_IN_OPEN
-            .with(|o| *o.borrow_mut() = Some(Box::new(move || Box::new(Keeps(list.clone())))));
+        let machine = Arc::<std::sync::Mutex<front_tests::Machine>>::default();
+        let (list, same) = (reached.clone(), machine.clone());
+        let again = move || Keeps(list.clone(), same.clone());
+        let injector = again();
+        tests::STAND_IN_OPEN.with(|o| *o.borrow_mut() = Some(Box::new(move || Box::new(again()))));
         let worker = Self {
             rx,
             state: ArbiterState::default(),
             sinks: HashMap::new(),
-            injector: Some(Box::new(Keeps(reached.clone()))),
+            injector: Some(Box::new(injector)),
             regrant: Regrant::default(),
             follow: Follow::default(),
             held_back,
             rt,
             reached,
+            machine,
             host,
         };
         (arbiter, worker)
@@ -2377,6 +2386,10 @@ impl WorkerHere {
 #[cfg(test)]
 #[path = "two_channels_tests.rs"]
 mod two_channels_tests;
+
+#[cfg(test)]
+#[path = "front_tests.rs"]
+mod front_tests;
 
 #[cfg(test)]
 impl Arbiter {
