@@ -351,10 +351,9 @@ struct LostData {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Lost {
     /// It is the only loss of its tier so far, and costs what any failure costs: 60 s.
-    /// But no path that works is risked for the address.
+    /// But no direct path that works is risked for the address.
     Once,
-    /// Not the first one: for [`H_ESCALATED`] the address is no candidate, and no path
-    /// that works is risked for it as long as it is remembered.
+    /// Not the first one: it is no candidate on a relay either.
     Again,
     /// Our network changed since, or our sockets did: nothing is held against it. But
     /// the next loss of its tier is not the first one.
@@ -650,10 +649,10 @@ impl PathMonitor {
     }
 
     /// #3618 — until when is the peer's address `ip` no candidate for a dial of `tier`,
-    /// because data was lost on it? `None`: it is one. What the dial would take the
-    /// place of decides. A direct path of a lower tier works, so the address waits as long
-    /// as it is remembered. On a relay it waits for the hold of [`Lost::Again`]. Where there
-    /// is no carrier at all, nothing waits.
+    /// because data was lost on it? `None`: it is one. The hold is [`H_ESCALATED`], and what
+    /// the dial would take the place of decides whether there is one. A direct path of a
+    /// lower tier works, so any loss is enough. On a relay it takes [`Lost::Again`]. Where
+    /// there is no carrier at all, nothing waits.
     pub(crate) fn held_until(
         &self,
         peer: &ObjectId,
@@ -668,14 +667,13 @@ impl PathMonitor {
             .find(|l| l.ip == ip)?;
         let upgrade =
             matches!(incumbent, Incumbent::Direct(cur) if tier_idx(cur).is_some_and(|c| idx < c));
-        if incumbent == Incumbent::None || l.stage == Lost::Lifted {
-            None
-        } else if upgrade {
-            Some(l.at + LOST_DATA_MEMORY)
-        } else {
-            let until = l.at + H_ESCALATED;
-            (l.stage == Lost::Again && now < until).then_some(until)
-        }
+        let held = match (incumbent, l.stage) {
+            (Incumbent::None, _) | (_, Lost::Lifted) => false,
+            (_, Lost::Once) => upgrade,
+            (_, Lost::Again) => true,
+        };
+        let until = l.at + H_ESCALATED;
+        (held && now < until).then_some(until)
     }
 
     /// Does the walk pass `ip` by now ([`held_until`](Self::held_until))?

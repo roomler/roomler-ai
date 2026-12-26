@@ -1526,21 +1526,37 @@ impl OverlayRuntime {
                 })
                 .unwrap_or_default();
             // #3618 — an address of the peer's that lost data is passed by, and the next
-            // one takes its place. For how long depends on the carrier that the dial would
-            // replace. One that has not shaken hands yet carries nothing, and one that the
-            // two checks below take down is none.
-            let replaces = match by_node.get(&np.node_id) {
-                Some(e) if e.overlay_ip != cfg.overlay_ip || e.pubkey != cfg.public_key => {
-                    path::Incumbent::None
-                }
-                Some(e) if !e.is_direct => path::Incumbent::Relay,
+            // one takes its place, unless the dial would replace nothing that works. One of
+            // the peer's carriers that the two checks below take down is none. One that has
+            // not shaken hands carries nothing, but a relay may be new
+            // ([`MUTE_RELAY_AFTER`]).
+            let on = by_node
+                .get(&np.node_id)
+                .filter(|e| e.overlay_ip == cfg.overlay_ip && e.pubkey == cfg.public_key);
+            let replaces = match on {
                 Some(e) if wg.peer_handshake_done(&e.pubkey).unwrap_or(true) => {
-                    path::Incumbent::Direct(e.tier)
+                    if e.is_direct {
+                        path::Incumbent::Direct(e.tier)
+                    } else {
+                        path::Incumbent::Relay
+                    }
+                }
+                Some(e)
+                    if !e.is_direct
+                        && now.saturating_duration_since(e.since) < MUTE_RELAY_AFTER =>
+                {
+                    path::Incumbent::Relay
                 }
                 _ => path::Incumbent::None,
             };
             let passed = std::cell::RefCell::new(Vec::new());
             let cands = resolve_open_candidates(direct_ctx, &cfg, rot, &|tier, ip| {
+                // The address the pair is on: a dial of the peer's brought it there.
+                if on.is_some_and(|e| {
+                    e.tier == tier && e.carrier_dst.is_some_and(|dst| dst.ip() == ip)
+                }) {
+                    return false;
+                }
                 let until = self
                     .shadow(|s| s.mon.held_until(&np.node_id, tier, ip, replaces, now))
                     .flatten();

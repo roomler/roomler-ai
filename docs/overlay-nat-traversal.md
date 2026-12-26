@@ -821,7 +821,7 @@ after the dial at the earliest. A peer that comes late costs what it cost before
 | the data of both ends, or of the end that dials | this end gives it up 18 to 23 s after the dial | a frame past the grace: the holdoff at once. None: the address is remembered |
 | the data of the end that does not dial | the same, and there never is a frame | the address is remembered |
 | the data, but only after some came through at each dial | given up after three sweeps, and never asked: the carrier did bring data | 60 s each time, as before |
-| the data of one end, on a pair that was direct already | ⚠️ nobody gives it up. The peer's own ping arrives every 15 s and starts the count again, and the peer sends too little to count | nothing, and both ends are dark for as long as it lasts: 180 of 180 s in the lab |
+| the data of one end, on a pair that was direct already | ⚠️ nobody gives it up. The peer's own ping arrives every 15 s and starts the count again, and the peer sends too little to count | nothing, and both ends are dark for as long as it lasts: 180 of 180 s in the lab. Only a better address ends it, and one that is held is not dialled for what is left of its 15 minutes |
 | only long packets | ⚠️ small ones pass and a transfer hangs. Only QUIC-over-TURN notices (#2819) | nothing |
 | nothing. Only this end has something to say, and the peer's firewall drops the answer to its ping | given up after three sweeps, on a path that works | 60 s each time, with an exception (below) |
 
@@ -840,7 +840,8 @@ after the dial at the earliest. A peer that comes late costs what it cost before
 - **A Major net change voids the question**, this end's own and the one a frame asked. An
   answer from before it says nothing of the path that is there now.
 - `ROOMLERD_OVERLAY_DATA_PROOF=0` turns this section off on its own node: 60 s each time, no
-  address is remembered, and a question outlives a Major change. With
+  address is remembered, and a question outlives a Major change. It does not bring
+  `supports_overlay_echo` back into the join, which no release after rc.347 reads. With
   `ROOMLERD_OVERLAY_FOLLOW_MBB=0` this end asks nothing either.
 
 ##### What is held against an address
@@ -852,9 +853,14 @@ same order, on every direct tier (`resolve_open_candidates`).
 | This end is on | The tier's first loss | Every later one in that hour, on whichever address |
 |---|---|---|
 | a relay | the 60 s of any failure, then the address is dialled once more | that address is held for 15 minutes |
-| a direct path of a lower tier that works | the address waits the whole hour, for a dial of ours and of the peer's | the same |
-| nothing at all | nothing is held | nothing is held |
+| a direct path of a lower tier that works | the address waits 15 minutes, for a dial of ours and of the peer's | the same |
+| nothing at all, or a relay that has not shaken hands within 15 s | nothing is held | nothing is held |
 
+- **A relay that reaches nobody is no reason to wait** (`MUTE_RELAY_AFTER`): the peer may be
+  gone from the relay and on the LAN. The 15 s are for the relay that each give-up puts in,
+  because a walk can come in the same tick. A relay that worked once and has died since is
+  replaced after 15 to 20 s of this end's own packets, after about 90 s if it has none to
+  send, and the new one never shakes hands.
 - **The tier stays open.** An address that never lost data has nothing against it, so a peer
   that moves is dialled as soon as ever. And while the list has an entry, a dial that nobody
   answers costs the plain 60 s, never the 15 minutes of repeated failures: it may be the miss
@@ -866,7 +872,8 @@ same order, on every direct tier (`resolve_open_candidates`).
 - **A Major net change, a resume, or a rebuild of this end's own sockets lifts everything
   once**, because the path starts here. The address is dialled again at once, below a path
   that works too. If it loses data again it is held at once.
-- **New addresses of the peer's change nothing** for the ones that lost data. A control
+- **What changes at the peer changes nothing here**, for the addresses that lost data: neither
+  a Major net change on its side, which this end does not see, nor new addresses. A control
   socket that reconnects takes the public address back and advertises it again, and a NAT
   gives it another port: a hold that ended with that would be none.
 - **Eight addresses a tier.** The ninth takes the place of the one that lost data the longest
@@ -877,16 +884,23 @@ same order, on every direct tier (`resolve_open_candidates`).
 
 ⚠️ **The price.** No sign says that an address has healed, except a dial.
 
-- On a relay it is found on the first walk after the 15 minutes.
-- **Below a path that works it can take the hour**, and a little more, because each end has a
-  list of its own. Where LAN and srflx both lost data and
-  both heal, the pair is soon on srflx, and the LAN waits. With no net change in between
-  that is 326 s an hour less on the LAN with both ends on this rule, and 626 s beside a peer
-  on an older release. The pair is direct all that time.
+- **It is found on the first walk after the 15 minutes**, on a relay and in place of a direct
+  path that works. Where the LAN heals once in 92 minutes and no network changes, that is 272 s
+  an hour less on the LAN with both ends on this rule, with a srflx path beside it or none.
+  Beside a peer on an older release it is 94 s with such a path and nothing without.
+- **A LAN that never heals, beside a srflx path that works, costs four dials an hour**, 80 s
+  dark. Between two ends without this rule it is 712.
+- **The next address can wait for a quarter of an hour.** A give-up that a frame of the
+  peer's asked about books the holdoff of a follow and holds no address, and it takes two
+  without a frame. Beside a peer that sends nothing but its 15 s ping, the next address had
+  its turn after 4 to 15 minutes, half the time within 7.5, and the relay carried in
+  between. That is from a model of the timers, which gives back what a lab pair did on
+  0.4.260: 11 dials in 30 minutes, 303 s dark, and nothing on the second address.
 - **A pair whose addresses heal and fail in turns can have less good time than before.** In
   the clearest such run of the model 5928 good seconds in 2 hours became 5281 with both
   ends new, while the dark ones went from 586 to 316. Beside an older peer it was 5830 and
-  626: a little worse in both.
+  626: a little worse in both. In the worst of 14000 runs 2233 good seconds became 825 and 548
+  dark ones 360, because the holdoff of a follow fell on rounds in which the path was good.
 - **A peer on an older release keeps half of the gain away.** It goes on dialling the held
   address, this end answers from its relay, and the pair is dark for those 20 s. It ends when
   the peer updates.
@@ -901,23 +915,23 @@ real `PathMonitor` asked at its own times, and not a measurement
 | one on srflx, which loses data | 40 | 5 | 800 | 100 | 0 | 0 |
 | both of these | 80 | 10 | 1600 | 200 | 0 | 0 |
 | one on the LAN which loses data, and a second one that works | 40 | 3 | 800 | 40 | 0 | 3420 |
-| one on the LAN which loses data, and one on srflx that works | 61 | 2 | 620 | 20 | 2670 | 3570 |
+| one on the LAN which loses data, and one on srflx that works | 61 | 8 | 620 | 80 | 2670 | 3480 |
 
 And over 14000 made-up worlds of 2 hours each, with addresses that come, go, lose data and heal,
 net changes on both sides and unanswered dials, in seconds an hour:
 
 | | Before | This end new, the peer older | Both new |
 |---|---|---|---|
-| on a path that carries data | 1812 | 2039 | 2075 |
-| dark | 420 | 198 | 87 |
-| dials, both ends | 31.6 | 20.5 | 14.1 |
+| on a path that carries data | 1812 | 2027 | 2063 |
+| dark | 420 | 202 | 91 |
+| dials, both ends | 31.6 | 20.7 | 14.3 |
 
 ##### What to read when an address is held
 
 | Where | Words |
 |---|---|
-| the line of the give-up, `direct carrier didn't establish` | `booked="address-remembered"`: 60 s, and the hour has begun. `booked="address-held"`: 15 minutes. `dst` is the address |
-| `roomler why <peer>` | `HELD OFF` with the tier, the address and the seconds. `HELD DOWN` is the holdoff of a follow, for every direct tier |
+| the line of the give-up, `direct carrier didn't establish` | `booked="address-remembered"`: 60 s, and the hour has begun. `booked="address-held"`: 15 minutes on a relay too. `dst` is the address |
+| `roomler why <peer>` | `HELD OFF` with the tier, the address and the seconds, unless the pair is on that address. `HELD DOWN` is the holdoff of a follow, for every direct tier |
 | `roomler peers --json`, a tier in `why` | `lost_data_ip` and `lost_data_s`: the held address that is dialled again first. `blocked_by: loses-data` where the tier has no other |
 
 `HELD OFF` says something about the path, never that the peer relays: look for a firewall or a
