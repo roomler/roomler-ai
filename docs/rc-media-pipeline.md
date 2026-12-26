@@ -1228,7 +1228,7 @@ and again when the leader is refused after it, a follower whose keys named `enco
 from `new` and gains the leader's reason in `refused`: `encode_stage:<the leader's why>`, or
 `encode_stage:leader_off` for a leader whose plan never named the stage. The second road is
 `path_refused`, which reaches the leader's followers through `media_share::followers_of`, because
-FFmpeg's switch comes well after its pipeline's registration. A follower of a leader on the stage
+both pumps' switches come well after they own their pipeline. A follower of a leader on the stage
 keeps it, and so does one that joined a leader still before its switch, until that switch refuses
 it. The rule is the same on FFmpeg's pipelines. Its one named gap is the reverse case: a follower
 whose own keys left the stage out, of a leader that runs it, is left as it is. One daemon's

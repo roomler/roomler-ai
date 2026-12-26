@@ -35,6 +35,8 @@
 //!   * The owner leaving closes the pipeline: followers detach and
 //!     re-dispatch (first one becomes the new owner, the rest re-join) —
 //!     a one-time IDR hiccup instead of fragile in-place promotion.
+//!     Which of them is first is decided in [`join_or_own`], before a pump
+//!     opens anything (#5081).
 //!   * An owner whose capture cannot produce pixels (FR-80) tells every
 //!     follower why, and every later joiner as it joins (#3260). A follower
 //!     opens no capture of its own, so this is the only way its viewer
@@ -277,8 +279,8 @@ struct PipelineInner {
     /// in `peer.rs`). Set at registration.
     last_fan_out_ms: u64,
     /// #5081 — the owner fanned out at least once. Until then it is starting,
-    /// not quiet: the FFmpeg pump registers before it detects its transport
-    /// (up to 3 s of polling), probes, and opens its capture and encoder, so a
+    /// not quiet: a session owns its pipeline before its pump detects its
+    /// transport (up to 3 s of polling), and opens its capture and encoder, so a
     /// follower's watch lets it go only at [`OWNER_STARTUP_RELEASE`], not at
     /// [`OWNER_QUIET_RELEASE`] ([`release_a_quiet_owner`]).
     fanned_out: bool,
@@ -321,7 +323,7 @@ const OWNER_QUIET_RELEASE: Duration = Duration::from_secs(4);
 
 /// #5081, #5087 r1 — the quiet a follower's watch allows an owner that has
 /// not fanned out yet ([`PipelineInner::fanned_out`]): it is starting, not
-/// quiet. The FFmpeg pump registers before it detects its transport, which
+/// quiet. A pipeline is there before its pump detects its transport, which
 /// polls for up to 3 s (`detect_constrained_transport` in `peer.rs`), and
 /// then has [`OWNER_QUIET_RELEASE`]'s 4 s, as an owner that has sent does, to
 /// probe, open its capture and encoder, and send. Not [`PIPELINE_STALE`]'s
@@ -389,6 +391,21 @@ impl Pipeline {
     /// already owned (two same-profile pumps raced), the returned pipeline
     /// is standalone — valid, merge helpers are no-ops, no followers.
     pub fn register(key: PipelineKey, owner_session: bson::oid::ObjectId) -> Self {
+        let pipeline = Self::take(key, owner_session);
+        if !pipeline.registered {
+            tracing::debug!(?key, %owner_session, "media_share: key already owned — running standalone pump");
+        }
+        pipeline
+    }
+
+    /// #5081 — [`Self::register`] for a session that would rather join:
+    /// `None` when another session has the key. Who gets it is decided under
+    /// the registry's lock, so of two sessions that ask at once one owns.
+    fn claim(key: PipelineKey, owner_session: bson::oid::ObjectId) -> Option<Self> {
+        Some(Self::take(key, owner_session)).filter(|p| p.registered)
+    }
+
+    fn take(key: PipelineKey, owner_session: bson::oid::ObjectId) -> Self {
         let inner = Arc::new(Mutex::new(PipelineInner {
             owner: Some(owner_session),
             last_fan_out_ms: now_ms(),
@@ -404,9 +421,6 @@ impl Pipeline {
             }
         };
         drop(reg);
-        if !registered {
-            tracing::debug!(?key, %owner_session, "media_share: key already owned — running standalone pump");
-        }
         Self {
             key,
             inner,
@@ -417,8 +431,8 @@ impl Pipeline {
 
     /// #5081 — the owner's own peer connection, the one its own viewer is on:
     /// a follower's watch reads its state where the owner told a notice
-    /// ([`a_notice_keeps_the_followers`]). Both DC pumps set it right after
-    /// [`Self::register`].
+    /// ([`a_notice_keeps_the_followers`]). Both DC pumps set it before they
+    /// open anything.
     pub fn watch_owner_peer(&self, pc: &Arc<RTCPeerConnection>) {
         self.inner.lock().unwrap().owner_peer = Some(Arc::downgrade(pc));
     }
@@ -1870,15 +1884,36 @@ pub fn try_join(
     })
 }
 
-/// Stand-in for the tests alone: how a session enters a key today.
-#[cfg(test)]
-pub(crate) enum Entered {
+/// #5081 — what a session runs on ([`join_or_own`]).
+pub enum Entered {
+    /// Another session's pipeline. It opens no capture and no encoder.
     Follower(FollowerGuard),
+    /// A pipeline of its own, for its own pump. It is there before the pump
+    /// opens anything, so a session of the same profile that comes meanwhile
+    /// joins it. The pump holds it for as long as it runs: however the pump
+    /// ends (a return, its session's end during an open, a panic), its `Drop`
+    /// lets who joined go at once.
     Owner(Pipeline),
 }
 
-#[cfg(test)]
-pub(crate) fn join_or_own(
+/// #5081 — how often a session that found no pipeline to join, and lost the
+/// key to another session right after, asks again. Once is enough where the
+/// other one's pipeline takes joiners. The bound is for one that does not (it
+/// is closed, and its entry goes a moment later): then the session runs a
+/// standalone pump, as every such session did before.
+const CLAIM_TRIES: usize = 3;
+
+/// #5081 — how both DC session dispatchers in `peer.rs` enter `key`: `session`
+/// joins the pipeline that is there ([`try_join`], with every check a join
+/// makes), or owns a new one from here on. Before, a session whose join found
+/// nothing started its pump, and the pump registered the pipeline: libvpx's
+/// only once its capture was open and its transport detected, up to 3 s later.
+/// Two followers let go together (3 of 3 in the field), or two viewers who
+/// connected within that time, each found nothing and ran a capture and an
+/// encoder of its own until its session ended.
+///
+/// With sharing off nobody joins, and each session runs its own pump.
+pub fn join_or_own(
     key: PipelineKey,
     session: bson::oid::ObjectId,
     sink: impl Fn() -> FollowerSink,
@@ -1894,7 +1929,8 @@ pub(crate) fn join_or_own(
     )
 }
 
-#[cfg(test)]
+/// [`join_or_own`], with the switch given, and `refused` called between a
+/// refused join and the claim.
 fn join_or_own_with(
     sharing: bool,
     key: PipelineKey,
@@ -1903,10 +1939,22 @@ fn join_or_own_with(
     capture_fps_hint: u32,
     mut refused: impl FnMut(),
 ) -> Entered {
-    if sharing && let Some(guard) = try_join(key, sink(), capture_fps_hint) {
-        return Entered::Follower(guard);
+    if sharing {
+        for _ in 0..CLAIM_TRIES {
+            if let Some(guard) = try_join(key, sink(), capture_fps_hint) {
+                return Entered::Follower(guard);
+            }
+            refused();
+            if let Some(pipeline) = Pipeline::claim(key, session) {
+                return Entered::Owner(pipeline);
+            }
+            tracing::debug!(
+                ?key,
+                %session,
+                "media_share: another session took the key first - asking to join it (#5081)"
+            );
+        }
     }
-    refused();
     Entered::Owner(Pipeline::register(key, session))
 }
 
@@ -3517,9 +3565,12 @@ mod tests {
         let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (answer, answers) = std::sync::mpsc::channel::<&'static str>();
         let answers = Arc::new(Mutex::new(answers));
-        // A pump's open: it waits for the person, and tells the pipeline so.
+        // A pump's open: it waits for the person, and tells the pipeline so. (Its
+        // own viewer is told by the pump's hook, which is not under test here.)
+        let waits = Arc::new(tokio::sync::Notify::new());
         let open = |tell: WaitTeller| {
             let (broker, asked, answers) = (broker.clone(), asked.clone(), answers.clone());
+            let waits = waits.clone();
             tokio::task::spawn_blocking(move || {
                 broker.open(
                     Duration::from_secs(20),
@@ -3529,7 +3580,10 @@ mod tests {
                         let got = answers.lock().unwrap().recv();
                         got.map_err(|e| e.to_string())
                     },
-                    move |_| tell.tell(dialog(Duration::from_secs(120))),
+                    move |_| {
+                        tell.tell(dialog(Duration::from_secs(120)));
+                        waits.notify_one();
+                    },
                 )
             })
         };
@@ -3554,6 +3608,7 @@ mod tests {
             panic!("the second viewer joins while the first one's dialog stands");
         };
         told_to_wait(&mut heard).await;
+        waits.notified().await;
         assert_eq!(asked.load(Relaxed), 1, "one dialog");
 
         pump.abort();
@@ -3564,7 +3619,8 @@ mod tests {
             panic!("the second viewer owns the key once the first is gone");
         };
         let opens = open(pipeline.wait_teller());
-        told_to_wait(&mut heard).await;
+        let waiting = tokio::time::timeout(Duration::from_secs(10), waits.notified()).await;
+        waiting.expect("the second open never waited for the person");
         answer
             .send("the person's screen")
             .expect("the dialog stands");

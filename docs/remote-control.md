@@ -852,21 +852,20 @@ capture of its own.
 
 | Who | How it is told | Where |
 |---|---|---|
-| the owner's own viewer | `spawn_capture_unavailable_notice`, as before | `agents/roomlerd/src/peer.rs:7097` |
-| the followers already on the pipeline | the owner calls `Pipeline::tell_unavailable`, which also keeps the reason | `agents/roomlerd/src/media_share.rs:896` |
-| a viewer that joins later | `try_join` reads the kept reason under the same lock as the join, so a follower is told once either way | `agents/roomlerd/src/media_share.rs:1738` |
+| the owner's own viewer | `spawn_capture_unavailable_notice`, as before | `agents/roomlerd/src/peer.rs:7183` |
+| the followers already on the pipeline | the owner calls `Pipeline::tell_unavailable`, which also keeps the reason | `agents/roomlerd/src/media_share.rs:922` |
+| a viewer that joins later | `try_join` reads the kept reason under the same lock as the join, so a follower is told once either way | `agents/roomlerd/src/media_share.rs:1733` |
 
 Each follower's notice goes through the owner's retrying sender, under the
 follower's own session. A follower joins while its peer is being built, before
 it has any control channel.
 
-⚠️ The two pumps tell the pipeline at different points, because they register
-it at different points. The FFmpeg pump registers before it opens the capture,
-so a viewer can join during a slow open. It tells the pipeline beside the
-owner's own notice (`agents/roomlerd/src/peer.rs:7100`). The VP9 pump registers
-after the open, so it tells the pipeline right after the registration
-(`agents/roomlerd/src/peer.rs:4285`). `tell_unavailable` is a method on the
-pipeline, so neither call can move above the registration.
+Both pumps tell the pipeline at the same point, beside the owner's own notice
+right after the open (`agents/roomlerd/src/peer.rs:7186`, `:4205`). They own it
+before they open the capture, so a viewer can join during a slow open and hears
+the reason as that open ends. Until #5081 the VP9 pump registered its pipeline
+only after the open and the transport's detection
+([`multi-org.md` §6.1](multi-org.md#one-pump-after-a-release-and-one-for-viewers-who-connect-together-5081)).
 
 ⚠️ **A wait reaches them the same way** (#3423). A capture that waits on its
 host told only the owner's viewer: FR-93's `rc:media-waiting`, for a portal
@@ -880,10 +879,10 @@ wait differs from a reason twice: it ends, and it has a deadline.
 
 | | a reason (#3260) | a wait (#3423) |
 |---|---|---|
-| the owner tells the pipeline | when its open returns no capture (above) | when `CaptureWait::hold` tells the owner's own viewer, in the owner's loop (`agents/roomlerd/src/peer.rs:6331`), or from the wait hook of an open that runs after the registration (`shared_media_waiting_hook`, `agents/roomlerd/src/peer.rs:6403`) |
-| the followers are told by | `Pipeline::tell_unavailable` | `Pipeline::tell_waiting` (`agents/roomlerd/src/media_share.rs:918`), through the same retrying sender as the owner's own notice |
-| it is kept | until the owner's next frame, unless a wait replaces it | until the owner's next frame (`Pipeline::on_frame`, `agents/roomlerd/src/media_share.rs:939`), unless a reason replaces it |
-| a later joiner hears | the reason | the time the wait has left, not the owner's whole wait, and nothing once that has run out (`try_join`, `agents/roomlerd/src/media_share.rs:1738`) |
+| the owner tells the pipeline | when its open returns no capture (above) | when `CaptureWait::hold` tells the owner's own viewer, in the owner's loop (`agents/roomlerd/src/peer.rs:6412`), or from the wait hook of either pump's opens (`shared_media_waiting_hook`, `agents/roomlerd/src/peer.rs:6484`) |
+| the followers are told by | `Pipeline::tell_unavailable` | `Pipeline::tell_waiting` (`agents/roomlerd/src/media_share.rs:944`), through the same retrying sender as the owner's own notice |
+| it is kept | until the owner's next frame, unless a wait replaces it | until the owner's next frame (`Pipeline::on_frame`, `agents/roomlerd/src/media_share.rs:965`), unless a reason replaces it |
+| a later joiner hears | the reason | the time the wait has left, not the owner's whole wait, and nothing once that has run out (`try_join`, `agents/roomlerd/src/media_share.rs:1733`) |
 
 ⚠️ **A frame clears a kept reason too.** Only `NoopCapture` carries one, and it
 captures nothing, so a frame means a reopen found a capture after all: the
@@ -891,11 +890,10 @@ FFmpeg pump's transport flip reopens whatever it holds. Until #3423 the reason
 outlived that, and a viewer that joined later was told there was no picture
 while the picture moved.
 
-⚠️ An open tells the pipeline only where the pipeline already exists: the
-FFmpeg pump's first open (that pump registers first, so a viewer can join while
-a portal dialog is up), its transport-flip and error reopens, and the VP9
-pump's reopen. The VP9 pump's first open keeps the plain hook, because nobody
-can follow it yet. With `capture_stage` on (FR-135 R4b) the FFmpeg pump's
+⚠️ Every open of both DC pumps tells the pipeline: the first (a pump owns its
+pipeline before it, so a viewer can join while a portal dialog is up), the
+FFmpeg pump's transport-flip reopen, and both pumps' error reopens.
+With `capture_stage` on (FR-135 R4b) the FFmpeg pump's
 reopens run on its capture stage, with the same hook. Unchanged by #3423: an
 open blocks the owner's loop, so 10 s into one the pipeline reads stale
 (rc.443), and a viewer that joins after that evicts it and opens a capture of

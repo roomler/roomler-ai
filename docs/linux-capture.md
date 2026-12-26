@@ -2397,11 +2397,12 @@ not served, and its open falls through the capture cascade as a failed open
 does. Where the person's desktop is the only one, it reads the reason as a
 `backend_error`. On a device that also runs the daemon's virtual desktop (§2)
 it opens a capture of the virtual desktop instead, whose input can go
-elsewhere: [#3945](https://github.com/gjovanov/roomler-ai/issues/3945). The VP9 pump registers its
-shared pipeline (P5, `media_share`) only once its capture has opened, so while the
-request is pending the second viewer has nothing to join. The FFmpeg pump
-registers before its open, so a second viewer of the same profile follows the
-pending open instead, and since #3423 it is told the wait (§4.7). That holds for
+elsewhere: [#3945](https://github.com/gjovanov/roomler-ai/issues/3945). That is for a second viewer of another
+profile. One of the same profile follows the pending open instead: both DC pumps
+own their shared pipeline (P5, `media_share`) before they open (the VP9 pump
+since #5081), and since #3423 the second viewer is told the wait (§4.7). If the
+first viewer leaves while the dialog stands, the second one's own open takes the
+request over, and the person's answer goes to it. That holds for
 the open's first 10 s only: the open blocks the owner's loop, so after that the
 pipeline reads stale (rc.443), and the next viewer evicts it and opens its own.
 That is acceptable for a path where one person at the screen allows one share,
