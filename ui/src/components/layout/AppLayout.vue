@@ -718,7 +718,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useTheme, useDisplay } from 'vuetify'
 import { useAuth } from '@/composables/useAuth'
@@ -1026,9 +1026,9 @@ watch(
     // visibility. Fail-open: nav shows until the fetch lands (see
     // canSeeFleetNav); the server still enforces every action.
     if (tid) void tenantStore.fetchMyMembership(tid)
-    // Org SWITCH (not the immediate first fire — onMounted owns the
-    // initial fetch): reload the sidebar's rooms + unread badges for the
-    // new org; the old switcher left them showing the previous org.
+    // A CHANGE of org, from none too (a page load, once the org list lands):
+    // load the sidebar's rooms + unread badges for the new org. Not the
+    // immediate first fire: an org that is current already is onMounted's.
     if (tid && prevTid !== undefined && prevTid !== tid && caps.has('chat')) {
       // #4257 — the count runs over this org's rooms only (the store checks),
       // and a failed fetch leaves nothing to count.
@@ -1244,6 +1244,7 @@ async function onWsReconnected() {
 }
 
 onMounted(async () => {
+  const orgBefore = tenantStore.current?.id
   await tenantStore.fetchTenants()
   notificationStore.fetchUnreadCount()
   orgBadges.fetchSummary()
@@ -1252,7 +1253,13 @@ onMounted(async () => {
   window.addEventListener('ws:reconnected', onWsReconnected)
   // Fetch rooms and unread counts for current tenant — the chat module's;
   // skipped where the server does not mount it (FR-69 P9).
-  if (tenantId.value && caps.has('chat')) {
+  // #5269 — and skipped when the org list just made this org the current one:
+  // the watcher on the current org has asked for it then. The tick lets that
+  // watcher, and the one that follows the URL's org, run first.
+  await nextTick()
+  const org = tenantStore.current?.id
+  const watcherAsked = org !== orgBefore && org === tenantId.value
+  if (tenantId.value && !watcherAsked && caps.has('chat')) {
     // #4257 — a failed fetch leaves nothing to count, and no unhandled rejection.
     try {
       await roomStore.fetchRooms(tenantId.value)
