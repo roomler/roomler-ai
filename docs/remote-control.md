@@ -4513,6 +4513,7 @@ viewer was just told of. So the companion's verdict keeps "late" apart from "not
 | What the surfaces came to | The notice |
 |---|---|
 | no companion installed, nobody at the screen, or its start failed; and no panel and no notification | sent |
+| a Mac's daemon that runs as a person, with somebody else at the screen (#4054), and no panel | sent, though that person's app could show the question in a second session of theirs, such as Screen Sharing |
 | the companion's start ran out of its 2.5 s wait, or ended with no answer: it goes on, and the app may come up | none, and none from the verdict kept of it for 2 s |
 | the companion is up, and a Mac's road to it is closed: a worker or a per-user half that starts opens it | none |
 | the question was answered or withdrawn, or its socket closed, meanwhile | none |
@@ -4946,7 +4947,8 @@ P6b). A root daemon starts a system transient unit as the session's user
 manager, which waited on polkit and failed after 25 s (*"Failed to start
 transient service unit: Connection timed out"*), so a per-user host whose
 native panel could not open had no prompt at all. "Already running" now means
-the session user's own companion (`pgrep -u`), not anyone's.
+the session user's own companion (`pgrep -u`), not anyone's, and since #4054 on
+a Mac that of the person at the screen (`docs/desktop-companion.md` §10.4).
 
 ⚠️ The `.pending` marker is written in ALL cases, because it is also what
 `roomlerd consent --list` reads. `ConsentRequest.surface` is what stops the
