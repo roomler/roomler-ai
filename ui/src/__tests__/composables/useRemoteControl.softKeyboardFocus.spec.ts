@@ -33,7 +33,7 @@ const enters = (pointerType: string) =>
 async function keyboard() {
   const kbd = mount(MobileKeyboard, { props: { open: false }, attachTo: document.body })
   cleanup.push(() => kbd.unmount())
-  await kbd.setProps({ open: true })
+  await kbd.setProps({ open: true } as object)
   await nextTick()
   const field = kbd.get('textarea').element
   expect(document.activeElement).toBe(field)

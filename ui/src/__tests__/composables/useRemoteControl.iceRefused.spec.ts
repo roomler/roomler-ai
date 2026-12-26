@@ -176,6 +176,21 @@ describe('#5275 — an ICE server the browser refuses', () => {
     expect(urls.slice(1)).toEqual(['stun:relay.example:3478', 'turn:relay.example:3478?transport=udp', 'turn:other.example:3478', 'turn:other.example:3478?transport=udp'])
   })
 
+  it('the record keeps what was left out at the start when a relay handed over adds to it', async () => {
+    browser.refuses = (url) => url.startsWith('turns:')
+    const v = viewer()
+    await v.dial()
+    browser.refuses = (url) => url.startsWith('turns:') || url.endsWith('=tcp')
+    v.deliver({
+      t: 'rc:session.created',
+      session_id: S1,
+      agent_id: AGENT,
+      local_relay: { overlay_ip: '100.64.0.7', turn_port: 3479, username: 'u', credential: SECRET },
+    })
+    v.rc.disconnect()
+    expect(records()).toMatchObject([{ ice_refused: 'turns?transport=tcp,turn?transport=tcp' }])
+  })
+
   it('costs a browser that takes them all no peer more', async () => {
     const v = viewer()
     await v.dial()
@@ -191,7 +206,7 @@ describe('#5275 — no connection can be made at all', () => {
     expect(await v.dial()).toEqual([])
     expect(v.rc.phase.value).toBe('error')
     expect(v.rc.error.value).toMatch(/^This browser could not/)
-    expect(records()).toMatchObject([{ outcome: 'closed', error_code: 'browser_refused' }])
+    expect(records()).toMatchObject([{ outcome: 'closed', error_code: 'connect_failed' }])
   })
 
   it('and the next try starts a session', async () => {
