@@ -140,7 +140,7 @@ Two causes are no switch, and the hint names each of them instead (#3730, `wayla
 A failed arm is never told to "switch it on". It is already on, and its own
 error is the useful sentence.
 
-⚠️ **The probe dials Unix sockets only** (`x_server_query`, `mod.rs:2769`).
+⚠️ **The probe dials Unix sockets only** (`x_connect_local`, `mod.rs:3235`).
 `x11rb::connect` falls back to TCP `localhost:6000+N` when the socket is
 missing. Under WSL2's mirrored networking a localhost connect to a closed port
 hangs instead of being refused, and systemd's `/tmp` handling there had hidden

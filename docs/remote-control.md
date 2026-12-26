@@ -4919,7 +4919,26 @@ daemon had last started. Now the display is looked at when a question is asked
 | Wayland | none runs, or the read fails | no connect, which would start one: the companion, then the notification |
 | X11, or an environment that says neither | `DISPLAY` is set | the panel |
 | any | no `DISPLAY`, or the daemon's own virtual desktop | no panel, as before |
+| any | the display has no local socket on this host, or its server is not the session's own (below) | no panel: the companion, then the notification |
 
+- The panel uses the session's own X server, over its local socket: the abstract
+  name of the display that `DISPLAY` names, then its file, and never TCP
+  (`x_connect_local`, `agents/roomlerd/src/capture/mod.rs`). The server is the
+  session's own when it runs as the daemon's account or as root, which the daemon
+  asks the kernel before it sends anything (`Server`,
+  `agents/roomlerd/src/indicator/x11.rs`). On any other there is no panel, and one
+  warning in the log. Which desktop that gives the panel, on a per-user install:
+
+  | Desktop | A question is on |
+  |---|---|
+  | Wayland (GNOME, Plasma) with an Xwayland running | the panel |
+  | Wayland with none running | the companion |
+  | X11, the X server started by the person's own login (GNOME) | the panel |
+  | X11, with a display manager that runs the X server as root | the companion where the unit runs in a user namespace of its own ([`installation.md`](installation.md), "The sandbox is best-effort for a user unit"), else the panel |
+  | a `DISPLAY` that names a host (`ssh -X`) | the companion |
+
+  A display that nothing serves is refused at once. Where the companion is not up,
+  the notification and `roomlerd consent` are next, as for every question.
 - One question makes one connection, on a thread of its own, and never a second
   try. An Xwayland that ends between the look and the connect is started again by
   that connect, once, for one question.

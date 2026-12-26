@@ -3179,14 +3179,7 @@ fn x_has_xwayland_monitor(
 }
 
 /// Ask the X server on `display` one question. `None` when no Unix socket
-/// reaches it, or it refuses us.
-///
-/// ⚠️ Unix sockets ONLY — Xwayland is a local server. `x11rb::connect` falls
-/// back to TCP `localhost:6000+N` when the socket is missing, and where a
-/// localhost connect to a closed port hangs instead of being refused (WSL2's
-/// mirrored networking, with systemd's /tmp hiding WSLg's X0 socket) that
-/// fallback stalled this probe for over a minute, measured, in front of every
-/// capture open. A display reached over TCP is simply not probed.
+/// reaches it, or it refuses us ([`x_connect_local`]).
 #[cfg(all(
     target_os = "linux",
     any(feature = "scrap-capture", feature = "enigo-input")
@@ -3196,35 +3189,101 @@ pub(crate) fn x_server_query(
     ask: impl FnOnce(&x11rb::rust_connection::RustConnection, x11rb::protocol::xproto::Window) -> bool,
 ) -> Option<bool> {
     use x11rb::connection::Connection as _;
+    let (conn, screen) = x_connect_local(display, |_| Ok(())).ok()?;
+    let root = conn.setup().roots.get(screen)?.root;
+    Some(ask(&conn, root))
+}
+
+/// Why [`x_connect_local`] has no connection, in the words of what refused.
+#[cfg(all(
+    target_os = "linux",
+    any(
+        feature = "scrap-capture",
+        feature = "enigo-input",
+        feature = "viewer-indicator-x11"
+    )
+))]
+#[cfg_attr(not(feature = "viewer-indicator-x11"), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) enum NoXServer {
+    /// A server was reached, and the caller does not take it.
+    NotTaken(String),
+    /// None was reached, or it refused this client.
+    Failed(String),
+}
+
+/// Connect to the X server on `display` over its Unix sockets, the abstract
+/// name and then the file, as an X client does. `takes` is asked of each
+/// connection before anything is sent on it, and after an `Err` the next one
+/// is tried.
+///
+/// ⚠️ Unix sockets ONLY — Xwayland is a local server. `x11rb::connect` falls
+/// back to TCP `localhost:6000+N` when the socket is missing, and where a
+/// localhost connect to a closed port hangs instead of being refused (WSL2's
+/// mirrored networking, with systemd's /tmp hiding WSLg's X0 socket) that
+/// fallback stalled the capture's probe for over a minute, measured, in front
+/// of every capture open. A display reached over TCP is simply not probed, and
+/// has no consent panel (`indicator::x11`).
+#[cfg(all(
+    target_os = "linux",
+    any(
+        feature = "scrap-capture",
+        feature = "enigo-input",
+        feature = "viewer-indicator-x11"
+    )
+))]
+pub(crate) fn x_connect_local(
+    display: &str,
+    takes: impl Fn(&std::os::unix::net::UnixStream) -> Result<(), String>,
+) -> Result<(x11rb::rust_connection::RustConnection, usize), NoXServer> {
+    use std::os::linux::net::SocketAddrExt as _;
+    use std::os::unix::net::{SocketAddr, UnixStream};
     use x11rb::reexports::x11rb_protocol::parse_display::{ConnectAddress, parse_display};
     use x11rb::reexports::x11rb_protocol::xauth::get_auth;
     use x11rb::rust_connection::{DefaultStream, RustConnection};
 
-    let parsed = parse_display(Some(display)).ok()?;
+    let by_name = |path: &str| UnixStream::connect_addr(&SocketAddr::from_abstract_name(path)?);
+    let by_file = |path: &str| UnixStream::connect(path);
+    let ways: [&dyn Fn(&str) -> std::io::Result<UnixStream>; 2] = [&by_name, &by_file];
+
+    let failed = |e: &dyn std::fmt::Display| NoXServer::Failed(e.to_string());
+    let parsed = parse_display(Some(display)).map_err(|e| failed(&e))?;
+    let mut none = failed(&"the display names no local socket");
     for addr in parsed.connect_instruction() {
-        if !matches!(addr, ConnectAddress::Socket(_)) {
-            continue;
-        }
-        let Ok((stream, (family, address))) = DefaultStream::connect(&addr) else {
+        let ConnectAddress::Socket(path) = &addr else {
             continue;
         };
-        // The same auth lookup x11rb's own connect does; Xwayland under GNOME
-        // and KDE requires the session's cookie.
-        let (auth_name, auth_data) = get_auth(family, &address, parsed.display)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let conn = RustConnection::connect_to_stream_with_auth_info(
-            stream,
-            parsed.screen.into(),
-            auth_name,
-            auth_data,
-        )
-        .ok()?;
-        let root = conn.setup().roots.get(usize::from(parsed.screen))?.root;
-        return Some(ask(&conn, root));
+        for connect in ways {
+            let stream = match connect(path) {
+                Ok(stream) => stream,
+                Err(e) => {
+                    if !matches!(none, NoXServer::NotTaken(_)) {
+                        none = failed(&e);
+                    }
+                    continue;
+                }
+            };
+            if let Err(why) = takes(&stream) {
+                none = NoXServer::NotTaken(why);
+                continue;
+            }
+            let (stream, (family, address)) =
+                DefaultStream::from_unix_stream(stream).map_err(|e| failed(&e))?;
+            // The same auth lookup x11rb's own connect does; Xwayland under
+            // GNOME and KDE requires the session's cookie.
+            let (auth_name, auth_data) = get_auth(family, &address, parsed.display)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let screen = usize::from(parsed.screen);
+            return RustConnection::connect_to_stream_with_auth_info(
+                stream, screen, auth_name, auth_data,
+            )
+            .map(|conn| (conn, screen))
+            .map_err(|e| failed(&e));
+        }
     }
-    None
+    Err(none)
 }
 
 /// FR-80 — the reason a session will produce no pixels, carried by the
