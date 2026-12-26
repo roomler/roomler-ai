@@ -96,6 +96,9 @@ if [ "${1:-}" != --in-container ]; then
     calls=$here/install-sh-output-check.calls
     echo "install script: $script"
     echo "image: $image"
+    for i in "$image" $(case " $shells " in *" bash3.2 "*) echo bash:3.2 ;; esac); do
+        docker image inspect "$i" >/dev/null 2>&1 || bash "$here/three-tries.sh" docker pull -q "$i"
+    done
     # The verdict is the last line as well as docker's status: a docker CLI
     # that is a shim (WSL's is one) can answer 0 for a container that exited 1.
     log=$(mktemp)

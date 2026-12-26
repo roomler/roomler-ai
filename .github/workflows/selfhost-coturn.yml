@@ -57,7 +57,7 @@ jobs:
         run: |
           docker version --format 'engine {{.Server.Version}}'
           docker compose version
-          docker compose -f docker-compose.selfhost.yml --env-file "$RUNNER_TEMP/selfhost.env" pull --quiet
+          bash scripts/three-tries.sh docker compose -f docker-compose.selfhost.yml --env-file "$RUNNER_TEMP/selfhost.env" pull --quiet
 
       # Every step below runs however the one before it ended: each file's answer is its own.
       - name: docker-compose.selfhost.yml, with a public address

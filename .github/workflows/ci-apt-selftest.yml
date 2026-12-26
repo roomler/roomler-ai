@@ -129,7 +129,7 @@ jobs:
 
       - name: Pull the container image before any fault
         if: matrix.cell == 'runner-dead'
-        run: docker pull -q ubuntu:24.04
+        run: bash scripts/three-tries.sh docker pull -q ubuntu:24.04
 
       - name: Inject the fault and prove it took effect
         if: matrix.cell != 'healthy'
