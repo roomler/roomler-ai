@@ -1,0 +1,78 @@
+# Throwaway (#5302): every mutation of the change must turn its cells red.
+name: mutations-media-worker
+on:
+  push:
+    branches: [mut/media-worker-answers]
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - run: sudo apt-get update -q && sudo apt-get install -y -q cmake libclang-dev clang ninja-build python3-pip
+      - run: |
+          set +e; set -o pipefail
+          T="cargo test -p roomler-ai-mod-conference --lib media::room_manager"
+          $T 2>&1 | tail -40 | tee -a /tmp/r.txt; echo "MUT none rc=${PIPESTATUS[0]}" | tee -a /tmp/m.txt
+          for m in $(node mut/mutate.cjs list unit); do
+            node mut/mutate.cjs $m || { echo "MUT $m DID NOT APPLY" | tee -a /tmp/m.txt; continue; }
+            $T > /tmp/o.txt 2>&1; rc=$?
+            echo "MUT $m rc=$rc $(grep -E 'test result|^error' /tmp/o.txt | head -3 | tr '\n' ' ')" | tee -a /tmp/m.txt
+            grep -E "FAILED$|panicked|^the |expected" /tmp/o.txt | head -12 | tee -a /tmp/m.txt
+            git checkout -q -- crates
+          done
+          echo ======; cat /tmp/m.txt
+  wire:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    services:
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+    env:
+      ROOMLER__DATABASE__URL: mongodb://localhost:27019
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - run: sudo apt-get update -q && sudo apt-get install -y -q cmake libclang-dev clang ninja-build python3-pip
+      - run: |
+          docker run -d --name mongo-t -p 27019:27017 --ulimit nofile=64000:64000 mongo:7 --wiredTigerCacheSizeGB 0.5
+          for i in $(seq 1 40); do docker exec mongo-t mongosh --quiet --eval 'db.adminCommand({ping:1})' >/dev/null 2>&1 && break; sleep 2; done
+      - run: |
+          set +e
+          T="cargo test -p roomler-ai-tests conference_answer_tests"
+          $T > /tmp/o.txt 2>&1; echo "MUT none rc=$? $(grep -E 'test result: .* [1-9][0-9]* passed' /tmp/o.txt)" | tee -a /tmp/m.txt; grep -E "^test |^error" /tmp/o.txt | tee -a /tmp/m.txt
+          for m in $(node mut/mutate.cjs list wire); do
+            node mut/mutate.cjs $m || { echo "MUT $m DID NOT APPLY" | tee -a /tmp/m.txt; continue; }
+            $T > /tmp/o.txt 2>&1; rc=$?
+            echo "MUT $m rc=$rc" | tee -a /tmp/m.txt
+            grep -E "^test .*FAILED|panicked|^error" /tmp/o.txt | head -12 | tee -a /tmp/m.txt
+            git checkout -q -- crates
+          done
+          echo ======; cat /tmp/m.txt
+  ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.12 }
+      - run: cd ui && bun install --frozen-lockfile
+      - run: |
+          set +e
+          (cd ui && node ../mut/dbg.cjs && timeout 120 bunx vitest run src/__tests__/views/ConferenceViewNoAnswer.dbg.spec.ts -t "another call" 2>&1 | grep -aE "STEP|SEEN|^ *\"|timers=|✓|×|Error|Tests" | head -60; rm -f src/__tests__/views/ConferenceViewNoAnswer.dbg.spec.ts)
+          T="bunx vitest run src/__tests__/views/ConferenceViewNoAnswer.spec.ts"
+          (cd ui && $T) > /tmp/o.txt 2>&1; echo "MUT none rc=$? $(grep -E 'Tests ' /tmp/o.txt)" | tee -a /tmp/m.txt
+          for m in $(node mut/mutate.cjs list ui); do
+            node mut/mutate.cjs $m || { echo "MUT $m DID NOT APPLY" | tee -a /tmp/m.txt; continue; }
+            (cd ui && $T) > /tmp/o.txt 2>&1; rc=$?
+            echo "MUT $m rc=$rc $(grep -E 'Tests ' /tmp/o.txt)" | tee -a /tmp/m.txt
+            grep -E "^ *(×|FAIL)|AssertionError" /tmp/o.txt | sort -u | head -8 | tee -a /tmp/m.txt
+            git checkout -q -- ui
+          done
+          echo ======; cat /tmp/m.txt
