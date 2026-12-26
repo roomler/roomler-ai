@@ -3672,18 +3672,18 @@ jobs:
             exit 1
           fi
 
-      - name: DERP dialer — unit tests (#2512)
+      - name: DERP dialer — unit tests (#2512), and the hosts file at the daemon's end (#5247)
         # `derp.rs` compiles only under an overlay feature. Its suite already
         # runs in "Test agent under vp9-444" (`ssh-server` enables
         # `overlay-netstack`); this runs it under `overlay-l3` too, on the build
         # the step above makes. #2512's tests hold the dialer while the control
         # socket's verdict on the token is "refused", and pin that its OWN 401
         # never parks it (`/derp` answers 401 for any lookup error). They bind
-        # loopback only; no sudo. The build is the step above's, so this costs
+        # loopback only; no sudo but #5247's own. The build is the step above's, so this costs
         # only the run. A filter that matches nothing passes too, hence the
         # count check.
         run: |
-          cargo test -p roomlerd --features overlay-l3 --lib -- derp:: > derp-tests.txt 2>&1 \
+          cargo test -p roomlerd --features overlay-l3 --lib -- derp:: hosts_stop_tests:: --nocapture > derp-tests.txt 2>&1 \
             || { cat derp-tests.txt; exit 1; }
           cat derp-tests.txt
           grep -E 'test result: ok\. [1-9][0-9]* passed' derp-tests.txt
