@@ -999,8 +999,8 @@ per-user config), with one viewer on the daemon's row:
 Every re-created session waited the same 30 s, so each notice reached a session
 already gone, and the page blamed the network
 ([FR-43](fr/FR-43-macos-single-enrollment.md), the black rows). `scrap_open`
-(`agents/roomlerd/src/capture/mod.rs:5211`) now asks `tcc::has_gui_session`
-first, through `open_in_session` (`agents/roomlerd/src/capture/mod.rs:5227`).
+(`agents/roomlerd/src/capture/mod.rs:5270`) now asks `tcc::has_gui_session`
+first, through `open_in_session` (`agents/roomlerd/src/capture/mod.rs:5286`).
 Where it answers no, nothing runs that waits on a window server: TCC's
 preflight and request (`agents/roomlerd/src/capture/scrap_backend.rs:127`), the
 display wake (`agents/roomlerd/src/capture/scrap_backend.rs:177`) and
@@ -1075,7 +1075,7 @@ drives: the offer is the worker's when one attached during the consent wait,
 the root's when none did, and a session whose offer the root took never crosses
 after. The sentence:
 `capture::wayland_reason_tests::a_one_row_macs_no_display_hint_sends_the_viewer_to_no_row`
-(`agents/roomlerd/src/capture/mod.rs:4496`), and the files channel's:
+(`agents/roomlerd/src/capture/mod.rs:4555`), and the files channel's:
 `peer::files_channel_tests::a_one_row_macs_declined_files_channel_names_no_row`
 (`agents/roomlerd/src/peer.rs:18775`).
 
@@ -4919,7 +4919,28 @@ daemon had last started. Now the display is looked at when a question is asked
 | Wayland | none runs, or the read fails | no connect, which would start one: the companion, then the notification |
 | X11, or an environment that says neither | `DISPLAY` is set | the panel |
 | any | no `DISPLAY`, or the daemon's own virtual desktop | no panel, as before |
+| any | the display's local socket has no server that the panel takes (below) | no panel: the next surface that is there |
 
+- The panel uses the session's own X server, over its local socket: the abstract
+  name of the display that `DISPLAY` names, then its file, and never TCP
+  (`x_connect_local`, `agents/roomlerd/src/capture/mod.rs`). The server is the
+  session's own when it runs as the daemon's account or as root, as the kernel says
+  of the connection (`Server`, `agents/roomlerd/src/indicator/x11.rs`). Where a
+  question then is:
+
+  | The daemon's `DISPLAY` | A question is on |
+  |---|---|
+  | Per-user daemon, Wayland (GNOME, Plasma) with an Xwayland running | the panel |
+  | Per-user daemon, Wayland with none running | the companion |
+  | Per-user daemon, X11, the X server started by the person's own login (GNOME) | the panel |
+  | Per-user daemon, X11, a login screen that runs the X server as root | the companion where the unit runs in a user namespace of its own, which has no number for root ([`installation.md`](installation.md), "The sandbox is best-effort for a user unit"), else the panel |
+  | One that names a host (`ssh -X`) | where that person is also signed in at this machine's own screen: the companion there, then the notification. Else `roomlerd consent` alone answers, because neither of the two comes up |
+  | A container that is given the host's X socket, its daemon root and the X server a person's | `roomlerd consent` alone: a container has neither the companion nor the notification |
+  | A root daemon with a `DISPLAY` set by hand, on a person's X server | the companion, as for every root daemon |
+
+  A display that nothing serves is refused at once. Where there is no panel, the log
+  says why. Where the companion is not up, the notification and `roomlerd consent`
+  are next, as for every question.
 - One question makes one connection, on a thread of its own, and never a second
   try. An Xwayland that ends between the look and the connect is started again by
   that connect, once, for one question.
@@ -4975,9 +4996,9 @@ scale. Drawn at 1×, the panel came out at about 9-px text on a 4K desktop at
 KDE's 2.7×, with its buttons a third of their size (measured on real hardware,
 Plasma 6.6). It now reads `Xft.dpi` from the resources the desktop publishes
 for X11 clients and shows the same drawing at `round(dpi / 96)`, between 1 and
-4 (`scale`, `agents/roomlerd/src/indicator/x11.rs:82`). The drawing is painted
+4 (`scale`, `agents/roomlerd/src/indicator/x11.rs:105`). The drawing is painted
 at 1× into a pixmap, scaled up nearest-neighbour, and written in requests the
-server takes (`blit`, `:494`); a click maps back to the 1× layout. Measured:
+server takes (`blit`, `:761`); a click maps back to the 1× layout. Measured:
 KDE at `Xft.dpi` 259 draws at 3× and GNOME at 192 at 2×, the size of the
 companion's own prompt, and **Approve** on the scaled panel granted the
 session. At 1× nothing changes. `ROOMLERD_CONSENT_PANEL_SCALE` overrides the
