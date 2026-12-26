@@ -309,12 +309,12 @@ impl Display {
     /// display (the module docs' "Whose X server"). One warning where there is
     /// a server and it is not the session's own.
     fn connect(&self) -> Result<(RustConnection, usize), String> {
-        let display = self.name().ok_or("this process has no DISPLAY")?;
+        let name = self.name().ok_or("this process has no DISPLAY")?;
         let is_ours = |connection: &UnixStream| self.server.is_ours(connection);
-        crate::capture::x_connect_local(&display, is_ours).map_err(|none| match none {
+        crate::capture::x_connect_local(&name, is_ours).map_err(|none| match none {
             NoXServer::NotTaken(why) => {
                 tracing::warn!(
-                    %display, %why,
+                    display = %name, %why,
                     "x11 consent panel: the server of this X display is not the session's own, \
                      so the panel is not shown on it"
                 );
