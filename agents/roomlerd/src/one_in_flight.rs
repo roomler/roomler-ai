@@ -228,7 +228,7 @@ impl<T: Clone + Send + 'static> OneInFlight<T> {
 
     /// #3471 — how long the lookup running now has been out: `None` when none
     /// runs. For whoever says in the log that one hangs.
-    #[cfg(any(all(any(target_os = "linux", windows), feature = "recording"), test))]
+    #[cfg(all(any(target_os = "linux", windows), feature = "recording"))]
     fn out_for(&self) -> Option<Duration> {
         self.last
             .lock()
@@ -364,6 +364,7 @@ impl<T: Clone + Send + 'static> Remembered<T> {
     }
 
     /// [`OneInFlight::out_for`].
+    #[cfg(all(any(target_os = "linux", windows), feature = "recording"))]
     pub(crate) fn out_for(&self) -> Option<Duration> {
         self.lookups.out_for()
     }

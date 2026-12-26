@@ -203,7 +203,7 @@ impl RecordingManager {
     }
 
     /// (Tests) The recorder of `identity` said that its folder is `dir`.
-    #[cfg(all(test, any(target_os = "linux", windows)))]
+    #[cfg(all(test, windows))]
     pub(crate) fn knows_the_folder(&self, identity: Identity, dir: &Path) {
         let choice = folder::FolderChoice {
             dir: dir.to_path_buf(),
