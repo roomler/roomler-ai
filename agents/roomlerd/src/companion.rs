@@ -2126,6 +2126,7 @@ enum TrayStep {
     Running,
     Account,
     Launchctl,
+    Open,
 }
 
 #[cfg(target_os = "macos")]
@@ -2136,6 +2137,7 @@ impl TrayStep {
             2 => Self::Running,
             3 => Self::Account,
             4 => Self::Launchctl,
+            5 => Self::Open,
             _ => Self::Bundle,
         }
     }
@@ -2148,6 +2150,9 @@ impl TrayStep {
             Self::Running => "the process list (`pgrep`)",
             Self::Account => "the account database (whose account owns the console)",
             Self::Launchctl => "launchd (`launchctl kickstart`)",
+            Self::Open => {
+                "the app's opening in the person's session (`launchctl asuser`, `sudo`, `open`)"
+            }
         }
     }
 }
@@ -2155,8 +2160,9 @@ impl TrayStep {
 /// #3858 — the blocking steps of the macOS tray's start for a prompt: whether
 /// the app is installed, whose tray it is (who owns the console), whether that
 /// person's tray runs (the process list), whether the account is a person's
-/// (the account database) and launchd's start of the LaunchAgent. Each is a seam
-/// a test stands in; the daemon's are [`TraySteps::real`].
+/// (the account database) and launchd's start of the LaunchAgent, or the app's
+/// opening for a person who has none. Each is a seam a test stands in; the
+/// daemon's are [`TraySteps::real`].
 #[cfg(target_os = "macos")]
 #[derive(Clone)]
 struct TraySteps {
@@ -2165,6 +2171,9 @@ struct TraySteps {
     running: std::sync::Arc<RunningStep>,
     account: std::sync::Arc<AccountStep>,
     launchctl: std::sync::Arc<LaunchctlStep>,
+    /// Whether this daemon is root, which alone may open the app in another
+    /// person's session ([`open_the_app`]).
+    as_root: bool,
 }
 
 /// Whether the app bundle is installed.
@@ -2188,20 +2197,30 @@ type LaunchctlStep =
 impl TraySteps {
     /// The daemon's own steps.
     fn real() -> Self {
-        const BUNDLE: &str = "/Applications/Roomler.app";
         Self {
-            installed: std::sync::Arc::new(|| std::path::Path::new(BUNDLE).exists()),
+            installed: std::sync::Arc::new(|| std::path::Path::new(MAC_BUNDLE).exists()),
             console: std::sync::Arc::new(person_at_the_screen),
             running: std::sync::Arc::new(companion_running_for_uid),
             account: std::sync::Arc::new(a_persons_account),
             launchctl: std::sync::Arc::new(|mut cmd: std::process::Command| cmd.output()),
+            // SAFETY: `geteuid` reads the caller's own credentials; it cannot fail.
+            as_root: unsafe { libc::geteuid() } == 0,
         }
     }
 }
 
+/// Where the package puts the app, one for every account of the Mac.
+#[cfg(target_os = "macos")]
+const MAC_BUNDLE: &str = "/Applications/Roomler.app";
+
+/// What `launchctl` exits with when launchd knows no such service in the domain
+/// it was asked about (`Could not find service`).
+#[cfg(target_os = "macos")]
+const NO_SUCH_SERVICE: i32 = 113;
+
 /// The macOS tray's start, blocking, on the start in flight's thread: its
 /// steps in order, each recorded in `at` as it begins. `Started` only when
-/// launchctl exited 0.
+/// launchctl, or the app's opening, exited 0.
 ///
 /// #4054 — the tray is the person's at the screen, as on Linux: who that is
 /// comes first, and the process list is asked for their app alone. Asked for
@@ -2241,13 +2260,58 @@ fn start_tray(
     kickstart.args(["kickstart", "-k", &target]);
     step(TrayStep::Launchctl);
     let out = (steps.launchctl)(kickstart).map_err(|e| format!("spawning launchctl: {e}"))?;
+    if out.status.success() {
+        return Ok(EnsureOutcome::Started);
+    }
+    let refused = format!(
+        "launchctl kickstart {target} failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    if !steps.as_root || out.status.code() != Some(NO_SUCH_SERVICE) {
+        return Err(refused);
+    }
+    // They may have left since the first look, and an app opened for somebody
+    // who is not there shows the question to nobody.
+    step(TrayStep::Open);
+    if !matches!((steps.console)(), Ok(now) if now == uid) {
+        return Err(format!(
+            "{refused}; the app was not opened, as uid {uid} is not at the screen any more"
+        ));
+    }
+    let out = (steps.launchctl)(open_the_app(uid))
+        .map_err(|e| format!("{refused}; spawning launchctl to open the app: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "launchctl kickstart {target} failed: {}",
+            "{refused}; opening the app for uid {uid} failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
     Ok(EnsureOutcome::Started)
+}
+
+/// #4054 — the installed app, opened in the session of `uid`, the person at the
+/// screen, as that person. The package puts the app's LaunchAgent into the home
+/// of whoever was at the screen when it was installed
+/// (`packaging/macos/postinstall`), so for anybody else launchd knows none. They
+/// get the app for this question, and it is told so (#3887). Nothing is written
+/// into their home, and a login starts no app for them, as before.
+///
+/// `asuser` joins the person's session and `sudo -u` makes it theirs, as the
+/// supervisor starts their screen worker (`macos_supervisor::spawn_worker`). The
+/// environment is emptied first: `open` hands its own on to the app, and `sudo`
+/// passes some of what it is given (`env_keep`). `sudo` then sets the person's,
+/// their home among it. `-g`: what the person works in keeps the focus, as with
+/// launchd's start.
+#[cfg(target_os = "macos")]
+fn open_the_app(uid: u32) -> std::process::Command {
+    let mut cmd = std::process::Command::new("/bin/launchctl");
+    cmd.env_clear();
+    cmd.arg("asuser").arg(uid.to_string());
+    cmd.args(["/usr/bin/sudo", "-n", "-H", "-u"])
+        .arg(format!("#{uid}"));
+    cmd.args(["/usr/bin/open", "-g", "-a", MAC_BUNDLE, "--args"]);
+    cmd.arg(roomler_node_core::companion_autostart::FOR_PROMPT_ARG);
+    cmd
 }
 
 /// #4054 — the uid of the person whose tray shows this daemon's questions: the
@@ -4043,8 +4107,11 @@ mod tray_start_tests {
         );
         assert!(ran.argvs().is_empty());
 
+        // A daemon that runs as the person: root's has one more road for this
+        // answer (`a_person_with_no_launch_agent_gets_the_app_opened`).
         let ran = Ran::default();
         let mut refused = steps(None, &held, &ran);
+        refused.as_root = false;
         refused.launchctl = {
             let ran = ran.clone();
             Arc::new(
@@ -4167,6 +4234,102 @@ mod tray_start_tests {
         let why = ask(setup).expect_err("Setup Assistant");
         assert!(why.contains("system account _mbsetupuser"), "{why}");
         assert!(mac.kickstarted().is_empty(), "nothing was started");
+    }
+
+    /// #4054 — launchd has the app's LaunchAgent only for the person who was at
+    /// the screen when it was installed. For anybody else root opens the
+    /// installed app in their session, as them, told that it is for a prompt,
+    /// with nothing of the daemon's own environment. Once a question: the app
+    /// that came up answers the next one.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_person_with_no_launch_agent_gets_the_app_opened() {
+        use on_mac::{ANA, BEN, TwoPeople};
+        let rt = runtime();
+        let mac = TwoPeople::with_the_app_of(ANA).only_with_a_launch_agent(ANA);
+        let ask = || {
+            start_on_a_worker(&rt, &StandIn::new(mac.steps()), RUNS_WITHIN)
+                .expect("a start in time is answered")
+                .0
+        };
+        mac.at_the_screen(BEN);
+        assert_eq!(ask(), Ok(EnsureOutcome::Started));
+        assert_eq!(mac.kickstarted(), ["gui/502/com.roomler.desktop"], "first");
+        assert_eq!(
+            mac.opened(),
+            [
+                "/bin/launchctl asuser 502 /usr/bin/sudo -n -H -u #502 /usr/bin/open -g -a \
+                 /Applications/Roomler.app --args --for-prompt"
+            ],
+            "the installed app, in ben's session, as ben"
+        );
+        let cmd = format!("{:?}", open_the_app(BEN));
+        assert!(cmd.starts_with("env -i \"/bin/launchctl\""), "{cmd}");
+        assert_eq!(ask(), Ok(EnsureOutcome::AlreadyRunning));
+        assert_eq!(mac.opened().len(), 1, "one opening");
+    }
+
+    /// #4054 — root opens the app for the person at the screen and nobody else,
+    /// and only where launchd knows no such service: not for a kickstart that
+    /// failed any other way, not once they have left (somebody else at the
+    /// screen, or the login window), and never from a daemon that runs as a
+    /// person. An opening that fails is no start, and says both reasons.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_app_is_opened_for_nobody_else() {
+        use on_mac::{ANA, BEN, TwoPeople};
+        let rt = runtime();
+        let ask = |mac: &TwoPeople, taken: TraySteps| {
+            mac.at_the_screen(BEN);
+            start_on_a_worker(&rt, &StandIn::new(taken), RUNS_WITHIN)
+                .expect("a start in time is answered")
+                .0
+                .expect_err("no start")
+        };
+        let no_agent = || TwoPeople::with_the_app_of(ANA).only_with_a_launch_agent(ANA);
+
+        let mac = no_agent();
+        let mut other = mac.steps();
+        other.launchctl = Arc::new(
+            |_: std::process::Command| -> std::io::Result<std::process::Output> {
+                Ok(exited(125, "Domain does not support specified action\n"))
+            },
+        );
+        let why = ask(&mac, other);
+        assert!(why.ends_with("does not support specified action"), "{why}");
+
+        for next in [ANA, 0] {
+            let mac = no_agent();
+            let mut left = mac.steps();
+            left.account = {
+                let mac = mac.clone();
+                Arc::new(move |_: u32| -> Result<()> {
+                    mac.at_the_screen(next);
+                    Ok(())
+                })
+            };
+            let why = ask(&mac, left);
+            assert!(
+                why.contains("uid 502 is not at the screen any more"),
+                "{why}"
+            );
+            assert!(mac.opened().is_empty(), "{next}");
+        }
+
+        let mac = no_agent();
+        let mut as_a_person = mac.steps();
+        as_a_person.as_root = false;
+        let why = ask(&mac, as_a_person);
+        assert!(why.contains("Could not find service"), "{why}");
+        assert!(mac.opened().is_empty());
+
+        let mac = no_agent().where_nothing_opens();
+        let why = ask(&mac, mac.steps());
+        assert!(
+            why.contains("Could not find service") && why.ends_with("uid 502 failed: no session"),
+            "{why}"
+        );
+        assert_eq!(mac.opened().len(), 1, "tried once");
     }
 
     /// #4054 — each person's verdicts are a store of their own, the same one at
@@ -4397,14 +4560,17 @@ mod tray_start_tests {
             Account,
             /// launchd (`launchctl kickstart`).
             Launchctl,
+            /// The app's opening, where launchd knows no such service.
+            Open,
         }
 
         /// Each step a test holds up, and a word its refusal names it by.
-        pub(super) const HELD: [(Step, &str); 4] = [
+        pub(super) const HELD: [(Step, &str); 5] = [
             (Step::Running, "pgrep"),
             (Step::Console, "/dev/console"),
             (Step::Account, "account database"),
-            (Step::Launchctl, "launchctl"),
+            (Step::Launchctl, "launchctl kickstart"),
+            (Step::Open, "opening"),
         ];
 
         /// The start on a Mac with the app installed, `ana` (uid 501) at the
@@ -4436,12 +4602,27 @@ mod tray_start_tests {
                 }),
                 launchctl: Arc::new(
                     move |cmd: std::process::Command| -> std::io::Result<std::process::Output> {
-                        holds(Step::Launchctl, &at_launchctl);
+                        let opens = is_an_opening(&cmd);
+                        let at = if opens { Step::Open } else { Step::Launchctl };
+                        holds(at, &at_launchctl);
                         ran.record(&cmd);
+                        if hold == Some(Step::Open) && !opens {
+                            return Ok(exited(NO_SUCH_SERVICE, NOT_FOUND));
+                        }
                         Ok(exited(0, ""))
                     },
                 ),
+                as_root: true,
             }
+        }
+
+        /// launchd's answer about a service it does not know.
+        const NOT_FOUND: &str = "Could not find service \"com.roomler.desktop\"\n";
+
+        /// Whether `cmd` opens the app ([`open_the_app`]), or asks launchd to
+        /// start it.
+        fn is_an_opening(cmd: &std::process::Command) -> bool {
+            cmd.get_args().next().is_some_and(|verb| verb == "asuser")
         }
 
         /// #3884, #3888 — the start on a Mac that is `host`: the app (each
@@ -4471,6 +4652,7 @@ mod tray_start_tests {
                         Ok(exited(0, ""))
                     },
                 ),
+                as_root: true,
             }
         }
 
@@ -4483,6 +4665,10 @@ mod tray_start_tests {
             apps: Arc<Mutex<Vec<u32>>>,
             asked: Arc<Mutex<Vec<u32>>>,
             ran: Ran,
+            /// Who alone has the app's LaunchAgent; `None`: both.
+            agent: Option<u32>,
+            /// Whether an opening of the app fails.
+            nothing_opens: bool,
         }
 
         /// The person whose app runs, and the other one.
@@ -4493,14 +4679,16 @@ mod tray_start_tests {
             of.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
-        /// The uid in a kickstart's `gui/<uid>/<label>`.
-        fn whose_domain(cmd: &std::process::Command) -> u32 {
-            let service = cmd.get_args().last().expect("a service");
-            let service = service.to_str().expect("text");
-            let uid = service
-                .strip_prefix("gui/")
-                .and_then(|s| s.split('/').next());
-            uid.and_then(|u| u.parse().ok()).expect("gui/<uid>/<label>")
+        /// Whom a launchctl is about: the uid in a kickstart's
+        /// `gui/<uid>/<label>`, or the one an opening joins the session of.
+        fn whose(cmd: &std::process::Command) -> u32 {
+            let args: Vec<&str> = cmd.get_args().filter_map(|a| a.to_str()).collect();
+            let uid = if is_an_opening(cmd) {
+                args.get(1).copied()
+            } else {
+                args.last().and_then(|service| service.split('/').nth(1))
+            };
+            uid.and_then(|u| u.parse().ok()).expect("a uid")
         }
 
         impl TwoPeople {
@@ -4511,7 +4699,22 @@ mod tray_start_tests {
                     apps: Arc::new(Mutex::new(vec![uid])),
                     asked: Arc::default(),
                     ran: Ran::default(),
+                    agent: None,
+                    nothing_opens: false,
                 }
+            }
+
+            /// Installed with `uid` at the screen, so that nobody else has the
+            /// app's LaunchAgent.
+            pub(super) fn only_with_a_launch_agent(mut self, uid: u32) -> Self {
+                self.agent = Some(uid);
+                self
+            }
+
+            /// Every opening of the app fails.
+            pub(super) fn where_nothing_opens(mut self) -> Self {
+                self.nothing_opens = true;
+                self
             }
 
             /// A fast user switch: `uid` is at the screen now, and whoever was
@@ -4536,6 +4739,15 @@ mod tray_start_tests {
                     .collect()
             }
 
+            /// Each opening of the app, its whole command line.
+            pub(super) fn opened(&self) -> Vec<String> {
+                let argvs = self.ran.argvs().into_iter();
+                argvs
+                    .filter(|argv| argv.get(1).is_some_and(|verb| verb == "asuser"))
+                    .map(|argv| argv.join(" "))
+                    .collect()
+            }
+
             /// A root daemon's start there, with the app installed.
             pub(super) fn steps(&self) -> TraySteps {
                 let (at_console, at_running, at_launchctl) =
@@ -4551,10 +4763,19 @@ mod tray_start_tests {
                     launchctl: Arc::new(
                         move |cmd: std::process::Command| -> std::io::Result<std::process::Output> {
                             at_launchctl.ran.record(&cmd);
-                            lock(&at_launchctl.apps).push(whose_domain(&cmd));
+                            let uid = whose(&cmd);
+                            if is_an_opening(&cmd) {
+                                if at_launchctl.nothing_opens {
+                                    return Ok(exited(1, "no session\n"));
+                                }
+                            } else if at_launchctl.agent.is_some_and(|only| only != uid) {
+                                return Ok(exited(NO_SUCH_SERVICE, NOT_FOUND));
+                            }
+                            lock(&at_launchctl.apps).push(uid);
                             Ok(exited(0, ""))
                         },
                     ),
+                    as_root: true,
                 }
             }
         }
