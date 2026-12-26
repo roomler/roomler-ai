@@ -771,12 +771,12 @@ impl RoomManager {
         };
 
         // All the flag changes at once, not one round trip after another: the
-        // turn is held until they land, and a `media:consume` forwarded from
-        // the other pod for this viewer waits on it within the bus deadline
-        // (`RPC_DEADLINE`, 2 s). One at a time, a report flipping 49 tiles on a
-        // busy worker could outlast that, and a missed deadline prunes a live
-        // owner's claim. The requests touch different consumers, so their order
-        // does not matter.
+        // turn is held until they land, and a `media:consume` for this viewer
+        // waits for the turn within its own bound (`ANSWER_WITHIN`, 3 s). One
+        // at a time, a report flipping 49 tiles on a busy worker could outlast
+        // that, and the viewer would lose another person's track to it. The
+        // requests touch different consumers, so their order does not
+        // matter.
         let asked: Vec<ConsumerId> = changes.iter().map(|(consumer, _)| consumer.id()).collect();
         let results = question
             .answer(futures::future::join_all(changes.into_iter().map(

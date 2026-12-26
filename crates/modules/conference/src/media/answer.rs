@@ -25,17 +25,24 @@ use tracing::{info, warn};
 /// How long one step of a person's message waits for the worker.
 ///
 /// A page waits 10 s for the answer to what it asked (`ui/src/stores/ws.ts`
-/// `waitForMessage`), and the first track of a join waits for two steps: its
-/// transport's connect, sent just before it, and the produce itself. Both
-/// bounds and the way there and back fit into those 10 s, so the page hears
-/// from the server why its track did not start, and does not have to guess it
-/// from silence. A worker that is well answers in milliseconds.
+/// `waitForMessage`). The first track of a join waits for two steps: its
+/// transport's connect, sent just before it, and the produce itself. For a
+/// person who is alone in the call both bounds and the way there and back fit
+/// into those 10 s, so the page hears from the server why its track did not
+/// start. With others in the call two more steps can be ahead of these: the
+/// page asks for the first of the others' tracks and reports its view before
+/// its camera is open. If the worker answers none of the four, that is 12 s,
+/// and the page's own wait ends first, with words of its own. A worker that is
+/// well answers in milliseconds.
 pub const ANSWER_WITHIN: Duration = Duration::from_secs(3);
 
 /// How long a request that was given up may still be answered. After it the
 /// task lets go of the handles it holds: a request that is never answered would
 /// otherwise keep its participant's transport, and the transport's ports, for
-/// the life of the process.
+/// the life of the process. What an even later answer brings has no handle on
+/// this side: it stays in the worker until what holds it closes there, a track
+/// with its transport and a transport with its router. A router has nothing
+/// that holds it, and stays.
 const LATE_WITHIN: Duration = Duration::from_secs(120);
 
 /// The media worker did not answer in time. Its words are what the person
