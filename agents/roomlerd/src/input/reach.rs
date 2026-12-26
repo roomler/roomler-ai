@@ -17,6 +17,9 @@
 //! pure ([`decide`]) so its table is testable; [`told`] gathers the facts,
 //! unless P1's kill switch is off on Linux, which tells nothing (P1a).
 
+#[cfg(all(target_os = "linux", feature = "enigo-input"))]
+use crate::xwayland::{cmdline_serves, display_number, xwayland_serves};
+
 /// How far a controller's input reaches on this desktop. Additive on the
 /// wire: an older viewer ignores the message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,21 +393,6 @@ fn x_server_if_running() -> XServer {
     XServer::Absent
 }
 
-/// Is an Xwayland process serving display `:number`? Read from `/proc` (its
-/// `comm` and command line, which a sandboxed daemon may read), never by
-/// connecting.
-#[cfg(all(target_os = "linux", feature = "enigo-input"))]
-fn xwayland_serves(number: &str) -> bool {
-    let Ok(procs) = std::fs::read_dir("/proc") else {
-        return false;
-    };
-    procs.flatten().any(|p| {
-        let path = p.path();
-        std::fs::read_to_string(path.join("comm")).is_ok_and(|c| c.trim() == "Xwayland")
-            && std::fs::read(path.join("cmdline")).is_ok_and(|c| cmdline_serves(&c, number))
-    })
-}
-
 #[cfg(all(target_os = "linux", feature = "enigo-input"))]
 fn x_server() -> XServer {
     let Some(display) = std::env::var_os("DISPLAY") else {
@@ -518,31 +506,6 @@ fn kwin_granted() -> bool {
     // grant measured on the lab was `XwaylandEisNoPromptApps=roomlerd`.
     let me = std::fs::read_to_string("/proc/self/comm").unwrap_or_default();
     kwinrc_grants(&user, &system, me.trim())
-}
-
-/// `":0"` / `":0.0"` / `"unix:1"` → the display number. `None` for anything
-/// else (a TCP display is never Xwayland's).
-#[cfg_attr(
-    not(all(target_os = "linux", feature = "enigo-input")),
-    allow(dead_code)
-)]
-fn display_number(display: &str) -> Option<&str> {
-    let (host, rest) = display.rsplit_once(':')?;
-    if !(host.is_empty() || host == "unix") {
-        return None;
-    }
-    let number = rest.split('.').next()?;
-    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(number)
-}
-
-/// Does a NUL-separated command line serve display `:number`?
-#[cfg_attr(
-    not(all(target_os = "linux", feature = "enigo-input")),
-    allow(dead_code)
-)]
-fn cmdline_serves(cmdline: &[u8], number: &str) -> bool {
-    let want = format!(":{number}");
-    cmdline.split(|b| *b == 0).any(|a| a == want.as_bytes())
 }
 
 /// The pure half of [`xwayland_ei_route`]: from an Xwayland's NUL-separated
@@ -689,6 +652,8 @@ pub fn payload(r: &InputReach) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(all(target_os = "linux", feature = "enigo-input")))]
+    use crate::xwayland::cmdline_serves;
 
     fn linux(x: XServer) -> Facts {
         Facts {
@@ -1009,16 +974,6 @@ mod tests {
             "roomlerd"
         ));
         assert!(!kwinrc_grants(lab, "", ""), "no name of our own, no grant");
-    }
-
-    #[test]
-    fn display_numbers_are_parsed_and_tcp_displays_refused() {
-        assert_eq!(display_number(":0"), Some("0"));
-        assert_eq!(display_number(":12.0"), Some("12"));
-        assert_eq!(display_number("unix:1"), Some("1"));
-        assert_eq!(display_number("10.0.0.1:0"), None);
-        assert_eq!(display_number(":x"), None);
-        assert_eq!(display_number(""), None);
     }
 
     #[test]

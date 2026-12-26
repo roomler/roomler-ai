@@ -154,6 +154,10 @@ pub struct ViewerIndicator {
     /// `ConsentSender` for an answer to go to.
     #[cfg(all(target_os = "linux", feature = "portal-capture"))]
     notify: Option<notify::Prompts>,
+    /// #2029 — a test's own panel that opens for a question, asked before the
+    /// platform's, on every lane ([`x11_ask::stand_in`]).
+    #[cfg(test)]
+    per_question: Option<x11_ask::Panel<x11_ask::stand_in::Screens>>,
 }
 
 impl ViewerIndicator {
@@ -176,6 +180,8 @@ impl ViewerIndicator {
             registry,
             kill_tx: Some(kill_tx),
             recordings: Default::default(),
+            #[cfg(test)]
+            per_question: None,
         })
     }
 
@@ -194,6 +200,8 @@ impl ViewerIndicator {
             recordings: Default::default(),
             #[cfg(all(target_os = "linux", feature = "portal-capture"))]
             notify: None,
+            #[cfg(test)]
+            per_question: None,
         }
     }
 
@@ -270,8 +278,45 @@ impl ViewerIndicator {
     /// before. The answer carries `native` and the fields of the caller's
     /// per-prompt line ([`session_panel::Prompted`]).
     pub async fn show_prompt(&self, view: PromptView) -> session_panel::Prompted {
-        let own = view.clone();
-        session_panel::chain(&session_panel::TheRoad, &view, || self.own_panel(own)).await
+        self.start_prompt(view).await
+    }
+
+    /// #2029 — [`Self::show_prompt`], to be started now and waited for later.
+    /// Today its panel is asked when it is waited for.
+    pub fn start_prompt(
+        &self,
+        view: PromptView,
+    ) -> futures::future::BoxFuture<'static, session_panel::Prompted> {
+        #[cfg(test)]
+        if let Some(panel) = &self.per_question {
+            return Self::once_answered(panel.start(view.clone()), view);
+        }
+        let ind = self.clone();
+        Box::pin(async move {
+            let own = view.clone();
+            session_panel::chain(&session_panel::TheRoad, &view, || ind.own_panel(own)).await
+        })
+    }
+
+    /// #2029 — nothing but `panel`: a test's own that opens for a question.
+    #[cfg(test)]
+    pub(crate) fn asking_on(panel: x11_ask::stand_in::Screens, consent_tx: ConsentSender) -> Self {
+        Self {
+            per_question: Some(x11_ask::Panel::new(panel, consent_tx)),
+            ..Self::disabled()
+        }
+    }
+
+    /// The chain for a panel asked already ([`x11_ask::Asking`]).
+    #[cfg(test)]
+    fn once_answered(
+        asking: x11_ask::Asking,
+        view: PromptView,
+    ) -> futures::future::BoxFuture<'static, session_panel::Prompted> {
+        Box::pin(async move {
+            let own = asking.answer().await;
+            session_panel::chain(&session_panel::TheRoad, &view, || own).await
+        })
     }
 
     /// FR-93 P6f — the last on-screen surface: the question as a desktop
@@ -346,6 +391,10 @@ impl ViewerIndicator {
             host.hide_panel(session_hex);
         }
         self.inner.dismiss(session_hex);
+        #[cfg(test)]
+        if let Some(panel) = &self.per_question {
+            panel.dismiss(session_hex);
+        }
         #[cfg(all(target_os = "linux", feature = "portal-capture"))]
         if let Some(n) = &self.notify {
             n.dismiss(session_hex);
@@ -580,6 +629,16 @@ use win::Inner;
 /// Linux stays with the desktop companion, which already provides it.
 #[cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
 mod x11;
+
+/// #2029 — the X11 panel's connection, its cells and what they run against.
+#[cfg(test)]
+pub(crate) mod x11_ask;
+
+/// #2029 — whether this build's panel opens for a question, so that a
+/// question's surfaces go up beside the signalling loop. None does.
+pub(crate) fn panel_opens_for_a_question() -> bool {
+    false
+}
 
 /// FR-27 — the macOS consent panel. Prompt only, same split as X11.
 ///

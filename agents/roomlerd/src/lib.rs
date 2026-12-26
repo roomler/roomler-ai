@@ -383,6 +383,9 @@ pub mod win_token;
 /// #2187 — the control WS and DERP dial the server's remembered address
 /// (`tunnel_core::ctl_dns`), so a dead exit DNS can never keep them offline.
 pub mod ws_connect;
+/// FR-93 P2b, #2029 — whether an Xwayland serves a display, asked without
+/// connecting to it, since the connection can be what starts one.
+pub(crate) mod xwayland;
 
 /// P5 exit-node crash-safety (A2) — synchronously purge what the overlay leaves
 /// in the host as a process ends: the split-default routes, the peer/subnet
