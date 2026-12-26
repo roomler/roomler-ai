@@ -3900,6 +3900,20 @@ keyboard button, the toolbar's ▾ and the phone's own key close the keyboard. T
 browser moves no focus here: the picture prevents the default of each press. With
 the keyboard open and the pointer inside, a key has one owner as in the table above.
 
+**Each of the three closes it in its own way** (#5277):
+
+| What the person does | What the page gets | How it closes |
+|---|---|---|
+| presses the keyboard button | a press, then a click | the press leaves the focus in the field while the keyboard is open, and the click closes it. Without that the field's blur closed it, and the click of the same press opened it again |
+| presses the toolbar's ▾ | a press | the press closes it |
+| uses the phone's Back key or the keyboard's own arrow | nothing: the field keeps the focus | `softKeyboardCover.ts` reads how much of the layout is covered (`visualViewport`). At least 120 px covered, then nothing for 400 ms, and the keyboard is gone |
+
+The last reading says nothing where it cannot know: the key row stays with a
+hardware keyboard (none ever covered the page, or a hardware key was typed), for
+the browser's own bar, while the person zooms, after a turn until a keyboard
+covers the page again, and in a browser without `visualViewport`. A change from a
+docked to a floating keyboard reads as gone, once.
+
 **No key but a modifier can be held on the host from that field.** Each is let go at its press
 (#2888), so a held arrow is a row of presses at the browser's rate. For moving a cursor or
 scrolling that is the same; a game would notice. With the soft keyboard closed a key is held as
@@ -4421,6 +4435,49 @@ session's half reads both from the session dictionary
 ([`lock_state.rs:1265-1286`](../agents/roomlerd/src/lock_state.rs#L1265-L1286)).
 A Linux host does not say it yet (§5.1d).
 
+**A question nothing on the device could show (#3962).** With no panel, no app and no notification
+for it, nobody at the device sees the question. The device says so as soon as it knows
+(`rc:consent.no_surface{session_id}`,
+[`signaling.rs:1212`](../crates/remote_control/src/signaling.rs#L1212)), and the waiting page
+adds a line to its wait: the request could not be shown there, and `roomlerd consent --list` still
+approves it. Before, the viewer read it only at the window's end, up to 5 minutes later.
+
+- **It is no answer.** The question keeps its whole window, an Approve starts the session as ever, and
+  a question nobody answers still ends as `no_prompt_surface` when the window is out. No timer moves,
+  on the device, on the server or on the page.
+- **It names no cause.** A busy panel's would tell the viewer that someone else is asking.
+- **The hub relays it once a session**, from the session's own device, while the question stands
+  (`relay_no_surface`, [`hub.rs:3701`](../crates/modules/fleet/src/hub.rs#L3701)). The page shows it
+  for its own session, and only while it waits (`consentNoSurface`,
+  [`useRemoteControl.ts:6235`](../ui/src/composables/useRemoteControl.ts#L6235)).
+
+| Whose question | Told at once | At the window's end |
+|---|---|---|
+| a member of the organization, `prompt` | yes | `no_prompt_surface` |
+| a viewer from outside the organization (FR-52) | no | `no_prompt_surface` |
+| any viewer under `prompt_then_email` | no | nothing: the owner is asked too, and the session waits for them |
+
+An older server does not know the message and drops it with a debug line
+([`socket.rs:1230`](../crates/modules/fleet/src/socket.rs#L1230)), an older page has no handler for
+it, and an older device never says it. Each of the three leaves the viewer with the window's end, as
+before, so there is no capability for it.
+
+**When the device says it, and when it keeps still.** It speaks once its surfaces have answered and
+none shows the question (`tell_nothing_showed_it`, [`signaling.rs:10165`](../agents/roomlerd/src/signaling.rs#L10165)).
+It must not speak while a surface is only slow, since the question would then come up on a screen its
+viewer was just told of. So the companion's verdict keeps "late" apart from "not up"
+(`TrayVerdict::may_yet_show`, [`companion.rs:1254`](../agents/roomlerd/src/companion.rs#L1254)):
+
+| What the surfaces came to | The notice |
+|---|---|
+| no companion installed, nobody at the screen, or its start failed; and no panel and no notification | sent |
+| the companion's start ran out of its 2.5 s wait, or ended with no answer: it goes on, and the app may come up | none, and none from the verdict kept of it for 2 s |
+| the companion is up, and a Mac's road to it is closed: a worker or a per-user half that starts opens it | none |
+| the question was answered or withdrawn, or its socket closed, meanwhile | none |
+| a panel, the companion or a notification shows it; or nobody is asked (an auto-grant) | none |
+
+A viewer who gets no notice hears it when the window ends, as before.
+
 `prompt_then_email` is "and", not "then" — the mail goes out at once. What is
 sequential is the two windows: the host modal closes after the attended window
 while the emailed link keeps the full async one, so a host nobody answers hands
@@ -4786,6 +4843,8 @@ it: there is no hub timer for SSH, and the Windows worker relay waits the window
 | `an_auto_grant_logs_no_surfaces_going_up_and_is_granted_as_before` ([`:12673`](../agents/roomlerd/src/signaling.rs#L12673)) | #4016: a question that asked no surface logs no "still going up" line, and is granted as before |
 | `only_a_question_decided_while_its_surfaces_go_up_logs_that_they_were` ([`:12723`](../agents/roomlerd/src/signaling.rs#L12723)) | #4016: the line, once, for a question decided while its surfaces go up; none, and the verdict kept, when the verdict came first |
 | `a_question_that_ended_before_its_surfaces_says_so_in_their_line` ([`:12797`](../agents/roomlerd/src/signaling.rs#L12797)) | #4016: a verdict that comes after its question was answered says the question had ended; one that comes while it stands logs the plain line |
+| `a_question_nothing_showed_is_said_at_once_and_keeps_its_window` ([`signaling.rs:12619`](../agents/roomlerd/src/signaling.rs#L12619)) | #3962: the notice leaves at once; an answer 200 s on counts, and with none the question ends as `no_prompt_surface` at its window's end, not before |
+| `a_question_nothing_can_show_is_said_at_once` ([`companion.rs:3576`](../agents/roomlerd/src/companion.rs#L3576)), `a_tray_that_is_late_is_not_said_to_show_nothing` ([`:3604`](../agents/roomlerd/src/companion.rs#L3604)), `a_tray_that_is_up_is_not_said_to_show_nothing_whatever_its_road` ([`:3626`](../agents/roomlerd/src/companion.rs#L3626)) | #3962: the table of what the surfaces came to, above |
 | `a_marker_is_rewritten_only_while_its_question_stands` ([`consent.rs:1253`](../agents/roomlerd/src/consent.rs#L1253)) | the notification's marker rewrite writes nothing for a question that ended |
 
 ⚠️ **A click on a notification's body is not an answer** (FR-93 P6f). GNOME 50
@@ -5424,6 +5483,21 @@ every reader already knows, and name the limit in an additive `limit` field
 on `rc:terminate` and in the `session_ended` audit row. An older agent, viewer
 or pod reads the reason it knows and ignores the field.
 
+#### A hang-up that is a redial (#4853)
+
+The page's redial hangs up the session it lost, and its Disconnect button hangs up too: both are `controller_hangup`.
+A device whose lock waits for a lost controller ([privacy-mode.md](privacy-mode.md#a-dropped-session-the-lock-waits-20-seconds-4853))
+must tell them apart, so the redial's `rc:terminate` carries `limit: redial`. It is a mark, not a limit:
+
+| Who | What it does with `redial` | Where |
+|---|---|---|
+| the page | sends it from the redial's hang-up alone, never from Disconnect, from leaving the page or from a new Connect | `scheduleReconnect`, `useRemoteControl.ts` |
+| the hub | takes it from a controller only, and only with `controller_hangup` (`controller_end_word`). It says the word itself where a viewer was lost and nobody hung up: its socket went, or the same person asks again (`end_lost`) | `crates/modules/fleet/src/hub.rs` |
+| the device | reads the session as dropped (`by_server`), and says nothing of it to a viewer | `agents/roomlerd/src/lock_on_end/grace.rs` |
+| the viewer, the row and the audit | never see it: `controller_hangup` and no `limit`, as before | `end_removed_saying`, `crates/modules/fleet/src/hub.rs` |
+
+An older server drops the word, so the device locks at once, as before. An older device logs it and does the same.
+
 The two limits are kept by different parties, because they see different
 things:
 
@@ -5789,7 +5863,9 @@ off the mesh a `turn` that the agent's own read gives is a session whose flag is
 - **FR-148 AC33's reconciliation (below) still moves none of these readers.** The class and the path
   memory's key read the pair themselves, and the flag does too, so a `turn` that only the viewer's
   report gives is a record that no decision reads. That is the relay reached from its private side,
-  whose prflx address nobody signalled. Whether the flag should follow it is the rate path's question.
+  whose prflx address nobody signalled. Its browser learns its own candidate as `prflx` too, and since
+  #5290 the viewer reports that candidate's relay protocol as well, so such a session reads `turn`.
+  Whether the flag should follow it is the rate path's question.
 
 The agent still reads the pair once, after the settle. A relay candidate that reaches the agent
 after that read changes no recorded value and writes no second carrier line, so it moves neither
@@ -7049,7 +7125,8 @@ controller, the device told nothing, the row untouched, until the viewer rejoins
 the wait, `arm_viewer_wait`, `:158`). That end is marked `limit: hold_expired` on the device's `rc:terminate` and in
 the audit's `session_ended` (`LIMIT_HOLD_EXPIRED`, `:55`; review 2, N17), so a resume its viewer never rejoined reads
 apart from a person's hangup, and AC7's read counts it (`scripts/fr138-roll-read.sh`). It is a mark and not an
-`end_source`: the session's time is real, so the digest keeps its hours. The device only logs a limit. The cross-pod
+`end_source`: the session's time is real, so the digest keeps its hours. The device reads that mark as a lost session,
+not an ended one, for the lock its end may owe (#4853, §11.6). The cross-pod
 relay's `rc.conn_closed` takes the same path, through `unregister_controller`.
 
 `rc:session.rejoin` is answered on the pod the viewer's new socket reached (`rejoin`,
@@ -7480,7 +7557,7 @@ AC33 the session's carrier reads it too, from a copy of its own
 
 | Key | Value | Absent |
 |---|---|---|
-| `relay` | exactly one of `udp`, `tcp` or `tls`: the `relayProtocol` of the selected pair's local candidate, when that candidate's `candidateType` is `relay` | with no pair selected, a local candidate that is not a relay, a relay with no `relayProtocol`, or any other value. Absent is no report, never `udp` |
+| `relay` | exactly one of `udp`, `tcp` or `tls`: the `relayProtocol` of the selected pair's local candidate, when that candidate's `candidateType` is `relay`, or `prflx` (#5290: the viewer's relay, which the agent reaches at another address than the one the relay hands out, [§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)) | with no pair selected, a `host` or `srflx` local candidate, a `relay` or `prflx` one with no `relayProtocol`, or any other value. Absent is no report, never `udp` |
 
 | Piece | Rule | Where |
 |---|---|---|

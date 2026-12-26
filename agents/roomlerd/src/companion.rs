@@ -1205,7 +1205,7 @@ pub(crate) async fn ensure_running_verdict() -> TrayVerdict {
 
 /// #4140 — the companion's verdict for a question, with the cause kept:
 /// "the tray is not up" and "the tray is up, and the question cannot reach
-/// it" were both `false` ([`ensure_running`], [`up_for_a_question`]), so the
+/// it" were both `false` ([`ensure_running`]), so the
 /// caller of an exec or SSH question no surface showed was told that the app
 /// was not running when it ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1213,20 +1213,25 @@ pub(crate) enum TrayVerdict {
     /// The tray is up, and this daemon's question reaches it.
     Up,
     /// The tray is not up: no companion on this host, nobody at the screen,
-    /// or a start that failed or ran out of its wait. The road is not asked.
+    /// or a start that failed. The road is not asked.
     NotUp,
+    /// #3962 — the tray's start gave no answer in its wait, and goes on: the
+    /// tray may come up after this and show the question. Read as
+    /// [`Self::NotUp`] by all but [`Self::may_yet_show`]. The road is not
+    /// asked.
+    Late,
     /// #3864, #3967 — the tray is up, and a Mac's road from this daemon's
     /// question to it is closed ([`reaches_the_tray`] logs why).
     RoadClosed,
 }
 
 impl TrayVerdict {
-    /// The verdict of a tray whose own half answered `up`: the road is asked
+    /// The verdict of a tray whose own half answered `tray`: the road is asked
     /// of a tray that is up, and only of one, as `tray_up() &&
     /// reaches_the_tray()` asked it.
-    async fn of_a_tray(up: bool) -> Self {
-        if !up {
-            return Self::NotUp;
+    async fn of_a_tray(tray: Self) -> Self {
+        if tray != Self::Up {
+            return tray;
         }
         if reaches_the_tray().await {
             Self::Up
@@ -1239,6 +1244,15 @@ impl TrayVerdict {
     /// caller with no words to pick reads, as before #4140.
     pub(crate) fn up(self) -> bool {
         self == Self::Up
+    }
+
+    /// #3962 — whether a tray that does not show the question may still come
+    /// to: its start goes on, or it is up behind a closed road, which can open
+    /// while the question waits (a screen worker or a per-user half that
+    /// starts, a person socket slow to answer). A viewer is told at once that
+    /// nothing showed its question only where this is `false`.
+    pub(crate) fn may_yet_show(self) -> bool {
+        matches!(self, Self::Late | Self::RoadClosed)
     }
 
     /// #4140 — why the companion did not show a question that no other
@@ -1256,21 +1270,22 @@ impl TrayVerdict {
 /// #3983 — the tray's half of [`ensure_running`]'s verdict: whether the tray
 /// is up, started if it was not, within the start's own wait, and kept as
 /// [`EnsureVerdicts`] keeps it. The road to the tray ([`reaches_the_tray`]) is
-/// the other half, asked after it.
-async fn tray_up() -> bool {
+/// the other half, asked after it, so this is never
+/// [`TrayVerdict::RoadClosed`].
+async fn tray_up() -> TrayVerdict {
     let verdicts = ensure_verdicts();
-    if let Some(up) = verdicts.standing() {
-        return up;
+    if let Some(tray) = verdicts.standing() {
+        return tray;
     }
 
-    let (up, stands) = match ensure_running_inner().await {
+    let (tray, stands) = match ensure_running_inner().await {
         Ok(EnsureOutcome::AlreadyRunning) => {
             tracing::debug!("desktop companion is already running");
-            (true, ENSURE_COOLDOWN)
+            (TrayVerdict::Up, ENSURE_COOLDOWN)
         }
         Ok(EnsureOutcome::Started) => {
             tracing::info!("started the desktop companion for a prompt");
-            (true, ENSURE_COOLDOWN)
+            (TrayVerdict::Up, ENSURE_COOLDOWN)
         }
         Ok(EnsureOutcome::Unsupported) => {
             tracing::info!(
@@ -1278,7 +1293,7 @@ async fn tray_up() -> bool {
                  answer with `roomlerd consent --list` / `--approve`, or set this device to \
                  email/push consent"
             );
-            (false, ENSURE_COOLDOWN)
+            (TrayVerdict::NotUp, ENSURE_COOLDOWN)
         }
         Err(e) => {
             tracing::warn!(
@@ -1286,12 +1301,33 @@ async fn tray_up() -> bool {
                 asks_again_in = ?ENSURE_RETRY_AFTER_ERROR,
                 "could not start the desktop companion — an on-screen prompt is not possible"
             );
-            (false, ENSURE_RETRY_AFTER_ERROR)
+            // #3962 — kept with the verdict: a question answered from it is
+            // no surer that nothing will come up.
+            let tray = if e.is::<StartNotAnswered>() {
+                TrayVerdict::Late
+            } else {
+                TrayVerdict::NotUp
+            };
+            (tray, ENSURE_RETRY_AFTER_ERROR)
         }
     };
-    verdicts.keep(up, stands);
-    up
+    verdicts.keep(tray, stands);
+    tray
 }
+
+/// #3962 — a tray's start that did not answer ([`started_in_time`]): it ran
+/// out of its wait and goes on, or its thread ended with no answer. Not a
+/// start that failed: whether the tray is up is not known.
+#[derive(Debug)]
+struct StartNotAnswered(String);
+
+impl std::fmt::Display for StartNotAnswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StartNotAnswered {}
 
 /// One attempt per this interval, process-wide, after a verdict that cannot
 /// change soon: the tray is up, or there is no companion on this host.
@@ -1314,12 +1350,12 @@ const ENSURE_RETRY_AFTER_ERROR: std::time::Duration = std::time::Duration::from_
 /// at all.
 struct EnsureVerdicts(std::sync::Mutex<Option<EnsureVerdict>>);
 
-/// A verdict of [`ensure_running`]: when it was reached, whether the companion
-/// is up, and how long that stands.
+/// A verdict of [`ensure_running`]: when it was reached, the tray's half of it
+/// ([`tray_up`]), and how long that stands.
 #[derive(Debug, Clone, Copy)]
 struct EnsureVerdict {
     at: std::time::Instant,
-    up: bool,
+    tray: TrayVerdict,
     stands: std::time::Duration,
 }
 
@@ -1329,22 +1365,22 @@ impl EnsureVerdicts {
     }
 
     /// The last verdict, while it stands.
-    fn standing(&self) -> Option<bool> {
+    fn standing(&self) -> Option<TrayVerdict> {
         let last = *self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        last.filter(|v| v.at.elapsed() < v.stands).map(|v| v.up)
+        last.filter(|v| v.at.elapsed() < v.stands).map(|v| v.tray)
     }
 
-    /// `up`, standing `stands` from now.
-    fn keep(&self, up: bool, stands: std::time::Duration) {
+    /// `tray`, standing `stands` from now.
+    fn keep(&self, tray: TrayVerdict, stands: std::time::Duration) {
         *self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(EnsureVerdict {
             at: std::time::Instant::now(),
-            up,
+            tray,
             stands,
         });
     }
@@ -1371,22 +1407,19 @@ fn ensure_verdicts() -> &'static EnsureVerdicts {
 /// and a person socket slow to answer ran out of it, and a question the tray
 /// could show read as having no surface. Off a Mac's root daemon the road is
 /// direct and answers at once, so the wait is the start's alone, as before.
-async fn up_for_a_question() -> bool {
-    verdict_for_a_question().await.up()
-}
-
-/// #4140 — [`up_for_a_question`]'s verdict with its cause kept, for an SSH
-/// question's words ([`Companion::verdict`]).
+/// #4140, #3962 — with its cause kept, for an SSH question's words
+/// ([`Companion::verdict`]) and for what an RC question's viewer is told. A
+/// start that runs out of the budget is [`TrayVerdict::Late`].
 async fn verdict_for_a_question() -> TrayVerdict {
     TrayVerdict::of_a_tray(
         tokio::time::timeout(crate::signaling::COMPANION_START_BUDGET, tray_up())
             .await
-            .unwrap_or(false),
+            .unwrap_or(TrayVerdict::Late),
     )
     .await
 }
 
-// #3983 — the longest a question waits for `up_for_a_question` before its
+// #3983 — the longest a question waits for `verdict_for_a_question` before its
 // window starts: an SSH session's or a recording's (an RC prompt's has not
 // since #4000; #3888 had it wait). The hub waits `CONSENT_VERDICT_GRACE`
 // (crates/remote_control/src/consent.rs:149) past the window it announced for
@@ -1403,16 +1436,16 @@ const _: () = assert!(
 );
 
 /// #3888 — the companion's start for a consent prompt, as the WS loop asks
-/// for it ([`up_for_a_question`]: the start within
+/// for it ([`verdict_for_a_question`]: the start within
 /// [`crate::signaling::COMPANION_START_BUDGET`], then the road to the tray):
 /// STARTED, on a task of its own, and never waited for here. The
 /// start asks other processes (logind, the process list, launchd), and the
 /// loop reads its next frame meanwhile. Its verdict is the session's consent
-/// task's ([`Starting::up`]), read beside the question's window since #4000
+/// task's ([`Starting::verdict`]), read beside the question's window since #4000
 /// (#3888 waited for it before the window started), so a start that failed or
 /// ran out of time is still `no_prompt_surface`, as when the loop waited for it.
 pub(crate) async fn start_for_prompt() -> Starting {
-    let start = up_for_a_question();
+    let start = verdict_for_a_question();
     // A test stands the tray's start in for its own task; the start runs on a
     // task of its own, so the stand-in goes with it.
     #[cfg(all(test, any(target_os = "windows", unix)))]
@@ -1429,14 +1462,15 @@ pub(crate) async fn start_for_prompt() -> Starting {
 }
 
 /// #3888 — a companion's start for a prompt ([`start_for_prompt`]).
-pub(crate) struct Starting(tokio::task::JoinHandle<bool>);
+pub(crate) struct Starting(tokio::task::JoinHandle<TrayVerdict>);
 
 impl Starting {
     /// Whether the companion is up to show the question: its start's
-    /// verdict. `false` for a start that failed, that did not answer within
-    /// its budget, or that ended with no answer.
-    pub(crate) async fn up(self) -> bool {
-        self.0.await.unwrap_or(false)
+    /// verdict. Not up for a start that failed, that did not answer within
+    /// its budget, or that ended with no answer; the last two are
+    /// [`TrayVerdict::Late`].
+    pub(crate) async fn verdict(self) -> TrayVerdict {
+        self.0.await.unwrap_or(TrayVerdict::Late)
     }
 }
 
@@ -1447,7 +1481,7 @@ impl Starting {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Companion {
     /// Ask the system: start the companion if it is installed and not
-    /// running ([`up_for_a_question`], bounded).
+    /// running ([`verdict_for_a_question`], bounded).
     System,
     /// A fixed answer — for tests, which must never launch the real app.
     Fixed(bool),
@@ -1465,7 +1499,7 @@ pub enum Companion {
 impl Companion {
     /// Is the companion up to show the question? [`Self::System`] waits for
     /// a start at most [`crate::signaling::COMPANION_START_BUDGET`], then for
-    /// the road to the tray at most its own 1 s ([`up_for_a_question`]).
+    /// the road to the tray at most its own 1 s ([`verdict_for_a_question`]).
     ///
     /// Compiled where something asks through it: a remote recording (an SSH
     /// session reads [`Self::verdict`] since #4140). Built without it, it is
@@ -2334,7 +2368,8 @@ impl TrayStep {
 
 /// #3855, #3858 — what a prompt that waited `wait` takes from the start in
 /// flight: its outcome, or an error with the reason. A start's own failure
-/// keeps its words; no answer in time names the step the start was at.
+/// keeps its words; no answer in time names the step the start was at, and no
+/// answer at all is a [`StartNotAnswered`] (#3962).
 #[cfg(any(target_os = "windows", unix))]
 fn started_in_time(
     asked: crate::one_in_flight::Asked<std::result::Result<EnsureOutcome, String>>,
@@ -2345,14 +2380,14 @@ fn started_in_time(
     match asked {
         Asked::Answer(Ok(outcome)) => Ok(outcome),
         Asked::Answer(Err(why)) => Err(anyhow::anyhow!(why)),
-        Asked::Failed(why) => Err(anyhow::anyhow!(
+        Asked::Failed(why) => Err(anyhow::Error::new(StartNotAnswered(format!(
             "the tray's start ended with no answer: {why}"
-        )),
-        Asked::OutOfTime => Err(anyhow::anyhow!(
+        )))),
+        Asked::OutOfTime => Err(anyhow::Error::new(StartNotAnswered(format!(
             "the tray's start did not finish within {wait:?}: it was still waiting on {}; it goes \
              on on its own thread, and the next prompt asks again",
             at.waiting_on()
-        )),
+        )))),
     }
 }
 
@@ -2474,7 +2509,7 @@ const TRAY_START_WAIT: std::time::Duration = std::time::Duration::from_millis(25
 
 /// #3864 — the rest of [`ensure_running`]'s verdict, asked fresh at every
 /// prompt after the tray's own ([`tray_up`]; since #3983 outside the start's
-/// budget, [`up_for_a_question`]): whether a question this daemon asks gets to
+/// budget, [`verdict_for_a_question`]): whether a question this daemon asks gets to
 /// the tray at all. Off a Mac's root daemon the tray asks this daemon
 /// itself, and it does. On a one-row Mac's, the tray asks the worker, which
 /// lists the root daemon's questions only while the road is open
@@ -3107,7 +3142,7 @@ mod tray_start_tests {
                     // The consent task.
                     let verdict_tx = verdict_tx.clone();
                     tokio::spawn(async move {
-                        let _ = verdict_tx.send((starting.up().await, asked.elapsed()));
+                        let _ = verdict_tx.send((starting.verdict().await.up(), asked.elapsed()));
                     });
                     continue;
                 };
@@ -3393,7 +3428,7 @@ mod tray_start_tests {
     /// question's verdict waits for the tray's start, within its 3 s budget
     /// ([`crate::signaling::COMPANION_START_BUDGET`]), and then for the road
     /// to the tray, within its own 1 s ([`crate::consent_relay::RELAY_WITHIN`]),
-    /// outside that budget ([`up_for_a_question`]). A start of about 2.1 s and
+    /// outside that budget ([`verdict_for_a_question`]). A start of about 2.1 s and
     /// a road of about 0.95 s, each within its own wait: on one row an RC
     /// question's window ends as the person's timeout, and on two rows an SSH
     /// session's or a recording's companion is up. The control: after the
@@ -3497,6 +3532,136 @@ mod tray_start_tests {
                 rt.block_on(asking(stood, Companion::System.verdict())).up(),
                 "two rows, a slow start and a slow road: the companion is up"
             );
+        }
+    }
+
+    /// #3962 — a question's session, as the hub would name it.
+    const SID: &str = "64b1f0aa12cd34ef56ab78cd";
+
+    /// #3962 — what the surfaces of question [`SID`] say to the hub once they
+    /// have come to what they come to ([`crate::signaling::rc_surfaces_up`]),
+    /// with no panel up and the tray's start and its road `stood` in: each
+    /// message as JSON, and whether a surface showed the question. `asked`:
+    /// whether it is still on the broker's books by then.
+    fn said_by_the_surfaces(
+        rt: &tokio::runtime::Runtime,
+        stood: &StandIn,
+        asked: bool,
+    ) -> (Vec<serde_json::Value>, bool) {
+        let ind = crate::indicator::ViewerIndicator::disabled();
+        rt.block_on(asking(stood.clone(), async move {
+            let surfaces = crate::signaling::RcSurfaces {
+                shown: crate::indicator::session_panel::Prompted::plain(false),
+                marker: true,
+                behind: Some((start_for_prompt().await, rc_view(SID))),
+                mark_up: None,
+            };
+            let (outbound, mut hub) = tokio::sync::mpsc::channel(4);
+            let have_surface =
+                crate::signaling::rc_surfaces_up(surfaces, &ind, || asked, SID, &outbound).await;
+            drop(outbound);
+            let mut said = Vec::new();
+            while let Some(msg) = hub.recv().await {
+                said.push(serde_json::to_value(&msg).expect("a message serialises"));
+            }
+            (said, have_surface)
+        }))
+    }
+
+    /// #3962 — a question nothing on the device can show is said to the hub as
+    /// soon as that is known, not when its window is out: no app on the host,
+    /// or nobody at its screen to start one for. The fact and its session,
+    /// once; no cause. One whose question ended meanwhile says nothing.
+    #[test]
+    fn a_question_nothing_can_show_is_said_at_once() {
+        let rt = runtime();
+        let not_installed = Host::default();
+        not_installed.not_installed.store(true, SeqCst);
+        let nobody = Host::default();
+        nobody.nobody.store(true, SeqCst);
+        for (host, what) in [(&not_installed, "no app"), (&nobody, "nobody there")] {
+            let begun = Instant::now();
+            let (said, shown) = said_by_the_surfaces(&rt, &StandIn::new(host_steps(host)), true);
+            assert!(!shown, "{what}");
+            assert_eq!(
+                said,
+                [serde_json::json!({ "t": "rc:consent.no_surface", "session_id": SID })],
+                "{what}"
+            );
+            assert!(begun.elapsed() < RUNS_WITHIN, "{what}: at once");
+            let (said, _) = said_by_the_surfaces(&rt, &StandIn::new(host_steps(host)), false);
+            assert!(said.is_empty(), "{what}, the question over: {said:?}");
+        }
+    }
+
+    /// #3962 — a tray that is only late is not said to show nothing: its start
+    /// goes on past its wait, and the app may come up and show the question.
+    /// The verdict is `no surface` as before, and nothing goes to the hub:
+    /// neither from the ask that waited the start out, nor from one just after
+    /// it, which reads that verdict while it stands
+    /// ([`ENSURE_RETRY_AFTER_ERROR`]).
+    #[test]
+    fn a_tray_that_is_late_is_not_said_to_show_nothing() {
+        let rt = runtime();
+        let held = Held::default();
+        let _opened = OpenedAtTheEnd(held.clone());
+        let slow = Host {
+            held: Some(held.clone()),
+            ..Host::default()
+        };
+        let stood = StandIn::new(host_steps(&slow));
+        for ask in ["the ask that waited", "the next one"] {
+            let (said, shown) = said_by_the_surfaces(&rt, &stood, true);
+            assert!(!shown, "{ask}: not up yet, as before");
+            assert!(said.is_empty(), "{ask}: {said:?}");
+        }
+        assert_eq!(slow.starts(), 1, "both asks are about the one start");
+    }
+
+    /// #3962 — nor is a tray that is up, whatever its road. A closed road can
+    /// be one that opens while the question waits (a screen worker or a
+    /// per-user half that starts, a person socket slow to answer), and the app
+    /// that is up then shows it. The verdict is as before (#3864, #3967).
+    #[test]
+    fn a_tray_that_is_up_is_not_said_to_show_nothing_whatever_its_road() {
+        use crate::consent_relay::Worker;
+        use crate::consent_relay::stand_in::{Announced, Answers, Road};
+        let rt = runtime();
+        let up = Host::default();
+        up.up.store(true, SeqCst);
+        let (said, shown) = said_by_the_surfaces(&rt, &StandIn::new(host_steps(&up)), true);
+        assert!(shown, "the app shows it");
+        assert!(said.is_empty(), "{said:?}");
+
+        let one_row = |relays: bool, uid: Option<u32>, answers: Answers| {
+            StandIn::new(host_steps(&up)).on_one_row(Road {
+                worker: Worker { relays, uid },
+                answers,
+            })
+        };
+        let two_rows = |uid: Option<u32>, answers: Answers| {
+            StandIn::new(host_steps(&up)).on_two_rows(Announced { uid, answers })
+        };
+        for (stood, what) in [
+            (one_row(false, Some(501), Answers::Yes), "no worker relays"),
+            (
+                one_row(true, None, Answers::Yes),
+                "whose worker is not known",
+            ),
+            (one_row(true, Some(501), Answers::No), "no person socket"),
+            (
+                one_row(true, Some(501), Answers::Never),
+                "a slow person socket",
+            ),
+            (two_rows(None, Answers::Yes), "no per-user half announced"),
+            (
+                two_rows(Some(501), Answers::Never),
+                "a slow person socket, two rows",
+            ),
+        ] {
+            let (said, shown) = said_by_the_surfaces(&rt, &stood, true);
+            assert!(!shown, "{what}: not its surface, as before");
+            assert!(said.is_empty(), "{what}: {said:?}");
         }
     }
 

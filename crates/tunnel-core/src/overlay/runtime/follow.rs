@@ -135,6 +135,22 @@ pub(super) fn stay_was_wrong(wg: &WgDevice, e: &Installed, now: Instant) -> Opti
         .then_some(rx > 0)
 }
 
+/// #3618 — this end's own sweep gives the direct carrier `e` up as one-way. Has it never
+/// brought a data packet, not even an empty one, and did it answer the question that the
+/// sweep before put to it (`Installed::data_asked`)?
+///
+/// Then the path passes handshakes and loses data, and that needs no frame of the
+/// peer's. One can come inside the promote grace, or not at all: the peer is on the path
+/// too, or left `/derp` for another relay. Such a give-up is remembered, for the address
+/// it was on ([`book_lost_data`](OverlayRuntime::book_lost_data)). A peer that uses a path
+/// that works answers our data on it within about 10 s, whatever its firewall lets out.
+/// Ours can start those 10 s anew, so one such give-up is no proof, and costs 60 s.
+pub(super) fn only_handshakes_pass(wg: &WgDevice, e: &Installed) -> bool {
+    e.data_asked
+        .is_some_and(|at| wg.peer_initiator_hs_answered(&e.pubkey, at))
+        && !wg.peer_brought_data(&e.pubkey)
+}
+
 /// A follow in flight: what [`UpgradeProbe`] needs beyond a probe's own fields.
 /// The entry's `since` is when the follow began.
 #[derive(Clone)]
@@ -265,6 +281,29 @@ impl OverlayRuntime {
             }
         });
         if own { "own-penalty" } else { "holdoff" }
+    }
+
+    /// #3618 — book this end's own give-up of the direct carrier `e` whose path
+    /// [`only_handshakes_pass`]: 60 s for the tier, as any give-up costs, and the address is
+    /// remembered. From the tier's second one on, the address is held. Returns what was
+    /// booked, for the log line.
+    pub(super) fn book_lost_data(
+        &self,
+        nid: &ObjectId,
+        e: &Installed,
+        now: Instant,
+    ) -> &'static str {
+        let mbb = crate::overlay::direct::make_before_break_enabled();
+        let held = self.shadow(|s| {
+            s.mon.on_death(nid, e.tier, DeathReason::OneWay, mbb, now);
+            e.carrier_dst
+                .is_some_and(|dst| s.mon.on_lost_data(nid, e.tier, dst.ip(), e.initiated, now))
+        });
+        if held.unwrap_or(false) {
+            "address-held"
+        } else {
+            "address-remembered"
+        }
     }
 
     /// Start a follow for a peer held on an established carrier: ask a direct
@@ -584,6 +623,10 @@ mod tests {
         /// What reached B's TUN.
         b_got: mpsc::Receiver<Vec<u8>>,
         a_got: mpsc::Receiver<Vec<u8>>,
+        /// The address of A's that B takes its dials to go to. `None`: where they go.
+        at: Option<SocketAddr>,
+        /// B's carriers come from dials of A's.
+        theirs: bool,
         /// The control socket: a relay request needs one to be sent on.
         _to_server: mpsc::Receiver<ClientMsg>,
         far: Far,
@@ -717,6 +760,8 @@ mod tests {
         /// WireGuard's data is lost, packets and keepalives, and handshakes pass: what
         /// A sends, and what B sends.
         no_data: [Arc<AtomicBool>; 2],
+        /// A datagram longer than this is lost, either way. 0: none is.
+        narrow: Arc<AtomicUsize>,
     }
 
     async fn hop(a: SocketAddr) -> Hop {
@@ -730,11 +775,12 @@ mod tests {
             mute: Arc::default(),
             down: Arc::default(),
             no_data: Default::default(),
+            narrow: Arc::default(),
         };
         let (lose, inits) = (h.lose.clone(), h.inits.clone());
         let (one_way, deaf) = (h.one_way.clone(), h.deaf.clone());
         let (mute, down) = (h.mute.clone(), h.down.clone());
-        let no_data = h.no_data.clone();
+        let (no_data, narrow) = (h.no_data.clone(), h.narrow.clone());
         tokio::spawn(async move {
             let (mut buf, mut b) = ([0u8; 2048], None);
             let pass = |d: &[u8], to: SocketAddr| {
@@ -749,7 +795,8 @@ mod tests {
                 let Ok((n, from)) = sock.recv_from(&mut buf).await else {
                     continue;
                 };
-                if down.load(Ordering::Relaxed) {
+                let longest = narrow.load(Ordering::Relaxed);
+                if down.load(Ordering::Relaxed) || (longest > 0 && n > longest) {
                     continue;
                 }
                 if buf[0] == 4 && no_data[usize::from(from != a)].load(Ordering::Relaxed) {
@@ -830,6 +877,8 @@ mod tests {
                 hop: None,
                 b_got,
                 a_got,
+                at: None,
+                theirs: false,
                 _to_server: to_server,
                 far,
             }
@@ -869,7 +918,10 @@ mod tests {
             assert_eq!(self.b.peer_handshake_done(&self.pk_a), Some(true));
             self.by_node.insert(
                 self.nid,
-                Installed::base(self.pk_a, IP_A, DirectTier::Lan, old()),
+                Installed {
+                    carrier_dst: Some(self.at.unwrap_or(dst)),
+                    ..Installed::base(self.pk_a, IP_A, DirectTier::Lan, old())
+                },
             );
         }
 
@@ -891,6 +943,20 @@ mod tests {
                     relay_kind: Some(RelayKind::Turn),
                     ..Installed::base(self.pk_a, IP_A, DirectTier::Relay, old())
                 },
+            );
+        }
+
+        /// B holds A on a relay that went in `secs` ago and never shook hands.
+        async fn b_holds_a_on_a_mute_relay(&mut self, secs: u64) {
+            self.b.remove_peer(&self.pk_a).await;
+            let conn = DerpMux::new([7; 32]).0.conn_for(self.pk_a);
+            let dst = conn.synth_peer();
+            self.b
+                .add_peer(self.pk_a, IP_A, Carrier::relay(Arc::new(conn), dst), false);
+            let since = Instant::now() - Duration::from_secs(secs);
+            self.by_node.insert(
+                self.nid,
+                Installed::base(self.pk_a, IP_A, DirectTier::Relay, since),
             );
         }
 
@@ -1040,6 +1106,11 @@ mod tests {
         /// The real health sweep; whether B's carrier is still installed. That
         /// one: a `/derp` floor in its place is another.
         async fn sweep(&mut self) -> bool {
+            self.sweep_after(ForcedPoke::No).await
+        }
+
+        /// The same, for what the network just did.
+        async fn sweep_after(&mut self, force: ForcedPoke) -> bool {
             let since = self.by_node.get(&self.nid).map(|e| e.since);
             self.rt
                 .sweep_carrier_health(
@@ -1049,7 +1120,7 @@ mod tests {
                     &self.tun,
                     &mut HashMap::new(),
                     &self.peers,
-                    ForcedPoke::No,
+                    force,
                 )
                 .await;
             since.is_some() && self.by_node.get(&self.nid).map(|e| e.since) == since
@@ -1286,10 +1357,10 @@ mod tests {
             let probe = UpgradeProbe {
                 pubkey: self.pk_a,
                 overlay_ip: IP_A,
-                dst: via,
+                dst: self.at.unwrap_or(via),
                 tier,
                 since: Instant::now(),
-                initiated: true,
+                initiated: !self.theirs,
                 local: None,
                 follow: None,
             };
@@ -1363,20 +1434,192 @@ mod tests {
             self.back_in(tier)
         }
 
+        /// `dial`, and no frame that asks: B's own third bad sweep is all there is. A's
+        /// frame came inside the promote grace, or A left `/derp` for another relay.
+        async fn dial_and_give_up(&mut self, tier: DirectTier, lost: Filter) {
+            self.dial(tier, lost, false).await;
+            assert!(!self.send_and_sweep().await, "given up at the third");
+            assert_eq!(self.kind(), Some(RelayKind::Derp));
+            if lost == Filter::FromA {
+                // A is on the path. Its runtime would follow now, and answer on the relay.
+                self.b.test_latch_handshake_done(&self.pk_a);
+            }
+            let t0 = Instant::now();
+            while self.b.peer_handshake_done(&self.pk_a) != Some(true) {
+                assert!(t0.elapsed() < Duration::from_secs(5), "A is on /derp");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        /// B dialled A on a LAN that carries both ways, and only B has something to say:
+        /// three packets of `len` bytes in each sweep, on a path that takes none longer
+        /// than `longest`. A's WireGuard answers in the sweeps that `answers` names, with
+        /// an empty packet, and its firewall lets nothing else out. What it answers is
+        /// B's data, or B's own ping, which is short. The sweep in which B gives the path
+        /// up, and which second from then is the first in which it may dial again.
+        async fn only_b_talks(
+            &mut self,
+            len: usize,
+            longest: usize,
+            answers: impl Fn(u32) -> bool,
+        ) -> (u32, u64) {
+            if self.hop.is_none() {
+                self.hop = Some(hop(self.sock_a.local_addr().unwrap()).await);
+            }
+            // As a promoted probe leaves it.
+            let latched = path::ProbeOutcome::Latched { latency_ms: None };
+            self.rt.shadow(|s| {
+                let now = Instant::now();
+                s.mon
+                    .on_probe_result(&self.nid, DirectTier::Lan, latched, true, now)
+            });
+            self.relay.as_mut().unwrap().forget(&self.nid);
+            self.b_holds_a_on_lan(true).await;
+            let narrow = self.hop.as_ref().unwrap().narrow.clone();
+            narrow.store(longest, Ordering::Relaxed);
+            let ping = synthetic_ipv4(IP_B, IP_A, b"ping");
+            let data = synthetic_ipv4(IP_B, IP_A, &vec![0; len - 20]);
+            for n in 1..=12 {
+                for _ in 0..3 {
+                    self.b.send_ip_packet(&data).await;
+                }
+                if answers(n) {
+                    self.b.send_ip_packet(&ping).await;
+                    self.a.send_to_peer(&self.pk_b, &[]).await;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                while self.a_got.try_recv().is_ok() {}
+                if !self.sweep().await {
+                    narrow.store(0, Ordering::Relaxed);
+                    return (n, self.back_in(DirectTier::Lan));
+                }
+            }
+            panic!("never given up");
+        }
+
+        /// The address of A's that B's dials go to.
+        fn ip(&self) -> Option<IpAddr> {
+            let there = self.hop.as_ref().map(|h| h.addr);
+            self.at.or(there).map(|at| at.ip())
+        }
+
+        /// Does B remember A's LAN address for lost data? Then no path that works is
+        /// risked for it.
+        fn remembers(&self) -> bool {
+            self.kept_off() > 0
+        }
+
+        /// The first second from now in which B would risk a path that works for A's LAN
+        /// address.
+        fn kept_off(&self) -> u64 {
+            let (lan, now) = (DirectTier::Lan, Instant::now());
+            let below = path::Incumbent::Direct(DirectTier::Srflx);
+            let ip = self.ip().expect("B dialled");
+            let s = self.rt.path_shadow.lock().unwrap();
+            (0..)
+                .find(|s_| {
+                    let at = now + Duration::from_secs(*s_);
+                    !s.mon.passes_by(&self.nid, lan, ip, below, at)
+                })
+                .unwrap()
+        }
+
+        /// `secs` later, what B's walk dials if A advertises these addresses. The dial
+        /// itself goes nowhere, and leaves no trace.
+        async fn walks(
+            &mut self,
+            secs: u64,
+            lan: &[&str],
+            srflx: &[&str],
+        ) -> Option<(DirectTier, String)> {
+            let own = |list: &[&str]| list.iter().map(|e| e.to_string()).collect();
+            let np = self.peers.get_mut(&self.nid).unwrap();
+            (np.lan_endpoints, np.srflx_endpoints) = (own(lan), own(srflx));
+            np.reachable = true;
+            let np = np.clone();
+            self.rt
+                .shadow(|s| s.mon.test_age(Duration::from_secs(secs)));
+            let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let me = Ipv4Addr::new(10, 1, 2, 9);
+            let ctx = DirectCtx {
+                socks: vec![(me, sock.clone())],
+                my_ips: vec![me],
+                wide_lans: vec![],
+                endpoints: vec![],
+                public_sock: None,
+                punch: Some(("93.184.216.90:5555".into(), sock)),
+                my_nat: None,
+            };
+            self.rt
+                .install_peers(
+                    &mut self.b,
+                    &mut self.by_node,
+                    &mut None,
+                    &self.tun,
+                    &[np],
+                    Some(&ctx),
+                    &mut self.probes,
+                    &mut self.bq,
+                    "test",
+                )
+                .await;
+            let dial = self.probes.remove(&self.nid)?;
+            self.b.drop_direct_probe(&self.pk_a).await;
+            self.rt.shadow(|s| {
+                s.mon.on_probe_aborted(&self.nid);
+                s.mon.test_forget_attempts(&self.nid);
+            });
+            Some((dial.tier, dial.dst.to_string()))
+        }
+
+        /// A's first packet on a path of its own dial, from its LAN address.
+        async fn a_dials_the_lan(&mut self) {
+            let inb = crate::overlay::wg::DirectInbound {
+                src: self.sock_a.local_addr().unwrap(),
+                sock: self.sock_b.clone(),
+                packet: test_genuine_init(&self.kp_a.secret, self.pk_b),
+            };
+            self.rt
+                .handle_direct_inbound(
+                    &mut self.b,
+                    &mut self.by_node,
+                    &mut self.relay,
+                    &self.tun,
+                    &self.peers,
+                    &mut self.probes,
+                    &mut self.bq,
+                    inb,
+                )
+                .await;
+        }
+
+        /// B holds A on a path through both NATs, and it works.
+        async fn b_holds_a_on_srflx(&mut self) {
+            self.filter(None);
+            self.b.remove_peer(&self.pk_a).await;
+            self.a.remove_peer(&self.pk_b).await;
+            self.b_holds_a_on_lan(true).await;
+            self.by_node.get_mut(&self.nid).unwrap().tier = DirectTier::Srflx;
+        }
+
         /// No follow of B's in the last 30 minutes, and no strike.
         fn long_quiet(&self) {
             self.rt.shadow(|s| s.mon.on_resume());
             assert_eq!(self.back_in(DirectTier::Lan), 0);
         }
 
-        /// The first second from now in which B may try `tier` by itself.
+        /// The first second from now in which B may try `tier` by itself, at the address
+        /// that its dials go to.
         fn back_in(&self, tier: DirectTier) -> u64 {
+            let ip = self.ip();
             let s = self.rt.path_shadow.lock().unwrap();
             let now = Instant::now();
+            let relay = path::Incumbent::Relay;
             (0..)
                 .find(|s_| {
                     let at = now + Duration::from_secs(*s_);
                     s.mon.eligible(&self.nid, tier, at)
+                        && !ip.is_some_and(|ip| s.mon.passes_by(&self.nid, tier, ip, relay, at))
                 })
                 .unwrap()
         }
@@ -1738,9 +1981,12 @@ mod tests {
                 *s = p.dial_and_leave(*tier, lost, used).await;
             }
             println!("ask first: {mbb}, lost: {lost:?}, used: {used}, {tier:?}: {got:?}");
-            // A resume clears the slate, and what it cleared is not remembered.
+            // A resume clears the slate, and what it cleared is not remembered. But that an
+            // address lost data is (#3618).
+            let known = got[1] == 900;
             p.long_quiet();
-            assert_eq!(p.dial_and_leave(*tier, lost, used).await, got[0]);
+            let next = p.dial_and_leave(*tier, lost, used).await;
+            assert_eq!(next, if known { 900 } else { got[0] });
         }
         assert_eq!(got[0], got[1], "both tiers");
         got[0]
@@ -1767,13 +2013,648 @@ mod tests {
         assert_eq!(got, old, "asked first");
     }
 
-    /// The known limit, and older than the question: where only A's data is lost, A comes
-    /// onto the path and sends nothing over `/derp`. B has no frame to go by.
+    /// Two addresses of A's on two tiers, and what stands for a private or a public one.
+    const LAN_1: &str = "10.1.2.3:1000";
+    const LAN_2: &str = "10.1.2.4:1000";
+    const SRFLX_1: &str = "93.184.216.34:1";
+
+    /// #3618 — the LAN takes the first of A's addresses that is on a network of B's, and
+    /// took it for ever, whatever became of the data. Lost once, it gets a second chance.
+    /// Lost twice, it is the next address's turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lan_address_that_loses_data_twice_gives_way_to_the_next_one() {
+        let (lan, both) = (DirectTier::Lan, [LAN_1, LAN_2]);
+        for lost in [Filter::Both, Filter::FromB, Filter::FromA] {
+            let mut p = Pair::new().await;
+            p.at = Some(LAN_1.parse().unwrap());
+            p.dial_and_give_up(lan, lost).await;
+            assert_eq!(p.walks(59, &both, &[]).await, None, "{lost:?}: 60 s");
+            let got = p.walks(2, &both, &[]).await;
+            assert_eq!(got, Some((lan, LAN_1.into())), "{lost:?}: once more");
+            p.dial_and_give_up(lan, lost).await;
+            let got = p.walks(61, &both, &[]).await;
+            assert_eq!(got, Some((lan, LAN_2.into())), "{lost:?}: the next one");
+        }
+    }
+
+    /// #3618 — with no other address, the one that lost data twice is left alone for 15
+    /// minutes. It was dialled every 90 s, 20 s without data each time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_address_that_loses_data_twice_is_left_alone_for_a_quarter_of_an_hour() {
+        for (tier, at) in [(DirectTier::Lan, LAN_1), (DirectTier::Srflx, SRFLX_1)] {
+            let mut p = Pair::new().await;
+            p.at = Some(at.parse().unwrap());
+            let (lan, srflx): (&[&str], &[&str]) = match tier {
+                DirectTier::Lan => (&[at], &[]),
+                _ => (&[], &[at]),
+            };
+            let again = Some((tier, at.to_string()));
+            p.dial_and_give_up(tier, Filter::Both).await;
+            assert_eq!(p.walks(61, lan, srflx).await, again, "{tier:?}: once more");
+            p.dial_and_give_up(tier, Filter::Both).await;
+            assert_eq!(p.walks(61, lan, srflx).await, None, "{tier:?}: 61 s");
+            let left = p.back_in(tier);
+            assert!((830..=839).contains(&left), "{tier:?}: {left}");
+        }
+    }
+
+    /// #3618 — a path that works is not risked for an address that lost data, for 15 minutes
+    /// after each loss, the first one too: B dials no upgrade to it, and answers no dial of
+    /// A's from it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_that_works_is_not_risked_for_an_address_that_lost_data() {
+        for losses in [1, 2] {
+            let mut p = Pair::new().await;
+            p.at = Some(LAN_1.parse().unwrap());
+            for _ in 0..losses {
+                p.dial_and_give_up(DirectTier::Lan, Filter::Both).await;
+            }
+            p.b_holds_a_on_srflx().await;
+            assert_eq!(p.walks(61, &[LAN_1], &[SRFLX_1]).await, None, "61 s");
+            let other = p.walks(1, &[LAN_1, LAN_2], &[SRFLX_1]).await;
+            assert_eq!(other, Some((DirectTier::Lan, LAN_2.into())), "a new one");
+            let left = p.kept_off();
+            assert!((830..=838).contains(&left), "{losses}: {left}");
+        }
+    }
+
+    /// #3618 — a path that A dialled and that loses data is asked and remembered like one of
+    /// B's own. It costs A's dials nothing on a relay, which answers them all the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_that_the_peer_dialled_is_remembered_too() {
+        let mut p = Pair::new().await;
+        (p.at, p.theirs) = (Some(LAN_1.parse().unwrap()), true);
+        p.dial_and_give_up(DirectTier::Lan, Filter::Both).await;
+        assert!(p.remembers(), "asked, and answered");
+        p.dial_and_give_up(DirectTier::Lan, Filter::Both).await;
+        assert_eq!(p.walks(61, &[LAN_1], &[]).await, None, "held");
+    }
+
+    /// #3618 — an address waits on a relay that shook hands. One that did not carries
+    /// nothing, and has 15 s to show that it will: a carrier that is given up leaves a new
+    /// relay behind, and a walk can come in the same tick.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_address_waits_on_a_relay_that_reaches_nobody() {
+        let mut p = Pair::new().await;
+        p.at = Some(LAN_1.parse().unwrap());
+        for _ in 0..2 {
+            p.dial_and_give_up(DirectTier::Lan, Filter::Both).await;
+        }
+        let lan = Some((DirectTier::Lan, LAN_1.to_string()));
+        let mute = [
+            (59, 44, None), // the 60 s of any failure are not over
+            (2, 0, None),
+            (1, 14, None),
+            (1, 15, lan.clone()),
+            (1, 44, lan),
+        ];
+        for (later, secs, want) in mute {
+            p.b_holds_a_on_a_mute_relay(secs).await;
+            let got = p.walks(later, &[LAN_1], &[]).await;
+            assert_eq!(got, want, "mute for {secs} s");
+        }
+        p.b_holds_a_on_turn();
+        assert_eq!(p.walks(1, &[LAN_1], &[]).await, None, "it shook hands");
+        // It is replaced after 45 s, by one as new. A walk comes before that.
+        let walk = REUPGRADE_EVERY_N_TICKS * FALLBACK_TICK;
+        assert!(MUTE_RELAY_AFTER + walk <= crate::overlay::lifecycle::RELAY_HANDSHAKE_DEADLINE);
+    }
+
+    /// #3618 — a relay that worked and reaches nobody any more is replaced, after three bad
+    /// sweeps if B sends and after 90 s if it does not. The new one never shook hands. So no
+    /// address waits on it for long.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_address_waits_on_a_relay_that_has_died() {
+        for (sends, at_most) in [(true, 4), (false, 1)] {
+            let mut p = Pair::new().await;
+            p.at = Some(LAN_1.parse().unwrap());
+            for _ in 0..2 {
+                p.dial_and_give_up(DirectTier::Lan, Filter::Both).await;
+            }
+            p.a.remove_peer(&p.pk_b).await;
+            tokio::time::sleep(2 * DERP_ONE_WAY).await;
+            assert!(p.sweep().await, "what A sent last is counted");
+            assert_eq!(p.walks(61, &[LAN_1], &[]).await, None, "it still counts");
+            let since = old();
+            let e = p.by_node.get_mut(&p.nid).unwrap();
+            e.since = since;
+            if !sends {
+                e.last_rx_at = Instant::now() - Duration::from_secs(91);
+            }
+            p.cooldown.clear();
+            let mut sweeps = 0;
+            while p.by_node[&p.nid].since == since {
+                sweeps += 1;
+                assert!(sweeps <= at_most, "B sends: {sends}");
+                if sends {
+                    p.send_and_sweep().await;
+                } else {
+                    p.sweep().await;
+                }
+            }
+            assert_eq!(
+                p.walks(1, &[LAN_1], &[]).await,
+                None,
+                "the new one may work"
+            );
+            p.by_node.get_mut(&p.nid).unwrap().since = old();
+            let got = p.walks(1, &[LAN_1], &[]).await;
+            assert_eq!(
+                got,
+                Some((DirectTier::Lan, LAN_1.into())),
+                "B sends: {sends}"
+            );
+        }
+    }
+
+    /// #3618 — what `roomler why` says of an address that is held and carries the pair all
+    /// the same, because A dialled it from there: nothing. On another path it says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_address_that_carries_the_pair_is_not_called_held() {
+        let mut p = Pair::new().await;
+        p.at = Some(LAN_1.parse().unwrap());
+        for _ in 0..2 {
+            p.dial_and_give_up(DirectTier::Lan, Filter::Both).await;
+        }
+        let held = |p: &Pair| {
+            let s = p.rt.path_shadow.lock().unwrap();
+            let e = s.mon.explain(&p.nid, Instant::now());
+            let t = e.tiers.iter().find(|t| t.tier == DirectTier::Lan).unwrap();
+            t.lost_data.map(|(ip, _)| ip.to_string())
+        };
+        p.filter(None);
+        p.b_holds_a_on_lan(true).await;
+        assert_eq!(p.walks(61, &[LAN_1], &[SRFLX_1]).await, None);
+        assert_eq!(held(&p), None, "it carries the pair");
+        p.at = Some(LAN_2.parse().unwrap());
+        p.b_holds_a_on_lan(true).await;
+        assert_eq!(p.walks(1, &[LAN_1, LAN_2], &[SRFLX_1]).await, None);
+        assert_eq!(held(&p).as_deref(), Some("10.1.2.3"), "the next one does");
+        p.at = Some(LAN_1.parse().unwrap());
+        p.b_holds_a_on_srflx().await;
+        assert_eq!(p.walks(1, &[LAN_1], &[SRFLX_1]).await, None);
+        assert_eq!(held(&p).as_deref(), Some("10.1.2.3"), "on another path");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dial_of_the_peers_from_an_address_that_lost_data_ends_no_path_that_works() {
+        let mut p = Pair::new().await;
+        p.dial_and_give_up(DirectTier::Lan, Filter::Both).await;
+        p.b_holds_a_on_srflx().await;
+        p.rt.shadow(|s| s.mon.test_age(Duration::from_secs(61)));
+        p.a_dials_the_lan().await;
+        assert_eq!(p.by_node[&p.nid].tier, DirectTier::Srflx, "61 s");
+        p.rt.shadow(|s| s.mon.on_network_changed());
+        p.a_dials_the_lan().await;
+        assert_eq!(p.by_node[&p.nid].tier, DirectTier::Lan, "another network");
+    }
+
+    /// B's rungs for an address that loses data, without a frame of A's.
+    const HELD: [u64; 6] = [60, 900, 900, 900, 900, 900];
+
+    /// Where only A's data is lost, A comes onto the path and sends nothing over
+    /// `/derp`. B has no frame to go by, and asks by itself before it gives the path up
+    /// (#3618).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_path_that_loses_the_other_ends_data_sends_no_frame() {
-        for mbb in [false, true] {
-            let got = six_dials(mbb, Filter::FromA, false).await;
-            assert_eq!(got, [60; 6], "ask first: {mbb}");
+        let got = six_dials(true, Filter::FromA, false).await;
+        assert_eq!(got, HELD);
+        let old = six_dials(false, Filter::FromA, false).await;
+        assert_eq!(old, [60; 6], "not where the frame alone moves the pair");
+    }
+
+    /// The same without a frame, whatever is lost: A's came inside the promote grace, or
+    /// A is on another relay by now.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_that_loses_data_is_held_without_a_frame() {
+        for lost in [Filter::Both, Filter::FromB, Filter::FromA] {
+            for (proof, want) in [(true, [60, 900, 900]), (false, [60; 3])] {
+                if !proof && lost != Filter::Both {
+                    continue;
+                }
+                let mut p = Pair::new().await;
+                p.rt.data_proof = proof;
+                let mut got = [0; 3];
+                for s in &mut got {
+                    p.dial_and_give_up(DirectTier::Lan, lost).await;
+                    *s = p.back_in(DirectTier::Lan);
+                }
+                println!("no frame, lost: {lost:?}, switch {proof}: {got:?}");
+                assert_eq!(got, want, "{lost:?}, switch {proof}");
+                assert_eq!(p.remembers(), proof);
+            }
+        }
+    }
+
+    /// `ROOMLERD_OVERLAY_DATA_PROOF=0`: the four cells above, as they were before #3618.
+    /// B takes the first address every time, dials it below a path that works, and
+    /// answers A's dial from it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_the_switch_off_an_address_that_loses_data_is_dialled_as_ever() {
+        let (lan, one) = (DirectTier::Lan, Some((DirectTier::Lan, LAN_1.into())));
+        let mut p = Pair::new().await;
+        p.rt.data_proof = false;
+        p.at = Some(LAN_1.parse().unwrap());
+        for n in 1..=2 {
+            p.dial_and_give_up(lan, Filter::Both).await;
+            assert!(p.by_node[&p.nid].data_asked.is_none() && !p.remembers());
+            assert_eq!(p.walks(59, &[LAN_1, LAN_2], &[]).await, None, "{n}");
+            assert_eq!(p.walks(2, &[LAN_1, LAN_2], &[]).await, one, "{n}");
+        }
+        p.b_holds_a_on_srflx().await;
+        assert_eq!(p.walks(1, &[LAN_1], &[SRFLX_1]).await, one, "an upgrade");
+        let mut p = Pair::new().await;
+        p.rt.data_proof = false;
+        p.dial_and_give_up(lan, Filter::Both).await;
+        p.b_holds_a_on_srflx().await;
+        p.rt.shadow(|s| s.mon.test_age(Duration::from_secs(61)));
+        p.a_dials_the_lan().await;
+        assert_eq!(p.by_node[&p.nid].tier, lan, "A's dial");
+    }
+
+    /// On srflx the strikes choose where in the list a dial starts. From there on the first
+    /// address that is not held is taken, and with a NAT that changes the port it is still
+    /// the same address.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn on_srflx_the_turn_goes_on_past_a_held_address() {
+        let (srflx, two) = (DirectTier::Srflx, "93.184.216.35:1");
+        let mut p = Pair::new().await;
+        p.at = Some(SRFLX_1.parse().unwrap());
+        for _ in 0..2 {
+            p.dial_and_give_up(srflx, Filter::Both).await;
+        }
+        // Each `dial` latches, so this is the first strike: the second place is next.
+        for (later, list, want) in [
+            (61, vec![two, SRFLX_1], Some(two)),
+            (0, vec![SRFLX_1, two], Some(two)),
+            (0, vec![SRFLX_1, "93.184.216.34:77"], None),
+            (0, vec![two, "93.184.216.34:77", SRFLX_1], Some(two)),
+        ] {
+            let got = p.walks(later, &[], &list).await;
+            assert_eq!(got, want.map(|w| (srflx, w.to_string())), "{list:?}");
+        }
+    }
+
+    /// Two peers behind one public address punch only where no LAN is between them
+    /// (`srflx_hairpin_pointless`). A LAN address that is held is no such LAN.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_lan_address_leaves_the_punch_behind_one_nat() {
+        let (lan, here) = (DirectTier::Lan, "93.184.216.90:7");
+        let mut p = Pair::new().await;
+        p.at = Some(LAN_1.parse().unwrap());
+        p.dial_and_give_up(lan, Filter::Both).await;
+        let got = p.walks(61, &[LAN_1], &[here]).await;
+        assert_eq!(got, Some((lan, LAN_1.into())), "once more");
+        p.dial_and_give_up(lan, Filter::Both).await;
+        let got = p.walks(61, &[LAN_1], &[here]).await;
+        assert_eq!(got, Some((DirectTier::Srflx, here.into())));
+        let got = p.walks(1, &[LAN_1, LAN_2], &[here]).await;
+        assert_eq!(got, Some((lan, LAN_2.into())), "a LAN of another address");
+    }
+
+    /// With no carrier at all a held address is better than none. And a punch that has not
+    /// shaken hands yet carries nothing: a walk meanwhile does not take another address for
+    /// a change of A's, and dials no other one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_a_carrier_nothing_is_held() {
+        let (srflx, two) = (DirectTier::Srflx, "93.184.216.35:1");
+        let mut p = Pair::new().await;
+        p.at = Some(SRFLX_1.parse().unwrap());
+        for _ in 0..2 {
+            p.dial_and_give_up(srflx, Filter::Both).await;
+        }
+        assert_eq!(p.walks(61, &[], &[SRFLX_1]).await, None, "on a relay");
+        p.b.remove_peer(&p.pk_a).await;
+        p.by_node.clear();
+        for n in 1..=3 {
+            // The first strike: the second place of the list.
+            assert_eq!(p.walks(1, &[], &[two, SRFLX_1]).await, None, "a punch");
+            let e = &p.by_node[&p.nid];
+            let at = e.carrier_dst.map(|dst| dst.to_string());
+            assert_eq!((e.tier, at.as_deref()), (srflx, Some(SRFLX_1)), "walk {n}");
+        }
+    }
+
+    /// #3618 — a punch that has just gone out holds no address of another tier either: only a
+    /// relay gets 15 s to shake hands.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_address_waits_on_a_punch_that_is_still_open() {
+        let mut p = Pair::new().await;
+        p.at = Some(LAN_1.parse().unwrap());
+        for _ in 0..2 {
+            p.dial_and_give_up(DirectTier::Lan, Filter::Both).await;
+        }
+        p.b.remove_peer(&p.pk_a).await;
+        p.by_node.clear();
+        assert_eq!(p.walks(61, &[], &[SRFLX_1]).await, None, "a punch");
+        assert_eq!(p.by_node[&p.nid].tier, DirectTier::Srflx);
+        assert_eq!(p.b.peer_handshake_done(&p.pk_a), Some(false));
+        let got = p.walks(1, &[LAN_1], &[SRFLX_1]).await;
+        assert_eq!(got, Some((DirectTier::Lan, LAN_1.into())));
+    }
+
+    /// A comes back with another overlay address, or with another key. The walk that hears of
+    /// it takes B's carrier down first, so there is none that a held address could wait on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_with_a_new_name_is_dialled_where_it_lost_data() {
+        for new_key in [false, true] {
+            let mut p = Pair::new().await;
+            p.at = Some(LAN_1.parse().unwrap());
+            for _ in 0..2 {
+                p.dial_and_give_up(DirectTier::Lan, Filter::Both).await;
+            }
+            assert_eq!(p.walks(61, &[LAN_1], &[]).await, None, "on a relay");
+            let np = p.peers.get_mut(&p.nid).unwrap();
+            if new_key {
+                np.wg_public_key = WgKeypair::generate().public_base64();
+            } else {
+                np.overlay_ip = "100.65.9.77".into();
+            }
+            assert_eq!(p.walks(0, &[LAN_1], &[]).await, None, "no upgrade");
+            let e = &p.by_node[&p.nid];
+            let at = e.carrier_dst.map(|dst| dst.to_string());
+            let got = (e.tier, at.as_deref());
+            assert_eq!(got, (DirectTier::Lan, Some(LAN_1)), "new key: {new_key}");
+        }
+    }
+
+    /// Our own network changed: the address is dialled as an upgrade at once. It loses data
+    /// again, and is held at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_of_our_network_gives_an_address_one_more_try() {
+        let one = Some((DirectTier::Lan, LAN_1.to_string()));
+        let changes: [fn(&mut PathShadow); 2] =
+            [|s| s.mon.on_network_changed(), |s| s.mon.on_local_rebuild()];
+        for change in changes {
+            let mut p = Pair::new().await;
+            p.at = Some(LAN_1.parse().unwrap());
+            p.dial_and_give_up(DirectTier::Lan, Filter::Both).await;
+            p.b_holds_a_on_srflx().await;
+            assert_eq!(p.walks(61, &[LAN_1], &[SRFLX_1]).await, None);
+            p.rt.shadow(change);
+            assert!(!p.remembers());
+            assert_eq!(p.walks(0, &[LAN_1], &[SRFLX_1]).await, one, "at once");
+            p.dial_and_give_up(DirectTier::Lan, Filter::Both).await;
+            assert_eq!(p.walks(61, &[LAN_1], &[]).await, None, "and held at once");
+            let left = p.back_in(DirectTier::Lan);
+            assert!((830..=839).contains(&left), "{left}");
+        }
+    }
+
+    /// A is on a release that does not know the rule, and dials the address every 90 s. B
+    /// remembers what it lost there, and its own next dial does not move for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dial_of_the_peers_that_loses_data_does_not_prolong_the_hold() {
+        let lan = DirectTier::Lan;
+        let mut p = Pair::new().await;
+        for (theirs, later, want) in [
+            (true, 0, 60),
+            (true, 61, 900),
+            (true, 30, 870),
+            (false, 30, 900),
+        ] {
+            p.rt.shadow(|s| s.mon.test_age(Duration::from_secs(later)));
+            p.dial(lan, Filter::Both, false).await;
+            p.by_node.get_mut(&p.nid).unwrap().initiated = !theirs;
+            assert!(!p.send_and_sweep().await, "given up at the third");
+            let got = p.back_in(lan);
+            let what = format!("theirs {theirs}, {later} s later: {got}");
+            assert!((want - 9..=want).contains(&got), "{what}");
+        }
+    }
+
+    /// What `roomler why` reads: the address is in the row of its own tier, and the pair has
+    /// no `relayed_instead`, because A never relayed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_view_names_the_address_that_is_held() {
+        let mut p = Pair::new().await;
+        p.at = Some(LAN_1.parse().unwrap());
+        let (tx, rx) = tokio::sync::watch::channel(Default::default());
+        p.rt.peer_view = Some(tx);
+        for _ in 0..2 {
+            p.dial_and_give_up(DirectTier::Lan, Filter::Both).await;
+        }
+        assert_eq!(p.walks(61, &[LAN_1], &[]).await, None);
+        p.rt.publish_view("100.65.9.2", &p.by_node, &p.peers, &p.probes, None, &p.b);
+        let view = rx.borrow().clone();
+        let why = view.peers[0]
+            .why
+            .clone()
+            .expect("the decision is in the view");
+        assert_eq!(
+            (why.relayed_instead_s, why.relayed_instead_strikes),
+            (None, 0)
+        );
+        for t in &why.tiers {
+            let held = t.tier == "lan";
+            let by = held.then_some("loses-data");
+            assert_eq!(t.blocked_by.as_deref(), by, "{t:?}");
+            assert_eq!(t.lost_data_ip.as_deref(), held.then_some("10.1.2.3"));
+            assert_eq!(t.lost_data_s.is_some_and(|s| s > 830), held, "{t:?}");
+        }
+    }
+
+    /// The path carries both ways and A is late onto it: B has asked by then. It gives
+    /// nothing up sooner for that, and books nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_that_comes_late_onto_a_good_path_costs_nothing() {
+        let mut p = Pair::new().await;
+        p.dial(DirectTier::Lan, Filter::FromB, false).await;
+        assert!(p.by_node[&p.nid].data_asked.is_some(), "B asked");
+        p.filter(None);
+        let t0 = Instant::now();
+        while p.a.probe_handshake_done(&p.pk_b) != Some(true) {
+            assert!(t0.elapsed() < Duration::from_secs(5), "A never came");
+            let hello = synthetic_ipv4(IP_B, IP_A, b"b");
+            p.b.send_ip_packet(&hello).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        p.a.promote_direct_probe(&p.pk_b);
+        for _ in 0..4 {
+            assert!(p.send_and_sweep().await, "kept");
+        }
+        assert_eq!(p.lan(), (0, true), "no strike, no holdoff");
+        assert!(!p.remembers());
+    }
+
+    /// A question that nothing answered is no sign of a path that passes handshakes. B's
+    /// third bad sweep costs its own 60 s, and is not remembered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_give_up_whose_own_question_went_unanswered_is_a_plain_one() {
+        let mut p = Pair::new().await;
+        p.dial(DirectTier::Lan, Filter::Both, false).await;
+        p.hop.as_ref().unwrap().down.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        p.by_node.get_mut(&p.nid).unwrap().bad_sweeps = 1;
+        assert!(p.send_and_sweep().await, "the second bad one, and it asks");
+        assert!(!p.send_and_sweep().await, "given up at the third");
+        assert_eq!(p.back_in(DirectTier::Lan), 60);
+        assert!(!p.remembers());
+    }
+
+    /// The network changed between the answer and the give-up. The answer is about
+    /// another path, whoever asked: a frame of A's, or B itself. An address that comes or
+    /// goes on some adapter is no such change, and voids nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_major_change_voids_what_was_asked_before_it() {
+        let (major, addr) = (ForcedPoke::Major, ForcedPoke::AddrIface);
+        for (change, frame, proof, want) in [
+            (major, true, true, 60),
+            (major, false, true, 60),
+            (major, true, false, 180),
+            (addr, false, true, 60),
+        ] {
+            let mut p = Pair::new().await;
+            p.rt.data_proof = proof;
+            p.dial(DirectTier::Lan, Filter::Both, false).await;
+            if frame {
+                assert!(!p.follow(true).await.1, "it answered: stay");
+            }
+            let packet = synthetic_ipv4(IP_B, IP_A, b"b");
+            p.b.send_ip_packet(&packet).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert!(!p.sweep_after(change).await, "given up");
+            let what = format!("frame {frame}, switch {proof}");
+            assert_eq!(p.back_in(DirectTier::Lan), want, "{what}");
+            assert_eq!(p.remembers(), change == addr, "{what}");
+            let next = p.rt.book_follow(&p.nid, DirectTier::Lan, true);
+            assert_eq!(next == "own-penalty", proof, "{what}: the frame's holdoff");
+        }
+    }
+
+    /// B asks a direct carrier, and nothing beside a question that is open: the answer to
+    /// that one would be taken for its own. A relay is not asked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_is_not_asked_nor_a_carrier_that_is_being_asked() {
+        let mut p = Pair::new().await;
+        p.dial(DirectTier::Lan, Filter::Both, false).await;
+        tokio::time::sleep(Duration::from_millis(50)).await; // the answer is in
+        let e = p.by_node.get_mut(&p.nid).unwrap();
+        assert!(e.data_asked.take().is_some(), "B asked");
+        e.bad_sweeps = 1;
+        e.poke = Some(PokeArm {
+            at: Instant::now(),
+            from_major: false,
+        });
+        assert!(p.send_and_sweep().await);
+        let e = &p.by_node[&p.nid];
+        assert_eq!((e.bad_sweeps, e.data_asked), (2, None), "one is open");
+        assert!(!p.send_and_sweep().await, "given up at the third");
+
+        assert_eq!(p.kind(), Some(RelayKind::Derp));
+        let t0 = Instant::now();
+        while p.b.peer_handshake_done(&p.pk_a) != Some(true) {
+            assert!(t0.elapsed() < Duration::from_secs(5), "no handshake");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let packet = synthetic_ipv4(IP_B, IP_A, b"b");
+        p.b.send_ip_packet(&packet).await;
+        let e = p.by_node.get_mut(&p.nid).unwrap();
+        e.since = old();
+        e.bad_sweeps = 1;
+        assert!(p.sweep().await);
+        assert!(!p.b.peer_brought_data(&p.pk_a), "nothing yet");
+        let e = &p.by_node[&p.nid];
+        assert_eq!((e.bad_sweeps, e.data_asked), (2, None), "a relay");
+    }
+
+    /// What B's own question says is about the one-way count. A carrier that goes for
+    /// another reason, here a rekey that nothing answered, books what it always did.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_carrier_that_dies_of_something_else_is_not_remembered() {
+        let mut p = Pair::new().await;
+        p.dial(DirectTier::Lan, Filter::Both, false).await;
+        tokio::time::sleep(Duration::from_millis(50)).await; // the answer is in
+        let e = p.by_node.get_mut(&p.nid).unwrap();
+        assert!(e.data_asked.is_some(), "B asked");
+        e.poke = Some(PokeArm {
+            at: Instant::now(),
+            from_major: true,
+        });
+        tokio::time::sleep(crate::overlay::lifecycle::MAJOR_POKE_DEADLINE).await;
+        assert!(!p.send_and_sweep().await, "the rekey went unanswered");
+        assert_eq!(p.back_in(DirectTier::Lan), 0, "which books no penalty");
+        assert!(!p.remembers());
+    }
+
+    /// Nothing answers the overlay's own echo since #425, and a peer on rc.346 or rc.347
+    /// that believes the claim gives good carriers up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_join_claims_no_echo() {
+        let join = Pair::new().await.rt.make_join(Vec::new());
+        let ClientMsg::OverlayJoin {
+            supports_overlay_echo,
+            ..
+        } = join
+        else {
+            panic!("no join: {join:?}");
+        };
+        assert!(!supports_overlay_echo);
+    }
+
+    /// In real time, with the sweeps where they leave the least room: 8, 13 and 18 s after
+    /// B's dial. B's first packet is there in the timer tick in which A's WireGuard answered
+    /// the handshake, as on any LAN, and such a packet is never answered by itself. B then
+    /// sends one a sweep. A's WireGuard speaks up at 10 s, before B would ask, so B asks
+    /// nothing. An A that answers keeps the path. One whose firewall drops the answer costs
+    /// what it always did, and is not remembered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_healthy_peer_is_never_asked() {
+        let cell = |answers: bool| async move {
+            let mut p = Pair::new().await;
+            p.at = Some(LAN_1.parse().unwrap());
+            p.b_holds_a_on_lan(true).await;
+            let packet = synthetic_ipv4(IP_B, IP_A, b"one a sweep");
+            let t0 = Instant::now();
+            p.b.send_ip_packet(&packet).await;
+            p.by_node.get_mut(&p.nid).unwrap().since = t0;
+            for at in [3_000, 8_050, 13_050, 18_050] {
+                let until = Duration::from_millis(at);
+                tokio::time::sleep(until.saturating_sub(t0.elapsed())).await;
+                let spoke = if answers { at > 3_000 } else { at > 10_000 };
+                assert_eq!(p.b.peer_brought_data(&p.pk_a), spoke, "at {at}");
+                if !p.sweep().await {
+                    assert!(!p.remembers());
+                    return Some(at);
+                }
+                assert!(p.by_node[&p.nid].data_asked.is_none(), "asked at {at}");
+                p.b.send_ip_packet(&packet).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                while p.a_got.try_recv().is_ok() {
+                    if answers {
+                        p.a.send_ip_packet(&synthetic_ipv4(IP_A, IP_B, b"yes"))
+                            .await;
+                    }
+                }
+            }
+            assert_eq!(p.lan(), (0, true), "no strike, no holdoff");
+            None
+        };
+        let got = tokio::join!(cell(true), cell(false));
+        assert_eq!(got, (None, Some(18_050)));
+    }
+
+    /// An empty packet of A's is no packet to the one-way count, and proof enough that
+    /// the path does not only pass handshakes. So two pairs that A's firewall leaves
+    /// without an answer cost what they always did, at the same sweep, however often:
+    /// one whose path works, and one whose path loses long packets. No sign that comes
+    /// back tells the two apart. In the second, the empty packet answers B's own ping,
+    /// and an A that is let stay for it never gets a long packet again (#3618).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_that_answers_with_empty_packets_only_is_given_up_as_ever() {
+        for (len, longest) in [(100, 0), (1200, 600)] {
+            for proof in [true, false] {
+                for answers in [|n: u32| n == 1, |n: u32| n == 3, |_: u32| true] {
+                    let mut p = Pair::new().await;
+                    p.rt.data_proof = proof;
+                    for round in 1..=2 {
+                        let got = p.only_b_talks(len, longest, answers).await;
+                        let what = format!("{len} B, switch {proof}, round {round}");
+                        assert_eq!(got, (3, 60), "{what}");
+                    }
+                    assert!(!p.remembers());
+                }
+            }
         }
     }
 

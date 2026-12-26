@@ -1216,7 +1216,9 @@ pub struct TierWhy {
     pub eligible: bool,
     /// When not eligible, which gate refused: `peer-relays-instead` |
     /// `lan-captured` (FR-33 — this host's route to the peer's LAN prefix
-    /// leaves via another adapter, a VPN split-prefix capture) | `penalty`.
+    /// leaves via another adapter, a VPN split-prefix capture) | `loses-data`
+    /// (#3618 — every address of the tier is passed by, see
+    /// [`Self::lost_data_s`]) | `penalty`.
     /// Resolved in the same order the selector tests them, so it cannot
     /// contradict `eligible`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1239,6 +1241,15 @@ pub struct TierWhy {
     /// Consecutive failures booked against this tier.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub fails: u32,
+    /// #3618 — the device passes an address of the peer's by in this tier, for so many
+    /// seconds more: its path passed a handshake and lost the data. Where several are, the
+    /// first that is dialled again. The tier's other addresses are dialled as ever, so the
+    /// tier can be eligible all the same. `None` too from a daemon that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_data_s: Option<u64>,
+    /// The address, without its port. There is one exactly when there are seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_data_ip: Option<String>,
 }
 
 /// rc.276 — per-carrier forensic fields (see [`PeerInfo::debug`]). Built for
@@ -3956,6 +3967,18 @@ pub const CONSOLE_PERSON_KEYS: &[ConsoleKey] = &[
         why_not_person_socket: "how the device's lock readings wait, a kill switch for every \
                                 part that reads the lock, not the person's own screen or \
                                 session: on a root-mode install it stays root's",
+    },
+    // #4853 — whether the device's lock waits after a dropped session, and
+    // that wait's kill switch: set where `lock_one_flight` is, by whom it is.
+    ConsoleKey {
+        keys: KeyMatch::Exact("lock_on_end_grace"),
+        fr: "FR-164",
+        refusal: "only the person at this device's screen can change whether its lock waits for \
+                  a dropped session's controller",
+        person_socket: &[],
+        why_not_person_socket: "whether the device's lock waits after a drop, a kill switch and \
+                                not the policy: `lock_on_end` is the person's there, and on a \
+                                root-mode install this stays root's",
     },
     // FR-108 — whether a controller's display match may switch this
     // console's display mode: it is the console person whose screen would
@@ -8031,6 +8054,37 @@ mod tests {
         assert_eq!(round, unavailable);
     }
 
+    /// #3618 — the address that lost data is additive in both directions: a row of an older
+    /// daemon has none, a row without one is the row an older daemon sends, and an older
+    /// reader takes a row that has one.
+    #[test]
+    fn tier_why_lost_data_wire_compat() {
+        let old =
+            r#"{"tier":"lan","eligible":true,"base":400.0,"q":0.0,"penalty":0.0,"score":400.0}"#;
+        let t: TierWhy = serde_json::from_str(old).unwrap();
+        assert_eq!((t.lost_data_s, t.lost_data_ip.as_deref()), (None, None));
+        assert_eq!(serde_json::to_string(&t).unwrap(), old);
+        let held = TierWhy {
+            eligible: false,
+            blocked_by: Some("loses-data".into()),
+            lost_data_s: Some(174),
+            lost_data_ip: Some("192.0.2.7".into()),
+            ..t
+        };
+        let wire = serde_json::to_string(&held).unwrap();
+        assert_eq!(serde_json::from_str::<TierWhy>(&wire).unwrap(), held);
+        #[derive(serde::Deserialize)]
+        struct OldRow {
+            tier: String,
+            blocked_by: Option<String>,
+        }
+        let r: OldRow = serde_json::from_str(&wire).expect("an older reader takes it");
+        assert_eq!(
+            (r.tier.as_str(), r.blocked_by.as_deref()),
+            ("lan", Some("loses-data"))
+        );
+    }
+
     /// F/A — `why` and `probes` are wire-compatible in BOTH directions, which
     /// is the property a mixed fleet actually depends on: an old daemon sends
     /// neither field (a current CLI must read that as "unknown", not as "no
@@ -8059,6 +8113,8 @@ mod tests {
                 penalty: 0.0,
                 score: 400.0,
                 fails: 0,
+                lost_data_s: None,
+                lost_data_ip: None,
             }],
             relayed_instead_s: Some(174),
             relayed_instead_strikes: 3,
@@ -10334,6 +10390,11 @@ mod tests {
                 "only the person at this device's screen can change how its lock readings wait",
             ),
             (
+                "lock_on_end_grace",
+                "only the person at this device's screen can change whether its lock waits for a \
+                 dropped session's controller",
+            ),
+            (
                 "display_match",
                 "only the person at this device's screen can change whether a remote session \
                  may switch this display",
@@ -11310,6 +11371,8 @@ mod tests {
             ("lock_from_session", "FR-164", false),
             // FR-164 P2a — likewise how its lock readings wait.
             ("lock_one_flight", "FR-164", false),
+            // #4853 — and whether its lock waits after a drop.
+            ("lock_on_end_grace", "FR-164", false),
             ("display_match", "FR-108", true),
             ("peer_auth", "FR-100 P1c", true),
             ("rc_clipboard", "FR-101 P2b", true),
@@ -13657,6 +13720,18 @@ mod tests {
             let r = ask(ClientPeer::UNKNOWN, line).await;
             assert!(
                 matches!(&r, Response::Error { message } if message.starts_with(AT_THE_SCREEN) && message.contains("how its lock readings wait")),
+                "{line} → {r:?}"
+            );
+        }
+        // #4853 — and whether its lock waits for a dropped session's
+        // controller: its own words, never `lock_on_end`'s.
+        for line in [
+            r#"{"t":"config_set","d":{"key":"lock_on_end_grace","value":"false"}}"#,
+            r#"{"t":"config_set","d":{"key":"lock_on_end_grace"}}"#,
+        ] {
+            let r = ask(ClientPeer::UNKNOWN, line).await;
+            assert!(
+                matches!(&r, Response::Error { message } if message.starts_with(AT_THE_SCREEN) && message.contains("dropped session's controller")),
                 "{line} → {r:?}"
             );
         }

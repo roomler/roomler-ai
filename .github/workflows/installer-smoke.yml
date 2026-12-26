@@ -317,8 +317,8 @@ jobs:
           if ($printed.Count -ne 2) { throw "NEGATIVE CONTROL FAILED: the runner printed $($printed.Count) of the log's 2 restart lines" }
           Write-Host 'OK: an exit of 3010 failed, with the log''s RESTART MANAGER and held-in-use lines'
 
-      # #5216 — the one 3010 that the per-Machine upgrades below take, on two real
-      # runs' logs: red with any one of its conditions missing.
+      # #5216 — the one 3010 that the per-Machine upgrades below take, on two real runs'
+      # logs with our last step's line added: red with any one of its conditions missing.
       - name: "An upgrade that ended 3010 by chance passes on all of its conditions, and on nothing less (#5216, negative controls)"
         shell: pwsh
         run: ./scripts/installer-smoke/chance-3010-test.ps1
@@ -1233,6 +1233,12 @@ jobs:
           $secure = (Get-Field (Get-Row "SELECT Value FROM Property WHERE Property='SecureCustomProperties'") 'StringData') -split ';'
           if ($secure -cnotcontains 'REBOOTPROMPT') { throw "REBOOTPROMPT is not among the secure properties: $($secure -join ';')" }
           if ((Get-Seq 'SilentRunNeverRestarts') -ge (Get-Seq 'InstallValidate')) { throw 'SilentRunNeverRestarts does not run before InstallValidate' }
+          # #5216 — a restart nobody needs is taken back after the last thing that can
+          # leave a file to the next boot. Immediate, and its failure is ignored.
+          $needless = (Get-Field (Get-Row "SELECT Condition FROM InstallExecuteSequence WHERE Action='DropNeedlessRestart'") 'StringData').Trim()
+          $type = [int](Get-Field (Get-Row "SELECT Type FROM CustomAction WHERE Action='DropNeedlessRestart'") 'IntegerData')
+          Write-Host "DropNeedlessRestart=$(Get-Seq 'DropNeedlessRestart') after InstallFinalize=$(Get-Seq 'InstallFinalize'), Type $type on $needless"
+          if ((Get-Seq 'DropNeedlessRestart') -le (Get-Seq 'InstallFinalize') -or $type -ne 0x41 -or $needless -ne 'NOT (REMOVE="ALL")') { throw 'DropNeedlessRestart is not where, or not what, it has to be' }
           # #5196 — an update, a repair and a reinstall stop the service before Windows
           # Installer looks for files in use, and never in the old product's removal
           # inside an upgrade or in an uninstall. -3 and -2 are the ends in an error and
@@ -1325,10 +1331,10 @@ jobs:
             throw 'the custom-action DLL needs a DLL that a fresh Windows does not have'
           }
           $exports = (& $dumpbin /exports $dll) -join "`n"; if ($LASTEXITCODE -ne 0) { throw "dumpbin /exports exited $LASTEXITCODE" }
-          foreach ($e in 'CaptureServiceEnvironment', 'CaptureSystemContext', 'RestoreServiceEnvironment', 'ListInstalledFiles', 'SpareInstalledFiles', 'SpareInstalledFilesOnRollback', 'DropOlderReplacements', 'DropFinishedReplacements', 'StopServiceFirst', 'StartServiceAgain') {
+          foreach ($e in 'CaptureServiceEnvironment', 'CaptureSystemContext', 'RestoreServiceEnvironment', 'ListInstalledFiles', 'SpareInstalledFiles', 'SpareInstalledFilesOnRollback', 'DropOlderReplacements', 'DropFinishedReplacements', 'StopServiceFirst', 'StartServiceAgain', 'DropNeedlessRestart') {
             if ($exports -notmatch "\b$e\b") { throw "the DLL does not export $e" }
           }
-          Write-Host 'OK: the DLL imports only what Windows ships, and exports its ten entry points'
+          Write-Host 'OK: the DLL imports only what Windows ships, and exports its eleven entry points'
           # Negative control: the same crate built WITHOUT +crt-static imports the
           # VC++ runtime, and the audit has to say so.
           $neg = @(Get-Problems "$env:RUNNER_TEMP\msi-ca\plain-crt.dll")
@@ -1856,11 +1862,19 @@ jobs:
           # order. One of those a run passes, with a notice; a second one, and every other
           # exit but 0, fails. All seven builds hold the same roomlerd.exe, so "the new
           # file" is this build's own bytes, at the path the service's process runs from.
+          # Since DropNeedlessRestart such a run ends 0, and 3010 only where that step names
+          # something else that waits for the boot. Its line has to go with either end. A
+          # trace beside each one says who had the file open, the next time it comes about.
           . ./scripts/installer-smoke/chance-3010.ps1
           $byChance = [System.Collections.Generic.List[string]]::new()
           function Invoke-Upgrade([int]$n, [string]$props) {
             $log = Join-Path $logDir "pm-$n.log"
-            try { Invoke-Msi '/i' (Join-Path $out "pm-$n.msi") $log $props -NoAnnotation }
+            Start-FileTrace
+            try {
+              try { Invoke-Msi '/i' (Join-Path $out "pm-$n.msi") $log $props -NoAnnotation } finally { Stop-FileTrace "pm-$n" $log }
+              $faults = @(Get-StepFaults -Exit 0 -Log @(Get-Content -LiteralPath $log))
+              if ($faults) { throw "pm-${n}: $($faults -join '; ') (#5216)" }
+            }
             catch {
               $why = $_.Exception.Message
               if ($why -like '*exited 3010*') {
@@ -2069,7 +2083,7 @@ jobs:
       # its cell. When something holds roomlerd.exe open without
       # FILE_SHARE_DELETE while the old product's removal deletes it, Windows
       # Installer can only schedule a delete at the next boot
-      # (PendingFileRenameOperations) and end 3010. The new product then keeps
+      # (PendingFileRenameOperations) and, up to #5216, end 3010. The new product keeps
       # the file there (pm-6 and pm-7 carry the same roomlerd.exe, an equal
       # version), and up to #4196 the session manager deleted it at the next
       # boot: the service could not start (SCM 7000, measured on a lab
@@ -2177,7 +2191,9 @@ jobs:
               -Arguments "/i `"$(Join-Path $out 'pm-7.msi')`" /qn /norestart /l*v! `"$log`"" -Log $log -NoAnnotation
           } catch {
             # The delete it had to schedule is a restart Windows Installer
-            # asks for, with the fix as without it. Any other end fails here.
+            # asks for. Since #5216 that is taken back, and this ends 0, but where
+            # something else waits for the boot as well, which our last step's own
+            # line has to name (below). Any other end fails here.
             if ($_.Exception.Message -notlike '*exited 3010*') { throw }
             $exit = 3010
           } finally {
@@ -2185,7 +2201,10 @@ jobs:
           }
           Write-Host "msiexec exit: $exit"
           Assert-DeleteScheduled $log $target
-          Select-String -LiteralPath $log -SimpleMatch 'roomler_msi_ca: list:', 'roomler_msi_ca: spare:' | ForEach-Object { Write-Host "$($_.LineNumber): $($_.Line.Trim())" }
+          Select-String -LiteralPath $log -SimpleMatch 'roomler_msi_ca: list:', 'roomler_msi_ca: spare:', 'roomler_msi_ca: restart:' | ForEach-Object { Write-Host "$($_.LineNumber): $($_.Line.Trim())" }
+          . ./scripts/installer-smoke/chance-3010.ps1
+          $faults = @(Get-StepFaults -Exit $exit -Log @(Get-Content -LiteralPath $log))
+          if ($faults) { throw "#5216: the upgrade over a held roomlerd.exe: $($faults -join '; ')" }
           # THE regression cell.
           $after = @(Get-BootDeletes $folder)
           $after | ForEach-Object { Write-Host "pending at the next boot: $_" }
@@ -2798,6 +2817,7 @@ jobs:
         run: |
           . $env:INSTALLER_RUN
           . $env:PM_CELLS
+          . ./scripts/installer-smoke/chance-3010.ps1
           $ErrorActionPreference = 'Stop'
           $exe = "$env:ProgramFiles\Roomler\roomlerd.exe"
           $strangerExe = Join-Path $env:RUNNER_TEMP 'smoke-stranger.exe'
@@ -2844,7 +2864,7 @@ jobs:
             $stops = @(Get-InstallerLog $since.ToUniversalTime() 'stopped for the upgrade service=')
             Write-Host "${label}: msiexec exit $exit; the stranger $(if ($ended) { "was ended ($ended)" } else { 'lives' }); Restart Manager: $(if ($shut) { $shut -join '; ' } else { 'shut nobody down' }); our own stop: $($stops.Count)"
             if ($exit -notin $want) { Add-Wrong "${label}: msiexec exited $exit, want $($want -join ' or ')" }
-            [pscustomobject]@{ Ended = $ended; Shut = $shut; Stops = $stops; Log = $log }
+            [pscustomobject]@{ Exit = $exit; Ended = $ended; Shut = $shut; Stops = $stops; Log = $log }
           }
           function Test-Lives([string]$label, $r, [int]$stops) {
             if ($r.Ended) { Add-Wrong "${label}: the stranger was ended ($($r.Ended))" }
@@ -2876,11 +2896,16 @@ jobs:
             Test-Runs 'stranger-2-reinstall' '0.4.9006'
 
             # A `/fa` of a package that does not hold the restart back restarts this
-            # runner, so the built table is read first. 3010, not 0: the stranger still
-            # has the file the repair moved aside.
+            # runner, so the built table is read first. The stranger still has the file
+            # the repair moved aside, and Windows Installer asks for a restart for it,
+            # 3010, though nothing waits for the boot. Our last step takes that back
+            # (#5216), so with that step in the package only 0 is right.
             $held = Get-MsiValue $r16 "SELECT Target FROM CustomAction WHERE Action='SilentRunNeverRestarts'"
             if ($held -ne 'ReallySuppress') { Add-Wrong 'stranger-3-repair: the package would restart Windows by itself in a silent repair' }
-            $r = Invoke-WithStranger 'stranger-3-repair' $(if ($held) { "/fa `"$r16`"" } else { "/i `"$r16`" REINSTALL=ALL REINSTALLMODE=a REBOOT=ReallySuppress" }) @(0, 3010)
+            $step = Get-MsiValue $r16 "SELECT Action FROM InstallExecuteSequence WHERE Action='DropNeedlessRestart'"
+            $r = Invoke-WithStranger 'stranger-3-repair' $(if ($held) { "/fa `"$r16`"" } else { "/i `"$r16`" REINSTALL=ALL REINSTALLMODE=a REBOOT=ReallySuppress" }) $(if ($step) { @(0) } else { @(0, 3010) })
+            Select-String -LiteralPath $r.Log -SimpleMatch 'roomler_msi_ca: restart:' | ForEach-Object { Write-Host "stranger-3-repair: $($_.LineNumber): $($_.Line.Trim())" }
+            if ($step) { Get-StepFaults -Exit $r.Exit -Log @(Get-Content -LiteralPath $r.Log) | ForEach-Object { Add-Wrong "stranger-3-repair: $_" } }
             Test-Lives 'stranger-3-repair' $r 1
             Test-Runs 'stranger-3-repair' '0.4.9006'
 
@@ -3234,6 +3259,16 @@ jobs:
           (Get-Service Roomler -ErrorAction SilentlyContinue | Format-List Name, Status, StartType | Out-String).Trim() |
             Tee-Object -FilePath (Join-Path $to 'service.txt') | Write-Host
 
+      # #5216 — only where an upgrade by hand found roomlerd.exe open as it was deleted:
+      # Windows' trace of file calls (tracerpt reads it), that run's log and the processes.
+      - name: Upload who had roomlerd.exe open (#5216)
+        if: ${{ !cancelled() && env.WHO_HAD_ROOMLERD_OPEN == '1' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: who-had-roomlerd-open${{ github.run_attempt != '1' && format('-attempt-{0}', github.run_attempt) || '' }}
+          path: ${{ runner.temp }}/who-had-roomlerd-open/
+          retention-days: 14
+
       - name: Upload MSI logs on failure
         if: failure() || cancelled()
         uses: actions/upload-artifact@v4
@@ -3312,6 +3347,10 @@ jobs:
         timeout-minutes: 8
         shell: pwsh
         run: ./scripts/installer-smoke/stop-first.ps1
+      - name: "A restart is asked for only where a file waits for it (#5216)"
+        timeout-minutes: 10
+        shell: pwsh
+        run: ./scripts/installer-smoke/restart-question.ps1
       - name: "The newest release updates itself to this build, and this build to the next (#5122)"
         timeout-minutes: 10
         shell: pwsh

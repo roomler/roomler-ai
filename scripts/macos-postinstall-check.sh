@@ -57,6 +57,9 @@ if [ "${1:-}" != --in-container ]; then
     [ -f "$script" ] || { echo "no script at $script" >&2; exit 2; }
     echo "post-install script: $script"
     echo "image: $image"
+    for i in "$image" ${bash_version:+"bash:$bash_version"}; do
+        docker image inspect "$i" >/dev/null 2>&1 || bash "$here/three-tries.sh" docker pull -q "$i"
+    done
     # No network: nothing in here has a reason to reach anything. The verdict
     # is the last line as well as docker's status: a docker CLI that is a shim
     # (WSL's is one) can answer 0 for a container that exited 1.

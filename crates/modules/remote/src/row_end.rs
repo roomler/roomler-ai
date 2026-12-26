@@ -37,9 +37,10 @@
 //! does not hold writes nothing, as before FR-138.
 
 use bson::{DateTime, oid::ObjectId};
-use roomler_ai_mod_fleet::hub::RowEnd;
+use roomler_ai_mod_fleet::hub::{RowEnd, controller_end_word};
 use roomler_ai_remote_control::models::{EndReason, EndSource, RemoteSession, SessionPhase};
 use roomler_ai_remote_control::session::ClientTx;
+use roomler_ai_remote_control::signaling::{LIMIT_REDIAL, Role};
 use roomler_ai_services::dao::remote_session::EndScope;
 use roomler_core::cluster::session_slots::SlotScope;
 use tracing::{info, warn};
@@ -118,19 +119,23 @@ async fn write(
 
 /// A claim rebuilt the session on THIS pod between the asker's look and the
 /// write: end it here, for the same org and (when it names one) person.
+///
+/// `word` is the controller's, for the device alone (#4853,
+/// `controller_end_word`): `None` for every end that is not theirs.
 fn end_here_if_rebuilt(
     state: &RemoteState,
     session_id: ObjectId,
     tenant_id: ObjectId,
     user_id: Option<ObjectId>,
     reason: EndReason,
+    word: Option<&'static str>,
 ) {
     let hub = &state.fleet.rc_hub;
     if hub
         .session_snapshot(session_id)
         .is_some_and(|(t, u)| t == tenant_id && user_id.is_none_or(|x| x == u))
     {
-        let _ = hub.terminate(session_id, reason);
+        let _ = hub.terminate_by_controller(session_id, reason, word);
     }
 }
 
@@ -155,6 +160,7 @@ pub async fn admin_end(state: &RemoteState, tenant_id: ObjectId, session_id: Obj
             tenant_id,
             None,
             EndReason::AdminTerminated,
+            None,
         );
     }
     written
@@ -164,15 +170,21 @@ pub async fn admin_end(state: &RemoteState, tenant_id: ObjectId, session_id: Obj
 /// holds: written to the row when it names this person, then published to
 /// the pod that holds it. `host_disconnect` is the device's claim alone, and
 /// reads `controller_hangup` from a controller, as the hub records it.
+///
+/// #4853 — `claimed` is the hang-up's `limit`. A redial's word goes on in the
+/// published event, for the device on the pod that holds the session; the row
+/// and the audit never carry it.
 pub async fn controller_end(
     state: &RemoteState,
     user_id: ObjectId,
     session_id: ObjectId,
     reason: EndReason,
+    claimed: Option<&str>,
 ) {
     if !enabled(state) || state.fleet.rc_hub.session_snapshot(session_id).is_some() {
         return;
     }
+    let word = controller_end_word(Role::Controller, reason, claimed);
     let reason = match reason {
         EndReason::HostDisconnect => EndReason::ControllerHangup,
         r => r,
@@ -181,7 +193,7 @@ pub async fn controller_end(
         controller_user_id: Some(user_id),
         ..EndScope::default()
     };
-    end_and_publish(state, session_id, user_id, &scope, reason).await;
+    end_and_publish(state, session_id, user_id, &scope, reason, word).await;
 }
 
 /// A held session never costs its own viewer the slot (spec §4.4). Run for
@@ -229,7 +241,10 @@ pub async fn before_request(
                         agent_id: Some(agent_id),
                         ..EndScope::default()
                     };
-                    end_and_publish(state, old, user_id, &scope, EndReason::ControllerHangup).await;
+                    // #4853 — given up by a redial, hung up by nobody.
+                    let hung_up = EndReason::ControllerHangup;
+                    let word = Some(LIMIT_REDIAL);
+                    end_and_publish(state, old, user_id, &scope, hung_up, word).await;
                 }
             }
         }
@@ -332,6 +347,7 @@ async fn replaced_detached(
         row.tenant_id,
         Some(user_id),
         EndReason::AgentDisconnect,
+        None,
     );
     true
 }
@@ -346,6 +362,7 @@ async fn end_and_publish(
     user_id: ObjectId,
     scope: &EndScope,
     reason: EndReason,
+    word: Option<&'static str>,
 ) {
     let tenant = match write(state, session_id, scope, reason).await {
         Written::Wrote { tenant_id } => Some(tenant_id),
@@ -367,18 +384,17 @@ async fn end_and_publish(
     let Some(tenant_id) = tenant else {
         return;
     };
-    roomler_ai_mod_fleet::ctrl::publish_rc_ctrl(
-        state,
-        "controller_terminate",
-        serde_json::json!({
-            "session_id": session_id.to_hex(),
-            "tenant_id": tenant_id.to_hex(),
-            "user_id": user_id.to_hex(),
-            "reason": reason,
-        }),
-    )
-    .await;
-    end_here_if_rebuilt(state, session_id, tenant_id, Some(user_id), reason);
+    let mut event = serde_json::json!({
+        "session_id": session_id.to_hex(),
+        "tenant_id": tenant_id.to_hex(),
+        "user_id": user_id.to_hex(),
+        "reason": reason,
+    });
+    if let Some(word) = word {
+        event["limit"] = word.into();
+    }
+    roomler_ai_mod_fleet::ctrl::publish_rc_ctrl(state, "controller_terminate", event).await;
+    end_here_if_rebuilt(state, session_id, tenant_id, Some(user_id), reason, word);
 }
 
 /// The rejoin's gate refused a session no hub on this pod holds: its viewer
@@ -413,6 +429,7 @@ pub(crate) async fn revoked(state: &RemoteState, row: &RemoteSession) {
             row.tenant_id,
             Some(row.controller_user_id),
             EndReason::AdminTerminated,
+            None,
         );
     }
 }
