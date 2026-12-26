@@ -93,6 +93,13 @@ struct LetGo {
     looked_at: bool,
 }
 
+/// How the window in front is looked at.
+struct Looks {
+    front: Arc<dyn Front>,
+    /// Has [`HeldBack::looked`] called in a moment, whoever is gone by then.
+    ask: Box<dyn FnMut() + Send>,
+}
+
 /// What was let go and did not reach the person's desktop, or may not have. The
 /// arbiter's worker owns the one there is.
 pub(super) struct HeldBack {
@@ -112,9 +119,8 @@ pub(super) struct HeldBack {
     /// Watches for the end of the hold on its own, since the session that
     /// owes may be gone by then, and its reading with it.
     watch: Box<dyn FnMut() + Send>,
-    /// Where a window can refuse this worker's input: what reads it, and what
-    /// asks for a look ([`Self::looked`]) in a moment, whoever is gone by then.
-    front: Option<(Arc<dyn Front>, Box<dyn FnMut() + Send>)>,
+    /// Where a window can refuse this worker's input.
+    looks: Option<Looks>,
     let_go: Vec<LetGo>,
     /// A look was asked for and has not come.
     looking: bool,
@@ -132,7 +138,7 @@ impl HeldBack {
             dropping: HashSet::new(),
             watching: false,
             watch: Box::new(watch),
-            front: None,
+            looks: None,
             let_go: Vec::new(),
             looking: false,
             said: false,
@@ -140,13 +146,16 @@ impl HeldBack {
     }
 
     /// The window in front may refuse this worker's input: `front` reads it,
-    /// and `look` has [`Self::looked`] called, once, [`LOOK_AFTER`] later.
+    /// and `ask` has [`Self::looked`] called, once, [`LOOK_AFTER`] later.
     pub(super) fn looking_at(
         mut self,
         front: Arc<dyn Front>,
-        look: impl FnMut() + Send + 'static,
+        ask: impl FnMut() + Send + 'static,
     ) -> Self {
-        self.front = Some((front, Box::new(look)));
+        self.looks = Some(Looks {
+            front,
+            ask: Box::new(ask),
+        });
         self
     }
 
@@ -256,8 +265,9 @@ impl HeldBack {
     /// and one that comes up right behind it is what the look is for. Nothing
     /// but a release is worth the read.
     pub(super) fn refused<'a>(&self, msgs: impl IntoIterator<Item = &'a InputMsg>) -> bool {
-        self.front.as_ref().is_some_and(|(front, _)| {
-            msgs.into_iter().any(|m| Held::let_go_by(m).is_some()) && front.refuses() == Some(true)
+        self.looks.as_ref().is_some_and(|looks| {
+            msgs.into_iter().any(|m| Held::let_go_by(m).is_some())
+                && looks.front.refuses() == Some(true)
         })
     }
 
@@ -340,7 +350,7 @@ impl HeldBack {
     /// `msg` was injected: what it lets go of is kept until a look says that
     /// the host took it, and what it presses is somebody's again.
     fn keep(&mut self, by: ObjectId, msg: &InputMsg, refused: bool) {
-        if self.front.is_none() {
+        if self.looks.is_none() {
             return;
         }
         let let_go = Held::let_go_by(msg);
@@ -364,7 +374,7 @@ impl HeldBack {
     /// again while any is left.
     pub(super) fn looked(&mut self, holds: impl Fn(Held) -> bool) -> Vec<(ObjectId, InputMsg)> {
         self.looking = false;
-        let refuses = self.front.as_ref().and_then(|(front, _)| front.refuses());
+        let refuses = self.looks.as_ref().and_then(|looks| looks.front.refuses());
         if refuses == Some(true) {
             for l in &mut self.let_go {
                 l.refused = true;
@@ -385,7 +395,7 @@ impl HeldBack {
         if !self.let_go.iter().any(|l| l.refused) || self.host_held() {
             return Vec::new();
         }
-        let Some((front, _)) = &self.front else {
+        let Some(Looks { front, .. }) = &self.looks else {
             return Vec::new();
         };
         if front.refuses() != Some(false) {
@@ -421,7 +431,7 @@ impl HeldBack {
     fn say_refused(&mut self) {
         if self.let_go.iter().any(|l| l.refused) && !std::mem::replace(&mut self.said, true) {
             tracing::info!(
-                "input arbiter: the window in front has more rights than this agent, and the \
+                "input arbiter: the window in front has more rights than this daemon, and the \
                  system refuses its input — what is let go there is looked at again once the \
                  window is gone (#3316)"
             );
@@ -432,12 +442,12 @@ impl HeldBack {
         if self.let_go.is_empty() || self.looking {
             return;
         }
-        if let Some((_, look)) = &mut self.front {
+        if let Some(looks) = &mut self.looks {
             self.looking = true;
             for l in &mut self.let_go {
                 l.looked_at = true;
             }
-            look();
+            (looks.ask)();
         }
     }
 

@@ -1971,7 +1971,7 @@ fn let_go(
 
 /// #3316 — why [`make_up`] injects releases that were owed.
 const HOLD_OVER: &str = "the host is no longer held";
-const WINDOW_GONE: &str = "the window that refused this agent's input is gone";
+const WINDOW_GONE: &str = "the window that refused this daemon's input is gone";
 
 /// #3316 — inject what a hold kept back, or a window refused, now that it is
 /// over (`why`). Another may have begun unseen, so these are let go lately, as

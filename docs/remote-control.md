@@ -3447,8 +3447,8 @@ Key design choices:
      or 10 s for a button. The controller's own input does not count as touching
      it (`presence.rs`).
 
-  The agent logs `the window in front has more rights than this agent` once a
-  run, and `the window that refused this agent's input is gone` with
+  The agent logs `the window in front has more rights than this daemon` once a
+  run, and `the window that refused this daemon's input is gone` with
   `released=`. `ROOMLERD_INPUT_RELEASE_AGAIN=0` switches the whole of it off. A
   SystemContext worker has none of it: nothing stands above it.
 
