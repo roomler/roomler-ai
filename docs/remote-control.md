@@ -4934,7 +4934,7 @@ daemon had last started. Now the display is looked at when a question is asked
   | Per-user daemon, Wayland with none running | the companion |
   | Per-user daemon, X11, the X server started by the person's own login (GNOME) | the panel |
   | Per-user daemon, X11, a login screen that runs the X server as root | the companion where the unit runs in a user namespace of its own, which has no number for root ([`installation.md`](installation.md), "The sandbox is best-effort for a user unit"), else the panel |
-  | One that names a host (`ssh -X`) | where somebody is signed in at this machine's own screen: the companion there, then the notification. Where nobody is, neither comes up, and `roomlerd consent` alone answers |
+  | One that names a host (`ssh -X`) | where that person is also signed in at this machine's own screen: the companion there, then the notification. Else `roomlerd consent` alone answers, because neither of the two comes up |
   | A container that is given the host's X socket, its daemon root and the X server a person's | `roomlerd consent` alone: a container has neither the companion nor the notification |
   | A root daemon with a `DISPLAY` set by hand, on a person's X server | the companion, as for every root daemon |
 
