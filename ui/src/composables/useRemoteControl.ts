@@ -182,6 +182,7 @@ import {
 } from './mediaPlan'
 import {
   createHiddenCursorReader,
+  createMotionOnce,
   createRelAccumulator,
   relativeAutoSwitchedOff,
   relativeButtonMessage, shouldAutoEnterRelative,
@@ -13079,6 +13080,7 @@ export function useRemoteControl(
       return result
     }
 
+    const motionOnce = createMotionOnce()
     function onPointerMove(ev: PointerEvent) {
       // FR-111 — a finger's moves are the recognizer's to read.
       if (isGestureTouch(ev)) {
@@ -13087,8 +13089,9 @@ export function useRemoteControl(
       }
       // FR-109 — under Pointer Lock the position is frozen and only the
       // deltas mean anything; they go out as `mouse_rel` at the input gap.
+      const { dx, dy } = motionOnce(ev)
       if (relativeMouse.value) {
-        relAcc.add(ev.movementX, ev.movementY)
+        relAcc.add(dx, dy)
         scheduleRel()
         return
       }
@@ -13945,11 +13948,11 @@ export function useRemoteControl(
     function onContextMenu(ev: MouseEvent) { ev.preventDefault() }
 
     surface.addEventListener('pointermove', onPointerMove)
-    // FR-1 P6 — where supported (Chromium), also sample at device rate:
-    // pointerrawupdate fires between rAF-aligned pointermoves, so the
-    // 8 ms coalescer always has the FRESHEST position even when the main
-    // thread is busy compositing. Duplicate events are harmless
-    // (latest-wins into pendingMove).
+    // FR-1 P6 — where supported (not in Safari), also sample at device rate:
+    // pointerrawupdate fires between rAF-aligned pointermoves, so the 8 ms
+    // coalescer always has the FRESHEST position even when the main thread is
+    // busy compositing. Both tell the same motion: harmless for a position
+    // (the newest wins into pendingMove), not for a sum (#5272: motionOnce).
     if ('onpointerrawupdate' in surface) {
       surface.addEventListener(
         'pointerrawupdate',
