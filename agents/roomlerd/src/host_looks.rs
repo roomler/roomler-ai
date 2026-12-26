@@ -298,7 +298,7 @@ impl Way {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::session_setup_cells::{Conn, Device};
     use std::sync::Arc;
@@ -325,7 +325,7 @@ mod tests {
     }
 
     /// The device's hello on `conn`.
-    async fn hello_on(conn: &mut Conn) -> serde_json::Value {
+    pub(crate) async fn hello_on(conn: &mut Conn) -> serde_json::Value {
         let line = conn
             .says(&["rc:agent.hello"], Duration::from_secs(20))
             .await
@@ -336,10 +336,10 @@ mod tests {
     /// How late a 20 ms timer woke at worst, on the runtime the loop runs on.
     /// The fixture's runtime has one thread, so a call that holds it holds the
     /// timer too.
-    struct TimerBeside(Arc<AtomicU64>);
+    pub(crate) struct TimerBeside(Arc<AtomicU64>);
 
     impl TimerBeside {
-        fn start() -> Self {
+        pub(crate) fn start() -> Self {
             let worst = Arc::new(AtomicU64::new(0));
             let writes = worst.clone();
             tokio::spawn(async move {
@@ -354,7 +354,7 @@ mod tests {
             Self(worst)
         }
 
-        async fn worst(&self) -> Duration {
+        pub(crate) async fn worst(&self) -> Duration {
             // A timer that is due is counted before it is read.
             tokio::time::sleep(Duration::from_millis(50)).await;
             Duration::from_millis(self.0.load(Ordering::Relaxed))

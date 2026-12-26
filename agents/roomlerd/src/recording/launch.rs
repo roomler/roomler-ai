@@ -108,10 +108,10 @@ pub enum Refusal {
     SwitchedOff,
     /// #3830 — SYSTEM or root, and who is signed in at the screen could not
     /// be told in time: the console lookup gave no answer within its wait (a
-    /// stopped or hung logind), or could not run. Not confirmed, so neither a
-    /// person to record as nor nobody: a start is refused, and a running
-    /// UNATTENDED recording stops as it does when someone signs in. A retry
-    /// asks again.
+    /// stopped or hung logind; Windows' session manager with no processor
+    /// time, #3471), or failed. Not confirmed, so neither a person to record
+    /// as nor nobody: a start is refused, and a running UNATTENDED recording
+    /// stops as it does when someone signs in. A retry asks again.
     NotKnownYet,
 }
 
@@ -187,9 +187,10 @@ pub struct Facts {
     /// (Linux, root only) the uid signed in at the active graphical session:
     /// a person's, never a display manager's greeter.
     pub console_uid: Option<u32>,
-    /// #3830 — (Linux, root only) who is at the screen could not be told in
-    /// time: the console lookup gave no answer within its wait, or could not
-    /// run. Not confirmed, so neither a person to record as nor nobody.
+    /// #3830 — (Linux root and, since #3471, Windows SYSTEM) who is at the
+    /// screen could not be told in time: the console lookup gave no answer
+    /// within its wait, or failed. Not confirmed, so neither a person to
+    /// record as nor nobody.
     pub not_known_yet: bool,
     /// (SYSTEM or root only, when nobody the recorder can run as is signed
     /// in) a screen is showing anyway: on Windows always (the console's
@@ -207,6 +208,8 @@ pub fn decide_from(f: Facts) -> Result<Identity, Refusal> {
         if f.windows {
             return match f.console_session {
                 Some(session) => Ok(Identity::ConsoleUser { session }),
+                // #3471 — as on Linux, below.
+                None if f.not_known_yet => Err(Refusal::NotKnownYet),
                 None if f.login_screen => Err(Refusal::LoginScreen),
                 None => Err(Refusal::NoConsoleUser),
             };
@@ -229,92 +232,186 @@ pub fn decide_from(f: Facts) -> Result<Identity, Refusal> {
     Ok(Identity::Inherit)
 }
 
-/// #3830 — the facts for THIS process, never waiting on the system. On a
-/// Linux system install, who is at the screen is the console lookup's last
-/// answer, however old, and a lookup starts off the async runtime when that
-/// answer is older than its window ([`unix::seat_now`]). For what is SHOWN:
-/// the state's `available`, and what the device advertises. Windows asks
-/// every time, as it always has.
-pub fn facts_now() -> Facts {
+/// Who a recorder launched now would run as, or why none can be: decided from
+/// what the process is and, for a service, from who the console lookup says is
+/// at the screen ([`console`]). Anyone else records as themselves, or as a
+/// restricted copy, and asks nobody.
+///
+/// #3471 — one body for the daemon's own, [`HERE`], and for the tests' service
+/// whose console lookup is stood in: what they drive is what the daemon runs.
+pub(crate) struct Decider {
+    /// What the process is, all but who is at the screen.
+    facts: fn() -> Facts,
+    /// (Linux) What the recorder could capture with nobody signed in.
     #[cfg(target_os = "linux")]
-    {
-        let f = base_facts();
+    reach: fn() -> unix::Reach,
+    #[cfg(any(target_os = "linux", windows))]
+    console: &'static console::Console,
+}
+
+/// This process's.
+pub(crate) static HERE: Decider = Decider {
+    facts: base_facts,
+    #[cfg(target_os = "linux")]
+    reach: unix::Reach::of_this_process,
+    #[cfg(any(target_os = "linux", windows))]
+    console: &console::HERE,
+};
+
+impl Decider {
+    /// #3830 — the facts, never waiting on the system. On a Linux system
+    /// install and, since #3471, for a Windows service, who is at the screen is
+    /// the console lookup's last answer, however old, and a lookup starts off
+    /// the async runtime when that answer is older than its window
+    /// ([`console::Console::now`]). For what is SHOWN: the state's `available`,
+    /// and what the device advertises.
+    fn facts_now(&self) -> Facts {
+        let f = (self.facts)();
+        #[cfg(any(target_os = "linux", windows))]
         if f.service_account {
-            return seen(f, unix::seat_now(), unix::Reach::of_this_process());
+            return self.seen(f, self.console.now());
         }
         f
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        base_facts()
+
+    /// From what is known NOW ([`Self::facts_now`]): never a wait. For what is
+    /// SHOWN.
+    pub(crate) fn decide_now(&self) -> Result<Identity, Refusal> {
+        decide_from(self.facts_now())
+    }
+
+    /// For what is DECIDED (a local start, the folder, acting as the person).
+    ///
+    /// #3830, #3471 — for a service, who is signed in is asked off the async
+    /// runtime and waited for [`console::CONSOLE_LOOKUP_WAIT`] at most
+    /// ([`console::Console::decided`]). No answer in that time is
+    /// [`Refusal::NotKnownYet`].
+    pub(crate) async fn decide(&self) -> Result<Identity, Refusal> {
+        let f = (self.facts)();
+        #[cfg(any(target_os = "linux", windows))]
+        if f.service_account {
+            return decide_from(self.seen(f, self.console.decided().await));
+        }
+        decide_from(f)
+    }
+
+    /// [`Self::decide`], asking the system afresh who is signed in (P1f): the
+    /// launch-time re-check of an unattended start and the watch over a running
+    /// one must see a sign-in the moment it happens, never a cached "nobody".
+    ///
+    /// #3830 — never on an async worker. Only a lookup that began after this
+    /// call answers, through the console's one lookup in flight,
+    /// [`console::CONSOLE_LOOKUP_WAIT`] at most. No answer in time, or one that
+    /// cannot be had, is [`Refusal::NotKnownYet`]: not confirmed, never
+    /// "nobody".
+    pub(crate) async fn decide_fresh(&self) -> Result<Identity, Refusal> {
+        let f = (self.facts)();
+        #[cfg(any(target_os = "linux", windows))]
+        if f.service_account {
+            return decide_from(self.seen(f, self.console.fresh().await));
+        }
+        decide_from(f)
+    }
+
+    /// #3830 — for a service (a Linux system install, a Windows one since
+    /// #3471), start the console lookup now, off the async runtime, so the
+    /// first status already has an answer. Never waits; nothing elsewhere.
+    pub(crate) fn prime(&self) {
+        #[cfg(any(target_os = "linux", windows))]
+        if (self.facts)().service_account {
+            let _ = self.console.now();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn seen(&self, f: Facts, seat: console::Seat) -> Facts {
+        seen(f, seat, (self.reach)())
+    }
+
+    #[cfg(windows)]
+    fn seen(&self, f: Facts, seat: console::Seat) -> Facts {
+        seen(f, seat)
+    }
+
+    /// (Tests) A service on this platform, whatever this test process is, whose
+    /// console lookup is `lookup`: what the system is asked with is stood in,
+    /// and everything above it is the daemon's own. On Linux a root daemon with
+    /// no display or scanout of its own. `wait`: how long a caller that must
+    /// have an answer waits for it ([`console::CONSOLE_LOOKUP_WAIT`] in the
+    /// daemon). A manager is given one by
+    /// `RecordingManager::with_console_stand_in`.
+    #[cfg(all(test, any(target_os = "linux", windows)))]
+    pub(crate) fn service_over(
+        lookup: impl Fn() -> console::Seat + Send + Sync + 'static,
+        wait: std::time::Duration,
+    ) -> &'static Self {
+        Box::leak(Box::new(Self {
+            facts: || Facts::unseen(true, cfg!(windows)),
+            #[cfg(target_os = "linux")]
+            reach: unix::Reach::default,
+            console: console::Console::over(lookup, wait),
+        }))
     }
 }
 
-/// What this process is, all but who is at the screen on Linux. Windows reads
-/// its console here, every time.
+/// [`Decider::decide`] for this process, for the recorder's own tests
+/// (`tests/recorder.rs`): the daemon's manager asks [`HERE`] itself.
+pub async fn decide() -> Result<Identity, Refusal> {
+    HERE.decide().await
+}
+
+impl Facts {
+    /// What a process on this platform is, all but who is at the screen, which
+    /// only the console lookup says ([`console`]).
+    ///
+    /// ⚠️ #3471 — for a service that is NOT KNOWN YET, until what the lookup
+    /// said is filled in (`Decider::seen`). Decided on as they stand these
+    /// facts refuse. With nothing said of the seat they would read as "nobody,
+    /// and no screen anyone could be at", which lets a remote recording run
+    /// unattended, whoever is signed in.
+    fn unseen(service_account: bool, above_medium: bool) -> Self {
+        Self {
+            windows: cfg!(windows),
+            linux: cfg!(target_os = "linux"),
+            service_account,
+            above_medium,
+            console_session: None,
+            console_uid: None,
+            not_known_yet: service_account,
+            login_screen: false,
+        }
+    }
+}
+
+/// [`Facts::unseen`] of this process: reads its own token or uid and asks no
+/// other process.
 fn base_facts() -> Facts {
     #[cfg(windows)]
     {
-        let service_account = crate::win_identity::process_is_local_system();
-        let console_session = if service_account {
-            win::signed_in_console_session()
-        } else {
-            None
-        };
-        Facts {
-            windows: true,
-            linux: false,
-            service_account,
-            above_medium: win::own_integrity_rid().is_none_or(|rid| rid > win::MEDIUM_RID),
-            console_session,
-            console_uid: None,
-            not_known_yet: false,
-            // With nobody signed in, the console shows the sign-in screen: a
-            // Windows device always has one (a headless server's console
-            // session included). A user token that cannot be had, and the
-            // instant the console session is attaching or detaching, read the
-            // same: refused, never unattended.
-            login_screen: service_account && console_session.is_none(),
-        }
+        Facts::unseen(
+            crate::win_identity::process_is_local_system(),
+            win::own_integrity_rid().is_none_or(|rid| rid > win::MEDIUM_RID),
+        )
     }
     #[cfg(unix)]
     {
         // SAFETY: `geteuid` reads the caller's own credentials; it cannot
         // fail.
-        let root = unsafe { libc::geteuid() } == 0;
-        Facts {
-            windows: false,
-            linux: cfg!(target_os = "linux"),
-            service_account: root,
-            above_medium: false,
-            console_session: None,
-            console_uid: None,
-            not_known_yet: false,
-            login_screen: false,
-        }
+        Facts::unseen(unsafe { libc::geteuid() } == 0, false)
     }
     #[cfg(not(any(windows, unix)))]
     {
-        Facts {
-            windows: false,
-            linux: false,
-            service_account: true,
-            above_medium: false,
-            console_session: None,
-            console_uid: None,
-            not_known_yet: false,
-            login_screen: false,
-        }
+        Facts::unseen(true, false)
     }
 }
 
 /// (Linux) A root daemon's facts `f`, with who the console lookup says is at
 /// the screen. Only a root daemon asks: anyone else records as themselves.
 #[cfg(target_os = "linux")]
-fn seen(f: Facts, seat: unix::Seat, reach: unix::Reach) -> Facts {
+fn seen(f: Facts, seat: console::Seat, reach: unix::Reach) -> Facts {
     Facts {
         console_uid: seat.person(),
-        not_known_yet: seat == unix::Seat::NotKnownYet,
+        not_known_yet: seat == console::Seat::NotKnownYet,
         // A greeter, or a screen the recorder could reach with no session
         // registered for it; never the host's own virtual desktop, which only
         // a remote controller ever sees (`unix::shows_a_screen`).
@@ -323,69 +420,19 @@ fn seen(f: Facts, seat: unix::Seat, reach: unix::Reach) -> Facts {
     }
 }
 
-/// Who a recorder launched now would run as, or why none can be, from what is
-/// known NOW ([`facts_now`]): never a wait. For what is SHOWN.
-pub fn decide_now() -> Result<Identity, Refusal> {
-    decide_from(facts_now())
-}
-
-/// Who a recorder launched now would run as, or why none can be: for what is
-/// DECIDED (a local start, the folder, acting as the person).
-///
-/// #3830 — on a Linux system install, who is signed in is at most
-/// [`unix::CONSOLE_TTL`] old, or else asked off the async runtime and waited
-/// for [`unix::CONSOLE_LOOKUP_WAIT`] at most ([`unix::seat_current`]). No
-/// answer in that time is [`Refusal::NotKnownYet`].
-pub async fn decide() -> Result<Identity, Refusal> {
-    #[cfg(target_os = "linux")]
-    {
-        let f = base_facts();
-        if f.service_account {
-            let seat = unix::seat_current().await;
-            return decide_from(seen(f, seat, unix::Reach::of_this_process()));
-        }
-        decide_from(f)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        decide_from(base_facts())
-    }
-}
-
-/// [`decide`], asking the system afresh who is signed in (P1f): the
-/// launch-time re-check of an unattended start and the watch over a running
-/// one must see a sign-in the moment it happens, never a cached "nobody".
-///
-/// #3830 — never on an async worker. On Linux, only a lookup that began
-/// after this call answers, through the console's one lookup in flight,
-/// [`unix::CONSOLE_LOOKUP_WAIT`] at most; elsewhere on a blocking thread. No
-/// answer in time, or one that cannot be had, is [`Refusal::NotKnownYet`]:
-/// not confirmed, never "nobody".
-pub async fn decide_fresh() -> Result<Identity, Refusal> {
-    #[cfg(target_os = "linux")]
-    {
-        let f = base_facts();
-        if f.service_account {
-            let seat = unix::seat_fresh().await;
-            return decide_from(seen(f, seat, unix::Reach::of_this_process()));
-        }
-        decide_from(f)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        tokio::task::spawn_blocking(|| decide_from(base_facts()))
-            .await
-            .unwrap_or(Err(Refusal::NotKnownYet))
-    }
-}
-
-/// #3830 — on a Linux system install, start the console lookup now, off the
-/// async runtime, so the first status already has an answer. Never waits;
-/// nothing elsewhere.
-pub fn prime() {
-    #[cfg(target_os = "linux")]
-    if base_facts().service_account {
-        let _ = unix::seat_now();
+/// #3471 — (Windows) A service's facts `f`, with who the console lookup says
+/// is signed in at the console. Only a service asks: anyone else records as
+/// themselves, or as a restricted copy.
+#[cfg(windows)]
+fn seen(f: Facts, seat: console::Seat) -> Facts {
+    Facts {
+        console_session: seat.person(),
+        not_known_yet: seat == console::Seat::NotKnownYet,
+        // With nobody signed in, the console shows the sign-in screen: a
+        // Windows device always has one (a headless server's console session
+        // included). So a Windows service is refused, never unattended.
+        login_screen: seat.person().is_none(),
+        ..f
     }
 }
 
@@ -660,6 +707,432 @@ pub fn as_identity<R>(identity: Identity, f: impl FnOnce() -> R) -> Result<R, St
     }
 }
 
+/// #3830, #3471 — who is at the screen, asked of the system without ever holding
+/// up the daemon: a root daemon on Linux asks logind, a Windows service the
+/// session manager. Either can take seconds, and an async worker that waits for
+/// it stops every timer and socket of the daemon.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) mod console {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    #[cfg(target_os = "linux")]
+    use super::unix::look;
+    #[cfg(windows)]
+    use super::win::look;
+    use crate::one_in_flight::{Asked, Remembered};
+
+    /// How long an answer to "who is signed in" is reused. The Recordings
+    /// view polls the state every second while a recording runs, and on Linux
+    /// each lookup is several `loginctl` processes. #3830 — a sign-in or a
+    /// sign-out shows one poll after this: what is SHOWN is the last answer,
+    /// and that poll starts the next lookup.
+    pub(crate) const CONSOLE_TTL: Duration = Duration::from_secs(5);
+
+    /// #3830 — how long what is DECIDED, and P1f's fresh checks, wait for the
+    /// console lookup. logind's own D-Bus timeout is 25 s, and every
+    /// `loginctl` waits it out; Windows' call has no timeout at all (#3471). A
+    /// healthy walk is a few `loginctl` processes, a healthy call a few
+    /// milliseconds: far less than half of this, and half is what one lookup in
+    /// flight needs to answer every caller (`one_in_flight`'s cost). No answer
+    /// in this time is [`Seat::NotKnownYet`].
+    pub(crate) const CONSOLE_LOOKUP_WAIT: Duration = Duration::from_secs(3);
+
+    /// #3471 — a lookup that took longer than this is slow, and the log says so.
+    const SLOW: Duration = Duration::from_secs(1);
+
+    /// One that took no longer than this is quick again. Between the two nothing
+    /// is said, so that a system at the edge of [`SLOW`] is not a line for every
+    /// lookup.
+    const QUICK: Duration = Duration::from_millis(500);
+
+    /// A lookup that is out this long is a line in the log while it runs: one
+    /// that hangs never ends, and [`SLOW`]'s line comes at the end.
+    const OUT_LONG: Duration = Duration::from_secs(10);
+
+    /// Who is at the screen.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Seat {
+        /// A person is signed in: record as them. Linux: their uid
+        /// (`Class=user`, not root). Windows: the console session they are
+        /// signed in at.
+        Person(u32),
+        /// Nobody can be recorded as, and someone may be at the screen. Linux:
+        /// a graphical session is active that is a display manager's greeter
+        /// at the login screen, or root's own desktop (the recorder never runs
+        /// as root). Windows: nobody is signed in at the console, which then
+        /// shows the sign-in screen.
+        NoPerson,
+        /// (Linux) logind lists no active graphical session. NOT proof that
+        /// nobody is at a screen: a display the daemon's environment names, or
+        /// the physical scanout, can still be one (`unix::shows_a_screen`).
+        #[cfg(target_os = "linux")]
+        Empty,
+        /// (Linux) logind could not be asked (no `loginctl`, or it failed).
+        /// Never read as [`Seat::Empty`]'s "no session".
+        #[cfg(target_os = "linux")]
+        Unknown,
+        /// #3830 — no answer in time: the console lookup gave none within
+        /// [`CONSOLE_LOOKUP_WAIT`] (a stopped or hung logind; a session manager
+        /// with no processor time), or our lookup could not run. On Windows
+        /// also a call that failed (#3471). Not confirmed, so never a person
+        /// and never "no session". Unlike `Unknown`, which with nothing the
+        /// recorder could reach still lets a remote recording run unattended,
+        /// it lets nothing run: someone may have signed in meanwhile.
+        NotKnownYet,
+    }
+
+    impl Seat {
+        /// Who to record as, when there is someone: a uid on Linux, a console
+        /// session on Windows.
+        pub(crate) fn person(self) -> Option<u32> {
+            match self {
+                Self::Person(who) => Some(who),
+                _ => None,
+            }
+        }
+    }
+
+    /// What one lookup runs, on its own thread.
+    type Look = &'static (dyn Fn() -> Seat + Send + Sync);
+
+    /// #3830 — who is at the screen: the last answer, and the one lookup in
+    /// flight, on a thread of its own. No lock is held across a lookup, and
+    /// none runs on an async worker. A system that does not answer holds this
+    /// one thread, however many ask.
+    pub(crate) struct Console {
+        last: Remembered<Seat>,
+        look: Look,
+        /// How long a caller that must have an answer waits for one.
+        wait: Duration,
+        pace: Pace,
+    }
+
+    /// This process's.
+    pub(super) static HERE: Console = Console::new("console-lookup", CONSOLE_LOOKUP_WAIT, &look);
+
+    impl Console {
+        const fn new(thread_name: &'static str, wait: Duration, look: Look) -> Self {
+            Self {
+                last: Remembered::new(thread_name, CONSOLE_TTL),
+                look,
+                wait,
+                pace: Pace::new(),
+            }
+        }
+
+        /// (Tests) One whose lookup is `lookup`, for the rest of the test
+        /// binary's life.
+        #[cfg(test)]
+        pub(super) fn over(
+            lookup: impl Fn() -> Seat + Send + Sync + 'static,
+            wait: Duration,
+        ) -> &'static Self {
+            let look: Look = Box::leak(Box::new(lookup));
+            Box::leak(Box::new(Self::new("console-test", wait, look)))
+        }
+
+        /// One lookup, on its own thread.
+        fn lookup(&'static self) -> impl FnOnce() -> Seat + Send + 'static {
+            move || {
+                self.pace.begins();
+                let began = std::time::Instant::now();
+                let seat = (self.look)();
+                say(self.pace.ended(began.elapsed()));
+                seat
+            }
+        }
+
+        /// Whoever asks says it of a lookup that does not end: its own thread
+        /// cannot.
+        fn say_if_out_long(&self) {
+            if let Some(out) = self.last.out_for() {
+                say(self.pace.still_out(out));
+            }
+        }
+
+        /// For what is SHOWN, never waiting: the lookup's last answer, however
+        /// old, with a lookup started when it is past [`CONSOLE_TTL`].
+        /// [`Seat::NotKnownYet`] before the first answer.
+        pub(super) fn now(&'static self) -> Seat {
+            self.say_if_out_long();
+            remembered(self.last.now(self.lookup()))
+        }
+
+        /// For what is DECIDED. On Linux an answer at most [`CONSOLE_TTL`] old,
+        /// or else [`Self::fresh`]'s: a lookup there is several processes. On
+        /// Windows always [`Self::fresh`]'s: it is one call, and a person who
+        /// signed out or switched away since the last answer must not be the
+        /// one a recording starts as.
+        pub(super) async fn decided(&'static self) -> Seat {
+            #[cfg(target_os = "linux")]
+            {
+                self.say_if_out_long();
+                answered(self.last.current(self.wait, self.lookup()).await, self.wait)
+            }
+            #[cfg(windows)]
+            {
+                self.fresh().await
+            }
+        }
+
+        /// Asked of the system now: only a lookup that began after this call
+        /// answers it, waited for [`Self::wait`] at most.
+        ///
+        /// ⚠️ P1f's guards ask fresh: the re-check before an unattended
+        /// recorder launches, and the watch while one runs. A cached "nobody"
+        /// read twice within a few milliseconds is ONE observation, so a person
+        /// who signed in inside the window would be recorded with no banner
+        /// (found in review: the re-check was a no-op on the cache). #3830 —
+        /// and an answer not had in time is [`Seat::NotKnownYet`], never the
+        /// cached one.
+        pub(super) async fn fresh(&'static self) -> Seat {
+            self.say_if_out_long();
+            answered(self.last.fresh(self.wait, self.lookup()).await, self.wait)
+        }
+    }
+
+    /// #3471 — how quickly the system tells who is at the screen, for the log:
+    /// one line when that becomes slow, one when it is quick again, and one for
+    /// a lookup that is out over [`OUT_LONG`]. Never one for each lookup: the
+    /// tray alone asks every few seconds.
+    struct Pace {
+        /// The log's last word is that it is slow.
+        slow: AtomicBool,
+        /// The lookup running now was said to be out long.
+        said_out: AtomicBool,
+    }
+
+    /// What there is to say.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Line {
+        Slow { took: Duration },
+        QuickAgain { took: Duration },
+        OutLong { out: Duration },
+    }
+
+    impl Pace {
+        const fn new() -> Self {
+            Self {
+                slow: AtomicBool::new(false),
+                said_out: AtomicBool::new(false),
+            }
+        }
+
+        fn begins(&self) {
+            self.said_out.store(false, Ordering::Relaxed);
+        }
+
+        /// A lookup ended after `took`.
+        fn ended(&self, took: Duration) -> Option<Line> {
+            if took > SLOW {
+                let said = self.slow.swap(true, Ordering::Relaxed);
+                (!said).then_some(Line::Slow { took })
+            } else if took <= QUICK {
+                let was_slow = self.slow.swap(false, Ordering::Relaxed);
+                was_slow.then_some(Line::QuickAgain { took })
+            } else {
+                None
+            }
+        }
+
+        /// The lookup running now has been out for `out`.
+        fn still_out(&self, out: Duration) -> Option<Line> {
+            let say = out > OUT_LONG && !self.said_out.swap(true, Ordering::Relaxed);
+            say.then_some(Line::OutLong { out })
+        }
+    }
+
+    /// Who the lookup asks.
+    const ASKED: &str = if cfg!(windows) { "Windows" } else { "logind" };
+
+    fn say(line: Option<Line>) {
+        let ms = |d: Duration| d.as_millis() as u64;
+        match line {
+            None => {}
+            Some(Line::Slow { took }) => tracing::warn!(
+                asked = ASKED,
+                took_ms = ms(took),
+                "recording: it took over 1 s to learn who is signed in at this computer's screen. \
+                 A start of a recording, a list, a delete and a download wait for that, 3 s at \
+                 most; the hello, the heartbeat and the tray's status do not. Not said again \
+                 until it has been quick (#3471)"
+            ),
+            Some(Line::QuickAgain { took }) => tracing::info!(
+                asked = ASKED,
+                took_ms = ms(took),
+                "recording: who is signed in at this computer's screen is quickly told again (#3471)"
+            ),
+            Some(Line::OutLong { out }) => tracing::warn!(
+                asked = ASKED,
+                out_ms = ms(out),
+                "recording: the question who is signed in at this computer's screen has had no \
+                 answer for over 10 s. Until it has one no recording starts here, and the \
+                 person's recordings are not listed, deleted or downloaded (#3471)"
+            ),
+        }
+    }
+
+    /// What is shown before the first answer: not known yet.
+    fn remembered(last: Option<Seat>) -> Seat {
+        last.unwrap_or(Seat::NotKnownYet)
+    }
+
+    /// What a caller that waited `wait` takes from the lookup in flight.
+    fn answered(asked: Asked<Seat>, wait: Duration) -> Seat {
+        match asked {
+            Asked::Answer(seat) => seat,
+            Asked::Failed(why) => {
+                tracing::warn!(
+                    %why,
+                    "recording: the console lookup failed — who is signed in is not confirmed"
+                );
+                Seat::NotKnownYet
+            }
+            Asked::OutOfTime => {
+                tracing::warn!(
+                    ?wait,
+                    "recording: the console lookup gave no answer in time — who is signed in is not confirmed"
+                );
+                Seat::NotKnownYet
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::AtomicU32;
+
+        /// A console whose lookup answers what `said` holds: a person's id, or
+        /// 0 for [`Seat::NoPerson`].
+        fn says(said: &'static AtomicU32) -> &'static Console {
+            let look = move || match said.load(Ordering::SeqCst) {
+                0 => Seat::NoPerson,
+                who => Seat::Person(who),
+            };
+            Console::over(look, CONSOLE_LOOKUP_WAIT)
+        }
+
+        /// P1f's guards ask FRESH. Inside its window a cached "nobody" is
+        /// still what is shown after someone signed in; a fresh ask goes to the
+        /// system, sees them, and refreshes the cache. Red when the fresh ask
+        /// takes the cache: the launch re-check and the running watch would
+        /// read the same stale "nobody" and record the person with no banner.
+        /// #3830 — through the console's own `Remembered`, as the daemon asks
+        /// it.
+        ///
+        /// What is decided takes the cached answer on Linux, as ever. #3471 —
+        /// on Windows it is asked afresh each time, as it was before the lookup
+        /// left the async runtime.
+        #[tokio::test]
+        async fn a_fresh_ask_sees_a_sign_in_the_cache_would_hide() {
+            static AT_THE_SCREEN: AtomicU32 = AtomicU32::new(0);
+            let console = says(&AT_THE_SCREEN);
+            assert_eq!(console.decided().await, Seat::NoPerson, "nobody signed in");
+
+            AT_THE_SCREEN.store(1000, Ordering::SeqCst);
+            assert_eq!(
+                console.now(),
+                Seat::NoPerson,
+                "inside the window the cached answer is what is shown"
+            );
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                console.decided().await,
+                Seat::NoPerson,
+                "and what is decided on"
+            );
+            assert_eq!(console.fresh().await, Seat::Person(1000));
+            assert_eq!(
+                console.now(),
+                Seat::Person(1000),
+                "the fresh answer refreshed the cache"
+            );
+
+            AT_THE_SCREEN.store(0, Ordering::SeqCst);
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                console.decided().await,
+                Seat::Person(1000),
+                "for what is decided too"
+            );
+            #[cfg(windows)]
+            assert_eq!(
+                console.decided().await,
+                Seat::NoPerson,
+                "a person who has signed out is not who a recording starts as"
+            );
+        }
+
+        /// #3830 — what the console lookup's callers take when it gives no
+        /// answer in time, or cannot run: not known yet, never a seat. What
+        /// is shown before any answer is not known yet too.
+        #[test]
+        fn no_answer_in_time_is_not_known_yet() {
+            let wait = CONSOLE_LOOKUP_WAIT;
+            assert_eq!(answered(Asked::OutOfTime, wait), Seat::NotKnownYet);
+            assert_eq!(
+                answered(Asked::Failed("its thread did not start".into()), wait),
+                Seat::NotKnownYet
+            );
+            assert_eq!(
+                answered(Asked::Answer(Seat::NoPerson), wait),
+                Seat::NoPerson
+            );
+            assert_eq!(remembered(None), Seat::NotKnownYet);
+            assert_eq!(remembered(Some(Seat::NoPerson)), Seat::NoPerson);
+        }
+
+        /// #3471 — the log has one line when the system becomes slow to say who
+        /// is there, one when it is quick again, and one for a lookup that hangs,
+        /// however many lookups there are and however many ask meanwhile. Red
+        /// with a line for every slow lookup: on the computer the issue is about
+        /// that was some 14,000 a day, from the tray's poll alone.
+        #[test]
+        fn a_slow_console_lookup_is_a_line_when_it_begins_and_one_when_it_ends() {
+            let ms = Duration::from_millis;
+            let pace = Pace::new();
+            assert_eq!(pace.ended(ms(3)), None, "a quick one: nothing to say");
+            let (took, more) = (ms(1_200), ms(12_700));
+            assert_eq!(pace.ended(took), Some(Line::Slow { took }));
+            for _ in 0..20 {
+                assert_eq!(pace.ended(took), None, "said already");
+                assert_eq!(pace.ended(more), None, "said already");
+                assert_eq!(pace.ended(ms(900)), None, "neither slow nor quick");
+            }
+            let took = ms(4);
+            assert_eq!(pace.ended(took), Some(Line::QuickAgain { took }));
+            assert_eq!(pace.ended(took), None, "said already");
+            assert_eq!(
+                pace.ended(more),
+                Some(Line::Slow { took: more }),
+                "slow once more"
+            );
+
+            // One that hangs: whoever asks meanwhile says it, once for each.
+            for _ in 0..2 {
+                pace.begins();
+                assert_eq!(pace.still_out(ms(9_000)), None, "not long yet");
+                let out = ms(10_050);
+                assert_eq!(pace.still_out(out), Some(Line::OutLong { out }));
+                assert_eq!(pace.still_out(ms(13_050)), None, "said already");
+            }
+        }
+
+        #[test]
+        fn only_a_person_is_someone_to_record_as() {
+            assert_eq!(Seat::Person(1000).person(), Some(1000));
+            assert_eq!(Seat::NoPerson.person(), None);
+            #[cfg(target_os = "linux")]
+            assert_eq!(Seat::Empty.person(), None);
+            #[cfg(target_os = "linux")]
+            assert_eq!(Seat::Unknown.person(), None);
+            assert_eq!(Seat::NotKnownYet.person(), None);
+        }
+    }
+}
+
 #[cfg(windows)]
 pub(crate) mod win {
     //! The Windows half: the restricted copy, the console user's token, the
@@ -687,6 +1160,7 @@ pub(crate) mod win {
         STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
     };
 
+    use super::console::Seat;
     use super::{Child, Identity, Launched};
     use crate::win_service::supervisor::{self, OwnedProcess};
     // FR-90 P1i-2 — the token identity lives in `crate::win_token` now, which
@@ -697,15 +1171,71 @@ pub(crate) mod win {
         restricted_medium_copy,
     };
     use crate::win_token::{last_error, well_known_sid};
+    use tunnel_core::localapi;
 
-    /// The console session, when a person is signed in at it and their
-    /// token can be had. SYSTEM only: `WTSQueryUserToken` needs `SeTcb`.
-    pub fn signed_in_console_session() -> Option<u32> {
-        let session = supervisor::active_console_session_id()?;
-        match supervisor::query_user_token(session) {
-            Ok(Some(_)) => Some(session),
-            _ => None,
+    /// The console lookup's look: the console session, when a person is signed
+    /// in at it and their token can be had. SYSTEM only: `WTSQueryUserToken`
+    /// needs `SeTcb`.
+    ///
+    /// ⚠️ #3471 — only the console lookup's own thread calls it. The call asks
+    /// the session manager, a service of its own, and waits without a limit:
+    /// on a computer whose processors belonged to other work it took 12.7 s.
+    /// On an async worker that stops every timer of the daemon.
+    pub(super) fn look() -> Seat {
+        signed_in_at(
+            localapi::own_session_id(),
+            supervisor::active_console_session_id,
+            supervisor::query_user_token,
+        )
+    }
+
+    /// The pure half of [`look`]: who is signed in at the console, for a service
+    /// that runs in session `own`. `console` reads which session is attached to
+    /// the console, and `token` asks for the token of the person signed in to
+    /// one. Nobody signed in to it is [`Seat::NoPerson`].
+    ///
+    /// ⚠️ A recording is decided for the session this service serves
+    /// ([`localapi::screen_session`]): its own, or the console's for a service in
+    /// session 0. A worker runs in the session it was started in, and the service
+    /// host starts another where the console goes. So a console that is another
+    /// session's, that is none (one is attaching or detaching), or that moved
+    /// while the question was out, says nothing about who is at the screen this
+    /// service shows: [`Seat::NotKnownYet`].
+    ///
+    /// ⚠️ So does a token that could not be had for any other reason than that
+    /// nobody is there: never "nobody".
+    pub(crate) fn signed_in_at<T>(
+        own: Option<u32>,
+        console: impl Fn() -> Option<u32>,
+        token: impl FnOnce(u32) -> anyhow::Result<Option<T>>,
+    ) -> Seat {
+        let at = console();
+        let Some(session) = at.filter(|_| localapi::screen_session(own, at) == at) else {
+            tracing::debug!(
+                ?own,
+                console = ?at,
+                "recording: the console is not the session this service serves"
+            );
+            return Seat::NotKnownYet;
+        };
+        let seat = match token(session) {
+            Ok(Some(_)) => Seat::Person(session),
+            Ok(None) => Seat::NoPerson,
+            Err(e) => {
+                tracing::debug!(%e, session, "recording: who is signed in at the console cannot be told");
+                return Seat::NotKnownYet;
+            }
+        };
+        let now = console();
+        if now != at {
+            tracing::debug!(
+                session,
+                ?now,
+                "recording: the console moved while it was asked about"
+            );
+            return Seat::NotKnownYet;
         }
+        seat
     }
 
     /// FR-85 P1f — lock `dir` to the service side: a PROTECTED DACL (nothing
@@ -1405,6 +1935,48 @@ pub(crate) mod win {
             assert!(!locked.join("as-a-person").exists());
         }
 
+        /// #3471 — a recording is decided for the session this service serves: a
+        /// worker's own, or the console's for a service in session 0. A console
+        /// that is another session's, that is none, or that moved while the
+        /// question was out is not known yet, whoever is signed in there: never
+        /// a person, and never "nobody".
+        #[test]
+        fn a_recording_is_decided_for_the_session_this_service_serves() {
+            use Seat::{NoPerson, NotKnownYet, Person};
+            const SOMEONE: Option<()> = Some(());
+            const NOBODY: Option<()> = None;
+            // This service's session, the console before the question and after
+            // it, and who is signed in to the session asked about.
+            let cases = [
+                ("its own", Some(3), Some(3), Some(3), SOMEONE, Person(3)),
+                ("its own", Some(3), Some(3), Some(3), NOBODY, NoPerson),
+                ("another's", Some(3), Some(5), Some(5), SOMEONE, NotKnownYet),
+                ("another's", Some(3), Some(5), Some(5), NOBODY, NotKnownYet),
+                ("none", Some(3), None, None, SOMEONE, NotKnownYet),
+                ("moved", Some(3), Some(3), Some(5), SOMEONE, NotKnownYet),
+                ("moved", Some(3), Some(3), Some(5), NOBODY, NotKnownYet),
+                ("detached", Some(3), Some(3), None, SOMEONE, NotKnownYet),
+                ("session 0", Some(0), Some(2), Some(2), SOMEONE, Person(2)),
+                ("session 0", Some(0), Some(2), Some(2), NOBODY, NoPerson),
+                ("session 0", Some(0), Some(2), Some(5), SOMEONE, NotKnownYet),
+                ("session 0", Some(0), None, None, SOMEONE, NotKnownYet),
+                ("own unread", None, Some(3), Some(3), SOMEONE, NotKnownYet),
+            ];
+            for case @ (_, own, before, after, who, decided) in cases {
+                let asked = std::cell::Cell::new(None);
+                let console = || if asked.get().is_some() { after } else { before };
+                let seat = signed_in_at(own, console, |session| {
+                    asked.set(Some(session));
+                    Ok(who)
+                });
+                assert_eq!(seat, decided, "{case:?}");
+                assert!(
+                    asked.get().is_none_or(|s| own == Some(0) || own == Some(s)),
+                    "asked about another session: {case:?}"
+                );
+            }
+        }
+
         #[test]
         fn extra_variables_replace_their_namesake_whatever_its_case() {
             let base = vec![
@@ -1442,65 +2014,14 @@ use crate::fs_identity::own_groups;
 pub(crate) mod unix {
     use std::ffi::OsString;
     use std::path::Path;
-    use std::time::Duration;
 
     use super::Launched;
     // The account and the thread's filesystem identity: shared with received
     // files since FR-97 P3d (`crate::fs_identity`).
+    use super::console::Seat;
     #[cfg(test)]
     use crate::fs_identity::fsuid;
     pub(crate) use crate::fs_identity::{Account, FsIdentity};
-    use crate::one_in_flight::{Asked, Remembered};
-
-    /// How long an answer to "who is signed in" is reused. The Recordings
-    /// view polls the state every second while a recording runs, and each
-    /// lookup is several `loginctl` processes; a sign-in or sign-out shows
-    /// within this. #3830 — what is SHOWN shows it one poll later: it reads
-    /// the last answer and starts the next lookup.
-    pub(crate) const CONSOLE_TTL: Duration = Duration::from_secs(5);
-
-    /// #3830 — how long what is DECIDED, and P1f's fresh checks, wait for the
-    /// console lookup. logind's own D-Bus timeout is 25 s, and every
-    /// `loginctl` waits it out. A healthy walk is a few `loginctl` processes,
-    /// far less than half of this, and half is what one lookup in flight
-    /// needs to answer every caller (`one_in_flight`'s cost). No answer in
-    /// this time is [`Seat::NotKnownYet`].
-    pub(crate) const CONSOLE_LOOKUP_WAIT: Duration = Duration::from_secs(3);
-
-    /// What logind says about who is at the screen.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum Seat {
-        /// A person is signed in (`Class=user`, not root): record as them.
-        Person(u32),
-        /// A graphical session is active and nobody can be recorded as: a
-        /// display manager's greeter at the login screen, or root's own
-        /// desktop (the recorder never runs as root). Someone may be at it.
-        NoPerson,
-        /// logind lists no active graphical session. NOT proof that nobody
-        /// is at a screen: a display the daemon's environment names, or the
-        /// physical scanout, can still be one ([`shows_a_screen`]).
-        Empty,
-        /// logind could not be asked (no `loginctl`, or it failed). Never
-        /// read as [`Seat::Empty`]'s "no session".
-        Unknown,
-        /// #3830 — no answer in time: the console lookup gave none within
-        /// [`CONSOLE_LOOKUP_WAIT`] (a stopped or hung logind), or our lookup
-        /// could not run. Not confirmed, so never a person and never "no
-        /// session". Unlike [`Seat::Unknown`], which with nothing the
-        /// recorder could reach still lets a remote recording run unattended,
-        /// it lets nothing run: someone may have signed in meanwhile.
-        NotKnownYet,
-    }
-
-    impl Seat {
-        /// The uid to record as, when there is one.
-        pub(crate) fn person(self) -> Option<u32> {
-            match self {
-                Self::Person(uid) => Some(uid),
-                Self::NoPerson | Self::Empty | Self::Unknown | Self::NotKnownYet => None,
-            }
-        }
-    }
 
     /// What a recorder launched as THIS daemon could capture. An unattended
     /// recorder inherits the daemon's environment, and the capture cascade
@@ -1556,47 +2077,6 @@ pub(crate) mod unix {
         }
     }
 
-    /// #3830 — who is at the screen: the last answer, and the one lookup in
-    /// flight, on a thread named `console-lookup`. No lock is held across a
-    /// lookup, and none runs on an async worker. A hung logind holds this
-    /// one thread, however many ask.
-    static CONSOLE: Remembered<Seat> = Remembered::new("console-lookup", CONSOLE_TTL);
-
-    /// #3830 — who is at the screen, never waiting: the console lookup's last
-    /// answer, however old, with a lookup started when it is past
-    /// [`CONSOLE_TTL`]. [`Seat::NotKnownYet`] before the first answer. For
-    /// what is SHOWN.
-    pub(super) fn seat_now() -> Seat {
-        seat_remembered(CONSOLE.now(look))
-    }
-
-    /// #3830 — who is at the screen, at most [`CONSOLE_TTL`] old, or else the
-    /// answer of a lookup that began after this call, waited for
-    /// [`CONSOLE_LOOKUP_WAIT`] at most. For what is DECIDED.
-    pub(super) async fn seat_current() -> Seat {
-        seat_answered(
-            CONSOLE.current(CONSOLE_LOOKUP_WAIT, look).await,
-            CONSOLE_LOOKUP_WAIT,
-        )
-    }
-
-    /// Who is at the screen, asked of the system now: only a lookup that
-    /// began after this call answers it, waited for [`CONSOLE_LOOKUP_WAIT`]
-    /// at most.
-    ///
-    /// ⚠️ P1f's guards ask fresh: the re-check before an unattended recorder
-    /// launches, and the watch while one runs. A cached "nobody" read twice
-    /// within a few milliseconds is ONE observation, so a person who signed
-    /// in inside the window would be recorded with no banner (found in
-    /// review: the re-check was a no-op on the cache). #3830 — and an answer
-    /// not had in time is [`Seat::NotKnownYet`], never the cached one.
-    pub(super) async fn seat_fresh() -> Seat {
-        seat_answered(
-            CONSOLE.fresh(CONSOLE_LOOKUP_WAIT, look).await,
-            CONSOLE_LOOKUP_WAIT,
-        )
-    }
-
     /// The lookup itself: who is at the active graphical session, from the
     /// `loginctl` walks. A person is a `Class=user` session, never a display
     /// manager's greeter, and uid 0 is no person: the recorder never runs as
@@ -1606,105 +2086,11 @@ pub(crate) mod unix {
     /// "nobody to record as", but only an empty one can mean nobody is
     /// looking ([`shows_a_screen`] decides, with what the recorder could
     /// reach).
-    fn look() -> Seat {
+    pub(super) fn look() -> Seat {
         let person = crate::companion::graphical_session_matching(None, true)
             .ok()
             .map(|s| s.uid);
         classify(person, any_graphical_session)
-    }
-
-    /// What is shown before the first answer: not known yet.
-    fn seat_remembered(last: Option<Seat>) -> Seat {
-        last.unwrap_or(Seat::NotKnownYet)
-    }
-
-    /// What a caller that waited `wait` takes from the lookup in flight.
-    fn seat_answered(asked: Asked<Seat>, wait: Duration) -> Seat {
-        match asked {
-            Asked::Answer(seat) => seat,
-            Asked::Failed(why) => {
-                tracing::warn!(
-                    %why,
-                    "recording: the console lookup failed — who is signed in is not confirmed"
-                );
-                Seat::NotKnownYet
-            }
-            Asked::OutOfTime => {
-                tracing::warn!(
-                    ?wait,
-                    "recording: the console lookup gave no answer in time — who is signed in is not confirmed"
-                );
-                Seat::NotKnownYet
-            }
-        }
-    }
-
-    /// #3830 — the console lookup stood in, for the tests that hold one up:
-    /// the `loginctl` walk is `lookup`, and everything above it is the
-    /// daemon's own, through a [`Remembered`] of the stand-in's own. A
-    /// manager given one (`RecordingManager::with_console_stand_in`) decides
-    /// as a Linux root daemon whose console lookup this is, whatever this
-    /// test process is.
-    #[cfg(test)]
-    pub(crate) struct StandIn {
-        console: &'static Remembered<Seat>,
-        lookup: std::sync::Arc<dyn Fn() -> Seat + Send + Sync>,
-        wait: Duration,
-    }
-
-    #[cfg(test)]
-    impl StandIn {
-        /// `lookup` in place of the walk. `wait`: how long a caller that
-        /// must have an answer waits for it ([`CONSOLE_LOOKUP_WAIT`] in the
-        /// daemon).
-        pub(crate) fn new(
-            lookup: impl Fn() -> Seat + Send + Sync + 'static,
-            wait: Duration,
-        ) -> Self {
-            Self {
-                console: Box::leak(Box::new(Remembered::new("console-test", CONSOLE_TTL))),
-                lookup: std::sync::Arc::new(lookup),
-                wait,
-            }
-        }
-
-        fn look(&self) -> impl FnOnce() -> Seat + Send + 'static {
-            let lookup = self.lookup.clone();
-            move || lookup()
-        }
-
-        /// A root daemon's decision from `seat`, with no display or scanout
-        /// of its own.
-        fn as_root(seat: Seat) -> Result<super::Identity, super::Refusal> {
-            let root = super::Facts {
-                windows: false,
-                linux: true,
-                service_account: true,
-                above_medium: false,
-                console_session: None,
-                console_uid: None,
-                not_known_yet: false,
-                login_screen: false,
-            };
-            super::decide_from(super::seen(root, seat, Reach::default()))
-        }
-
-        /// [`super::decide_now`], from this lookup.
-        pub(crate) fn decide_now(&self) -> Result<super::Identity, super::Refusal> {
-            Self::as_root(seat_remembered(self.console.now(self.look())))
-        }
-
-        /// [`super::decide`], from this lookup.
-        pub(crate) async fn decide(&self) -> Result<super::Identity, super::Refusal> {
-            let asked = self.console.current(self.wait, self.look()).await;
-            Self::as_root(seat_answered(asked, self.wait))
-        }
-
-        /// [`super::decide_fresh`], from this lookup.
-        pub(crate) async fn decide_fresh(&self) -> Result<super::Identity, super::Refusal> {
-            let asked = self.console.fresh(self.wait, self.look()).await;
-            Self::as_root(seat_answered(asked, self.wait))
-        }
     }
 
     /// The pure half of [`look`]: `person` is the uid at the active
@@ -2041,7 +2427,7 @@ pub(crate) mod unix {
                     let _ = tx.send((took, asked.elapsed()));
                 });
                 let (took, waited) = rx
-                    .recv_timeout(wait + Duration::from_secs(1))
+                    .recv_timeout(wait + std::time::Duration::from_secs(1))
                     .unwrap_or_else(|_| {
                         panic!("{what}: no answer within the account lookup's wait")
                     });
@@ -2178,72 +2564,6 @@ pub(crate) mod unix {
         #[test]
         fn root_is_never_the_account_a_session_resolves_to() {
             assert!(Account::by_uid(0).is_err());
-        }
-
-        /// P1f's guards ask FRESH. Inside its window a cached "nobody" is
-        /// still the answer after someone signed in, for what is decided and
-        /// for what is shown; a fresh ask goes to the system, sees them, and
-        /// refreshes the cache. Red when the fresh ask takes the cache: the
-        /// launch re-check and the running watch would read the same stale
-        /// "nobody" and record the person with no banner. #3830 — through
-        /// the console's own `Remembered`, as the daemon asks it.
-        #[tokio::test]
-        async fn a_fresh_ask_sees_a_sign_in_the_cache_would_hide() {
-            let console: &'static Remembered<Seat> =
-                Box::leak(Box::new(Remembered::new("console-test", CONSOLE_TTL)));
-            let wait = CONSOLE_LOOKUP_WAIT;
-            let current = |lookup: fn() -> Seat| async move {
-                seat_answered(console.current(wait, lookup).await, wait)
-            };
-            assert_eq!(
-                current(|| Seat::NoPerson).await,
-                Seat::NoPerson,
-                "nobody signed in"
-            );
-            assert_eq!(
-                current(|| Seat::Person(1000)).await,
-                Seat::NoPerson,
-                "inside the window the cached answer stands"
-            );
-            assert_eq!(
-                seat_remembered(console.now(|| Seat::Person(1000))),
-                Seat::NoPerson,
-                "and is what is shown"
-            );
-            assert_eq!(
-                seat_answered(console.fresh(wait, || Seat::Person(1000)).await, wait),
-                Seat::Person(1000)
-            );
-            assert_eq!(
-                current(|| Seat::Empty).await,
-                Seat::Person(1000),
-                "the fresh answer refreshed the cache"
-            );
-        }
-
-        /// #3830 — what the console lookup's callers take when it gives no
-        /// answer in time, or cannot run: not known yet, never a seat. What
-        /// is shown before any answer is not known yet too.
-        #[test]
-        fn no_answer_in_time_is_not_known_yet() {
-            let wait = CONSOLE_LOOKUP_WAIT;
-            assert_eq!(seat_answered(Asked::OutOfTime, wait), Seat::NotKnownYet);
-            assert_eq!(
-                seat_answered(Asked::Failed("its thread did not start".into()), wait),
-                Seat::NotKnownYet
-            );
-            assert_eq!(seat_answered(Asked::Answer(Seat::Empty), wait), Seat::Empty);
-            assert_eq!(seat_remembered(None), Seat::NotKnownYet);
-            assert_eq!(seat_remembered(Some(Seat::NoPerson)), Seat::NoPerson);
-        }
-
-        #[test]
-        fn only_a_person_is_someone_to_record_as() {
-            assert_eq!(Seat::Person(1000).person(), Some(1000));
-            assert_eq!(Seat::NoPerson.person(), None);
-            assert_eq!(Seat::Empty.person(), None);
-            assert_eq!(Seat::Unknown.person(), None);
-            assert_eq!(Seat::NotKnownYet.person(), None);
         }
 
         /// FR-85 decision 6: a greeter, and root's own desktop, are a login
@@ -2440,6 +2760,18 @@ mod tests {
             Ok(Identity::Inherit),
             "a user unit records as itself"
         );
+        // #3471 — the same for a Windows service, at its sign-in screen or not.
+        for service in [
+            f(true, true, true, None),
+            at_login(f(true, true, true, None)),
+        ] {
+            assert_eq!(decide_from(not_known(service)), Err(Refusal::NotKnownYet));
+        }
+        assert_eq!(
+            decide_from(not_known(f(true, false, true, None))),
+            Ok(Identity::RestrictedCopy),
+            "a worker that is no service records as its own person"
+        );
         assert_eq!(
             Refusal::NotKnownYet.message(),
             tunnel_core::localapi::CANNOT_TELL_WHO_IS_AT_THE_SCREEN,
@@ -2573,6 +2905,76 @@ mod tests {
         if unsafe { libc::geteuid() } == 0 {
             return; // a root container: the refusal is right
         }
-        assert!(decide_now().is_ok(), "{:?}", facts_now());
+        assert!(HERE.decide_now().is_ok(), "{:?}", HERE.facts_now());
+    }
+
+    /// #3471 — a service's facts before the console lookup's word is filled in
+    /// decide nothing: "not known yet", never "nobody", which a remote start
+    /// reads as leave to record unattended. So a caller that forgets the lookup
+    /// is refused. Red when they say nothing of the seat.
+    #[test]
+    fn a_service_nobody_asked_about_decides_nothing() {
+        for (windows, linux) in [(true, false), (false, true)] {
+            let bare = Facts {
+                windows,
+                linux,
+                ..Facts::unseen(true, true)
+            };
+            assert_eq!(decide_from(bare), Err(Refusal::NotKnownYet), "{bare:?}");
+        }
+        // A process that is no service is who it is, with nobody to ask.
+        let own = Facts::unseen(false, false);
+        assert_eq!(decide_from(own), Ok(Identity::Inherit), "{own:?}");
+    }
+
+    /// #3471 — the daemon's own decisions, through the one body it has with the
+    /// stand-in: a process that is no service asks nobody, whichever way it is
+    /// asked, and priming a service's lookup starts one and waits for nothing.
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn only_a_service_asks_who_is_at_the_screen() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        static ASKED_BY_ORDINARY: AtomicUsize = AtomicUsize::new(0);
+        const HANGS: Duration = Duration::from_secs(2);
+        let service = Decider::service_over(
+            || {
+                ASKED.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(HANGS);
+                console::Seat::NoPerson
+            },
+            Duration::from_millis(50),
+        );
+        let ordinary = Decider {
+            facts: || Facts::unseen(false, false),
+            #[cfg(target_os = "linux")]
+            reach: unix::Reach::default,
+            console: console::Console::over(
+                || {
+                    ASKED_BY_ORDINARY.fetch_add(1, Ordering::SeqCst);
+                    console::Seat::NoPerson
+                },
+                Duration::from_millis(50),
+            ),
+        };
+        ordinary.prime();
+        assert_eq!(ordinary.decide_now(), Ok(Identity::Inherit));
+        assert_eq!(ordinary.decide().await, Ok(Identity::Inherit));
+        assert_eq!(ordinary.decide_fresh().await, Ok(Identity::Inherit));
+
+        let began = Instant::now();
+        service.prime();
+        assert!(began.elapsed() < HANGS / 2, "{:?}", began.elapsed());
+        while ASKED.load(Ordering::SeqCst) == 0 {
+            assert!(began.elapsed() < HANGS * 5, "priming asks");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(service.decide_now(), Err(Refusal::NotKnownYet));
+        assert_eq!(service.decide().await, Err(Refusal::NotKnownYet));
+        assert_eq!(service.decide_fresh().await, Err(Refusal::NotKnownYet));
+        assert_eq!(ASKED.load(Ordering::SeqCst), 1, "one asked, and only it");
+        // Read last: a lookup of its own would have begun by now.
+        assert_eq!(ASKED_BY_ORDINARY.load(Ordering::SeqCst), 0, "asks nobody");
     }
 }

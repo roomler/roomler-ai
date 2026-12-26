@@ -2401,9 +2401,9 @@ jobs:
       - name: Clippy roomlerd (recording, incl. tests)
         if: matrix.part == 1
         run: cargo clippy -p roomlerd --features recording,openh264-encoder,synthetic-frame-source --tests -- -D warnings
-      - name: The identity rule — unit tests (the table, argv, env, impersonation)
+      - name: The identity rule — unit tests (the table, argv, env, impersonation, a console lookup that hangs)
         if: matrix.part == 1
-        run: cargo test -p roomlerd --lib --features recording,openh264-encoder,synthetic-frame-source -- recording::launch --nocapture
+        run: cargo test -p roomlerd --lib --features recording,openh264-encoder,synthetic-frame-source -- recording::launch recording::remote::console_lookup_tests --nocapture
       # #1727 — not the recorder, but this is the one lane that builds
       # roomlerd's lib tests on Windows, and `win_service` is Windows-only:
       # its units ran in NO lane before. The same test binary as the step
