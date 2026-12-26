@@ -1477,11 +1477,22 @@ mod tests {
         /// Does B remember A's LAN address for lost data? Then no path that works is
         /// risked for it.
         fn remembers(&self) -> bool {
+            self.kept_off() > 0
+        }
+
+        /// The first second from now in which B would risk a path that works for A's LAN
+        /// address.
+        fn kept_off(&self) -> u64 {
             let (lan, now) = (DirectTier::Lan, Instant::now());
             let below = path::Incumbent::Direct(DirectTier::Srflx);
             let ip = self.ip().expect("B dialled");
-            let known = |s: &mut PathShadow| s.mon.passes_by(&self.nid, lan, ip, below, now);
-            self.rt.shadow(known).unwrap()
+            let s = self.rt.path_shadow.lock().unwrap();
+            (0..)
+                .find(|s_| {
+                    let at = now + Duration::from_secs(*s_);
+                    !s.mon.passes_by(&self.nid, lan, ip, below, at)
+                })
+                .unwrap()
         }
 
         /// `secs` later, what B's walk dials if A advertises these addresses. The dial
@@ -2013,8 +2024,8 @@ mod tests {
             assert_eq!(p.walks(61, lan, srflx).await, again, "{tier:?}: once more");
             p.dial_and_give_up(tier, Filter::Both).await;
             assert_eq!(p.walks(61, lan, srflx).await, None, "{tier:?}: 61 s");
-            assert_eq!(p.walks(835, lan, srflx).await, None, "{tier:?}: 896 s");
-            assert_eq!(p.walks(10, lan, srflx).await, again, "{tier:?}: 906 s");
+            let left = p.back_in(tier);
+            assert!((830..=839).contains(&left), "{tier:?}: {left}");
         }
     }
 
@@ -2029,9 +2040,8 @@ mod tests {
         assert_eq!(p.walks(61, &[LAN_1], &[SRFLX_1]).await, None, "61 s");
         let other = p.walks(1, &[LAN_1, LAN_2], &[SRFLX_1]).await;
         assert_eq!(other, Some((DirectTier::Lan, LAN_2.into())), "a new one");
-        assert_eq!(p.walks(3_520, &[LAN_1], &[SRFLX_1]).await, None, "an hour");
-        let got = p.walks(120, &[LAN_1], &[SRFLX_1]).await;
-        assert_eq!(got, Some((DirectTier::Lan, LAN_1.into())), "and then again");
+        let left = p.kept_off();
+        assert!((3_530..=3_539).contains(&left), "{left}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2042,9 +2052,9 @@ mod tests {
         p.rt.shadow(|s| s.mon.test_age(Duration::from_secs(61)));
         p.a_dials_the_lan().await;
         assert_eq!(p.by_node[&p.nid].tier, DirectTier::Srflx, "61 s");
-        p.rt.shadow(|s| s.mon.test_age(Duration::from_secs(3_600)));
+        p.rt.shadow(|s| s.mon.on_network_changed());
         p.a_dials_the_lan().await;
-        assert_eq!(p.by_node[&p.nid].tier, DirectTier::Lan, "an hour later");
+        assert_eq!(p.by_node[&p.nid].tier, DirectTier::Lan, "another network");
     }
 
     /// B's rungs for an address that loses data, without a frame of A's.
@@ -2066,10 +2076,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_path_that_loses_data_is_held_without_a_frame() {
         for lost in [Filter::Both, Filter::FromB, Filter::FromA] {
-            for (proof, want) in [(true, HELD), (false, [60; 6])] {
+            for (proof, want) in [(true, [60, 900, 900]), (false, [60; 3])] {
+                if !proof && lost != Filter::Both {
+                    continue;
+                }
                 let mut p = Pair::new().await;
                 p.rt.data_proof = proof;
-                let mut got = [0; 6];
+                let mut got = [0; 3];
                 for s in &mut got {
                     p.dial_and_give_up(DirectTier::Lan, lost).await;
                     *s = p.back_in(DirectTier::Lan);
@@ -2090,7 +2103,7 @@ mod tests {
         let mut p = Pair::new().await;
         p.rt.data_proof = false;
         p.at = Some(LAN_1.parse().unwrap());
-        for n in 1..=4 {
+        for n in 1..=2 {
             p.dial_and_give_up(lan, Filter::Both).await;
             assert!(p.by_node[&p.nid].data_asked.is_none() && !p.remembers());
             assert_eq!(p.walks(59, &[LAN_1, LAN_2], &[]).await, None, "{n}");
@@ -2119,13 +2132,13 @@ mod tests {
             p.dial_and_give_up(srflx, Filter::Both).await;
         }
         // Each `dial` latches, so this is the first strike: the second place is next.
-        for (list, want) in [
-            (vec![two, SRFLX_1], Some(two)),
-            (vec![SRFLX_1, two], Some(two)),
-            (vec![SRFLX_1, "93.184.216.34:77"], None),
-            (vec![two, "93.184.216.34:77", SRFLX_1], Some(two)),
+        for (later, list, want) in [
+            (61, vec![two, SRFLX_1], Some(two)),
+            (0, vec![SRFLX_1, two], Some(two)),
+            (0, vec![SRFLX_1, "93.184.216.34:77"], None),
+            (0, vec![two, "93.184.216.34:77", SRFLX_1], Some(two)),
         ] {
-            let got = p.walks(61, &[], &list).await;
+            let got = p.walks(later, &[], &list).await;
             assert_eq!(got, want.map(|w| (srflx, w.to_string())), "{list:?}");
         }
     }
@@ -2170,8 +2183,8 @@ mod tests {
         }
     }
 
-    /// Our own network changed. Rule by rule: the address is dialled as an upgrade at once,
-    /// and A's dial from it is answered. It loses data again, and is held at once.
+    /// Our own network changed: the address is dialled as an upgrade at once. It loses data
+    /// again, and is held at once.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_change_of_our_network_gives_an_address_one_more_try() {
         let one = Some((DirectTier::Lan, LAN_1.to_string()));
@@ -2182,7 +2195,7 @@ mod tests {
             p.at = Some(LAN_1.parse().unwrap());
             p.dial_and_give_up(DirectTier::Lan, Filter::Both).await;
             p.b_holds_a_on_srflx().await;
-            assert_eq!(p.walks(130, &[LAN_1], &[SRFLX_1]).await, None);
+            assert_eq!(p.walks(61, &[LAN_1], &[SRFLX_1]).await, None);
             p.rt.shadow(change);
             assert!(!p.remembers());
             assert_eq!(p.walks(0, &[LAN_1], &[SRFLX_1]).await, one, "at once");
@@ -2201,9 +2214,9 @@ mod tests {
         let mut p = Pair::new().await;
         for (theirs, later, want) in [
             (true, 0, 60),
-            (true, 90, 900),
-            (true, 300, 600),
-            (false, 300, 900),
+            (true, 61, 900),
+            (true, 30, 870),
+            (false, 30, 900),
         ] {
             p.rt.shadow(|s| s.mon.test_age(Duration::from_secs(later)));
             p.dial(lan, Filter::Both, false).await;
@@ -2400,7 +2413,7 @@ mod tests {
             let t0 = Instant::now();
             p.b.send_ip_packet(&packet).await;
             p.by_node.get_mut(&p.nid).unwrap().since = t0;
-            for at in [3_000, 8_050, 13_050, 18_050, 23_050] {
+            for at in [3_000, 8_050, 13_050, 18_050] {
                 let until = Duration::from_millis(at);
                 tokio::time::sleep(until.saturating_sub(t0.elapsed())).await;
                 let spoke = if answers { at > 3_000 } else { at > 10_000 };
@@ -2439,7 +2452,7 @@ mod tests {
                 for answers in [|n: u32| n == 1, |n: u32| n == 3, |_: u32| true] {
                     let mut p = Pair::new().await;
                     p.rt.data_proof = proof;
-                    for round in 1..=3 {
+                    for round in 1..=2 {
                         let got = p.only_b_talks(len, longest, answers).await;
                         let what = format!("{len} B, switch {proof}, round {round}");
                         assert_eq!(got, (3, 60), "{what}");

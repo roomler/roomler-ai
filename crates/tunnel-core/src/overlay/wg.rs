@@ -6223,8 +6223,34 @@ mod tests {
         (after - 0.3..after + 1.2).contains(&(at - from))
     }
 
-    /// K1: an empty packet each 25 s, however much the end sends besides.
+    /// All of them at once: they wait on the real clock, for 70 s one after the other.
     #[test]
+    fn what_wireguard_itself_says_about_a_path() {
+        let cells: [(&str, fn()); 5] = [
+            (
+                "K1",
+                an_end_sends_an_empty_packet_every_25_s_whatever_else_it_sends,
+            ),
+            (
+                "K1's exception",
+                an_end_that_waits_for_an_answer_sends_no_empty_packet,
+            ),
+            ("K2", data_that_arrives_is_answered_within_about_10_s),
+            (
+                "K3",
+                an_end_keeps_its_old_session_until_our_data_arrives_on_the_new_one,
+            ),
+            ("K3's exceptions", what_an_ends_session_does_not_prove),
+        ];
+        std::thread::scope(|s| {
+            for (name, cell) in cells {
+                let own = std::thread::Builder::new().name(name.into());
+                own.spawn_scoped(s, cell).unwrap();
+            }
+        });
+    }
+
+    /// K1: an empty packet each 25 s, however much the end sends besides.
     fn an_end_sends_an_empty_packet_every_25_s_whatever_else_it_sends() {
         // As the daemon builds its own, and one with a shorter period to see it repeat.
         let mut p = Plain::new([None, Some(KEEPALIVE_SECS)]);
@@ -6250,7 +6276,6 @@ mod tests {
 
     /// K1's exception: an end that waits for the answer to a handshake of its own
     /// sends none, until the far end asks.
-    #[test]
     fn an_end_that_waits_for_an_answer_sends_no_empty_packet() {
         let mut p = Plain::new([None, Some(2)]);
         p.ask(A);
@@ -6272,7 +6297,6 @@ mod tests {
     /// nothing follows it. A question starts the 10 s anew, if it is asked before they
     /// are over: all pairs share one clock here, because the first version made them
     /// ready one after the other, asked at 12 s, and was red with the answer of 10 s.
-    #[test]
     fn data_that_arrives_is_answered_within_about_10_s() {
         const STEADY: usize = 0;
         const ASKED: usize = 1;
@@ -6314,7 +6338,6 @@ mod tests {
 
     /// K3: the end that answered a handshake goes on with its OLD session until
     /// a data packet of ours arrives on the new one.
-    #[test]
     fn an_end_keeps_its_old_session_until_our_data_arrives_on_the_new_one() {
         let mut p = Plain::new([None; 2]);
         p.ask(A);
@@ -6347,7 +6370,6 @@ mod tests {
 
     /// K3's two exceptions: a handshake of B's own that crosses ours, and eight
     /// of ours unconfirmed in a row, after which B's ring of sessions is round.
-    #[test]
     fn what_an_ends_session_does_not_prove() {
         // Both ask at once: B's packets come on the session B asked for.
         let mut p = Plain::new([None; 2]);

@@ -1094,7 +1094,9 @@ impl PathMonitor {
             .is_some_and(|until| until > now)
     }
 
-    /// Everything this monitor remembers is `by` older.
+    /// Everything this monitor remembers is `by` older. For about two minutes in all in
+    /// one cell: Windows counts an `Instant` from the host's start, and a CI runner is a few
+    /// minutes old. What is further off is asked for ahead of time.
     #[cfg(test)]
     pub(crate) fn test_age(&mut self, by: Duration) {
         for p in self.peers.values_mut() {
