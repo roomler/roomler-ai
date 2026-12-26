@@ -67,12 +67,12 @@ The rule this FR guarantees, and the paths it covers:
   that fails refuses the claim (`crates/modules/network/src/tunnel_resume.rs:2006`).
 - **Overlay rules.** A `UserId` selector matches a node through its owner only while that owner is a member of the
   compile's org, and `RoleId` selectors see only the roles held there (`counted`,
-  `crates/modules/network/src/overlay.rs:3734`; the selector, `crates/tunnel-core/src/policy.rs:395`). The
+  `crates/modules/network/src/overlay.rs:3766`; the selector, `crates/tunnel-core/src/policy.rs:395`). The
   membership comes from the read each compile already makes per node for its roles (`member_roles`,
-  `overlay.rs:2792`, through `TenantDao::member_live_role_ids_in`, `crates/services/src/dao/tenant.rs:920`, which
+  `overlay.rs:2824`, through `TenantDao::member_live_role_ids_in`, `crates/services/src/dao/tenant.rs:920`, which
   answers `None` for a non-member), so the rule adds no read. Both source builders apply it. The strict one,
-  `try_overlay_source_of` (`overlay.rs:2727`), answers a read that fails with its error, and a relay grant that asks
-  it is refused. The netmap's, `overlay_source_of` (`:2817`), logs a read that fails and matches that node by
+  `try_overlay_source_of` (`overlay.rs:2759`), answers a read that fails with its error, and a relay grant that asks
+  it is refused. The netmap's, `overlay_source_of` (`:2849`), logs a read that fails and matches that node by
   `AllNodes` and `NodeId` rules alone in that compile. A removal re-fans the org's overlay
   (`crates/modules/network/src/membership.rs:107`), and `org_roles_changed` recompiles it.
 - **Tunnel clients.** A tunnel client acts for its owner, so it is admitted only while its row admits its token and

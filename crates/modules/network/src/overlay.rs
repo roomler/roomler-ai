@@ -1296,20 +1296,37 @@ async fn handle_overlay_relay_request(
     // cannot honor a pin, so an active pin for this pair is a hard dark
     // window (client ignores it, server refuses TURN for the TTL). Clear the
     // pin and fall through to a normal grant; the capability gate below also
-    // refuses NEW escalations while the flag rides.
-    if evidence.derp_mux_failed
-        && let Some(mut pc) = state.relay_pair_churn.get_mut(&pair_key)
-        && forced_active(&pc, Instant::now())
-    {
-        pc.forced_until = None;
-        pc.forced_derp_url = None;
+    // refuses NEW escalations while the report stands.
+    if evidence.derp_mux_failed && take_pin(state, &pair_key) {
         warn!(
             %pair_key, requester = %self_id,
-            "overlay relay: requester reports its /derp mux failed — clearing the forced-DERP pin (silent-veto healer)"
+            "overlay relay: requester reports its /derp mux failed — clearing the forced-DERP pin on both ends (silent-veto healer)"
         );
+        // #5321 — the other end holds the pin too, and its `/derp` works: it would
+        // wait there for the rest of the TTL. The verdict first, which the pin had
+        // stamped DERP on both rows, then a pin of no length, which every agent that
+        // honours a pin takes as the end of the one it has. Not to the requester:
+        // its agent passes the pin by while its `/derp` is down, and a push now would
+        // take the slot that the grant below is for.
+        fan_pair_verdicts(state, &self_node, &peer).await;
+        if peer.supports_forced_derp {
+            send_to_node(
+                state,
+                &peer,
+                ServerMsg::OverlayForceDerp {
+                    peer_node_id: self_id,
+                    ttl_ms: 0,
+                    derp_url: None,
+                },
+            )
+            .await;
+        }
     }
+    // #5321 — nor is a pair pinned while either end has reported so (#2992's memory,
+    // which holds this request's own report too): the other end's requests say nothing
+    // about it, and three of them would pin the pair again.
     let pair_supports_forced_derp = forced_derp_enabled()
-        && !evidence.derp_mux_failed
+        && !an_end_cannot_hold_derp
         && self_node.supports_forced_derp
         && self_node.supports_derp
         && peer.supports_forced_derp
@@ -1516,6 +1533,21 @@ pub fn churn_note_request(pc: &mut PairChurn, now: Instant) -> bool {
         return true;
     }
     false
+}
+
+/// U1 — end the pair's forced-DERP pin. Returns whether one was active.
+fn take_pin(state: &NetworkState, pair_key: &str) -> bool {
+    state
+        .relay_pair_churn
+        .get_mut(pair_key)
+        .is_some_and(|mut pc| {
+            let active = forced_active(&pc, Instant::now());
+            if active {
+                pc.forced_until = None;
+                pc.forced_derp_url = None;
+            }
+            active
+        })
 }
 
 /// P7 — kill-switch: `ROOMLER__OVERLAY__FORCED_DERP=0|false` disables the

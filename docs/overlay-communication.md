@@ -175,7 +175,7 @@ together:
   node, and before it builds the netmap or fans the node, a join reads its
   owner's row (the agent's or the tunnel client's) and its org again, on the
   primary, and applies its start's two gates once more
-  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3680`,
+  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3712`,
   called at `:647`). A removed or missing owner row, one that cannot be read,
   or an archived org releases the node through the one writer above, and the
   join sends nothing else. An org that cannot be read admits, as at the start.
@@ -186,7 +186,7 @@ together:
   then releases the device's live node on that machine again, through the same
   writer (`crates/modules/network/src/hooks.rs:85`). It reads the node on the
   primary (`release_overlay_node_for`,
-  `crates/modules/network/src/overlay.rs:1973`) and normally finds none. A
+  `crates/modules/network/src/overlay.rs:2005`) and normally finds none. A
   failure there is logged at `warn` and the removal goes on; its answer stays
   the first release's lease. A tunnel client's removal tombstones its row
   before it releases (`end_tunnel_client`), and an archive sets the org's flag
@@ -1155,6 +1155,13 @@ flowchart TD
   keeps TURN and its capability verdict while its org is over the relay allowance, and
   the report re-stamps that node's pairs at once
   ([plans-and-limits.md](plans-and-limits.md), *The relay allowance*).
+- **A P7 pin ends on both ends** (#5321). When an end of a pinned pair reports so, the
+  server drops the pin, stamps both rows anew and sends the other end a pin of no length
+  (`rc:overlay.force_derp` with `ttl_ms: 0`), which ends the copy it holds. That end's
+  own `/derp` works, so it used to wait there for the rest of the half hour. No pair is
+  pinned while either end's report stands: 30 minutes, or until that end asks for a
+  relay with its `/derp` up (`handle_overlay_relay_request`,
+  `crates/modules/network/src/overlay.rs`).
 - **Only the central mux is bounded.** A pair pinned to a regional relay keeps the pin
   through a regional outage, as before: falling back without the evidence would only
   make the server push the pin again.
@@ -1287,7 +1294,7 @@ them when the rule is compiled
 ([permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used)).
 Each compile (a node's netmap, a delta fan, the DERP allow table, an org-relay
 decision) reads the org's role ids once and reuses them for every node it resolves
-(`CompileRoles`, `crates/modules/network/src/overlay.rs:2775`), so a role the org
+(`CompileRoles`, `crates/modules/network/src/overlay.rs:2807`), so a role the org
 has deleted, or one of another org, never matches.
 
 When someone is given a role or loses one, or a role is deleted, the org's nodes are

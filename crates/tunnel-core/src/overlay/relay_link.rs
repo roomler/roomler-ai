@@ -5396,6 +5396,33 @@ mod tests {
         );
     }
 
+    /// #5321 — the server ends a pin with a pin of no length: the pair takes its own tier
+    /// at once, instead of at the end of the half hour it was pinned for.
+    #[tokio::test]
+    async fn a_pin_of_no_length_ends_the_one_that_stands() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let mux = DerpMux::new([0x00u8; 32]).0;
+        let mut coord = RelayCoordinator::new(tx, [0x00u8; 32], true, vec![], Some(mux));
+        coord.single_relay = true;
+        coord.derp = true;
+        let node = ObjectId::new();
+        let peer = PeerConfig {
+            public_key: [0xFFu8; 32],
+            supports_relay_single: true,
+            supports_derp: true,
+            srflx_endpoints: vec!["203.0.113.9:40000".into()],
+            ..base_peer()
+        };
+        coord.force_derp(node, Duration::from_secs(1800), None);
+        assert_eq!(coord.relay_strategy(&node, &peer), RelayStrategy::Derp);
+        let link = coord.force_derp(node, Duration::ZERO, None);
+        assert!(link.is_none(), "it builds no link on /derp");
+        assert_eq!(
+            coord.relay_strategy(&node, &peer),
+            RelayStrategy::SingleRelay(true)
+        );
+    }
+
     /// P7 — `force_derp` reconciles every coordination slot into `derping`
     /// (and builds when possible), is stamp-only for an untracked peer, and
     /// refuses without a mux.
