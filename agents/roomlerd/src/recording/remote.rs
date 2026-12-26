@@ -46,7 +46,7 @@
 //! no-op on the cache before this was so. A LOCAL recording still needs
 //! someone at the device.
 //!
-//! #3830 — each waits for that answer `launch::unix::CONSOLE_LOOKUP_WAIT` at
+//! #3830 — each waits for that answer `launch::console::CONSOLE_LOOKUP_WAIT` at
 //! most, off the async runtime, and an answer not had in that time is NOT
 //! CONFIRMED (`Refusal::NotKnownYet`): the start is refused, and the
 //! unattended recording is stopped, as for a sign-in. An ATTENDED recording
@@ -614,14 +614,18 @@ pub fn install(manager: Arc<RecordingManager>) {
 }
 
 fn manager() -> Option<&'static Arc<RecordingManager>> {
+    #[cfg(all(test, any(target_os = "linux", windows)))]
+    if let Some(m) = console_lookup_tests::recorder_of_this_thread() {
+        return Some(m);
+    }
     MANAGER.get()
 }
 
 /// P1f — [`RecordingManager::identity_remote_fresh`]: who is signed in,
-/// asked afresh. #3830 — never on an async worker: on Linux, through the
-/// console lookup's one lookup in flight, `launch::unix::CONSOLE_LOOKUP_WAIT`
-/// at most (a blocking thread elsewhere). An answer that cannot be had in
-/// time is NOT CONFIRMED ([`Refusal::NotKnownYet`]): a start refuses it, and
+/// asked afresh. #3830 — never on an async worker: for a service, through the
+/// console lookup's one lookup in flight,
+/// `launch::console::CONSOLE_LOOKUP_WAIT` at most. An answer that cannot be had
+/// in time is NOT CONFIRMED ([`Refusal::NotKnownYet`]): a start refuses it, and
 /// the watch over an unattended recording reads it as a possible sign-in and
 /// stops the recording. Closed both ways, never "nobody".
 async fn fresh_remote_identity(m: &'static Arc<RecordingManager>) -> Result<Identity, Refusal> {
@@ -2773,16 +2777,18 @@ mod tests {
     }
 }
 
-/// #3830 — the console lookup held up: what the daemon shows, decides and
-/// watches while logind does not answer. The `loginctl` walk is stood in
-/// (`launch::unix::StandIn`) and the manager decides as a Linux root daemon;
-/// everything above the walk is the daemon's own. Each probe runs as a task on
-/// a multi-thread runtime like the daemon's and is waited for from the test's
-/// own thread, so a probe that holds a worker cannot also hold up its verdict.
-#[cfg(all(test, target_os = "linux"))]
+/// #3830, #3471 — the console lookup held up: what the daemon shows, decides
+/// and watches while logind, or Windows' session manager, does not answer. What
+/// the system is asked with is stood in (`launch::console::StandIn`) and the
+/// manager decides as a Linux root daemon, or as a Windows service; everything
+/// above that is the daemon's own. Each probe runs as a task on a multi-thread
+/// runtime like the daemon's and is waited for from the test's own thread, so a
+/// probe that holds a worker cannot also hold up its verdict.
+#[cfg(all(test, any(target_os = "linux", windows)))]
 mod console_lookup_tests {
     use super::*;
-    use crate::recording::launch::unix::{Seat, StandIn};
+    use crate::recording::launch::console::{Seat, StandIn};
+    use std::cell::Cell;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Condvar, PoisonError};
@@ -2878,9 +2884,26 @@ mod console_lookup_tests {
         }
     }
 
-    /// A manager that decides as a Linux root daemon whose console lookup is
-    /// `lookup`, for the rest of the test binary's life: the remote path takes
-    /// a `'static` one.
+    thread_local! {
+        static RECORDER: Cell<Option<&'static Arc<RecordingManager>>> = const { Cell::new(None) };
+    }
+
+    /// The recorder a test stood in for the tasks of its own thread, in place of
+    /// the daemon's ([`install`]), which is one for the whole test binary.
+    pub(super) fn recorder_of_this_thread() -> Option<&'static Arc<RecordingManager>> {
+        RECORDER.get()
+    }
+
+    /// Who a service records as when `Seat::Person(1000)` is signed in.
+    const THE_PERSON: Identity = if cfg!(windows) {
+        Identity::ConsoleUser { session: 1000 }
+    } else {
+        Identity::SessionUser { uid: 1000 }
+    };
+
+    /// A manager that decides as a service whose console lookup is `lookup`,
+    /// for the rest of the test binary's life: the remote path takes a
+    /// `'static` one.
     fn manager_over(
         lookup: impl Fn() -> Seat + Send + Sync + 'static,
     ) -> &'static Arc<RecordingManager> {
@@ -2944,7 +2967,7 @@ mod console_lookup_tests {
         let rt = runtime();
         let held = Held::default();
         let _opened = OpenedAtTheEnd(held.clone());
-        let m = manager_over(held.lookup(0, Seat::Empty, Seat::Person(1000)));
+        let m = manager_over(held.lookup(0, Seat::NoPerson, Seat::Person(1000)));
         // What is shown: one reader per worker, and one more.
         for _ in 0..3 {
             rt.spawn(async move {
@@ -2997,14 +3020,14 @@ mod console_lookup_tests {
     /// (as at a login screen, decision 6), so the viewer's Record control does
     /// not come and go with logind.
     ///
-    /// Red before #3830: both waited on the lookup for as long as logind did
-    /// not answer.
+    /// Red before #3830, and on Windows before #3471: both waited on the lookup
+    /// for as long as the system did not answer.
     #[test]
     fn the_status_and_the_caps_answer_while_the_console_lookup_hangs() {
         let rt = runtime();
         let held = Held::default();
         let _opened = OpenedAtTheEnd(held.clone());
-        let m = manager_over(held.lookup(0, Seat::Empty, Seat::Person(1000)));
+        let m = manager_over(held.lookup(0, Seat::NoPerson, Seat::Person(1000)));
         let available = RecordCap::Available.wire().to_string();
         // The first asks start the lookup; the later ones find it hanging.
         for _ in 0..3 {
@@ -3050,6 +3073,9 @@ mod console_lookup_tests {
     ///
     /// Red before #3830: a fresh check waited on the lookup for as long as
     /// logind did not answer, and the launch re-check did so on a worker.
+    ///
+    /// Linux only: a Windows service never records unattended.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_fresh_check_with_no_answer_in_time_is_not_confirmed() {
         let rt = runtime();
@@ -3093,6 +3119,200 @@ mod console_lookup_tests {
         );
     }
 
+    /// #3471 — on Windows a start never takes the answer had before it, not
+    /// even one of a moment ago. A person was signed in, and then the session
+    /// manager stops answering: they may have signed out, or switched to
+    /// another person, meanwhile. What is shown stays the last answer. A local
+    /// start, and both checks of a remote one, are refused within their wait,
+    /// by name and in the words that say to try again. The wait of whoever
+    /// asked is longer: a viewer's start has no limit of its own
+    /// (`useRemoteRecording.ts`), and neither has a local client's request.
+    ///
+    /// Red before #3471: each held up its caller for as long as Windows did not
+    /// answer, the local start and the launch re-check a worker with it.
+    #[cfg(windows)]
+    #[test]
+    fn a_start_never_takes_the_person_who_was_signed_in_before_the_hang() {
+        let rt = runtime();
+        let held = Held::default();
+        let _opened = OpenedAtTheEnd(held.clone());
+        let m = manager_over(held.lookup(1, Seat::Person(1000), Seat::NoPerson));
+        let bound = WAIT + Duration::from_secs(1);
+        let (first, _) =
+            on_a_worker(&rt, bound, fresh_remote_identity(m)).expect("a check Windows answers");
+        assert_eq!(first, Ok(THE_PERSON));
+
+        let (fresh, took) = on_a_worker(&rt, bound, fresh_remote_identity(m))
+            .expect("a remote start's check answers within its wait while the lookup hangs");
+        assert_eq!(fresh, Err(Refusal::NotKnownYet), "never the person before");
+        assert!(took >= WAIT, "it answered in {took:?}, before its wait");
+        assert_eq!(
+            identity_refusal(Refusal::NotKnownYet),
+            (
+                "unavailable",
+                Some(tunnel_core::localapi::CANNOT_TELL_WHO_IS_AT_THE_SCREEN.to_string())
+            )
+        );
+
+        let (started, _) = on_a_worker(&rt, bound, async move {
+            m.start_remote(initiator(), false, THE_PERSON).await
+        })
+        .expect("the launch re-check answers within its wait while the lookup hangs");
+        assert!(
+            matches!(started, Err(StartError::Unavailable(Refusal::NotKnownYet))),
+            "{started:?}"
+        );
+
+        let (started, _) = on_a_worker(&rt, bound, async move {
+            m.start(RecordStartOpts::default()).await
+        })
+        .expect("a local start answers within its wait while the lookup hangs");
+        assert!(
+            matches!(started, Response::Error { ref message } if message == Refusal::NotKnownYet.message()),
+            "{started:?}"
+        );
+
+        let (status, took) =
+            on_a_worker(&rt, bound, async move { m.status() }).expect("a status: answered");
+        assert!(took < AT_ONCE, "the status took {took:?}");
+        assert!(
+            matches!(status, Response::Recording(ref st) if st.available),
+            "what is shown is the last answer: {status:?}"
+        );
+        assert_eq!(
+            held.began_within(2, BEGINS),
+            2,
+            "one lookup hangs, not four"
+        );
+    }
+
+    /// #3471 — a console lookup that FAILED (Windows refused the call, or it
+    /// broke) says nothing about who is there. It is never kept, or read, as
+    /// "nobody is signed in", which is the answer an unattended recording could
+    /// begin on: the remote start's check, the local start and the status all
+    /// say that it cannot be told. The device still advertises `available`.
+    ///
+    /// Red before #3471: a failed call read as "nobody is signed in".
+    #[cfg(windows)]
+    #[test]
+    fn a_console_lookup_that_failed_is_not_nobody() {
+        use crate::recording::launch::win::signed_in_at;
+        let rt = runtime();
+        let bound = WAIT + Duration::from_secs(1);
+        let failed = || {
+            signed_in_at(Some(3), |session| -> anyhow::Result<Option<()>> {
+                anyhow::bail!("WTSQueryUserToken({session}) failed (err 5)")
+            })
+        };
+        let words = Refusal::NotKnownYet.message();
+        for (how, m) in [
+            ("the call failed", manager_over(failed)),
+            ("it broke", manager_over(|| panic!("the lookup broke"))),
+        ] {
+            let (who, _) =
+                on_a_worker(&rt, bound, fresh_remote_identity(m)).expect("a check: answered");
+            assert_eq!(who, Err(Refusal::NotKnownYet), "{how}");
+            let (started, _) = on_a_worker(&rt, bound, async move {
+                m.start(RecordStartOpts::default()).await
+            })
+            .expect("a local start: answered");
+            assert!(
+                matches!(started, Response::Error { ref message } if message == words),
+                "{how}: {started:?}"
+            );
+            let Response::Recording(shown) = m.status() else {
+                panic!("{how}: no state");
+            };
+            assert_eq!(shown.unavailable_reason.as_deref(), Some(words), "{how}");
+            assert!(
+                advertised_by(Some(Arc::as_ref(m)))
+                    .contains(&RecordCap::Available.wire().to_string()),
+                "{how}"
+            );
+        }
+        // Beside it, what is an answer: someone, and nobody.
+        assert_eq!(signed_in_at(Some(3), |_| Ok(Some(()))), Seat::Person(3));
+        assert_eq!(
+            signed_in_at(Some(3), |_| anyhow::Ok(None::<()>)),
+            Seat::NoPerson
+        );
+        assert_eq!(
+            signed_in_at(None, |_| anyhow::Ok(Some(()))),
+            Seat::NoPerson,
+            "no console session: nobody is asked for"
+        );
+    }
+
+    /// #3471 — the device's hello, through its real run loop, while the console
+    /// lookup hangs. It goes out at once and says `available`, and a timer
+    /// beside the loop keeps time: the loop and the hello share the runtime. The
+    /// next hello, with the answer there, says the very same word, so the hello
+    /// that did not wait left nothing to correct.
+    ///
+    /// Red before #3471 on Windows: the hello waited for the lookup, and every
+    /// timer of the runtime with it.
+    #[test]
+    fn the_hello_does_not_wait_for_the_console_lookup() {
+        use crate::host_looks::HostLooks;
+        use crate::host_looks::tests::{TimerBeside, hello_on};
+        static QUICK: HostLooks = HostLooks::new(|| Some(Vec::new()), || Some(Vec::new()));
+        /// Far longer than an idle hello takes, and less than the hang.
+        const HELLO_BY: Duration = Duration::from_millis(2_500);
+        const HANGS: Duration = Duration::from_secs(5);
+
+        let held = Held::default();
+        let opened = OpenedAtTheEnd(held.clone());
+        let m = manager_over(held.lookup(0, Seat::NoPerson, Seat::Person(1000)));
+        RECORDER.set(Some(m));
+        // Red, the hello holds this very thread: only another one lets it go.
+        let _lets_go = std::thread::spawn(move || {
+            std::thread::sleep(HANGS);
+            drop(opened);
+        });
+        let probe = crate::encode::caps::loop_fixture();
+        probe.block_on(async {
+            let timer = TimerBeside::start();
+            let began = Instant::now();
+            let (device, mut plane) =
+                crate::session_setup_cells::Device::start_asking(&QUICK, &[]).await;
+            let mut first = plane.next().await;
+            let hello = hello_on(&mut first).await;
+            let took = began.elapsed();
+            let late = timer.worst().await;
+            assert!(
+                took < HELLO_BY && late < HELLO_BY,
+                "the hello went out after {took:?}, and a timer beside it woke {late:?} late"
+            );
+            // The word alone: the owner's gates, beside it in the list, are one
+            // for the whole test binary, and another test sets them.
+            let says_available = |hello: &serde_json::Value| {
+                let words = hello["caps"]["record"].as_array().cloned();
+                words.is_some_and(|w| w.contains(&RecordCap::Available.wire().into()))
+            };
+            assert!(says_available(&hello), "{hello}");
+            assert_eq!(
+                held.began_within(1, BEGINS),
+                1,
+                "the hello asked who is there"
+            );
+
+            held.open();
+            tokio::time::timeout(BEGINS, async {
+                while !matches!(m.status(), Response::Recording(st) if st.available) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the late answer lands");
+            drop(first);
+            let mut next = plane.next().await;
+            let after = hello_on(&mut next).await;
+            assert!(says_available(&after), "the same word: {after}");
+            device.stop().await;
+        });
+        RECORDER.set(None);
+    }
+
     /// #3830 — with a console lookup that answers, every decision stands as
     /// before: the recorder runs as the person signed in, a login screen
     /// refuses (a local start, and a remote one at the launch re-check, by its
@@ -3114,7 +3334,7 @@ mod console_lookup_tests {
         let person = manager_over(|| Seat::Person(1000));
         let (who, _) =
             on_a_worker(&rt, bound, fresh_remote_identity(person)).expect("a person: answered");
-        assert_eq!(who, Ok(Identity::SessionUser { uid: 1000 }));
+        assert_eq!(who, Ok(THE_PERSON));
         let (status, _) =
             on_a_worker(&rt, bound, async move { person.status() }).expect("a status: answered");
         assert!(
@@ -3145,12 +3365,15 @@ mod console_lookup_tests {
             "a login screen still advertises `available`"
         );
 
-        let nobody = manager_over(|| Seat::Empty);
-        let (who, _) =
-            on_a_worker(&rt, bound, fresh_remote_identity(nobody)).expect("nobody: answered");
-        assert_eq!(who, Ok(Identity::Unattended));
-        let (refused, _) =
-            on_a_worker(&rt, bound, start_locally(nobody)).expect("a local start: answered");
-        assert_eq!(refused, Refusal::NoConsoleUser.message());
+        #[cfg(target_os = "linux")]
+        {
+            let nobody = manager_over(|| Seat::Empty);
+            let (who, _) =
+                on_a_worker(&rt, bound, fresh_remote_identity(nobody)).expect("nobody: answered");
+            assert_eq!(who, Ok(Identity::Unattended));
+            let (refused, _) =
+                on_a_worker(&rt, bound, start_locally(nobody)).expect("a local start: answered");
+            assert_eq!(refused, Refusal::NoConsoleUser.message());
+        }
     }
 }

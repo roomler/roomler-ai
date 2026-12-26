@@ -154,10 +154,10 @@ pub struct RecordingManager {
     /// ms ([`GRACE_POLL`]). A test lengthens it to put a second recording
     /// between two looks, which the grace must never stop.
     grace_poll_ms: AtomicU64,
-    /// #3830 (tests) — decide as a Linux root daemon whose console lookup is
-    /// this stand-in ([`launch::unix::StandIn`]).
-    #[cfg(all(test, target_os = "linux"))]
-    console_stand_in: Option<launch::unix::StandIn>,
+    /// #3830 (tests) — decide as a Linux root daemon, or a Windows service,
+    /// whose console lookup is this stand-in ([`launch::console::StandIn`]).
+    #[cfg(all(test, any(target_os = "linux", windows)))]
+    console_stand_in: Option<launch::console::StandIn>,
 }
 
 /// FR-85 P3b-3 — how often the grace looks at a detached recording.
@@ -171,8 +171,9 @@ pub const REATTACH_GRACE: Duration = Duration::from_secs(60);
 
 impl RecordingManager {
     pub fn new(exe: PathBuf, config_path: PathBuf) -> Self {
-        // #3830 — a Linux system install starts its first console lookup now,
-        // off the async runtime, so the first status already has an answer.
+        // #3830 — a service (a Linux system install, a Windows one since
+        // #3471) starts its first console lookup now, off the async runtime, so
+        // the first status already has an answer.
         launch::prime();
         Self {
             exe,
@@ -189,15 +190,15 @@ impl RecordingManager {
             unattended_dir: None,
             reattach_grace: REATTACH_GRACE,
             grace_poll_ms: AtomicU64::new(GRACE_POLL.as_millis() as u64),
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(all(test, any(target_os = "linux", windows)))]
             console_stand_in: None,
         }
     }
 
-    /// #3830 — decide as a Linux root daemon whose console lookup is
-    /// `stand_in`: the tests that hold a lookup up.
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn with_console_stand_in(mut self, stand_in: launch::unix::StandIn) -> Self {
+    /// #3830 — decide as a Linux root daemon, or a Windows service, whose
+    /// console lookup is `stand_in`: the tests that hold a lookup up.
+    #[cfg(all(test, any(target_os = "linux", windows)))]
+    pub(crate) fn with_console_stand_in(mut self, stand_in: launch::console::StandIn) -> Self {
         self.console_stand_in = Some(stand_in);
         self
     }
@@ -276,8 +277,10 @@ impl RecordingManager {
     ///
     /// #3830 — so can a device whose console lookup has not answered yet:
     /// what it can do does not come and go with logind, and a start is
-    /// refused by name ([`Refusal::NotKnownYet`]). Never a wait: the
-    /// heartbeat reads it on an async worker.
+    /// refused by name ([`Refusal::NotKnownYet`]). Never a wait: the hello and
+    /// the heartbeat read it on an async worker. #3471 — so a Windows service
+    /// says the same with a person signed in, with nobody, and before it knows:
+    /// a hello that did not wait owes no correction later.
     pub fn available_remote(&self) -> bool {
         matches!(
             self.identity_remote_now(),
@@ -358,14 +361,15 @@ impl RecordingManager {
     /// what the device advertises, and the listing.
     ///
     /// #3830 — what is DECIDED on: a local start, the folder, acting as the
-    /// person. On a Linux system install who is signed in is at most 5 s
-    /// old, or asked off the async runtime and waited for 3 s at most; no
-    /// answer in that time is [`Refusal::NotKnownYet`] ([`launch::decide`]).
+    /// person. For a service who is signed in is asked off the async runtime
+    /// and waited for 3 s at most (on Linux an answer at most 5 s old will do;
+    /// Windows is asked each time, #3471); no answer in that time is
+    /// [`Refusal::NotKnownYet`] ([`launch::decide`]).
     pub async fn identity(&self) -> Result<Identity, Refusal> {
         if let Some(decided) = self.decided_already() {
             return decided;
         }
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(all(test, any(target_os = "linux", windows)))]
         if let Some(stand_in) = &self.console_stand_in {
             return stand_in.decide().await;
         }
@@ -373,16 +377,16 @@ impl RecordingManager {
     }
 
     /// #3830 — [`Self::identity`] from what is known NOW, never waiting on
-    /// the system: on a Linux system install, the console lookup's last
-    /// answer, however old, and [`Refusal::NotKnownYet`] before the first
+    /// the system: for a service, the console lookup's last answer, however
+    /// old, and [`Refusal::NotKnownYet`] before the first
     /// ([`launch::decide_now`]). For what is SHOWN: the state's `available`,
-    /// what the device advertises. The tray polls it, and the heartbeat reads
-    /// it, on async workers.
+    /// what the device advertises. The tray polls it, and the hello and the
+    /// heartbeat read it, on async workers.
     pub fn identity_now(&self) -> Result<Identity, Refusal> {
         if let Some(decided) = self.decided_already() {
             return decided;
         }
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(all(test, any(target_os = "linux", windows)))]
         if let Some(stand_in) = &self.console_stand_in {
             return stand_in.decide_now();
         }
@@ -394,7 +398,7 @@ impl RecordingManager {
         if let Some(decided) = self.decided_already() {
             return decided;
         }
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(all(test, any(target_os = "linux", windows)))]
         if let Some(stand_in) = &self.console_stand_in {
             return stand_in.decide_fresh().await;
         }
