@@ -6215,7 +6215,7 @@ daemon stops by itself: it marks the run as ended well (`terminate_signal`) and 
 exit routes and its DNS steer out of the Mac (`purge_after_daemon`, both in `app.rs`). One
 that still runs 5 s later (`exit timeout` in `launchctl print`) is killed. CI's macOS 15
 runner reads that whenever the package changes, and also that launchd starts a program
-with other bytes in the job it holds (`.github/workflows/installer-smoke.yml:3975-4029`).
+with other bytes in the job it holds (`.github/workflows/installer-smoke.yml:4113-4165`).
 
 The plist is written beside the one in place and moved over it, so a copy that fails
 leaves the old one whole.
