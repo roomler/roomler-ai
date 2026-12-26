@@ -642,7 +642,7 @@ INFO session carrier moved session_id=<id> from="derp" to="turn" route=turn rela
 
 A pair the agent reads no route for ends the follow without a line, and under `0`, `prio` and `1` no follow starts.
 
-**The constrained flag follows on its own.** Phase B builds the line only. A data-channel pump reads its constrained flag at its opening (`detect_constrained_transport`, `agents/roomlerd/src/peer.rs:2173`) and again every 5 s (`TRANSPORT_RECHECK_INTERVAL`, `:2238`; `current_pair_is_relay`, `:2299`), by one predicate: a relay at either end that is not the device's own fast TURN, one learnt as peer-reflexive included ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)), or a remote on the mesh whose overlay carrier is not direct. A change writes `transport path changed mid-session — updating bitrate clamp (relay-escape)` with `was_relay` and `now_relay`. So within 5 s of a move, the flag is what the opening would have read on the new pair:
+**The constrained flag follows on its own.** Phase B builds the line only. A data-channel pump reads its constrained flag at its opening (`detect_constrained_transport`, `agents/roomlerd/src/peer.rs:2173`) and again every 5 s (`TRANSPORT_RECHECK_INTERVAL`, `:2238`; `current_pair_is_relay`, `:2299`), by one predicate: a relay at either end that is not the device's own fast TURN, one learnt as peer-reflexive included ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)), one seen at another address than it was signalled at (#5290, the same section), or a remote on the mesh whose overlay carrier is not direct. A change writes `transport path changed mid-session — updating bitrate clamp (relay-escape)` with `was_relay`, `now_relay` and `relay_by`. So within 5 s of a move, the flag is what the opening would have read on the new pair:
 
 | The move | The flag before | After | What changes |
 |---|---|---|---|
@@ -5704,6 +5704,7 @@ NAT learns its peer as prflx too.
 |---|---|---|---|
 | host, a `relay` candidate | `turn` (`turn_local` at a loopback or overlay address) | `Relay` | `signalled` |
 | host, a `prflx` at a relay candidate the far end signalled | `turn` (`turn_local` likewise) | `Prflx` | `signalled` |
+| host, a `prflx` at a signalled relay candidate's port, at another address (#5290, below) | `turn`, until the viewer reports no relay | `Prflx` | `same_port` |
 | host, a `prflx` that no signalled relay candidate is at | `direct` | `Prflx` | `none` |
 | host, a `prflx` whose read of the held candidates did not finish | `direct` | `Prflx` | `unknown` |
 | host, either `prflx` of the two rows above, while the viewer's newest report names its own relay (FR-148 AC33, below) | `turn` (`turn_local` likewise) | `Prflx` | `none` or `unknown`, as above |
@@ -5739,8 +5740,8 @@ say. Neither value shows a relay, so the carrier stays `direct`, today's reading
 
 The carrier line names the reason in one more field, last on the line, `remote_relay`
 (`emit`, `session_carrier.rs:1047`): `signalled` when the remote is the far end's relay by a
-candidate the far end signalled (a `relay` remote, or a prflx at one), `unknown` when the agent
-cannot say, and `none` otherwise. `remote_typ` keeps the candidate's own type, so a field read keys
+candidate the far end signalled (a `relay` remote, or a prflx at one), `same_port` when a prflx is at
+such a candidate's port alone (#5290), `unknown` when the agent cannot say, and `none` otherwise. `remote_typ` keeps the candidate's own type, so a field read keys
 a relayed session on `carrier` with `remote_relay`. Like `relay_transport`, it is a log field only.
 Since FR-148 AC33 one more field follows it, last, `viewer_relay` (`session_carrier.rs:1048`): the
 viewer's report that the record took, `udp`, `tcp` or `tls`, and `none` when it took none. The record
@@ -5771,7 +5772,8 @@ line's `relay` and `route`:
 | a relay at either end, the agent's own or a `relay` candidate | on |
 | the same at a loopback or overlay address, the device's own fast TURN | off |
 | host, a `prflx` at a relay candidate the far end signalled | as that relay candidate |
-| host, a `prflx` that no signalled relay candidate is at | off |
+| host, a `prflx` at a signalled relay candidate's port, at another address (#5290, below) | on at the opening; at a re-check the viewer's newest report decides |
+| host, a `prflx` that no signalled relay candidate is at | off; at a re-check, on while the viewer's newest report names a relay (#5290, below) |
 | host, a `prflx` whose read of the held candidates did not finish | off at the opening, after 250 ms; at a re-check, which waits for nothing, the last value stands |
 
 A pair on the mesh takes the overlay's tier, as before. The flag and the label come from one rule, so
@@ -5788,8 +5790,73 @@ off the mesh a `turn` that the agent's own read gives is a session whose flag is
   (`a_direct_peer_learnt_as_prflx_is_never_constrained`).
 - **FR-148 AC33's reconciliation (below) still moves none of these readers.** The class and the path
   memory's key read the pair themselves, and the flag does too, so a `turn` that only the viewer's
-  report gives is a record that no decision reads. That is the relay reached from its private side,
-  whose prflx address nobody signalled. Whether the flag should follow it is the rate path's question.
+  report gives is a record that no decision of theirs reads. Since #5290 the flag's re-check hears the
+  same report from a copy of its own, for the relay reached from its private side (below).
+
+**A relay seen at another address (#5290).** A relay behind a 1:1 NAT hands out its public address
+(`external-ip=public/private`). A device beside it, in the same provider network or on the same host,
+sees the relay's packets come from the inner address, at the same port. No signalled candidate is at
+that address, so #5099's rule found no relay, and the session opened with a direct path's rate control.
+Two facts name such a relay, one at the opening and one at each re-check:
+
+```mermaid
+flowchart TB
+    P["a prflx remote, off the device and off the mesh"] --> E{"at a signalled relay's<br/>exact address?"}
+    E -- yes --> R["relay: relay_by=signalled<br/>(#5099, no report moves it)"]
+    E -- no --> V{"5 s re-check: the viewer's newest<br/>report, about this pair, 3 s old at most"}
+    V -- names a relay --> RV["relay: relay_by=viewer"]
+    V -- names none --> D["direct"]
+    V -- reports stopped --> K["the last value stands"]
+    V -- "none yet, as at the opening" --> S{"at a signalled relay's port?<br/>(same_port_relay)"}
+    S -- yes --> RP["relay: relay_by=same_port"]
+    S -- no --> D
+```
+
+**The port (`same_port_relay`, `agents/roomlerd/src/session_carrier.rs`).** One TURN allocation holds its
+relayed port, and a 1:1 NAT keeps it. A port can match by chance too, so the rule leaves out every case
+that can be told apart:
+
+| Left out | Because |
+|---|---|
+| another port, transport or IP family | it is another peer |
+| a remote on loopback or on the mesh, or a local end on the mesh | the device's own fast TURN, or a pair whose carrier the overlay names |
+| a signalled relay on loopback or on the mesh | the device's own fast TURN, seen at another address of the device |
+| a remote at an address the far end signalled as its own (`host` or `srflx`) | a symmetric NAT gives a direct viewer a second port at the address its `srflx` candidate names |
+
+What is left is a direct viewer behind a NAT with several addresses whose new port is one of its own
+relays' by chance: 1 in about 64,000 for each signalled relay candidate, or 1 in about 16,000 where the
+NAT and the relay both use the dynamic range. Its report lifts the clamp at the next re-check.
+
+**The viewer's report.** The page reports the transport of its own relay on each `rc:decodestat`
+(`relay`, [§11.20](#1120-two-video-channels-and-the-lane-rule-fr-148-p4b-3-p4b-6)). The pumps' copy
+(`ViewerLeg`, one a session) keeps the newest with its arrival, and a re-check hears it only when it is
+about the pair selected now:
+
+| The newest report | What the re-check hears |
+|---|---|
+| none came yet | nothing: the port decides, as at the opening |
+| came before a re-check first read this pair | nothing: it is about the pair the browser left |
+| older than 3 s (`REPORT_FRESH`; the page sends one a second) | the viewer stopped reporting, as a hidden tab does: the last value stands |
+| fresh, names `udp`, `tcp` or `tls` | a relay |
+| fresh, names none | no relay |
+
+**What a wrong or hostile report can do.** The report is the far end's input, and it moves one kind of
+pair only: a `prflx` remote off the device and off the mesh that no signalled relay is exactly at. There
+a false relay holds the rate of the stream its own session feeds to a relay's, and a false "none" gives
+it the direct rate it had before #5290. It lifts no relay the agent sees for itself, moves no other
+session's flag, and grants nothing. A viewer that shares the stream shares its rate, as it does with
+`struggling`.
+
+**A viewer that cannot name it.** A page from before #5290, or a browser that puts no `relayProtocol` on
+a `prflx` candidate, reports no relay for such a pair. The session then opens with the relay's rate and
+goes back to the direct one at the first re-check, as it ran from its start before.
+
+**The lines.** `relay_by`, last on the opening's path line and on the relay-escape line (`RelayBy`), says
+what showed the relay: `own`, `signalled`, `same_port`, `viewer`, `mesh` (the relay-escape line alone),
+or `none`. The carrier line says `same_port` in `remote_relay`.
+
+**The switch.** `rc_relay_behind_nat = false` (`ROOMLERD_RC_RELAY_BEHIND_NAT=0`, default on, restart
+required) turns both facts off: the rule is #5099's again, and only the page's word follows the report.
 
 The agent still reads the pair once, after the settle. A relay candidate that reaches the agent
 after that read changes no recorded value and writes no second carrier line, so it moves neither
@@ -5808,7 +5875,8 @@ when the pair its browser selected starts at one (`udp`, `tcp` or `tls`;
 the two (`reconciled`, `agents/roomlerd/src/session_carrier.rs:533`): off the mesh, a `direct` record
 on a `prflx` remote reads `turn`, or `turn_local` at a loopback or overlay address by the address rule
 above, while the viewer's newest report names a relay. It only ever raises `direct`, so `turn` keeps
-its meaning. On the mesh the overlay names the carrier and the report is ignored, as the deadline lane
+its meaning, with one exception: a `turn` that rests on a port alone (`same_port`, #5290) goes back to
+`direct` when a report names no relay. On the mesh the overlay names the carrier and the report is ignored, as the deadline lane
 ignores it there (D58). Every other value stays as recorded. `carrier_on` and `carrier_of` are
 unchanged, so FR-148's class and the path memory's key read the pair as before.
 

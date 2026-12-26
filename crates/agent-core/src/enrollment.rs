@@ -709,6 +709,7 @@ fn fresh_config(issued: Issued) -> AgentConfig {
         ice_warm_standby: None,
         ice_overlay_host_deprioritize: None,
         overlay_tier_detect: None,
+        rc_relay_behind_nat: None,
         overlay_rtt_q: None,
         relay_probe: None,
         text_mod_neutralize: None,

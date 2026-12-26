@@ -259,7 +259,8 @@ impl CarrierClass {
 
 /// FR-148 P4b-3b (D58) — what carries the viewer's own relay, as its
 /// `rc:decodestat` reports it in `relay`: the `relayProtocol` of the local
-/// candidate of the pair the browser selected, when that candidate is a relay.
+/// candidate of the pair the browser selected, when that candidate is a relay,
+/// or a peer-reflexive one learnt through a relay (#5290).
 /// The agent cannot read the far end's leg itself ([`class_of`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewerRelay {
