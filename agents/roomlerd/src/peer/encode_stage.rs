@@ -944,8 +944,13 @@ impl ShellState {
                 .await; // FR-148 D46, P3-1
             self.lanes.read(&self.pc).await; // FR-148 P4b-3
             if !crate::encode::transport_is_constrained()
-                && let Some(relay) =
-                    super::current_pair_is_relay(&self.pc, session_id, self.constrained).await
+                && let Some(relay) = super::current_pair_is_relay(
+                    &self.pc,
+                    session_id,
+                    self.constrained,
+                    &self.viewer_report,
+                )
+                .await
             {
                 if relay != self.constrained {
                     self.constrained = relay;
