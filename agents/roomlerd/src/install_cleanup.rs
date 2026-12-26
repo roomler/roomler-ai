@@ -95,7 +95,7 @@
 //!
 //! ## Vacated-dir sweep (P4b)
 //!
-//! P4b renamed the wxs `APPLICATIONFOLDER` from `roomler-agent` to
+//! P4b renamed the wxs install folder from `roomler-agent` to
 //! `Roomler`, so every MajorUpgrade from ≤rc.194 vacates the old
 //! directory: the perMachine wxs has no `RemoveFolder` entries, and
 //! the perUser flavour leaves PendingFileRename residue whenever the

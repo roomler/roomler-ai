@@ -586,7 +586,7 @@ jobs:
           #
           # The verbose MSI log from run 30843667006 settles what actually
           # happens: the payload installs per-user exactly as intended
-          # (APPLICATIONFOLDER = C:\Users\<u>\AppData\Local\Programs\Roomler,
+          # (RoomlerFolder = C:\Users\<u>\AppData\Local\Programs\Roomler,
           # Start Menu under the user's Roaming profile, no ALLUSERS authored),
           # while Windows Server 2025 still mirrors the ARP record into an HKLM
           # Uninstall hive. So the install is correct and the assertion was
@@ -3180,6 +3180,12 @@ jobs:
         timeout-minutes: 10
         shell: pwsh
         run: ./scripts/installer-smoke/standard-user.ps1
+
+      # #3331 — on pm-7.msi's product at versions of its own (folder-1.msi to -4.msi).
+      - name: "The per-Machine package has one folder, whatever the command line says (#3331)"
+        timeout-minutes: 8
+        shell: pwsh
+        run: ./scripts/installer-smoke/one-folder.ps1
 
       # #3810 — the seven per-Machine MSIs of this run, pm-1.msi to pm-7.msi:
       # the same binary at versions 0.0.1-smoke.1 to 0.0.7-smoke.1, built by

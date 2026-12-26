@@ -110,7 +110,7 @@
                  Components can use the file itself as KeyPath; no HKCU
                  dance needed because ProgramFiles is system-scoped. -->
             <Directory Id='ProgramFiles64Folder'>
-                <Directory Id='APPLICATIONFOLDER' Name='Roomler'>
+                <Directory Id='RoomlerFolder' Name='Roomler'>
                     <!-- P3d Slice B: the daemon EXE is now `roomlerd.exe`. File
                          Id stays `roomler_agent_exe`, installer identity. Since
                          FR-169 no custom action names it: each runs the launcher
@@ -179,7 +179,7 @@
                         <Environment
                             Id='TunnelPathEnvPerMachine'
                             Name='PATH'
-                            Value='[APPLICATIONFOLDER]'
+                            Value='[RoomlerFolder]'
                             Part='last'
                             Action='set'
                             System='yes' />
@@ -328,13 +328,13 @@
             -->
         </Directory>
 
+        <!-- #3331: a folder nobody can choose. RoomlerFolder is no public property (small letters), and no feature offers it: the daemon tells its package by its folder (updater.rs). -->
         <Feature
             Id='Complete'
             Title='Roomler (per-Machine)'
             Description='Roomler Daemon — keeps this device on your private Roomler mesh network and available for secure remote control (all-users install, auto-start service).'
             Display='expand'
             Level='1'
-            ConfigurableDirectory='APPLICATIONFOLDER'
             AllowAdvertise='no'
             InstallDefault='local'
             Absent='disallow'>

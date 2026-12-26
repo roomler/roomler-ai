@@ -981,6 +981,13 @@ Details worth knowing:
 
 - **Two MSI flavours** exist (`peruser`, `permachine`) — the wizard maps roles
   onto them and flips SystemContext separately (`roomlerd enable-system-context`).
+- **Each of the two has one install folder**: `%LOCALAPPDATA%\Programs\Roomler` for the per-user MSI,
+  `%ProgramFiles%\Roomler` for the per-machine one. From 0.4.262 a folder given on `msiexec`'s command line
+  (`APPLICATIONFOLDER=…`) is not used. Up to 0.4.261 it was, and a per-machine install in another folder
+  never updated, because the daemon tells its package by its folder (#3331). To bring such a device back,
+  install the per-machine MSI once by hand. Two things stay after it, because no package takes them:
+  the per-user package that the updates had fetched, so remove **Roomler** (without "(per-Machine)") in
+  Apps if it is listed there, and the old folder with the desktop companion in it, so delete that by hand.
 - **What Apps & Features lists** (FR-133 P1): the per-user MSI as **Roomler**
   and the per-machine one as **Roomler (per-Machine)**; the Start-menu entry of
   the per-user MSI is **Roomler** too, and a signed MSI's UAC prompt reads
@@ -6210,7 +6217,7 @@ daemon stops by itself: it marks the run as ended well (`terminate_signal`) and 
 exit routes and its DNS steer out of the Mac (`purge_after_daemon`, both in `app.rs`). One
 that still runs 5 s later (`exit timeout` in `launchctl print`) is killed. CI's macOS 15
 runner reads that whenever the package changes, and also that launchd starts a program
-with other bytes in the job it holds (`.github/workflows/installer-smoke.yml:3975-4029`).
+with other bytes in the job it holds (`.github/workflows/installer-smoke.yml:4113-4165`).
 
 The plist is written beside the one in place and moved over it, so a copy that fails
 leaves the old one whole.
