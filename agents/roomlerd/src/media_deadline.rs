@@ -5146,7 +5146,7 @@ mod tests {
             let recheck = "if last_transport_check.elapsed() >= TRANSPORT_RECHECK_INTERVAL {";
             let recheck = &body[body.find(recheck).unwrap()..];
             let read = recheck.find("lanes.read(&pc).await").unwrap();
-            let arm = recheck.find("if !crate::encode::transport_is_constrained() {");
+            let arm = recheck.find("if !crate::encode::transport_is_constrained()");
             assert!(read < arm.unwrap(), "{name}: read under every override");
         }
     }
