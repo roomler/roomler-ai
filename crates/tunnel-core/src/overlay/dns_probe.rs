@@ -1009,6 +1009,7 @@ mod tests {
             upstream: "127.0.0.1:9".parse().unwrap(),
             names: Default::default(),
             answer_aaaa: true,
+            hand_over: None,
         };
         let binds = Arc::new(AtomicU32::new(0));
         let lose = Arc::new(Notify::new());

@@ -34,6 +34,9 @@ pub mod dialer;
 pub mod direct;
 pub mod disco;
 pub mod dns;
+/// #5308 — a Mac's port 53 of the overlay address, handed to the resolver by
+/// the utun, because the port itself is macOS' own for its virtual machines.
+pub mod dns_hand_over;
 /// #1363 — the OS path, measured: one lookup a minute of a name only an
 /// overlay resolver answers, shared by FR-72 P6's ladder and the status.
 pub mod dns_probe;

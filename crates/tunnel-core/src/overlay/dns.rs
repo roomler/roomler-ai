@@ -8,7 +8,8 @@
 //! back verbatim. The runtime binds it to the node's own overlay IP on :53 and
 //! points the roomler interface's DNS there (Tailscale uses a dedicated
 //! `100.100.100.100`; the node's own overlay IP avoids an extra NIC-address
-//! assignment for v1).
+//! assignment for v1). On a Mac it leaves :53 to macOS and listens on two
+//! ports of its own (#5308, [`super::dns_hand_over`]).
 //!
 //! Hand-rolled A/AAAA-record codec — no DNS-library dependency. We only need to
 //! parse the first question and build a single answer for a hit; misses relay
@@ -22,8 +23,9 @@
 //! happy-eyeballs apps fall back to A, strictly-sequential ones may hang.
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
+use super::dns_hand_over::{DNS_PORT, DnsHandOver, HANDED_PORT, RESOLVER_PORT, ResolverUp};
 use super::router::derive_overlay_v6;
 use super::udp_recv::recv_error_is_transient;
 use std::sync::Arc;
@@ -50,7 +52,8 @@ pub const PROBE_LABEL: &str = "_roomler-probe";
 /// gets its own task without blocking the receive loop on a slow upstream.
 #[derive(Clone)]
 pub struct DnsConfig {
-    /// Where to bind + serve (the node's overlay IP on :53).
+    /// Where to bind + serve: the node's overlay IP, on the port
+    /// [`resolver_at`] says (53, or a Mac's own).
     pub bind: SocketAddr,
     /// Tenant DNS suffix, lowercased, no trailing dot (e.g. `myorg.roomler.net`).
     pub magic_domain: String,
@@ -61,6 +64,45 @@ pub struct DnsConfig {
     /// Answer `AAAA` for known nodes with their derived overlay IPv6. `false`
     /// (the `ROOMLERD_DNS_AAAA=0` escape hatch) answers NODATA instead.
     pub answer_aaaa: bool,
+    /// #5308 — a Mac's hand-over of port 53, with the second socket it needs.
+    /// `None`: the resolver is on `bind` alone.
+    pub hand_over: Option<HandOver>,
+}
+
+/// #5308 — what a Mac's resolver knows of its utun's hand-over of port 53
+/// ([`super::dns_hand_over`]).
+#[derive(Clone, Debug)]
+pub struct HandOver {
+    /// The utun's side, told while the sockets are there.
+    pub utun: Arc<DnsHandOver>,
+    /// Whether port 53 of our address is the resolver's to answer
+    /// ([`resolver_at`]).
+    pub port_53: bool,
+}
+
+/// #5308 — where this node's resolver listens, and with which hand-over.
+/// `utun` is the device's ([`super::tun::TunIo::dns_hand_over`]): with none the
+/// resolver is on port 53 of `own`, as on every OS but macOS.
+///
+/// An organisation may name one of its own machines as its nameserver. On that
+/// machine port 53 of the overlay address is that DNS server's, so it is not
+/// handed over: its clients keep it, and a query we forward there reaches it
+/// instead of coming back to us for ever.
+pub fn resolver_at(
+    own: Ipv4Addr,
+    upstream: SocketAddr,
+    utun: Option<Arc<DnsHandOver>>,
+) -> (SocketAddrV4, Option<HandOver>) {
+    match utun {
+        None => (SocketAddrV4::new(own, DNS_PORT), None),
+        Some(utun) => {
+            let port_53 = upstream != SocketAddr::from((own, DNS_PORT));
+            (
+                SocketAddrV4::new(own, RESOLVER_PORT),
+                Some(HandOver { utun, port_53 }),
+            )
+        }
+    }
 }
 
 /// Parse an upstream nameserver — accepts a bare IP (`"1.1.1.1"`, defaults to
@@ -94,20 +136,89 @@ pub fn parse_upstream(s: &str) -> Option<SocketAddr> {
 /// address on the first try. Nothing was holding it any more; nothing asked.
 pub async fn run(cfg: DnsConfig, bound: tokio::sync::watch::Sender<bool>) {
     let addr = cfg.bind;
-    run_with(cfg, bound, move || UdpSocket::bind(addr), serve).await;
+    match cfg.hand_over.clone() {
+        None => run_with(cfg, bound, move || UdpSocket::bind(addr), serve).await,
+        Some(h) => {
+            let bind = move || std::future::ready(BesideMacos::bind(addr, HANDED_PORT, &h));
+            run_with(cfg, bound, bind, serve_beside_macos).await;
+        }
+    }
+}
+
+/// #5308 — a Mac's resolver beside macOS' own DNS proxy: its sockets, and the
+/// utun told that they are there. The fields are dropped in this order, so the
+/// utun stops handing over before the sockets go.
+struct BesideMacos {
+    _up: ResolverUp,
+    /// Where macOS asks us.
+    system: Arc<UdpSocket>,
+    /// Where the utun hands port 53; `None` where that is another server's.
+    handed: Option<Arc<UdpSocket>>,
+}
+
+impl BesideMacos {
+    /// All of them, or none: with one refused, the caller tries again.
+    fn bind(system: SocketAddr, handed_port: u16, h: &HandOver) -> std::io::Result<Self> {
+        let handed = SocketAddr::new(system.ip(), handed_port);
+        let system = Arc::new(bind_beside_others(system)?);
+        let handed = match h.port_53 {
+            true => Some(Arc::new(bind_beside_others(handed)?)),
+            false => None,
+        };
+        Ok(Self {
+            _up: h.utun.resolver_up(h.port_53),
+            system,
+            handed,
+        })
+    }
+}
+
+/// A UDP socket on one address, bound also while another program holds the port
+/// on every address. `SO_REUSEADDR` is what macOS asks for that, and it still
+/// refuses a second socket on this same address: a second copy of us is told
+/// so. (`SO_REUSEPORT` would let it in, and the newest would get the queries.)
+fn bind_beside_others(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    let bind = || {
+        let sock = socket2::Socket::new(
+            socket2::Domain::for_address(addr),
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        sock.set_reuse_address(true)?;
+        sock.set_nonblocking(true)?;
+        sock.bind(&addr.into())?;
+        UdpSocket::from_std(sock.into())
+    };
+    // The caller's line names the first socket's address only.
+    bind().map_err(|e| std::io::Error::new(e.kind(), format!("{addr}: {e}")))
+}
+
+/// [`serve`] on each socket of [`BesideMacos`], until one fails: then all are
+/// bound afresh.
+async fn serve_beside_macos(cfg: DnsConfig, socks: Arc<BesideMacos>) {
+    let system = serve(cfg.clone(), socks.system.clone());
+    match socks.handed.clone() {
+        None => system.await,
+        Some(handed) => tokio::select! {
+            () = system => {}
+            () = serve(cfg, handed) => {}
+        },
+    }
 }
 
 /// [`run`] with the bind and the serve loop injected, so a test can take the
 /// socket away the way a failed receive does.
-pub(crate) async fn run_with<B, BF, S, SF>(
+///
+/// #5308 — `T` is what a bind gives: one socket, or a Mac's ([`BesideMacos`]).
+pub(crate) async fn run_with<T, B, BF, S, SF>(
     cfg: DnsConfig,
     bound: tokio::sync::watch::Sender<bool>,
     bind: B,
     serve: S,
 ) where
     B: Fn() -> BF,
-    BF: std::future::Future<Output = std::io::Result<UdpSocket>>,
-    S: Fn(DnsConfig, Arc<UdpSocket>) -> SF,
+    BF: std::future::Future<Output = std::io::Result<T>>,
+    S: Fn(DnsConfig, Arc<T>) -> SF,
     SF: std::future::Future<Output = ()>,
 {
     loop {
@@ -140,14 +251,14 @@ pub(crate) async fn run_with<B, BF, S, SF>(
 }
 
 /// Bind `cfg.bind`, retrying until it works.
-async fn bind_until_up<B, BF>(
+async fn bind_until_up<T, B, BF>(
     cfg: &DnsConfig,
     bound: &tokio::sync::watch::Sender<bool>,
     bind: &B,
-) -> Arc<UdpSocket>
+) -> Arc<T>
 where
     B: Fn() -> BF,
-    BF: std::future::Future<Output = std::io::Result<UdpSocket>>,
+    BF: std::future::Future<Output = std::io::Result<T>>,
 {
     let mut attempt: u32 = 0;
     loop {
@@ -432,12 +543,15 @@ impl DnsOsGuard {
     }
 }
 
-/// Route `magic_domain` queries to our `resolver_ip` at the OS level. Returns a
+/// Route `magic_domain` queries to our `resolver` at the OS level. Returns a
 /// guard that reverts on `Drop`. `link` is the caller's OWN overlay link name
 /// (`TunIo::os_name()`), load-bearing on multi-org Linux hosts (see
 /// [`DNS_IF_NAME`]); `None` falls back to the single-org default.
+///
+/// #5308 — only macOS is told the port. Windows' rules and resolved's links
+/// are given an address, and there the resolver is always on 53.
 pub async fn configure_os(
-    resolver_ip: Ipv4Addr,
+    resolver: SocketAddrV4,
     magic_domain: &str,
     link: Option<&str>,
 ) -> DnsOsGuard {
@@ -445,9 +559,9 @@ pub async fn configure_os(
     let link_owned = link.unwrap_or(DNS_IF_NAME).to_string();
     #[cfg(not(target_os = "linux"))]
     let link_owned = link.unwrap_or_default().to_string();
-    let active = setup_os(resolver_ip, magic_domain, &link_owned).await;
+    let active = setup_os(resolver, magic_domain, &link_owned).await;
     if active {
-        info!(%resolver_ip, domain = %magic_domain, link = %link_owned, "magicdns: OS split-DNS configured");
+        info!(%resolver, domain = %magic_domain, link = %link_owned, "magicdns: OS split-DNS configured");
     }
     // FR-97 P3h — a steer that took is not yet a steer anyone asks.
     let bypassed = if active { os_resolver_bypass() } else { None };
@@ -520,7 +634,8 @@ fn os_resolver_bypass() -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-async fn setup_os(resolver_ip: Ipv4Addr, magic_domain: &str, _link: &str) -> bool {
+async fn setup_os(resolver: SocketAddrV4, magic_domain: &str, _link: &str) -> bool {
+    let resolver_ip = resolver.ip();
     // NRPT split-DNS: only `*.<domain>` queries go to our resolver; everything
     // else stays on the system resolvers. Idempotent-ish — clear a stale rule
     // for this namespace first.
@@ -547,7 +662,8 @@ async fn setup_os(resolver_ip: Ipv4Addr, magic_domain: &str, _link: &str) -> boo
 }
 
 #[cfg(target_os = "linux")]
-async fn setup_os(resolver_ip: Ipv4Addr, magic_domain: &str, link: &str) -> bool {
+async fn setup_os(resolver: SocketAddrV4, magic_domain: &str, link: &str) -> bool {
+    let resolver_ip = resolver.ip();
     // systemd-resolved: point THIS ORG'S overlay link at our resolver and
     // mark `<domain>` a routing-only domain (`~`) so only it resolves here.
     // Per-link on purpose: sibling orgs steer their own links, so N zones
@@ -573,20 +689,20 @@ async fn setup_os(resolver_ip: Ipv4Addr, magic_domain: &str, link: &str) -> bool
 /// FR-97 P1c — a supplemental resolver for `<domain>` at our resolver, on the
 /// SCDynamicStore (see [`scdns`]). Per utun, so sibling orgs' zones coexist.
 #[cfg(target_os = "macos")]
-async fn setup_os(resolver_ip: Ipv4Addr, magic_domain: &str, link: &str) -> bool {
+async fn setup_os(resolver: SocketAddrV4, magic_domain: &str, link: &str) -> bool {
     if !scdns::enabled() {
         return false;
     }
     scdns::set(
         scdns::split_key(link),
-        vec![resolver_ip.to_string()],
+        resolver,
         vec![magic_domain.to_string()],
     )
     .await
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-async fn setup_os(_resolver_ip: Ipv4Addr, _magic_domain: &str, _link: &str) -> bool {
+async fn setup_os(_resolver: SocketAddrV4, _magic_domain: &str, _link: &str) -> bool {
     false
 }
 
@@ -775,9 +891,11 @@ use ours::{EXIT_DNS_NRPT_TAG, ZONE_NRPT_TAG};
 /// `Some` = MagicDNS on (keep the P2 suffix split, just add `~.`); `None` =
 /// MagicDNS off (point roomler0's own DNS at `target`). Best-effort — `false`
 /// when the OS tool is unavailable (surfaced via `dns_steered=false`). Reverted
-/// by [`unsteer_default_dns`] / [`purge_exit_dns`].
+/// by [`unsteer_default_dns`] / [`purge_exit_dns`]. #5308 — as in
+/// [`configure_os`], only macOS is told `target`'s port.
 #[cfg(target_os = "windows")]
-pub async fn steer_default_dns(target: Ipv4Addr, _magic_domain: Option<&str>) -> bool {
+pub async fn steer_default_dns(target: SocketAddrV4, _magic_domain: Option<&str>) -> bool {
+    let target = target.ip();
     // Idempotent: drop any stale roomler catch-all (tag-scoped) then add ours.
     // The `.`-root namespace is NRPT's catch-all; the P2 `.<domain>` rule is more
     // specific and still wins for overlay names.
@@ -803,7 +921,8 @@ pub async fn steer_default_dns(target: Ipv4Addr, _magic_domain: Option<&str>) ->
 }
 
 #[cfg(target_os = "linux")]
-pub async fn steer_default_dns(target: Ipv4Addr, magic_domain: Option<&str>) -> bool {
+pub async fn steer_default_dns(target: SocketAddrV4, magic_domain: Option<&str>) -> bool {
+    let target = target.ip();
     match magic_domain {
         // MagicDNS on: roomler0's DNS is already `self_v4` (== target) from the P2
         // suffix config. ADD `~.` so ALL names route to the local resolver (an
@@ -846,21 +965,20 @@ pub async fn steer_default_dns(target: Ipv4Addr, magic_domain: Option<&str>) -> 
 /// key resolver #1 for every name, while the MagicDNS zone (more specific)
 /// keeps its own. Field, a tart Mac: pointed at an unreachable address it
 /// stopped `www.apple.com` resolving, and withdrawn it restored it.
+///
+/// ⚠️ #5308 — this key's address, never its port, is what macOS writes into
+/// `/etc/resolv.conf`. So port 53 of our address has to answer beside
+/// [`RESOLVER_PORT`] ([`super::dns_hand_over`]).
 #[cfg(target_os = "macos")]
-pub async fn steer_default_dns(target: Ipv4Addr, _magic_domain: Option<&str>) -> bool {
+pub async fn steer_default_dns(target: SocketAddrV4, _magic_domain: Option<&str>) -> bool {
     if !scdns::enabled() {
         return false;
     }
-    scdns::set(
-        scdns::EXIT_KEY.to_string(),
-        vec![target.to_string()],
-        vec![String::new()],
-    )
-    .await
+    scdns::set(scdns::EXIT_KEY.to_string(), target, vec![String::new()]).await
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-pub async fn steer_default_dns(_target: Ipv4Addr, _magic_domain: Option<&str>) -> bool {
+pub async fn steer_default_dns(_target: SocketAddrV4, _magic_domain: Option<&str>) -> bool {
     false
 }
 
@@ -1927,12 +2045,16 @@ impl PurgeGate {
 /// - `[""]` sends EVERY name there (it becomes resolver #1), while a more
 ///   specific zone keeps its own servers;
 /// - `SupplementalMatchDomainsNoSearch = 1` keeps the zone out of the search
-///   list, as `~zone` does on Linux.
+///   list, as `~zone` does on Linux;
+/// - `ServerPort` (#5308, measured on macOS 15, 26 and 27 runners) is one port
+///   for all of a key's servers, honoured by `getaddrinfo` in a split zone and
+///   in the catch-all, and by each of two keys with a port of its own.
 ///
 /// `ROOMLERD_MACOS_DNS_STEER=0` turns all of it off (`roomler status` then
 /// says `DNS NOT steered`, as before).
 #[cfg(target_os = "macos")]
 mod scdns {
+    use std::net::SocketAddrV4;
     use std::sync::{OnceLock, mpsc};
     use std::time::Duration;
 
@@ -1960,7 +2082,7 @@ mod scdns {
     enum Op {
         Set {
             key: String,
-            servers: Vec<String>,
+            server: SocketAddrV4,
             domains: Vec<String>,
             done: mpsc::Sender<bool>,
         },
@@ -1990,12 +2112,12 @@ mod scdns {
                             match op {
                                 Op::Set {
                                     key,
-                                    servers,
+                                    server,
                                     domains,
                                     done,
                                 } => {
                                     let _ =
-                                        done.send(add_temporary(&store, &key, &servers, &domains));
+                                        done.send(add_temporary(&store, &key, server, &domains));
                                 }
                                 Op::Remove { key, done } => {
                                     let _ = done.send(store.remove(key.as_str()));
@@ -2012,16 +2134,16 @@ mod scdns {
     fn add_temporary(
         store: &SCDynamicStore,
         key: &str,
-        servers: &[String],
+        server: SocketAddrV4,
         domains: &[String],
     ) -> bool {
         let strings = |v: &[String]| -> CFArray<CFString> {
             CFArray::from_CFTypes(&v.iter().map(|s| CFString::new(s)).collect::<Vec<_>>())
         };
-        let dict: CFDictionary<CFType, CFType> = CFDictionary::from_CFType_pairs(&[
+        let mut pairs = vec![
             (
                 CFString::new("ServerAddresses").as_CFType(),
-                strings(servers).as_CFType(),
+                strings(&[server.ip().to_string()]).as_CFType(),
             ),
             (
                 CFString::new("SupplementalMatchDomains").as_CFType(),
@@ -2031,7 +2153,15 @@ mod scdns {
                 CFString::new("SupplementalMatchDomainsNoSearch").as_CFType(),
                 CFNumber::from(1).as_CFType(),
             ),
-        ]);
+        ];
+        // #5308 — 53 is what a key without a port means.
+        if server.port() != super::DNS_PORT {
+            pairs.push((
+                CFString::new("ServerPort").as_CFType(),
+                CFNumber::from(i32::from(server.port())).as_CFType(),
+            ));
+        }
+        let dict: CFDictionary<CFType, CFType> = CFDictionary::from_CFType_pairs(&pairs);
         // An ADD refuses a key that exists, so a re-steer replaces ours.
         store.remove(key);
         let key = CFString::new(key);
@@ -2047,7 +2177,7 @@ mod scdns {
 
     /// Publish `key`; `false` when the session is unavailable or configd
     /// refused it (not root, say).
-    pub(super) async fn set(key: String, servers: Vec<String>, domains: Vec<String>) -> bool {
+    pub(super) async fn set(key: String, server: SocketAddrV4, domains: Vec<String>) -> bool {
         tokio::task::spawn_blocking(move || {
             let Some(keeper) = keeper() else {
                 return false;
@@ -2056,7 +2186,7 @@ mod scdns {
             keeper
                 .send(Op::Set {
                     key,
-                    servers,
+                    server,
                     domains,
                     done,
                 })
@@ -2190,6 +2320,7 @@ mod tests {
             upstream: "127.0.0.1:0".parse().unwrap(),
             names: Arc::new(RwLock::new(map)),
             answer_aaaa: true,
+            hand_over: None,
         };
 
         let hit = build_response(&query_for("devbox.myorg.roomler.net", 1), &cfg)
@@ -2215,6 +2346,7 @@ mod tests {
             upstream: "127.0.0.1:0".parse().unwrap(),
             names: Arc::new(RwLock::new(map)),
             answer_aaaa: true,
+            hand_over: None,
         };
 
         // In-zone AAAA → one answer whose RDATA is the DERIVED overlay v6.
@@ -2264,6 +2396,7 @@ mod tests {
             upstream: "127.0.0.1:0".parse().unwrap(),
             names: Arc::new(RwLock::new(map)),
             answer_aaaa: true,
+            hand_over: None,
         };
         let resp = build_response(&query_for("devbox", 1), &cfg).await.unwrap();
         assert_eq!(&resp[resp.len() - 4..], &[100, 64, 0, 9]);
@@ -2287,6 +2420,7 @@ mod tests {
             upstream: "127.0.0.1:0".parse().unwrap(),
             names: Arc::new(RwLock::new(HashMap::new())),
             answer_aaaa: true,
+            hand_over: None,
         };
         let (tx, mut rx) = tokio::sync::watch::channel(false);
         let resolver = tokio::spawn(run(cfg, tx));
@@ -2342,6 +2476,7 @@ mod tests {
             upstream: "127.0.0.1:0".parse().unwrap(),
             names: Arc::new(RwLock::new(HashMap::new())),
             answer_aaaa: true,
+            hand_over: None,
         };
 
         // The first value the resolver publishes about itself.
@@ -2392,6 +2527,165 @@ mod tests {
              frees — otherwise one momentary conflict is permanent"
         );
         loser.abort();
+    }
+
+    /// #5308 — the resolver is on port 53 unless its device hands that port
+    /// over, and then macOS is told another. Port 53 is not handed over where
+    /// the organisation's own nameserver is this Mac: that one answers there,
+    /// and what we forward to it would come back to us.
+    #[test]
+    fn the_resolver_leaves_port_53_only_to_a_device_that_hands_it_over() {
+        let own = Ipv4Addr::new(100, 65, 0, 5);
+        let at = |port| SocketAddrV4::new(own, port);
+        let away: SocketAddr = "192.0.2.53:53".parse().unwrap();
+
+        let (bind, hand_over) = resolver_at(own, away, None);
+        assert_eq!(bind, at(53));
+        assert!(hand_over.is_none());
+
+        let utun = DnsHandOver::new(own);
+        for (upstream, port_53) in [
+            (away, true),
+            (SocketAddr::from((own, 5353)), true),
+            (SocketAddr::from((own, 53)), false),
+        ] {
+            let (bind, hand_over) = resolver_at(own, upstream, Some(utun.clone()));
+            assert_eq!(bind, at(953), "upstream {upstream}");
+            assert_eq!(
+                hand_over.map(|h| h.port_53),
+                Some(port_53),
+                "upstream {upstream}"
+            );
+        }
+    }
+
+    /// Two ports of loopback that were free a moment ago.
+    #[cfg(unix)]
+    async fn two_free_ports() -> (u16, u16) {
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        (
+            a.local_addr().unwrap().port(),
+            b.local_addr().unwrap().port(),
+        )
+    }
+
+    /// A Mac's resolver on two ports of loopback, as [`run`] starts it, and
+    /// what it says of itself.
+    #[cfg(unix)]
+    fn beside_macos(
+        (system, handed): (u16, u16),
+        hand_over: HandOver,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        tokio::sync::watch::Receiver<bool>,
+    ) {
+        let system = SocketAddr::from((Ipv4Addr::LOCALHOST, system));
+        let peer = Ipv4Addr::new(100, 65, 0, 9);
+        let cfg = DnsConfig {
+            bind: system,
+            magic_domain: "zone.test".into(),
+            upstream: "127.0.0.1:9".parse().unwrap(),
+            names: Arc::new(RwLock::new(HashMap::from([("peer".to_string(), peer)]))),
+            answer_aaaa: true,
+            hand_over: Some(hand_over.clone()),
+        };
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let bind = move || std::future::ready(BesideMacos::bind(system, handed, &hand_over));
+        (
+            tokio::spawn(run_with(cfg, tx, bind, serve_beside_macos)),
+            rx,
+        )
+    }
+
+    /// Whether the resolver on this port of loopback answers for the peer.
+    #[cfg(unix)]
+    async fn answers_on(port: u16) -> bool {
+        let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        c.send_to(&query_for("peer.zone.test", 1), (Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 512];
+        match tokio::time::timeout(Duration::from_secs(2), c.recv(&mut buf)).await {
+            Ok(Ok(n)) => buf[..n].ends_with(&[100, 65, 0, 9]),
+            _ => false,
+        }
+    }
+
+    /// Waits until the resolver says `up` of itself.
+    #[cfg(unix)]
+    async fn says(rx: &mut tokio::sync::watch::Receiver<bool>, up: bool) -> bool {
+        let said = rx.wait_for(|b| *b == up);
+        tokio::time::timeout(Duration::from_secs(15), said)
+            .await
+            .is_ok_and(|r| r.is_ok())
+    }
+
+    /// #5308 — both sockets of a Mac's resolver answer, and port 53 is handed
+    /// over exactly as long as they are there: not before, and not after the
+    /// runtime has ended the task. Where port 53 is another server's, there is
+    /// one socket, and the second port stays free.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn port_53_is_handed_over_as_long_as_both_sockets_answer() {
+        let (system, handed) = two_free_ports().await;
+        let utun = DnsHandOver::new(Ipv4Addr::LOCALHOST);
+        assert_eq!(utun.hands_53_and_is_up(), (false, false));
+        let hand_over = HandOver {
+            utun: utun.clone(),
+            port_53: true,
+        };
+        let (task, mut rx) = beside_macos((system, handed), hand_over);
+        assert!(says(&mut rx, true).await, "it binds");
+        assert_eq!(utun.hands_53_and_is_up(), (true, true));
+        assert!(answers_on(system).await, "where macOS asks");
+        assert!(answers_on(handed).await, "where the utun hands port 53");
+        task.abort();
+        let _ = task.await;
+        assert_eq!(utun.hands_53_and_is_up(), (false, false), "ended");
+
+        let hand_over = HandOver {
+            utun: utun.clone(),
+            port_53: false,
+        };
+        let (task, mut rx) = beside_macos((system, handed), hand_over);
+        assert!(says(&mut rx, true).await, "it binds again");
+        assert_eq!(utun.hands_53_and_is_up(), (false, true));
+        assert!(answers_on(system).await);
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, handed))
+            .await
+            .expect("the second port is nobody's");
+        task.abort();
+    }
+
+    /// #5308 — with its second port taken the resolver is not there at all: it
+    /// says so, so nothing steers the OS at it and `/etc/resolv.conf` never
+    /// names a port 53 nobody answers. It keeps neither socket, tries again,
+    /// and is there once the port is free.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_resolver_without_its_second_socket_is_not_up_and_tries_again() {
+        let (system, handed) = two_free_ports().await;
+        let holder = UdpSocket::bind((Ipv4Addr::LOCALHOST, handed))
+            .await
+            .unwrap();
+        let utun = DnsHandOver::new(Ipv4Addr::LOCALHOST);
+        let hand_over = HandOver {
+            utun: utun.clone(),
+            port_53: true,
+        };
+        let (task, mut rx) = beside_macos((system, handed), hand_over);
+        rx.changed().await.unwrap();
+        assert!(!*rx.borrow_and_update(), "one socket of two is not up");
+        assert_eq!(utun.hands_53_and_is_up(), (false, false));
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, system))
+            .await
+            .expect("and it does not keep the first");
+        drop(holder);
+        assert!(says(&mut rx, true).await, "the port is free again");
+        assert_eq!(utun.hands_53_and_is_up(), (true, true));
+        assert!(answers_on(handed).await);
+        task.abort();
     }
 
     /// #3291 — a purge past its bound: the start goes on, the purge still runs
@@ -2483,11 +2777,11 @@ mod tests {
 /// FR-97 P1c — on a real Mac, as root: CI's `macos_kernel_tests` step runs
 /// these under `sudo` with `ROOMLER_TUN_KERNEL_TEST=1`.
 #[cfg(all(test, target_os = "macos"))]
-mod macos_kernel_tests {
+pub(super) mod macos_kernel_tests {
     use super::scdns;
     use std::io::Write as _;
 
-    fn scutil_dns() -> String {
+    pub(in crate::overlay) fn scutil_dns() -> String {
         let out = std::process::Command::new("scutil")
             .arg("--dns")
             .output()
@@ -2502,6 +2796,26 @@ mod macos_kernel_tests {
             .find(|l| l.trim_start().starts_with("nameserver[0]"))
             .and_then(|l| l.split(':').nth(1))
             .map(|s| s.trim().to_string())
+    }
+
+    /// The first name server of the resolver that serves `zone`, and the port
+    /// `scutil` prints for it, if it prints one.
+    pub(in crate::overlay) fn resolver_of(dns: &str, zone: &str) -> Option<(String, Option<u16>)> {
+        let value = |l: &str| l.split(':').nth(1).map(|v| v.trim().to_string());
+        let block = dns.split("\nresolver #").find(|b| {
+            b.lines()
+                .any(|l| l.trim_start().starts_with("domain") && l.contains(zone))
+        })?;
+        let line = |name: &str| {
+            block
+                .lines()
+                .find(|l| l.trim_start().starts_with(name))
+                .and_then(value)
+        };
+        Some((
+            line("nameserver[0]")?,
+            line("port").and_then(|p| p.parse().ok()),
+        ))
     }
 
     /// configd applies a change within a few seconds (1–4 s measured).
@@ -2534,12 +2848,32 @@ mod macos_kernel_tests {
         let zone = "roomler-p1c-ci.example";
         let key = scdns::split_key("utun-ci");
         assert!(
-            scdns::set(key.clone(), vec!["192.0.2.53".into()], vec![zone.into()]).await,
+            scdns::set(
+                key.clone(),
+                "192.0.2.53:953".parse().unwrap(),
+                vec![zone.into()]
+            )
+            .await,
             "configd refused the zone"
         );
         assert!(
-            within_10s(|d| d.contains(zone) && d.contains("192.0.2.53")).await,
-            "the zone never reached the resolver configuration:\n{}",
+            within_10s(|d| resolver_of(d, zone) == Some(("192.0.2.53".into(), Some(953)))).await,
+            "the zone never reached the resolver configuration with its port:\n{}",
+            scutil_dns()
+        );
+        // #5308 — and a key on port 53 names none, as before.
+        assert!(
+            scdns::set(
+                key.clone(),
+                "192.0.2.53:53".parse().unwrap(),
+                vec![zone.into()]
+            )
+            .await,
+            "configd refused the zone"
+        );
+        assert!(
+            within_10s(|d| resolver_of(d, zone) == Some(("192.0.2.53".into(), None))).await,
+            "a key on port 53 names a port:\n{}",
             scutil_dns()
         );
         assert!(
@@ -2558,7 +2892,7 @@ mod macos_kernel_tests {
         assert!(
             scdns::set(
                 scdns::EXIT_KEY.into(),
-                vec!["192.0.2.54".into()],
+                "192.0.2.54:53".parse().unwrap(),
                 vec![String::new()]
             )
             .await,
