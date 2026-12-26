@@ -2349,7 +2349,7 @@ relay can work:
 | the screen worker's answers | an answer to a question its own broker is not asking goes to the root half, 5 s at most (`DECIDE_WITHIN`). The root half's refusal comes back in its own words, and no answer is refused with a try-again. Since #4027 an answer the root half took (`ConsentDecided { ok: true }`) takes its question off the kept list at once, so the misses after it no longer list it. The root half's `ok: false`, its refusal and no answer leave that list as it was (below) | `consent_decide_view`, [`localapi_state.rs:2509`](../agents/roomlerd/src/localapi_state.rs#L2509); `Relay::decided`, [`consent_relay.rs:228`](../agents/roomlerd/src/consent_relay.rs#L228), which takes the question off (`answer_taken`, [`:340`](../agents/roomlerd/src/consent_relay.rs#L340)); `decided`, [`:361`](../agents/roomlerd/src/consent_relay.rs#L361) |
 | the worker's word | `relay-consent` in its caps frames, the first and the one it sends again when the person's recording gates change, said only by a worker with no enrollment. The daemon keeps it as a known word, and it goes with the channel | [`delegate_worker.rs:430`](../agents/roomlerd/src/delegate_worker.rs#L430), [`:640`](../agents/roomlerd/src/delegate_worker.rs#L640); `worker_features`, [`delegate.rs:269`](../agents/roomlerd/src/delegate.rs#L269); `relays_consent`, [`:2753`](../agents/roomlerd/src/delegate.rs#L2753) |
 | the LocalAPI | a list and an answer are the daemon's views, `consent_pending_view` and `consent_decide_view`, on its own endpoint and on the person socket alike, after the same gates. Their defaults are the daemon's own lists | [`crates/localapi/src/lib.rs:4340`](../crates/localapi/src/lib.rs#L4340), [`:4452`](../crates/localapi/src/lib.rs#L4452), [`:4471`](../crates/localapi/src/lib.rs#L4471); the defaults, [`:3257`](../crates/localapi/src/lib.rs#L3257) and [`:3265`](../crates/localapi/src/lib.rs#L3265) |
-| the root daemon's verdict | the app is a question's surface only while the road is open: a worker is attached that said `relay-consent`, its account is known, and the person socket for that account answers a list within 1 s. Asked fresh at every prompt, after the tray's own verdict and outside the start's 3 s budget, within its own 1 s (#3983, below). Since #4140 a closed road is kept apart from a tray that is not up (`TrayVerdict::RoadClosed`), so an exec or SSH question that no surface showed names it (the floor, below) | `reaches_the_tray`, [`companion.rs:2474`](../agents/roomlerd/src/companion.rs#L2474), asked by `TrayVerdict::of_a_tray` ([`:1216`](../agents/roomlerd/src/companion.rs#L1216)) for `ensure_running_verdict` ([`:1191`](../agents/roomlerd/src/companion.rs#L1191)), which `ensure_running` reads, and for `verdict_for_a_question` ([`:1369`](../agents/roomlerd/src/companion.rs#L1369)), which `up_for_a_question` reads; `reach_from`, [`consent_relay.rs:420`](../agents/roomlerd/src/consent_relay.rs#L420); the host is registered by `set_one_row`, [`delegate.rs:1453`](../agents/roomlerd/src/delegate.rs#L1453) |
+| the root daemon's verdict | the app is a question's surface only while the road is open: a worker is attached that said `relay-consent`, its account is known, and the person socket for that account answers a list within 1 s. Asked fresh at every prompt, after the tray's own verdict and outside the start's 3 s budget, within its own 1 s (#3983, below). Since #4140 a closed road is kept apart from a tray that is not up (`TrayVerdict::RoadClosed`), so an exec or SSH question that no surface showed names it (the floor, below) | `reaches_the_tray`, [`companion.rs:2474`](../agents/roomlerd/src/companion.rs#L2474), asked by `TrayVerdict::of_a_tray` ([`:1216`](../agents/roomlerd/src/companion.rs#L1216)) for `ensure_running_verdict` ([`:1191`](../agents/roomlerd/src/companion.rs#L1191)), which `ensure_running` reads, and for `verdict_for_a_question` ([`:1413`](../agents/roomlerd/src/companion.rs#L1413)); `reach_from`, [`consent_relay.rs:420`](../agents/roomlerd/src/consent_relay.rs#L420); the host is registered by `set_one_row`, [`delegate.rs:1453`](../agents/roomlerd/src/delegate.rs#L1453) |
 
 ```mermaid
 sequenceDiagram
@@ -2387,7 +2387,8 @@ sequenceDiagram
   that does not answer in time (it is gone, `ROOMLERD_PERSON_SOCKET=0`, or a console switch is
   under way). The question then stands its window for `roomlerd consent`, and a window nobody answered
   ends as `no_prompt_surface`, not as the person's timeout. Nothing is shared without an answer.
-  Telling the viewer at once is a question for every platform, and is not this fix's. Since #4140 an
+  The viewer is not told that at once (#3962): the app is up, and a road that opens while the
+  question waits lets it show the question (`docs/remote-control.md` §11.2). Since #4140 an
   exec or SSH question's caller is told that the question could not reach the Roomler desktop app
   there, not that the app is not running (the words are in `docs/remote-control.md` §11.2). Since
   #4164 a question that a consent panel did not take because it showed another is told that
@@ -2397,10 +2398,9 @@ sequenceDiagram
   gives the tray's start 3 s, `COMPANION_START_BUDGET`
   ([`signaling.rs:345`](../agents/roomlerd/src/signaling.rs#L345)). The road is asked after that
   budget, within its own 1 s (`RELAY_WITHIN`), not inside it: `verdict_for_a_question`,
-  [`companion.rs:1369`](../agents/roomlerd/src/companion.rs#L1369), read by `up_for_a_question`
-  ([`:1363`](../agents/roomlerd/src/companion.rs#L1363)) for `start_for_prompt`
-  ([`:1403`](../agents/roomlerd/src/companion.rs#L1403)), and by `Companion::verdict`
-  ([`:1472`](../agents/roomlerd/src/companion.rs#L1472)) with its cause kept (#4140). Until #3983
+  [`companion.rs:1413`](../agents/roomlerd/src/companion.rs#L1413), read with its cause kept by
+  `start_for_prompt` ([`:1447`](../agents/roomlerd/src/companion.rs#L1447); #3962)
+  and by `Companion::verdict` ([`:1517`](../agents/roomlerd/src/companion.rs#L1517); #4140). Until #3983
   the 3 s held both. The start waits up to 2.5 s (`TRAY_START_WAIT`) and the road up to 1 s, so a
   slow first start and a person socket slow to answer ran out of the budget. The question then read
   as having no surface, though the tray came up and the road was open.

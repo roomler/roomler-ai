@@ -335,7 +335,7 @@ pub(crate) async fn close_within_budget(
 
 /// FR-27 — how long to wait for the tray's start before deciding this host has
 /// no on-screen prompt surface. #3983: the road to the tray is asked after it,
-/// not inside it (`companion::up_for_a_question`, which asserts that both stay
+/// not inside it (`companion::verdict_for_a_question`, which asserts that both stay
 /// under `CONSENT_VERDICT_GRACE`, `crates/remote_control/src/consent.rs:149`).
 /// Bounded because the probe shells out (`launchctl`, `loginctl`, `systemd-run`,
 /// `tasklist`) and the attended prompt is already counting down against a 30 s
@@ -10083,6 +10083,9 @@ pub(crate) struct RcSurfaces {
 /// question whose control socket closed meanwhile (#2416), and one started as
 /// it was withdrawn is taken down here. A question that ended before the
 /// verdict says so in its line (#4016).
+///
+/// #3962 — a question still asked that nothing showed, and that nothing still
+/// on its way may show, is said to the hub here, once ([`tell_nothing_showed_it`]).
 pub(crate) async fn rc_surfaces_up(
     surfaces: RcSurfaces,
     indicator: &ViewerIndicator,
@@ -10099,9 +10102,13 @@ pub(crate) async fn rc_surfaces_up(
     let native = shown.native;
     let mut companion = None;
     let mut notified = false;
+    // #3962 — a tray that is only late, or up behind a closed road.
+    let mut may_yet_show = false;
     if let Some((starting, view)) = behind {
-        let up = starting.up().await;
+        let tray = starting.verdict().await;
+        let up = tray.up();
         companion = Some(up);
+        may_yet_show = tray.may_yet_show();
         // FR-93 P6f — the last on-screen surface: a desktop notification with
         // Approve and Deny, where the companion cannot show the question (none
         // installed: a system daemon on Fedora, openSUSE, Arch, aarch64; or no
@@ -10135,6 +10142,9 @@ pub(crate) async fn rc_surfaces_up(
             have_surface,
             "consent prompt surface"
         );
+        if !have_surface && !may_yet_show {
+            tell_nothing_showed_it(session_hex, outbound);
+        }
     } else {
         info!(
             session = %session_hex, native, panel, session_panel, why, ?companion, notified,
@@ -10143,6 +10153,26 @@ pub(crate) async fn rc_surfaces_up(
         );
     }
     have_surface
+}
+
+/// #3962 — the notice that nothing on this device showed the question of
+/// `session_hex`: the hub tells the viewer whose question it is, which until
+/// then heard it only when the window ended. Words alone. The question stays
+/// on the broker's books with the window it has, `roomlerd consent` still
+/// answers it, and the `rc:consent` at its end is the one it always was. A
+/// server that does not know the notice drops it, so it needs no capability.
+/// Never waited for: a full queue loses it, and the viewer hears it at the end.
+fn tell_nothing_showed_it(session_hex: &str, outbound: &mpsc::Sender<ClientMsg>) {
+    let Ok(session_id) = bson::oid::ObjectId::parse_str(session_hex) else {
+        return;
+    };
+    let told = outbound
+        .try_send(ClientMsg::ConsentNoSurface { session_id })
+        .is_ok();
+    info!(
+        session = %session_hex, told,
+        "nothing on this device could show the question; it stands its window for `roomlerd consent` (#3962)"
+    );
 }
 
 /// #3857 — FR-93 P6f's notification for an RC prompt: only where the
@@ -12559,16 +12589,98 @@ mod tests {
     }
 
     /// #4000 — the `rc:consent` an RC prompt's task sends, as the hub reads it.
+    /// #3962 — past the notice that nothing showed the question, which is no
+    /// answer.
     async fn said_to_the_hub(
         hub: &mut mpsc::Receiver<ClientMsg>,
         by: Duration,
     ) -> (bool, Option<String>) {
-        match tokio::time::timeout(by, hub.recv()).await {
-            Ok(Some(ClientMsg::Consent {
-                granted, reason, ..
-            })) => (granted, reason),
-            Ok(other) => panic!("not an rc:consent: {other:?}"),
-            Err(_) => panic!("no rc:consent within {by:?}"),
+        let deadline = tokio::time::Instant::now() + by;
+        loop {
+            match tokio::time::timeout_at(deadline, hub.recv()).await {
+                Ok(Some(ClientMsg::Consent {
+                    granted, reason, ..
+                })) => return (granted, reason),
+                Ok(Some(notice)) if notice.wire_tag() == "rc:consent.no_surface" => {}
+                Ok(other) => panic!("not an rc:consent: {other:?}"),
+                Err(_) => panic!("no rc:consent within {by:?}"),
+            }
+        }
+    }
+
+    /// #3962 — a question nothing on the device showed: the hub is told at
+    /// once, and the question goes on as if it had not been. An answer
+    /// `roomlerd consent` gives minutes later counts (the broker's
+    /// `record_decision`, its road), and one nobody gives ends the question
+    /// when its window is out and not before, as `no_prompt_surface`.
+    ///
+    /// Red before #3962: nothing was said until the question ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_question_nothing_showed_is_said_at_once_and_keeps_its_window() {
+        use crate::consent::{ConsentBroker, Mode};
+        use roomler_ai_remote_control::consent::ConsentDenyReason;
+        let window = Duration::from_secs(300);
+        let mode = Mode::Prompt { timeout: window };
+        for answer in [Some(true), Some(false), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let broker = ConsentBroker::new(mode, dir.path().to_path_buf()).unwrap();
+            let id = bson::oid::ObjectId::new();
+            let hex = id.to_hex();
+            let (outbound, mut hub) = mpsc::channel::<ClientMsg>(4);
+            let asked = tokio::time::Instant::now();
+            let prompt = broker.request_with_mode(&hex, mode);
+            let surfaces_up = rc_surfaces_verdict(
+                Some(RcSurfaces {
+                    shown: crate::indicator::session_panel::Prompted::plain(false),
+                    marker: true,
+                    behind: None,
+                    mark_up: None,
+                }),
+                ViewerIndicator::disabled(),
+                broker.clone(),
+                hex.clone(),
+                outbound.clone(),
+            );
+            tokio::spawn(rc_consent_task(
+                prompt,
+                surfaces_up,
+                true,
+                ViewerIndicator::disabled(),
+                outbound,
+                id,
+                hex.clone(),
+                None,
+                mode,
+            ));
+
+            let notice = tokio::time::timeout(window * 2, hub.recv())
+                .await
+                .expect("the hub hears of the question")
+                .expect("its socket is open");
+            assert_eq!(notice.wire_tag(), "rc:consent.no_surface", "{notice:?}");
+            assert!(asked.elapsed() < Duration::from_secs(1), "at once");
+            assert!(broker.is_asking(&hex), "{answer:?}: the question stands");
+
+            if let Some(allow) = answer {
+                tokio::time::sleep(Duration::from_secs(200)).await;
+                assert!(broker.is_asking(&hex), "and stands 200 s on");
+                assert!(broker.record_decision(&hex, allow), "it takes the answer");
+                let (granted, reason) = said_to_the_hub(&mut hub, Duration::from_secs(1)).await;
+                assert_eq!((granted, reason), (allow, None), "the answer counts");
+            } else {
+                let (granted, reason) = said_to_the_hub(&mut hub, window * 2).await;
+                assert!(!granted);
+                assert_eq!(
+                    reason.as_deref(),
+                    Some(ConsentDenyReason::NoPromptSurface.wire()),
+                    "as before"
+                );
+                let took = asked.elapsed();
+                assert!(
+                    took >= window && took < window + Duration::from_secs(1),
+                    "at the window's end, not at the notice: {took:?}"
+                );
+            }
         }
     }
 
