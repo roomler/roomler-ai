@@ -1493,6 +1493,9 @@ async fn verdict_for_a_question() -> TrayVerdict {
 // FR-149 P1 — and before it, on a one-row Mac's root daemon, the wait for the
 // screen worker's word on its panel (`PANEL_WITHIN`), which a question that
 // goes on to the app waits out first.
+// #2029 — not counted: the 2 s that an X server that hangs costs first on
+// Linux (`x11_ask::UP_WITHIN`). With the start's 3 s they come to that grace,
+// not under it, and no timer of the hub's runs for these two questions.
 const _: () = assert!(
     crate::indicator::session_panel::PANEL_WITHIN.as_millis()
         + crate::signaling::COMPANION_START_BUDGET.as_millis()
@@ -3521,6 +3524,466 @@ mod tray_start_tests {
             waited >= TRAY_START_WAIT,
             "the verdict came in {waited:?}, before the start's wait"
         );
+    }
+
+    /// #2029 — a question on the RC arm, its panel on a test's X server: what
+    /// the WS loop does for it (the question armed, the panel asked, its
+    /// surfaces beside the loop or on it), then its consent task.
+    struct Beside {
+        screens: crate::indicator::x11_ask::stand_in::Screens,
+        ind: crate::indicator::ViewerIndicator,
+        /// The person's clicks on the panel, which the loop hands the broker.
+        clicks: tokio::sync::mpsc::Receiver<(String, bool)>,
+        broker: crate::consent::ConsentBroker,
+        dir: tempfile::TempDir,
+        host: Host,
+        id: bson::oid::ObjectId,
+        window: Duration,
+    }
+
+    impl Beside {
+        fn new(window: Duration) -> Self {
+            let screens = crate::indicator::x11_ask::stand_in::Screens::default();
+            let (tx, clicks) = tokio::sync::mpsc::channel(4);
+            let dir = tempfile::tempdir().unwrap();
+            let mode = crate::consent::Mode::Prompt { timeout: window };
+            Self {
+                ind: crate::indicator::ViewerIndicator::asking_on(screens.clone(), tx),
+                screens,
+                clicks,
+                broker: crate::consent::ConsentBroker::new(mode, dir.path().to_path_buf()).unwrap(),
+                dir,
+                host: Host::default(),
+                id: bson::oid::ObjectId::new(),
+                window,
+            }
+        }
+
+        fn hex(&self) -> String {
+            self.id.to_hex()
+        }
+
+        /// What the loop does before it reads its next frame. `beside`: as on
+        /// Linux.
+        async fn asked(
+            &self,
+            beside: bool,
+            outbound: tokio::sync::mpsc::Sender<roomler_ai_remote_control::signaling::ClientMsg>,
+        ) {
+            let mode = crate::consent::Mode::Prompt {
+                timeout: self.window,
+            };
+            let prompt = self.broker.request_with_mode(&self.hex(), mode);
+            let view = crate::indicator::PromptView {
+                expires_at: Instant::now() + self.window,
+                ..rc_view(&self.hex())
+            };
+            let going_up = asking(
+                StandIn::new(host_steps(&self.host)),
+                crate::signaling::rc_panel_first(
+                    self.ind.start_prompt(view.clone()),
+                    view,
+                    "Alice".into(),
+                    self.window,
+                    self.ind.clone(),
+                    self.broker.clone(),
+                ),
+            );
+            let surfaces = crate::signaling::beside_the_loop_or_on_it(beside, going_up).await;
+            let surfaces_up = crate::signaling::rc_surfaces_verdict(
+                Some(surfaces),
+                self.ind.clone(),
+                self.broker.clone(),
+                self.hex(),
+                outbound.clone(),
+            );
+            tokio::spawn(crate::signaling::rc_consent_task(
+                prompt,
+                surfaces_up,
+                true,
+                self.ind.clone(),
+                outbound,
+                self.id,
+                self.hex(),
+                None,
+                mode,
+            ));
+        }
+
+        /// The same for an exec question, which stands for as long as the
+        /// caller holds the first half; the second is its panel and marker.
+        async fn exec_asked(
+            &self,
+            beside: bool,
+        ) -> (
+            impl std::future::Future<Output = crate::consent::Decision>,
+            futures::future::BoxFuture<'static, crate::signaling::PanelAndMarker>,
+        ) {
+            let mode = crate::consent::Mode::Prompt {
+                timeout: self.window,
+            };
+            let prompt = self.broker.request_with_mode(&self.hex(), mode);
+            let view = rc_view(&self.hex());
+            let going_up = crate::signaling::panel_and_marker(
+                self.ind.start_prompt(view.clone()),
+                view,
+                crate::consent::PromptKind::Exec,
+                "Alice".into(),
+                self.window,
+                self.ind.clone(),
+                self.broker.clone(),
+            );
+            let asked = crate::signaling::beside_the_loop_or_on_it(beside, going_up).await;
+            (prompt, asked)
+        }
+
+        /// What the command's own task puts up behind them, and hears.
+        async fn exec_shown(
+            &self,
+            asked: futures::future::BoxFuture<'static, crate::signaling::PanelAndMarker>,
+        ) -> crate::signaling::Shown {
+            let view = rc_view(&self.hex());
+            asking(StandIn::new(host_steps(&self.host)), async {
+                crate::signaling::exec_surfaces(asked.await, &self.ind, view).await
+            })
+            .await
+        }
+
+        /// The question's marker, as the companion reads it.
+        fn marker(&self) -> Option<serde_json::Value> {
+            let path = self.dir.path().join(format!("{}.pending", self.hex()));
+            let body = std::fs::read(path).ok()?;
+            serde_json::from_slice(&body).ok()
+        }
+
+        /// Nothing of the question is left once its X server answers: nothing
+        /// was drawn, no connection stands, no marker, no companion's start.
+        async fn leaves_nothing(&self, how: &str) {
+            self.screens.hang(false);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(self.screens.drawn(), Vec::<String>::new(), "{how}: drawn");
+            assert_eq!(self.screens.open(), 0, "{how}: its connection stands");
+            assert_eq!(self.marker(), None, "{how}: a marker is left");
+            assert_eq!(self.host.starts(), 0, "{how}: it started the companion");
+            assert!(!self.broker.is_asking(&self.hex()), "{how}: still asked");
+        }
+    }
+
+    async fn soon(what: &str, holds: impl Fn() -> bool) {
+        let by = Instant::now() + RUNS_WITHIN;
+        while !holds() {
+            assert!(Instant::now() < by, "not within {RUNS_WITHIN:?}: {what}");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// The hub's side: the next `rc:consent`, past #3962's notice.
+    async fn consent_said(
+        hub: &mut tokio::sync::mpsc::Receiver<roomler_ai_remote_control::signaling::ClientMsg>,
+    ) -> Option<(bool, Option<String>)> {
+        use roomler_ai_remote_control::signaling::ClientMsg;
+        loop {
+            match hub.recv().await? {
+                ClientMsg::Consent {
+                    granted, reason, ..
+                } => return Some((granted, reason)),
+                ClientMsg::ConsentNoSurface { .. } => {}
+                other => panic!("not an rc:consent: {other:?}"),
+            }
+        }
+    }
+
+    /// #2029 — while an X server hangs under a question's panel, the WS loop
+    /// goes on at once, and the question goes to the companion after its 2 s:
+    /// its marker says so, with the window's own end. The answer the person
+    /// gives there is the one the hub gets, and the panel never appears.
+    #[test]
+    fn the_loop_goes_on_while_an_x_server_hangs_and_the_question_goes_to_the_companion() {
+        runtime().block_on(async {
+            let q = Beside::new(Duration::from_secs(30));
+            q.screens.hang(true);
+            let (outbound, mut hub) = tokio::sync::mpsc::channel(4);
+            let ends = std::time::SystemTime::now() + q.window;
+            let asked = Instant::now();
+            q.asked(true, outbound).await;
+            assert!(
+                asked.elapsed() < AT_ONCE,
+                "the loop waited {:?} for the panel",
+                asked.elapsed()
+            );
+            soon("the companion has the question", || q.marker().is_some()).await;
+            let marker = q.marker().unwrap();
+            assert_eq!(marker["surface"], "companion", "{marker}");
+            let ends = ends
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64;
+            let off = marker["expires_at_ms"].as_i64().unwrap() - ends;
+            assert!(
+                off.abs() < 1000,
+                "the marker's end is {off} ms off the window's"
+            );
+            soon("the companion starts", || q.host.up()).await;
+            q.screens.hang(false);
+            assert!(q.broker.record_decision(&q.hex(), true));
+            assert_eq!(consent_said(&mut hub).await, Some((true, None)));
+            assert_eq!(q.screens.drawn(), Vec::<String>::new());
+            soon("the late connection closes", || q.screens.open() == 0).await;
+        });
+    }
+
+    /// #2029 — a question that ends before its panel is up, each way it can:
+    /// answered through `roomlerd consent`, withdrawn by the viewer's leaving
+    /// (a `Terminate`, as the loop handles it), or with the loop's connection
+    /// to the server gone. Nothing of it appears afterwards, and the hub gets
+    /// the one answer that was given and never a grant nobody gave.
+    #[test]
+    fn a_question_that_ends_before_its_panel_is_up_leaves_nothing_behind() {
+        runtime().block_on(async {
+            for how in ["approved", "denied", "withdrawn", "disconnected"] {
+                let q = Beside::new(Duration::from_secs(30));
+                q.screens.hang(true);
+                let (outbound, mut hub) = tokio::sync::mpsc::channel(4);
+                q.asked(true, outbound).await;
+                soon("the panel is on its way", || q.screens.connects() == 1).await;
+                let said = match how {
+                    "withdrawn" => {
+                        assert!(q.broker.cancel(&q.hex()));
+                        q.ind.hide_prompt(&q.hex());
+                        consent_said(&mut hub).await
+                    }
+                    "disconnected" => {
+                        drop(hub);
+                        soon("the question is withdrawn", || {
+                            !q.broker.is_asking(&q.hex())
+                        })
+                        .await;
+                        None
+                    }
+                    answer => {
+                        assert!(q.broker.record_decision(&q.hex(), answer == "approved"));
+                        consent_said(&mut hub).await
+                    }
+                };
+                let expected = match how {
+                    "approved" => Some((true, None)),
+                    "denied" => Some((false, None)),
+                    _ => None,
+                };
+                assert_eq!(said, expected, "{how}");
+                q.leaves_nothing(how).await;
+            }
+        });
+    }
+
+    /// #2029 — the person's click on the panel decides, as it did: the hub
+    /// gets it, the panel goes, and its marker with it.
+    #[test]
+    fn a_click_on_the_panel_decides_and_takes_everything_down() {
+        runtime().block_on(async {
+            for allow in [true, false] {
+                let mut q = Beside::new(Duration::from_secs(30));
+                let (outbound, mut hub) = tokio::sync::mpsc::channel(4);
+                q.asked(true, outbound).await;
+                soon("the marker is there", || q.marker().is_some()).await;
+                assert_eq!(q.marker().unwrap()["surface"], "native");
+                assert_eq!(
+                    q.screens.on_screen(),
+                    Some(q.hex()),
+                    "native is on the screen"
+                );
+                q.screens.click(allow);
+                let (hex, answer) = q.clicks.recv().await.unwrap();
+                assert!(q.broker.record_decision(&hex, answer));
+                assert_eq!(consent_said(&mut hub).await, Some((allow, None)));
+                soon("the panel goes", || q.screens.open() == 0).await;
+                assert_eq!(q.marker(), None);
+                assert_eq!(q.host.starts(), 0, "a panel that is up needs no companion");
+            }
+        });
+    }
+
+    /// #2029 — the 2 s an X server that hangs costs run beside the person's
+    /// window, not in front of it: unanswered, the question ends with the
+    /// window, before the hub's own timer (`CONSENT_VERDICT_GRACE` past it),
+    /// and where nothing showed it the reason says so.
+    #[test]
+    fn a_panel_that_hangs_neither_shortens_nor_outlasts_the_window() {
+        use roomler_ai_remote_control::consent::{CONSENT_VERDICT_GRACE, ConsentDenyReason};
+        runtime().block_on(async {
+            for nobody in [false, true] {
+                let q = Beside::new(Duration::from_secs(4));
+                q.host.nobody.store(nobody, SeqCst);
+                q.screens.hang(true);
+                let (outbound, mut hub) = tokio::sync::mpsc::channel(4);
+                let asked = Instant::now();
+                q.asked(true, outbound).await;
+                let said = consent_said(&mut hub).await;
+                let took = asked.elapsed();
+                assert!(took >= q.window, "the person lost time: {took:?}");
+                assert!(took < q.window + Duration::from_secs(1), "{took:?}");
+                assert!(took < q.window + CONSENT_VERDICT_GRACE);
+                let reason = if nobody {
+                    ConsentDenyReason::NoPromptSurface
+                } else {
+                    ConsentDenyReason::HostTimeout
+                };
+                assert_eq!(said, Some((false, Some(reason.wire().to_string()))));
+                q.screens.hang(false);
+            }
+        });
+    }
+
+    /// #2029 — which loops wait. Beside the loop nothing has been done yet
+    /// when it goes on. On it, as Windows and macOS keep it: the panel was
+    /// asked, then the marker written, saying what the panel came to, then the
+    /// companion's start begun where no panel is up, and only then does the
+    /// loop go on. Only a build with the X11 panel is beside it.
+    #[test]
+    fn a_loop_that_waits_for_the_panel_keeps_the_order_it_had() {
+        runtime().block_on(async {
+            for refused in [false, true] {
+                let q = Beside::new(Duration::from_secs(30));
+                q.screens.refuse(refused);
+                let (outbound, _hub) = tokio::sync::mpsc::channel(4);
+                q.asked(false, outbound).await;
+                assert_eq!(q.screens.connects(), 1, "the panel was asked");
+                let marker = q.marker().expect("the marker is written on the loop");
+                let surface = if refused { "companion" } else { "native" };
+                assert_eq!(marker["surface"], surface);
+                assert_eq!(q.screens.on_screen().is_some(), !refused);
+                if refused {
+                    soon("the companion's start was begun", || q.host.starts() == 1).await;
+                } else {
+                    assert_eq!(q.host.starts(), 0);
+                }
+                q.broker.cancel(&q.hex());
+                q.ind.hide_prompt(&q.hex());
+            }
+            let q = Beside::new(Duration::from_secs(30));
+            q.screens.hang(true);
+            let (outbound, _hub) = tokio::sync::mpsc::channel(4);
+            q.asked(true, outbound).await;
+            assert_eq!(q.marker(), None, "beside the loop, nothing is waited for");
+            q.broker.cancel(&q.hex());
+            q.ind.hide_prompt(&q.hex());
+            q.screens.hang(false);
+        });
+        if cfg!(not(all(
+            target_os = "linux",
+            feature = "viewer-indicator-x11"
+        ))) {
+            assert!(!crate::indicator::panel_opens_for_a_question());
+        }
+    }
+
+    /// #2029 — an exec question the same way: withdrawn before its panel is
+    /// up, nothing of it appears, nothing more is started for it, and its
+    /// surfaces say that nothing showed it. Out of its panel's time, it goes
+    /// to the companion.
+    #[test]
+    fn an_exec_question_beside_the_loop_leaves_nothing_behind_either() {
+        use crate::signaling::Shown;
+        runtime().block_on(async {
+            for withdrawn in [true, false] {
+                let q = Beside::new(Duration::from_secs(30));
+                q.screens.hang(true);
+                let (_prompt, asked) = q.exec_asked(true).await;
+                if withdrawn {
+                    q.broker.cancel(&q.hex());
+                    q.ind.hide_prompt(&q.hex());
+                }
+                let shown = q.exec_shown(asked).await;
+                if withdrawn {
+                    assert!(matches!(shown, Shown::No(_)), "{shown:?}");
+                    q.leaves_nothing("withdrawn").await;
+                } else {
+                    assert_eq!(shown, Shown::Yes, "the companion shows it");
+                    assert_eq!(q.marker().unwrap()["surface"], "companion");
+                    q.screens.hang(false);
+                }
+            }
+        });
+    }
+
+    /// #2029 — an exec question on the loop, as Windows and macOS keep it: the
+    /// panel was asked, then the marker written, saying what the panel came
+    /// to, and only then does the loop go on. The companion's start was never
+    /// the loop's: the command's own task begins it, where no panel is up.
+    #[test]
+    fn a_loop_that_waits_for_an_exec_questions_panel_keeps_the_order_it_had() {
+        use crate::signaling::Shown;
+        runtime().block_on(async {
+            for refused in [false, true] {
+                let q = Beside::new(Duration::from_secs(30));
+                q.screens.refuse(refused);
+                let (_prompt, asked) = q.exec_asked(false).await;
+                assert_eq!(q.screens.connects(), 1, "the panel was asked");
+                let marker = q.marker().expect("the marker is written on the loop");
+                let surface = if refused { "companion" } else { "native" };
+                assert_eq!(marker["surface"], surface);
+                assert_eq!(q.screens.on_screen().is_some(), !refused);
+                assert_eq!(q.host.starts(), 0, "the loop started the companion");
+                assert_eq!(q.exec_shown(asked).await, Shown::Yes);
+                assert_eq!(q.host.starts(), usize::from(refused));
+                q.broker.cancel(&q.hex());
+                q.ind.hide_prompt(&q.hex());
+            }
+        });
+    }
+
+    /// #2029 — an SSH question asked as the daemon asks it
+    /// ([`crate::ssh::ask_here`]): one that is withdrawn while the panel hangs
+    /// leaves no marker and starts no companion, and its caller hears that it
+    /// was withdrawn. One that stands goes to the companion after those 2 s,
+    /// with its marker, and the answer given there counts.
+    #[cfg(feature = "ssh-server")]
+    #[test]
+    fn an_ssh_question_withdrawn_while_its_panel_hangs_leaves_nothing_behind() {
+        let rt = runtime();
+        // A companion's start waits here, its question's marker beside it.
+        let held = Held::default();
+        let _opened = OpenedAtTheEnd(held.clone());
+        rt.block_on(async {
+            for withdrawn in [true, false] {
+                let mut q = Beside::new(Duration::from_secs(30));
+                q.host.held = withdrawn.then(|| held.clone());
+                q.screens.hang(true);
+                let (broker, ind, id) = (q.broker.clone(), q.ind.clone(), q.hex());
+                let stood = StandIn::new(host_steps(&q.host));
+                let asked = tokio::spawn(asking(stood, async move {
+                    crate::ssh::ask_here(
+                        &broker,
+                        &ind,
+                        Companion::System,
+                        "Alice",
+                        Some("g2029"),
+                        &id,
+                        "open an interactive shell",
+                        Duration::from_secs(30),
+                    )
+                    .await
+                }));
+                soon("the panel is on its way", || q.screens.connects() == 1).await;
+                if withdrawn {
+                    assert!(q.broker.cancel(&q.hex()));
+                    while !asked.is_finished() {
+                        assert_eq!(q.marker(), None, "a marker for a question that is over");
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    let said = asked.await.unwrap().expect_err("nobody answered");
+                    assert!(said.starts_with("the request was withdrawn"), "{said}");
+                    q.leaves_nothing("withdrawn").await;
+                } else {
+                    soon("the companion has the question", || q.marker().is_some()).await;
+                    assert_eq!(q.marker().unwrap()["surface"], "companion");
+                    soon("the companion starts", || q.host.up()).await;
+                    assert!(q.broker.record_decision(&q.hex(), true));
+                    assert_eq!(asked.await.unwrap(), Ok(()));
+                    q.screens.hang(false);
+                }
+            }
+        });
     }
 
     /// #3888 — a start that fails, or runs out of its wait, is still

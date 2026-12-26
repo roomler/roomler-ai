@@ -346,17 +346,7 @@ pub fn linux_session_refusal(
     fn set(v: Option<&str>) -> Option<&str> {
         v.map(str::trim).filter(|v| !v.is_empty())
     }
-    let session = set(session_type).map(str::to_ascii_lowercase);
-    let wayland = match session.as_deref() {
-        Some("wayland") => true,
-        // A session that says X11 is X11, whatever else is in the
-        // environment (a nested compositor's socket, say).
-        Some("x11") => false,
-        // Unset, or `tty` / `unspecified` from a terminal the session
-        // manager did not start: a Wayland compositor's socket decides.
-        _ => set(wayland_display).is_some(),
-    };
-    if wayland {
+    if crate::xwayland::wayland_session(session_type, wayland_display) {
         return Some(WAYLAND_REFUSAL);
     }
     let Some(display) = set(display) else {

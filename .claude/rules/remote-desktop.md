@@ -108,8 +108,10 @@ Moved from CLAUDE.md's Known Issues; the full field log is in `docs/fr/FR-27-con
 **[MEDIUM]** [2026-04-17, rewritten 2026-08-29 by FR-27, #854] Host consent now has a **`PromptSurface` chain**: native (`win`·`mac`·`x11`) → companion (`roomler-desktop` over LocalAPI) → notification (Linux, the desktop's own, with Approve/Deny: FR-93 P6f) → cli (`roomlerd consent`) → none, which reports `no_prompt_surface` instead of a silent deny.
 
 - The chosen surface is logged per prompt (before it, "the prompt didn't appear" was unattributable).
-- ⚠️ On Wayland the native panel is the X11 one, through Xwayland.
-  - A per-user daemon shows it, with no guarantee of stacking above native windows (mutter offers no `wlr-layer-shell` at all; KWin offers `zwlr_layer_shell_v1`, but only to a native Wayland client, #2286).
+- ⚠️ On Wayland the native panel is the X11 one, and only through an Xwayland that already runs (#2029).
+  - It connects at the question and closes the connection after it. Never at the daemon's start, and never to a Wayland session's display with no Xwayland running: the connection itself starts one on GNOME, and holding it keeps it.
+  - `native=true` is said only once the X server answered that the window is on the screen, within 2 s; those 2 s are never spent on the signalling loop.
+  - A per-user daemon shows it there, with no guarantee of stacking above native windows (mutter offers no `wlr-layer-shell` at all; KWin offers `zwlr_layer_shell_v1`, but only to a native Wayland client, #2286).
   - A root daemon has no `DISPLAY` and falls through to the companion by design, not by omission.
 - ⚠️ An agent-side prompt timeout must not come back as a bare `granted:false`: "nobody was at the machine" reaching the controller as "a human refused you".
   - The hub waits 5 s longer than the window it announces: with equal timers its own fallback fired ~130 ms before the agent's reasoned verdict.
