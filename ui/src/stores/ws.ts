@@ -354,6 +354,9 @@ export const useWsStore = defineStore('ws', () => {
       old.onerror = null
       socket = null
       cleanup()
+      // #5302 — the old socket's id goes with it, as at every other close: who
+      // needs an id waits for the new one (`waitForConnectionId`).
+      connectionId.value = null
       try {
         old.close()
       } catch {
@@ -947,7 +950,9 @@ export const useWsStore = defineStore('ws', () => {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pendingWaiters.delete(type)
-        reject(new Error(`Timeout waiting for ${type}`))
+        console.warn('[WS] no answer in time:', type)
+        // The person reads this one: "Failed to join call: …".
+        reject(new Error('The server did not answer in time — please try again'))
       }, timeoutMs)
 
       pendingWaiters.set(type, {
@@ -961,6 +966,14 @@ export const useWsStore = defineStore('ws', () => {
         },
       })
     })
+  }
+
+  /** #5302 — end the wait for a message that is not coming, with the reason. */
+  function failWait(type: string, reason: Error) {
+    const waiter = pendingWaiters.get(type)
+    if (!waiter) return
+    pendingWaiters.delete(type)
+    waiter.reject(reason)
   }
 
   /**
@@ -1106,6 +1119,7 @@ export const useWsStore = defineStore('ws', () => {
     sendRaw,
     sendTyping,
     waitForMessage,
+    failWait,
     waitForConnectionId,
     onMediaMessage,
     offMediaMessage,

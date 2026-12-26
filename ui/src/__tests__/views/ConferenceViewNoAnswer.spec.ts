@@ -458,7 +458,10 @@ describe("#5302: the failed join's leave is not answered", () => {
 
   it('the person is in another call by then: its socket stays', async () => {
     await failedJoin()
-    await router.push('/tenant/T/room/B/call')
+    // Vuetify's back-button guard passes a navigation on from a timer.
+    const opened = router.push('/tenant/T/room/B/call')
+    await pass(1)
+    await opened
     await settle()
     await clickJoin()
     expectInCall()
