@@ -125,7 +125,7 @@
                  requires a RemoveFolder entry for every user-profile dir. -->
             <Directory Id='LocalAppDataFolder'>
                 <Directory Id='ProgramsFolder' Name='Programs'>
-                    <Directory Id='APPLICATIONFOLDER' Name='Roomler'>
+                    <Directory Id='RoomlerFolder' Name='Roomler'>
                         <Component Id='AgentExe' Guid='3A8C9F21-4E7D-4A8E-9F3B-8D1C2E7F5A62'>
                             <RegistryValue
                                 Root='HKCU'
@@ -150,7 +150,7 @@
                                 Source='target\release\roomlerd.exe' />
                             <RemoveFolder
                                 Id='RemoveAppFolder'
-                                Directory='APPLICATIONFOLDER'
+                                Directory='RoomlerFolder'
                                 On='uninstall' />
                             <RemoveFolder
                                 Id='RemoveProgramsFolder'
@@ -207,7 +207,7 @@
                             <Environment
                                 Id='TunnelPathEnvPerUser'
                                 Name='PATH'
-                                Value='[APPLICATIONFOLDER]'
+                                Value='[RoomlerFolder]'
                                 Part='last'
                                 Action='set'
                                 System='no' />
@@ -350,9 +350,9 @@
                             Id='AgentShortcut'
                             Name='Roomler'
                             Description='Roomler Daemon — private mesh network + secure remote control'
-                            Target='[APPLICATIONFOLDER]roomlerdw.exe'
+                            Target='[RoomlerFolder]roomlerdw.exe'
                             Arguments='service start'
-                            WorkingDirectory='APPLICATIONFOLDER' />
+                            WorkingDirectory='RoomlerFolder' />
                         <RemoveFolder Id='CleanupProgramMenuSubfolder' On='uninstall' />
                         <RegistryValue
                             Root='HKCU'
@@ -366,13 +366,13 @@
             </Directory>
         </Directory>
 
+        <!-- #3331: a folder nobody can choose. RoomlerFolder is no public property (small letters), and no feature offers it: the daemon tells its package by its folder (updater.rs). -->
         <Feature
             Id='Complete'
             Title='Roomler'
             Description='Roomler Daemon — keeps this device on your private Roomler mesh network and available for secure remote control.'
             Display='expand'
             Level='1'
-            ConfigurableDirectory='APPLICATIONFOLDER'
             AllowAdvertise='no'
             InstallDefault='local'
             Absent='disallow'>

@@ -586,7 +586,7 @@ jobs:
           #
           # The verbose MSI log from run 30843667006 settles what actually
           # happens: the payload installs per-user exactly as intended
-          # (APPLICATIONFOLDER = C:\Users\<u>\AppData\Local\Programs\Roomler,
+          # (RoomlerFolder = C:\Users\<u>\AppData\Local\Programs\Roomler,
           # Start Menu under the user's Roaming profile, no ALLUSERS authored),
           # while Windows Server 2025 still mirrors the ARP record into an HKLM
           # Uninstall hive. So the install is correct and the assertion was

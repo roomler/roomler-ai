@@ -86,13 +86,16 @@ Install 'folder-3-elsewhere' $f3 $put
 if ((Get-Place 'folder-3-elsewhere' '0.4.9303').Program -ne $elsewhere) { throw 'CONTROL FAILED: a package that takes a folder is not in the one it was given' }
 
 # 4. This package over that install, with the same command line: it comes back. What
-#    stays in the other folder is what no package put there, as the desktop companion.
+#    stays in the other folder is what no package put there: the desktop companion, and
+#    what the daemon notes beside it.
 Set-Content -LiteralPath (Join-Path $elsewhere 'roomler-desktop.exe') -Value 'smoke' -Encoding ascii
 Install 'folder-4-back' $f4 $put
 Test-Place 'folder-4-back' '0.4.9304' $folder
 $left = @(Get-ChildItem -LiteralPath $elsewhere -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
 Write-Host "folder-4-back: left in the other folder: $(if ($left) { $left -join ', ' } else { 'nothing' })"
-if (-not $held -and ($left -join ', ') -ne 'roomler-desktop.exe') { Add-Wrong "folder-4-back: the other folder holds '$($left -join ', ')', want the companion alone" }
+$ours = @($left -notlike 'roomler-desktop.exe*')
+if (-not $held -and $ours) { Add-Wrong "folder-4-back: the package left $($ours -join ', ') in the other folder" }
+if ($left -notcontains 'roomler-desktop.exe') { Add-Wrong 'folder-4-back: the companion in the other folder is gone, which no step of the package takes' }
 
 # 5. And it leaves.
 Invoke-Msi '/x' $f4 (Join-Path $logDir 'folder-5-uninstall.log') ''

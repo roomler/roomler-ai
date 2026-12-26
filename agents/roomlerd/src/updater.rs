@@ -641,13 +641,13 @@ pub enum WindowsInstallFlavour {
     PerMachine,
 }
 
-/// Discover this agent's install flavour from the running exe path.
-/// Heuristic: anything under `\Program Files` (with or without ` (x86)`)
-/// is perMachine; everything else (including `%LOCALAPPDATA%\Programs\`)
-/// is perUser. Defaults to perUser on lookup failure — that matches the
-/// historical install mode shipped before 0.2.1, and is the safe-side
-/// guess because the perUser MSI installs without UAC and works against
-/// any account.
+/// Discover this agent's install flavour from the running exe path: under
+/// `\Program Files` (with or without ` (x86)`) it is perMachine, anywhere else
+/// (`%LOCALAPPDATA%\Programs\` too) perUser. The path can say it because neither
+/// MSI takes a folder (#3331, `neither_msi_takes_a_folder`; up to 0.4.261 both
+/// did). perUser on lookup failure: that matches the historical install mode
+/// shipped before 0.2.1, and is the safe-side guess because the perUser MSI
+/// installs without UAC and works against any account.
 #[cfg(target_os = "windows")]
 pub fn current_install_flavour() -> WindowsInstallFlavour {
     let Ok(exe) = std::env::current_exe() else {
@@ -673,7 +673,7 @@ pub fn classify_install_flavour_from_path(p: &std::path::Path) -> WindowsInstall
 }
 
 /// The MSI install folder name since P4b — both wxs files set
-/// `APPLICATIONFOLDER Name='Roomler'`. `pub` (not `pub(crate)`): the
+/// `RoomlerFolder Name='Roomler'`. `pub` (not `pub(crate)`): the
 /// roomler-setup wizard's daemon orchestrator derives the CLI's
 /// post-install path from it (same visibility-lift precedent as the
 /// rc.27 wizard helpers).
