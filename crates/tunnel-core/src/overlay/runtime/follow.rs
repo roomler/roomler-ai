@@ -915,7 +915,10 @@ mod tests {
             assert_eq!(self.b.peer_handshake_done(&self.pk_a), Some(true));
             self.by_node.insert(
                 self.nid,
-                Installed::base(self.pk_a, IP_A, DirectTier::Lan, old()),
+                Installed {
+                    carrier_dst: Some(self.at.unwrap_or(dst)),
+                    ..Installed::base(self.pk_a, IP_A, DirectTier::Lan, old())
+                },
             );
         }
 
@@ -2180,6 +2183,31 @@ mod tests {
             let e = &p.by_node[&p.nid];
             let at = e.carrier_dst.map(|dst| dst.to_string());
             assert_eq!((e.tier, at.as_deref()), (srflx, Some(SRFLX_1)), "walk {n}");
+        }
+    }
+
+    /// A comes back with another overlay address, or with another key. The walk that hears of
+    /// it takes B's carrier down first, so there is none that a held address could wait on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_with_a_new_name_is_dialled_where_it_lost_data() {
+        for new_key in [false, true] {
+            let mut p = Pair::new().await;
+            p.at = Some(LAN_1.parse().unwrap());
+            for _ in 0..2 {
+                p.dial_and_give_up(DirectTier::Lan, Filter::Both).await;
+            }
+            assert_eq!(p.walks(61, &[LAN_1], &[]).await, None, "on a relay");
+            let np = p.peers.get_mut(&p.nid).unwrap();
+            if new_key {
+                np.wg_public_key = WgKeypair::generate().public_base64();
+            } else {
+                np.overlay_ip = "100.65.9.77".into();
+            }
+            assert_eq!(p.walks(0, &[LAN_1], &[]).await, None, "no upgrade");
+            let e = &p.by_node[&p.nid];
+            let at = e.carrier_dst.map(|dst| dst.to_string());
+            let got = (e.tier, at.as_deref());
+            assert_eq!(got, (DirectTier::Lan, Some(LAN_1)), "new key: {new_key}");
         }
     }
 
