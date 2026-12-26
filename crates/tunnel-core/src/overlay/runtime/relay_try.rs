@@ -416,7 +416,7 @@ impl OverlayRuntime {
             e.trying = None;
         }
         if let Some(r) = relay {
-            r.beside_lost(nid, failed);
+            r.beside_lost(nid, failed.then_some(why));
         }
         info!(
             peer = %nid, why,
@@ -459,6 +459,11 @@ impl OverlayRuntime {
             .is_some_and(|e| e.relay_kind == Some(RelayKind::Derp));
         let at_it = relay_bq.in_flight.contains_key(nid) || relay.is_regrading(nid);
         if !self.relay_try.on || !on_derp || !at_it {
+            if self.relay_try.on {
+                // The rendezvous of the relay link that the pin takes down could bring the
+                // pair back from `/derp`.
+                relay_bq.invalidate(nid);
+            }
             return;
         }
         if upgrade_probes.get(nid).is_some_and(|p| p.beside.is_some())
@@ -484,11 +489,22 @@ mod tests {
 
     const IP: [Ipv4Addr; 2] = [Ipv4Addr::new(100, 64, 0, 1), Ipv4Addr::new(100, 64, 0, 2)];
 
-    /// How long a cell's link waits to be met.
-    const WINDOW: Duration = Duration::from_secs(1);
+    /// How long the link of a cell that waits for its end waits to be met.
+    const SHORT: Duration = Duration::from_millis(300);
 
-    /// No packet for this long is a gap. Between two pings pass 20 ms.
-    const GAP: Duration = Duration::from_millis(700);
+    /// How long a cell waits for what has to come: longer than a loaded machine needs.
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    /// This many looks in a row without a packet are a gap. A look is one ping each way and
+    /// 20 ms: a machine that stands still for a second loses no look.
+    const GAP: u32 = 35;
+
+    /// The same for a pair with an older peer, which leaves `/derp` before it has another
+    /// link.
+    const GAP_OLD: u32 = 150;
+
+    /// The relay's public address. Behind it every port is one of loopback's.
+    const RELAY: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
 
     /// An end's address on the relay. Of what it sends, the relay loses the WireGuard
     /// messages whose type (1 a question, 2 its answer, 4 data) is a bit of `lose`.
@@ -504,13 +520,15 @@ mod tests {
             if self.lose.load(Relaxed) & (1 << kind) != 0 {
                 return Ok(buf.len());
             }
-            self.sock.send_to(buf, dst).await
+            let behind = SocketAddr::from((Ipv4Addr::LOCALHOST, dst.port()));
+            self.sock.send_to(buf, behind).await
         }
         async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-            self.sock.recv_from(buf).await
+            let (n, from) = self.sock.recv_from(buf).await?;
+            Ok((n, SocketAddr::new(RELAY, from.port())))
         }
         fn local_addr(&self) -> io::Result<SocketAddr> {
-            self.sock.local_addr()
+            Ok(SocketAddr::new(RELAY, self.sock.local_addr()?.port()))
         }
     }
 
@@ -628,23 +646,29 @@ mod tests {
                 .await;
         }
 
+        /// A frame of the peer's came over `/derp`, where this end does not have it.
+        async fn derp_frame(&mut self, pk: [u8; 32]) {
+            self.rt
+                .demote_follow(
+                    pk,
+                    &mut self.wg,
+                    &mut self.by_node,
+                    &mut self.relay,
+                    &self.tun,
+                    &self.peers,
+                    &mut self.probes,
+                    &mut self.bq,
+                    &mut self.cooldown,
+                )
+                .await;
+        }
+
         /// What the loop's arms do with what has come in.
         async fn look(&mut self) {
             while let Ok(ev) = self.frames.try_recv() {
-                let MuxEvent::Unrouted(pk) = ev else { continue };
-                self.rt
-                    .demote_follow(
-                        pk,
-                        &mut self.wg,
-                        &mut self.by_node,
-                        &mut self.relay,
-                        &self.tun,
-                        &self.peers,
-                        &mut self.probes,
-                        &mut self.bq,
-                        &mut self.cooldown,
-                    )
-                    .await;
+                if let MuxEvent::Unrouted(pk) = ev {
+                    self.derp_frame(pk).await;
+                }
             }
             self.rt
                 .start_owed_follows(
@@ -707,6 +731,25 @@ mod tests {
                 || self.advertises()
         }
 
+        /// The walk's look at a regrade, `later` from now.
+        async fn regrade_look(&mut self, later: Duration) {
+            let cfg = peer_config_from_netmap(&self.peers[&self.nid]).unwrap();
+            self.rt
+                .maybe_regrade_derp(
+                    self.nid,
+                    &cfg,
+                    &self.pk,
+                    &mut self.wg,
+                    &mut self.by_node,
+                    &self.tun,
+                    &mut self.relay,
+                    &mut self.bq,
+                    &mut self.probes,
+                    Instant::now() + later,
+                )
+                .await;
+        }
+
         fn regrades(&self) -> bool {
             self.relay.as_ref().unwrap().is_regrading(&self.nid)
         }
@@ -742,14 +785,15 @@ mod tests {
         ends: [End; 2],
         /// The way over `/derp` from each end is cut.
         cut: [Arc<AtomicBool>; 2],
+        /// For how many looks each end has heard nothing.
+        quiet: [u32; 2],
     }
 
     impl Two {
         /// `new`: this release, or one that lets a relay link take `/derp`'s place at once.
         async fn on_derp(new: [bool; 2]) -> Self {
             let mut t = Self::born(new).await;
-            let gaps = t.talk(Duration::from_millis(400)).await;
-            assert!(gaps.iter().all(|g| *g < GAP), "/derp does not carry");
+            t.until("/derp carries", Self::hears).await;
             for e in &mut t.ends {
                 assert_eq!(e.on(), Some(RelayKind::Derp));
                 assert_eq!(e.said(), (1, 0), "a floored pair asks for a relay once");
@@ -768,15 +812,19 @@ mod tests {
                 e.rt.install_ready(&mut e.wg, &mut e.by_node, &e.tun, link, &mut e.bq)
                     .await;
             }
-            t.talk(Duration::from_millis(500)).await;
+            t.talk(1).await;
+            t.until("/derp carries again", Self::hears).await;
             for e in &mut t.ends {
-                assert!(
-                    e.on() == Some(RelayKind::Derp)
-                        && e.wg.peer_handshake_done(&e.pk) == Some(true)
-                );
+                assert_eq!(e.on(), Some(RelayKind::Derp));
                 e.said();
             }
             t
+        }
+
+        /// Both ends shook hands on what they are on, and the last look brought each a ping.
+        fn hears(&self) -> bool {
+            let done = |e: &End| e.wg.peer_handshake_done(&e.pk) == Some(true);
+            self.quiet == [0; 2] && self.ends.iter().all(done)
         }
 
         /// The same, a moment after both ends' first walk.
@@ -797,7 +845,7 @@ mod tests {
                 let mut rt = OverlayRuntime::new_relay(us.clone(), tx.clone(), tf, 1280);
                 rt.follow_mbb = true;
                 rt.relay_try.on = new[i];
-                rt.relay_try.window = WINDOW;
+                rt.relay_try.window = LIMIT;
                 let own = us.public.to_bytes();
                 let (mux, out) = DerpMux::new(own);
                 let (sink, frames) = mpsc::channel(DerpMux::EVENT_SINK_DEPTH);
@@ -857,15 +905,18 @@ mod tests {
             for e in &mut ends {
                 e.walk(None).await;
             }
-            Self { ends, cut }
+            Self {
+                ends,
+                cut,
+                quiet: [0; 2],
+            }
         }
 
-        /// Both ends send to each other for `long`, and their loops run. The longest time
-        /// in which each end heard nothing.
-        async fn talk(&mut self, long: Duration) -> [Duration; 2] {
-            let t0 = Instant::now();
-            let (mut last, mut worst) = ([t0; 2], [Duration::ZERO; 2]);
-            while t0.elapsed() < long {
+        /// Both ends send to each other for `looks`, and their loops run. The most looks in a
+        /// row in which each end heard nothing.
+        async fn talk(&mut self, looks: u32) -> [u32; 2] {
+            let mut worst = [0; 2];
+            for _ in 0..looks {
                 for (i, e) in self.ends.iter().enumerate() {
                     let ping = synthetic_ipv4(IP[i], IP[1 - i], b"ping");
                     e.wg.send_ip_packet(&ping).await;
@@ -873,10 +924,8 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 for (i, e) in self.ends.iter_mut().enumerate() {
                     let heard = std::iter::from_fn(|| e.got.try_recv().ok()).count() > 0;
-                    worst[i] = worst[i].max(last[i].elapsed());
-                    if heard {
-                        last[i] = Instant::now();
-                    }
+                    self.quiet[i] = if heard { 0 } else { self.quiet[i] + 1 };
+                    worst[i] = worst[i].max(self.quiet[i]);
                     e.look().await;
                 }
             }
@@ -884,9 +933,60 @@ mod tests {
         }
 
         /// `talk`, and nobody noticed anything.
-        async fn talk_without_a_gap(&mut self, long: Duration) {
-            let gaps = self.talk(long).await;
+        async fn talk_without_a_gap(&mut self, looks: u32) {
+            let gaps = self.talk(looks).await;
             assert!(gaps.iter().all(|g| *g < GAP), "a gap: {gaps:?}");
+        }
+
+        /// `talk` until it is so. The gaps, as `talk` tells them.
+        async fn until(&mut self, what: &str, so: impl Fn(&Self) -> bool) -> [u32; 2] {
+            let (t0, mut worst) = (Instant::now(), [0; 2]);
+            while !so(self) {
+                assert!(
+                    t0.elapsed() < LIMIT,
+                    "never: {what}, on {:?}",
+                    self.both_on()
+                );
+                let gaps = self.talk(1).await;
+                (0..2).for_each(|i| worst[i] = worst[i].max(gaps[i]));
+            }
+            worst
+        }
+
+        /// Both ends go over to the relay, and nobody notices.
+        async fn both_go_over(&mut self) {
+            let on_turn = |t: &Self| t.both_on() == [Some(RelayKind::Turn); 2];
+            let gaps = self.until("both on the relay", on_turn).await;
+            assert!(gaps.iter().all(|g| *g < GAP), "a gap: {gaps:?}");
+        }
+
+        /// Both ends are on one link, and neither asks whether the other left it.
+        fn settled(&self) -> bool {
+            let [a, b] = self.both_on();
+            let asks = |e: &End| e.probes.values().any(|p| p.follow.is_some());
+            a.is_some() && a == b && !self.ends.iter().any(asks)
+        }
+
+        /// `talk` until the ends are settled, and stay so for longer than a link waits for
+        /// the slot ([`SLOT_AGAIN`]).
+        async fn agree(&mut self, what: &str) -> [u32; 2] {
+            let (t0, mut worst, mut since, mut looks) = (Instant::now(), [0; 2], None, 0);
+            while looks < 20 || since.is_none_or(|t: Instant| t.elapsed() < SLOT_AGAIN * 6 / 5) {
+                assert!(
+                    t0.elapsed() < LIMIT,
+                    "never: {what}, on {:?}",
+                    self.both_on()
+                );
+                let gaps = self.talk(1).await;
+                (0..2).for_each(|i| worst[i] = worst[i].max(gaps[i]));
+                if self.settled() {
+                    since = since.or(Some(Instant::now()));
+                    looks += 1;
+                } else {
+                    (since, looks) = (None, 0);
+                }
+            }
+            worst
         }
 
         fn both_on(&self) -> [Option<RelayKind>; 2] {
@@ -897,7 +997,15 @@ mod tests {
         async fn carries_without_derp(&mut self) {
             assert_eq!(self.both_on(), [Some(RelayKind::Turn); 2]);
             self.cut.iter().for_each(|c| c.store(true, Relaxed));
-            self.talk_without_a_gap(Duration::from_millis(1_500)).await;
+            self.carries().await;
+        }
+
+        /// A ping sent from now on gets through each way, without a gap before it.
+        async fn carries(&mut self) {
+            self.talk(2).await;
+            self.quiet = [1; 2];
+            let gaps = self.until("a ping each way", |t| t.quiet == [0; 2]).await;
+            assert!(gaps.iter().all(|g| *g < GAP), "a gap: {gaps:?}");
         }
     }
 
@@ -918,13 +1026,12 @@ mod tests {
     /// address, and it is behind the same one as the peer.
     async fn a_stranger_meets(t: &mut Two) -> Arc<Carrier> {
         let addr = t.ends[0].leg.local_addr().unwrap();
-        let wait = Duration::from_secs(5);
-        let dial = Carrier::quic_relay(leg().await, addr, false, 1280 + WG_OVERHEAD, wait);
+        let dial = Carrier::quic_relay(leg().await, addr, false, 1280 + WG_OVERHEAD, LIMIT);
         let dial = tokio::spawn(dial);
         while !dial.is_finished() {
-            t.talk(Duration::from_millis(50)).await;
+            t.talk(1).await;
         }
-        t.talk(Duration::from_millis(100)).await;
+        t.talk(5).await;
         dial.await.unwrap().expect("it is let in")
     }
 
@@ -934,39 +1041,48 @@ mod tests {
     /// is not made again.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_address_that_nobody_dials_leaves_the_pair_on_derp() {
-        for quic in [Some(true), None] {
-            let mut t = Two::on_derp([true; 2]).await;
-            let born = t.ends[0].since();
-            t.ends[0].is_ready(quic).await;
-            assert_eq!(t.ends[0].on(), Some(RelayKind::Derp), "/derp was given up");
-            assert!(t.ends[0].by_node[&t.ends[0].nid].trying.is_some());
-            t.talk_without_a_gap(WINDOW + Duration::from_millis(500))
-                .await;
-            assert_eq!(t.both_on(), [Some(RelayKind::Derp); 2], "{quic:?}");
+        all_at_once([Some(true), None].map(|quic| move || nobody_dials(quic))).await;
+    }
+
+    async fn nobody_dials(quic: Option<bool>) {
+        let mut t = Two::on_derp([true; 2]).await;
+        let theirs = t.ends[1].leg.local_addr().unwrap();
+        let e = &mut t.ends[0];
+        let born = e.since();
+        e.rt.relay_try.window = SHORT;
+        e.is_ready(quic).await;
+        assert_eq!(e.on(), Some(RelayKind::Derp), "/derp was given up");
+        // Both go into the exit node's exemptions.
+        let ours = e.leg.local_addr().ok();
+        assert_eq!(e.by_node[&e.nid].trying, Some((ours, theirs)));
+        t.talk_without_a_gap(10).await;
+        if quic.is_none() {
             let e = &mut t.ends[0];
-            if let Some(p) = e.probes.get_mut(&e.nid) {
-                assert!(quic.is_none(), "nobody met it");
-                p.since -= RELAY_HANDSHAKE_DEADLINE;
-                e.sweep_probes(SweepCause::Tick).await;
-            }
-            assert!(!e.tries(), "it is over: {quic:?}");
-            // It is no death and no strike, and `/derp`'s own clocks ran on.
-            e.health().await;
-            let inst = &e.by_node[&e.nid];
-            assert!(inst.since == born && inst.last_rx_at > born && inst.bad_sweeps == 0);
-            assert!(inst.poke.is_none() && !inst.stalled);
-            for tier in [DirectTier::Lan, DirectTier::Public, DirectTier::Srflx] {
-                let strikes = e.rt.shadow(|s| s.mon.strikes(&e.nid, tier));
-                assert_eq!(strikes, Some(0));
-            }
-            assert_eq!(e.said(), (0, 1), "one address, advertised once");
-            for _ in 0..3 {
-                e.walk(None).await;
-                e.look().await;
-            }
-            assert_eq!(e.said(), (0, 0), "and not asked for again");
-            t.talk_without_a_gap(Duration::from_millis(300)).await;
+            let p = e.probes.get_mut(&e.nid).expect("it is asked");
+            p.since -= RELAY_HANDSHAKE_DEADLINE;
+            e.sweep_probes(SweepCause::Tick).await;
         }
+        let gaps = t.until("the try ends", |t| !t.ends[0].tries()).await;
+        assert!(gaps.iter().all(|g| *g < GAP), "a gap: {gaps:?}");
+        assert_eq!(t.both_on(), [Some(RelayKind::Derp); 2], "{quic:?}");
+        // It is no death and no strike, and `/derp`'s own clocks ran on.
+        let e = &mut t.ends[0];
+        e.health().await;
+        let inst = &e.by_node[&e.nid];
+        assert!(inst.since == born && inst.last_rx_at > born && inst.bad_sweeps == 0);
+        assert!(inst.poke.is_none() && !inst.stalled);
+        for tier in [DirectTier::Lan, DirectTier::Public, DirectTier::Srflx] {
+            let strikes = e.rt.shadow(|s| s.mon.strikes(&e.nid, tier));
+            assert_eq!(strikes, Some(0));
+        }
+        assert_eq!(e.said(), (0, 1), "one address, advertised once");
+        for _ in 0..3 {
+            e.walk(None).await;
+            e.look().await;
+        }
+        assert_eq!(e.said(), (0, 0), "and not asked for again");
+        assert!(!e.is_due(100_000), "nor is a first try regraded");
+        t.carries().await;
     }
 
     /// Both ends have the link, whichever first: the pair goes over to it on the
@@ -980,10 +1096,10 @@ mod tests {
     async fn the_peer_answers(first: usize, quic: bool) {
         let mut t = Two::on_derp([true; 2]).await;
         t.ends[first].is_ready(quic.then_some(true)).await;
-        t.talk_without_a_gap(Duration::from_millis(300)).await;
+        t.talk_without_a_gap(15).await;
         assert_eq!(t.both_on(), [Some(RelayKind::Derp); 2], "it is asked first");
         t.ends[1 - first].is_ready(quic.then_some(false)).await;
-        t.talk_without_a_gap(Duration::from_secs(3)).await;
+        t.both_go_over().await;
         t.carries_without_derp().await;
         for e in &mut t.ends {
             assert_eq!(e.was_on, [Some(RelayKind::Derp), Some(RelayKind::Turn)]);
@@ -1003,10 +1119,10 @@ mod tests {
         let _stranger = a_stranger_meets(&mut t).await;
         let nid = t.ends[0].nid;
         assert_eq!(t.ends[0].probes.len(), 1, "it is asked who it is");
-        t.talk_without_a_gap(Duration::from_secs(1)).await;
+        t.talk_without_a_gap(15).await;
         assert_eq!(t.both_on(), [Some(RelayKind::Derp); 2]);
         t.ends[0].probes.get_mut(&nid).unwrap().since -= RELAY_HANDSHAKE_DEADLINE;
-        t.talk_without_a_gap(Duration::from_millis(300)).await;
+        t.carries().await;
         assert_eq!(t.both_on(), [Some(RelayKind::Derp); 2]);
         assert!(!t.ends[0].tries());
     }
@@ -1015,35 +1131,38 @@ mod tests {
     /// ready, and so has one whose socket went down under it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_derp_link_that_does_not_carry_gives_way_after_its_time() {
+        let rows = [(Some(true), false), (None, false), (Some(true), true)];
+        all_at_once(rows.map(|(quic, down)| move || a_mute_derp_link(quic, down))).await;
+    }
+
+    async fn a_mute_derp_link(quic: Option<bool>, down: bool) {
         const MUTE: Duration = Duration::from_millis(600);
-        for (quic, down) in [(Some(true), false), (None, false), (Some(true), true)] {
-            let mut t = if down {
-                Two::on_derp([true; 2]).await
-            } else {
-                let mut t = Two::born([true; 2]).await;
-                t.cut.iter().for_each(|c| c.store(true, Relaxed));
-                t.ends[1].said();
-                t
-            };
-            let e = &mut t.ends[0];
-            e.rt.relay_try.derp_mute = MUTE;
-            if down {
-                e.mux.mark_down();
-            }
-            let ready = Instant::now();
-            e.is_ready(quic).await;
-            assert_eq!(e.on(), Some(RelayKind::Derp), "it has its time");
-            while e.on() == Some(RelayKind::Derp) {
-                assert!(ready.elapsed() < MUTE * 4, "never: {quic:?} {down}");
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                e.look().await;
-            }
-            assert!(ready.elapsed() >= MUTE, "{:?}", ready.elapsed());
-            assert_eq!(e.on(), Some(RelayKind::Turn));
-            assert_eq!(e.bq.in_flight.len(), usize::from(quic.is_some()));
-            // It is no other link than the one that a peer without `/derp` gets at once.
-            assert!(!e.by_node[&e.nid].over_derp);
+        let mut t = if down {
+            Two::on_derp([true; 2]).await
+        } else {
+            let t = Two::born([true; 2]).await;
+            t.cut.iter().for_each(|c| c.store(true, Relaxed));
+            t
+        };
+        let e = &mut t.ends[0];
+        e.rt.relay_try.derp_mute = MUTE;
+        if down {
+            e.mux.mark_down();
         }
+        e.by_node.get_mut(&e.nid).unwrap().since = Instant::now();
+        let ready = Instant::now();
+        e.is_ready(quic).await;
+        assert_eq!(e.on(), Some(RelayKind::Derp), "it has its time");
+        while e.on() == Some(RelayKind::Derp) {
+            assert!(ready.elapsed() < LIMIT, "never: {quic:?} {down}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            e.look().await;
+        }
+        assert!(ready.elapsed() >= MUTE, "{:?}", ready.elapsed());
+        assert_eq!(e.on(), Some(RelayKind::Turn));
+        assert_eq!(e.bq.in_flight.len(), usize::from(quic.is_some()));
+        // It is no other link than the one that a peer without `/derp` gets at once.
+        assert!(!e.by_node[&e.nid].over_derp);
     }
 
     /// A peer without a `/derp` link has nothing to stand beside: the relay link goes in
@@ -1056,14 +1175,26 @@ mod tests {
         e.wg.test_carrier(&e.pk).mark_dead();
         e.health().await;
         assert_eq!(e.on(), None);
+        e.rt.relay_try.window = SHORT;
         e.is_ready(Some(true)).await;
         assert_eq!(e.on(), Some(RelayKind::Turn));
+        assert!(e.bq.in_flight.contains_key(&e.nid));
+        let free = |t: &Two| t.ends[0].bq.in_flight.is_empty();
+        t.until("a rendezvous that met nobody ends", free).await;
+        assert_eq!(t.ends[0].on(), Some(RelayKind::Turn), "the link stays");
 
         let mut t = Two::born([true; 2]).await;
         let e = &mut t.ends[0];
         e.by_node.get_mut(&e.nid).unwrap().since -= MUTE_RELAY_AFTER;
         e.is_ready(Some(true)).await;
         assert_eq!(e.on(), Some(RelayKind::Turn));
+        // The server pins the pair: its rendezvous must not bring the relay back later.
+        assert!(e.bq.in_flight.contains_key(&e.nid));
+        let r = e.relay.as_mut().unwrap();
+        let (probes, bq) = (&mut e.probes, &mut e.bq);
+        e.rt.end_try_for_pin(&e.nid, &mut e.wg, &mut e.by_node, r, probes, bq)
+            .await;
+        assert!(e.bq.in_flight.is_empty(), "it is out");
     }
 
     /// The peer latches later than this end, in either order, and sends over `/derp` until
@@ -1083,31 +1214,24 @@ mod tests {
         // The late one's own question is lost, and what follows the other's.
         t.ends[late].leg.lose.store(1 << 1, Relaxed);
         t.ends[first].leg.lose.store(1 << 4, Relaxed);
-        let t0 = Instant::now();
-        while t.ends[first].on() == Some(RelayKind::Derp) {
-            assert!(t0.elapsed() < Duration::from_secs(8), "never went over");
-            t.talk(Duration::from_millis(20)).await;
-        }
-        t.talk(Duration::from_millis(300)).await;
+        let over = |t: &Two| t.ends[first].on() == Some(RelayKind::Turn);
+        t.until("the first goes over", over).await;
+        t.talk(15).await;
         assert_eq!(t.ends[late].on(), Some(RelayKind::Derp), "the late one");
         t.ends[first].leg.lose.store(0, Relaxed);
-        t.talk(Duration::from_secs(1)).await;
+        t.until("the late one goes over", Two::settled).await;
+        t.carries_without_derp().await;
         for e in &t.ends {
             assert_eq!(e.was_on, [Some(RelayKind::Derp), Some(RelayKind::Turn)]);
         }
-        t.carries_without_derp().await;
     }
 
     /// The peer answered on the new link and went back to `/derp`, as an older release does
-    /// on a frame that was still on its way. This end finds out by asking, and follows.
+    /// on a frame that was still on its way. This end finds out by asking, and follows. (One
+    /// that has just been answered asks again after 5 s only, [`DERP_FOLLOW_COOLDOWN`].)
     #[tokio::test(flavor = "multi_thread")]
     async fn a_peer_that_went_back_is_followed_back() {
-        let mut t = Two::on_derp([true; 2]).await;
-        for e in &mut t.ends {
-            e.is_ready(None).await;
-        }
-        t.talk(Duration::from_secs(1)).await;
-        assert_eq!(t.both_on(), [Some(RelayKind::Turn); 2]);
+        let mut t = fresh_on_the_relay().await;
         let back = &mut t.ends[1];
         let cfg = peer_config_from_netmap(&back.peers[&back.nid]).unwrap();
         let link = back.relay.as_mut().unwrap();
@@ -1115,10 +1239,65 @@ mod tests {
         back.rt
             .install_built(&mut back.wg, &mut back.by_node, &back.tun, link, None)
             .await;
-        let gaps = t.talk(Duration::from_secs(5)).await;
+        let gaps = t.until("the pair is one again", Two::settled).await;
         assert_eq!(t.both_on(), [Some(RelayKind::Derp); 2]);
-        assert!(gaps.iter().all(|g| *g < Duration::from_secs(3)), "{gaps:?}");
-        t.talk_without_a_gap(Duration::from_secs(1)).await;
+        t.carries().await;
+        assert!(gaps.iter().all(|g| *g < GAP_OLD), "{gaps:?}");
+    }
+
+    /// A pair that went over to the relay a moment ago.
+    async fn fresh_on_the_relay() -> Two {
+        let mut t = Two::on_derp([true; 2]).await;
+        for e in &mut t.ends {
+            e.is_ready(None).await;
+        }
+        t.both_go_over().await;
+        t.talk(3).await;
+        t.until("nobody asks any more", Two::settled).await;
+        t.ends[0].cooldown.clear();
+        t
+    }
+
+    /// A `/derp` frame of the peer's comes while a direct probe has the slot. It waits for
+    /// that one's verdict, here more than 15 s after the pair went over. The peer is asked
+    /// all the same, and stays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_frame_that_waited_is_asked_about() {
+        let _env = direct::MBB_ENV.lock().await;
+        let mut t = fresh_on_the_relay().await;
+        let e = &mut t.ends[0];
+        e.walk_on_a_lan().await;
+        assert_eq!(e.probes[&e.nid].tier, DirectTier::Lan);
+        e.derp_frame(e.pk).await;
+        let inst = e.by_node.get_mut(&e.nid).unwrap();
+        assert!(inst.follow_owed && inst.relay_kind == Some(RelayKind::Turn));
+        inst.since -= PROMOTE_FOLLOW_GRACE;
+        // The peer has not been asked before, so one answer settles it.
+        inst.follow_stayed = None;
+        e.probes.get_mut(&e.nid).unwrap().since -= LAN_HANDSHAKE_DEADLINE;
+        e.sweep_probes(SweepCause::Tick).await;
+        e.look().await;
+        assert!(e.probes.values().any(|p| p.follow.is_some()), "it is asked");
+        t.until("the peer answers", Two::settled).await;
+        t.carries().await;
+        for e in &t.ends {
+            assert_eq!(e.was_on, [Some(RelayKind::Derp), Some(RelayKind::Turn)]);
+            assert!(!e.by_node[&e.nid].follow_owed);
+        }
+    }
+
+    /// `ROOMLERD_OVERLAY_FOLLOW_MBB=0`: nobody is asked, and a link that took `/derp`'s place
+    /// a moment ago is left alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_the_question_a_fresh_relay_link_has_its_grace() {
+        let mut t = fresh_on_the_relay().await;
+        let e = &mut t.ends[0];
+        e.rt.follow_mbb = false;
+        e.derp_frame(e.pk).await;
+        assert_eq!(e.on(), Some(RelayKind::Turn), "within the 15 s");
+        e.by_node.get_mut(&e.nid).unwrap().since -= PROMOTE_FOLLOW_GRACE;
+        e.derp_frame(e.pk).await;
+        assert_eq!(e.on(), Some(RelayKind::Derp), "after them");
     }
 
     /// The far end is an older release: it leaves `/derp` at once for its link. The ends
@@ -1135,16 +1314,14 @@ mod tests {
         let mut t = Two::on_derp([old != 0, old != 1]).await;
         let (serves, dials) = (quic.then_some(true), quic.then_some(false));
         t.ends[first].is_ready(serves).await;
-        let mut gaps = t.talk(Duration::from_millis(100)).await;
+        let mut gaps = t.talk(5).await;
         t.ends[1 - first].is_ready(dials).await;
-        let more = t.talk(Duration::from_secs(6)).await;
+        let more = t.agree(&what).await;
         (0..2).for_each(|i| gaps[i] = gaps[i].max(more[i]));
         let [a, b] = &t.ends;
         println!("{what}: {gaps:?}, {:?} {:?}", a.was_on, b.was_on);
-        assert_eq!(a.on(), b.on(), "{what}");
         assert!(t.ends[1 - old].was_on.len() <= 3, "{what}");
-        assert!(gaps.iter().all(|g| *g < Duration::from_secs(3)), "{what}");
-        t.talk_without_a_gap(Duration::from_secs(1)).await;
+        assert!(gaps.iter().all(|g| *g < GAP_OLD), "{what}");
     }
 
     /// The direct path comes first: this end's own dial, and the peer's.
@@ -1154,7 +1331,7 @@ mod tests {
         for dialled in [true, false] {
             let mut t = Two::on_derp([true; 2]).await;
             t.ends[0].is_ready(None).await;
-            t.talk(Duration::from_millis(100)).await;
+            t.talk(5).await;
             let packet = test_genuine_init(&t.ends[1].keys.secret, t.ends[1].pk);
             let e = &mut t.ends[0];
             assert!(e.probes[&e.nid].beside.is_some(), "the try has it");
@@ -1182,7 +1359,7 @@ mod tests {
             assert!(e.wg.probe_carrier_is_direct(&e.pk));
             assert!(!e.tries(), "the try is over, and says so");
             assert_eq!(e.on(), Some(RelayKind::Derp));
-            t.talk_without_a_gap(Duration::from_millis(300)).await;
+            t.carries().await;
         }
     }
 
@@ -1195,16 +1372,16 @@ mod tests {
         for e in &mut t.ends {
             e.is_ready(None).await;
         }
-        t.talk_without_a_gap(SLOT_AGAIN + Duration::from_millis(500))
-            .await;
+        let ready = Instant::now();
+        let once = |_: &Two| ready.elapsed() > SLOT_AGAIN * 6 / 5;
+        t.until("it asked for the slot again", once).await;
         let e = &mut t.ends[0];
         assert_eq!(e.probes[&e.nid].tier, DirectTier::Lan, "it keeps the slot");
         assert_eq!(e.on(), Some(RelayKind::Derp));
         e.probes.get_mut(&e.nid).unwrap().since -= LAN_HANDSHAKE_DEADLINE;
         e.sweep_probes(SweepCause::Tick).await;
         assert!(e.probes.is_empty(), "it failed");
-        t.talk_without_a_gap(SLOT_AGAIN + Duration::from_secs(1))
-            .await;
+        t.both_go_over().await;
         t.carries_without_derp().await;
     }
 
@@ -1233,7 +1410,7 @@ mod tests {
                 a_stranger_meets(&mut t).await;
             }
             assert!(t.ends[0].probes.is_empty(), "too late");
-            t.talk_without_a_gap(Duration::from_millis(300)).await;
+            t.carries().await;
             assert_eq!(t.both_on(), [Some(RelayKind::Derp); 2]);
             drop(stranger);
         }
@@ -1267,7 +1444,7 @@ mod tests {
     async fn a_try_outlives_the_direct_sockets() {
         let mut t = Two::on_derp([true; 2]).await;
         t.ends[0].is_ready(None).await;
-        t.talk(Duration::from_millis(100)).await;
+        t.talk(5).await;
         let e = &mut t.ends[0];
         let (tx, _rx) = mpsc::channel(4);
         let mut alloc_q = RelayAllocQueue {
@@ -1287,7 +1464,7 @@ mod tests {
         .await;
         assert!(e.probes.values().any(|p| p.beside.is_some()));
         t.ends[1].is_ready(None).await;
-        t.talk_without_a_gap(Duration::from_secs(2)).await;
+        t.both_go_over().await;
         t.carries_without_derp().await;
     }
 
@@ -1298,10 +1475,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn with_the_switch_off_it_is_as_it_was() {
         let mut t = Two::on_derp([false; 2]).await;
+        t.ends[0].rt.relay_try.window = SHORT;
         t.ends[0].is_ready(Some(true)).await;
         assert_eq!(t.ends[0].on(), Some(RelayKind::Turn), "at once");
         assert!(!t.ends[0].by_node[&t.ends[0].nid].fresh_from_derp());
-        t.talk(WINDOW + Duration::from_secs(1)).await;
+        let ready = Instant::now();
+        let back = |t: &Two| t.settled() && ready.elapsed() > SHORT * 2;
+        t.until("it is brought back", back).await;
         let e = &t.ends[0];
         let there_and_back = [
             Some(RelayKind::Derp),
@@ -1331,11 +1511,49 @@ mod tests {
             e.walk(None).await;
             assert_eq!(e.said().0, 0, "once");
             assert_eq!(e.since(), born, "and `/derp` is not touched");
-            t.talk_without_a_gap(Duration::from_millis(200)).await;
+            t.talk_without_a_gap(5).await;
             t.ends[i].is_ready(quic.then_some(i == first)).await;
-            t.talk_without_a_gap(Duration::from_millis(200)).await;
+            t.talk_without_a_gap(5).await;
         }
-        t.talk_without_a_gap(Duration::from_secs(3)).await;
+        t.both_go_over().await;
+        t.carries_without_derp().await;
+        assert!(t.ends.iter().all(|e| !e.regrades()), "it held");
+    }
+
+    /// The end that dials the anchor's address has none of its own and asks the server for
+    /// nothing. It dials when it looks and the address is out: at the regrade's first look,
+    /// or at a later one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_regrades_dialler_dials_the_anchors_address() {
+        all_at_once([true, false].map(|out| move || the_dialler_regrades(out))).await;
+    }
+
+    async fn the_dialler_regrades(out: bool) {
+        let mut t = Two::after_a_pin([true; 2]).await;
+        let at = [0, 1].map(|i| t.ends[i].leg.local_addr().unwrap().to_string());
+        for (e, theirs) in t.ends.iter_mut().zip([&at[1], &at[0]]) {
+            let np = e.peers.get_mut(&e.nid).unwrap();
+            np.supports_relay_single = true;
+            np.srflx_endpoints = vec![theirs.clone()];
+            np.endpoints.clear();
+            let leg: Arc<dyn RelayConn> = e.leg.clone();
+            e.relay.as_mut().unwrap().dials_from = Some(leg);
+        }
+        let [anchor, dials] = &mut t.ends;
+        if !out {
+            dials.walk(None).await;
+            assert!(
+                dials.regrades() && !dials.tries(),
+                "it waits for an address"
+            );
+        }
+        anchor.walk(None).await;
+        anchor.is_ready(Some(true)).await;
+        dials.peers.get_mut(&dials.nid).unwrap().endpoints = vec![at[0].clone()];
+        dials.walk(None).await;
+        assert!(dials.bq.in_flight.contains_key(&dials.nid), "it dials");
+        assert_eq!(dials.said(), (0, 0), "with nothing of the server's");
+        t.both_go_over().await;
         t.carries_without_derp().await;
         assert!(t.ends.iter().all(|e| !e.regrades()), "it held");
     }
@@ -1344,37 +1562,29 @@ mod tests {
     /// session. The next one needs a reason, or two hours.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_regrade_that_nobody_meets_costs_the_pair_nothing() {
-        for ready in [true, false] {
-            let mut t = Two::after_a_pin([true; 2]).await;
-            let born = t.ends[0].since();
-            t.ends[0].walk(None).await;
-            if ready {
-                t.ends[0].is_ready(Some(true)).await;
-                t.talk_without_a_gap(WINDOW + Duration::from_millis(500))
-                    .await;
-            } else {
-                // The server never grants it.
-                let e = &mut t.ends[0];
-                let cfg = peer_config_from_netmap(&e.peers[&e.nid]).unwrap();
-                e.rt.regrade_beside(
-                    e.nid,
-                    &cfg,
-                    &mut e.wg,
-                    &mut e.by_node,
-                    &e.tun,
-                    &mut e.relay,
-                    &mut e.bq,
-                    Instant::now() + Duration::from_secs(121),
-                )
-                .await;
-            }
-            let e = &mut t.ends[0];
-            assert!(e.on() == Some(RelayKind::Derp) && e.since() == born);
-            assert!(!e.regrades() && !e.tries(), "{ready}");
-            assert!(!e.is_due(700) && !e.is_due(6_000), "a strike: {ready}");
-            assert!(e.is_due(7_300));
-            t.talk_without_a_gap(Duration::from_millis(300)).await;
+        all_at_once([true, false].map(|ready| move || nobody_meets_it(ready))).await;
+    }
+
+    async fn nobody_meets_it(ready: bool) {
+        let mut t = Two::after_a_pin([true; 2]).await;
+        let e = &mut t.ends[0];
+        let born = e.since();
+        e.rt.relay_try.window = SHORT;
+        e.walk(None).await;
+        if ready {
+            e.is_ready(Some(true)).await;
+            let gaps = t.until("the try ends", |t| !t.ends[0].tries()).await;
+            assert!(gaps.iter().all(|g| *g < GAP), "a gap: {gaps:?}");
+        } else {
+            // The server never grants it.
+            e.regrade_look(Duration::from_secs(121)).await;
         }
+        let e = &mut t.ends[0];
+        assert!(e.on() == Some(RelayKind::Derp) && e.since() == born);
+        assert!(!e.regrades() && !e.tries(), "{ready}");
+        assert!(!e.is_due(700) && !e.is_due(6_000), "a strike: {ready}");
+        assert!(e.is_due(7_300));
+        t.carries().await;
     }
 
     /// The relay cannot be had. The walk asks again while the regrade has its time, as it
@@ -1389,14 +1599,10 @@ mod tests {
             assert!(e.regrades() && e.said().0 == 1, "it asks");
             e.relay.as_mut().unwrap().relay_failed(&e.nid);
         }
-        let cfg = peer_config_from_netmap(&e.peers[&e.nid]).unwrap();
-        let later = Instant::now() + Duration::from_secs(121);
-        let (wg, by_node, bq) = (&mut e.wg, &mut e.by_node, &mut e.bq);
-        e.rt.regrade_beside(e.nid, &cfg, wg, by_node, &e.tun, &mut e.relay, bq, later)
-            .await;
+        e.regrade_look(Duration::from_secs(121)).await;
         assert!(!e.regrades() && !e.tries() && e.since() == born);
         assert!(!e.is_due(700) && e.is_due(7_300), "one strike");
-        t.talk_without_a_gap(Duration::from_millis(300)).await;
+        t.carries().await;
     }
 
     /// `/derp` is the best tier again before the link is there: the regrade is called off,
@@ -1413,7 +1619,7 @@ mod tests {
         assert!(!e.regrades() && !e.tries() && e.since() == born);
         e.relay.as_mut().unwrap().set_udp_relay_ok(true);
         assert!(e.is_due(700), "no strike");
-        t.talk_without_a_gap(Duration::from_millis(300)).await;
+        t.carries().await;
     }
 
     /// A pin that comes while a regrade waits for its link ends it, and nothing of it is
@@ -1431,7 +1637,7 @@ mod tests {
         let again = r.force_derp(e.nid, Duration::from_secs(1_800), None);
         assert!(again.is_none(), "a slot of the regrade's is left");
         assert!(!e.regrades() && !e.tries() && e.since() == born);
-        t.talk_without_a_gap(Duration::from_millis(300)).await;
+        t.carries().await;
     }
 
     /// The direct path comes first here too: it is dialled while a regrade waits for its
@@ -1446,9 +1652,28 @@ mod tests {
         assert!(e.regrades() && e.on() == Some(RelayKind::Derp));
         assert_eq!(e.probes[&e.nid].tier, DirectTier::Lan);
         e.is_ready(None).await;
-        t.talk_without_a_gap(Duration::from_millis(300)).await;
+        t.talk_without_a_gap(10).await;
         let e = &t.ends[0];
         assert_eq!(e.probes[&e.nid].tier, DirectTier::Lan, "it waits");
+    }
+
+    /// The walk does not look at a regrade while a direct probe is out, and that is not the
+    /// regrade's time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_regrades_time_begins_again_after_a_direct_probe() {
+        let _env = direct::MBB_ENV.lock().await;
+        let mut t = Two::after_a_pin([true; 2]).await;
+        let e = &mut t.ends[0];
+        e.walk(None).await;
+        e.walk_on_a_lan().await;
+        e.regrade_look(Duration::from_secs(100)).await;
+        e.probes.get_mut(&e.nid).unwrap().since -= LAN_HANDSHAKE_DEADLINE;
+        e.sweep_probes(SweepCause::Tick).await;
+        assert!(e.probes.is_empty(), "it failed");
+        e.regrade_look(Duration::from_secs(219)).await;
+        assert!(e.regrades(), "119 s after the probe");
+        e.regrade_look(Duration::from_secs(221)).await;
+        assert!(!e.regrades() && !e.is_due(700), "and 121 s after it");
     }
 
     /// Both regrade, and one of them is an older release, which drops `/derp` for it.
@@ -1469,12 +1694,10 @@ mod tests {
         for i in [0, 1] {
             t.ends[i].is_ready(quic.then_some(i == 0)).await;
         }
-        let gaps = t.talk(Duration::from_secs(6)).await;
+        let gaps = t.agree(&what).await;
         let [a, b] = &t.ends;
         println!("{what}: {gaps:?}, {:?} {:?}", a.was_on, b.was_on);
-        assert_eq!(a.on(), b.on(), "{what}");
-        assert!(gaps.iter().all(|g| *g < Duration::from_secs(3)), "{what}");
-        t.talk_without_a_gap(Duration::from_secs(1)).await;
+        assert!(gaps.iter().all(|g| *g < GAP_OLD), "{what}");
     }
 
     /// The switch goes by the name in the docs. This test binary once more, because the

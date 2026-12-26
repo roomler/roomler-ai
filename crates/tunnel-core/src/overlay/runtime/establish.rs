@@ -1395,6 +1395,9 @@ impl OverlayRuntime {
             r.regrade_done(&node_id);
         }
         if !on_derp || wg.has_direct_probe(pk) {
+            if let Some(r) = relay.as_mut() {
+                r.regrade_waits(&node_id, now);
+            }
             return false;
         }
         if self.relay_try.on {

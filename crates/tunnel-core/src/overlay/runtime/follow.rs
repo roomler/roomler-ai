@@ -332,7 +332,8 @@ impl OverlayRuntime {
         let Some(e) = by_node.get_mut(&nid) else {
             return false;
         };
-        let asks = e.is_direct || e.fresh_from_derp();
+        // One that waited behind a direct probe came while the carrier was to be asked.
+        let asks = e.is_direct || e.fresh_from_derp() || e.follow_owed;
         let believed = asks
             && e.follow_stayed
                 .is_none_or(|t| t.elapsed() >= FOLLOW_STAY_MEMORY);
@@ -394,16 +395,13 @@ impl OverlayRuntime {
         relay_bq: &mut RelayBuildQueue,
         cooldown: &mut HashMap<ObjectId, Instant>,
     ) -> bool {
-        let owed: Vec<[u8; 32]> = by_node
-            .iter_mut()
+        let owed: Vec<(ObjectId, [u8; 32])> = by_node
+            .iter()
             .filter(|(nid, e)| e.follow_owed && !upgrade_probes.contains_key(nid))
-            .map(|(_, e)| {
-                e.follow_owed = false;
-                e.pubkey
-            })
+            .map(|(nid, e)| (*nid, e.pubkey))
             .collect();
         let mut moved = false;
-        for pk in owed {
+        for (nid, pk) in owed {
             moved |= self
                 .demote_follow(
                     pk,
@@ -417,6 +415,9 @@ impl OverlayRuntime {
                     cooldown,
                 )
                 .await;
+            if let Some(e) = by_node.get_mut(&nid) {
+                e.follow_owed = false;
+            }
         }
         moved
     }

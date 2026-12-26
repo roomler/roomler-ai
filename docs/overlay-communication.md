@@ -1349,12 +1349,15 @@ match this node`), and an org-relay grant that needs them is refused.
   behind the peer's NAT can complete it. The window is the QUIC rendezvous' 90 s, and a
   link that met somebody has 45 s more for the handshake. A link without QUIC is asked at
   once, and has the 45 s. A try costs what the link cost before: one TURN allocation, held
-  for that long, and one address in the node's list. It books nothing against the peer or
-  its paths, and none of `/derp`'s own clocks sees it. The two ends move a moment apart, so
-  for 15 s after it the peer's `/derp` frames are asked about on the new link before this end
-  follows them back
+  for that long, and one address in the node's list. It books nothing against the
+  peer or its paths, and none of `/derp`'s own clocks sees it. A first try that ended, for a
+  direct probe too, is not made again: the pair rests on `/derp` until it is coordinated
+  anew. The two ends move a moment apart, so for 15 s after it the peer's `/derp` frames are
+  asked about on the new link before this end follows them back
   ([verify, then follow](overlay-nat-traversal.md#verify-then-follow-the-demote-follow-is-make-before-break-fr-139)).
-  An older release at the other end still goes over at once, and the two agree within a few
+  An older release still goes over at once, at its own end. Where it owns the address and
+  nobody dials it, it is dark until this end's next `/derp` frame, up to 25 s, as before: the
+  repair takes two ends that have it. Where both ends get the link, they agree within a few
   seconds, on the relay or on `/derp`. The code is `runtime/relay_try.rs`, and the switch is
   `ROOMLERD_OVERLAY_RELAY_MBB` (§9).
 * **The regrade off `/derp` is made the same way** (#5312). When a relay becomes the better
@@ -1365,7 +1368,10 @@ match this node`), and an org-relay grant that needs them is refused.
   the best tier again, or when the server pins the pair. One that got no link, or that
   nobody answered, books the strike of a regrade the server overruled: the next one needs a
   reason (the pair's addresses or capabilities changed), or two hours. Two regrades of a
-  pair are never less than 10 minutes apart.
+  pair are never less than 10 minutes apart, and the 120 s begin again after a direct probe,
+  during which nobody looks. A regrade tries one address. The anchor's list does not say
+  which of its addresses is for whom, so that one can be another device's or a dead one, and
+  the pair then stays on `/derp` until a later regrade.
 * **Strategy recompute** — a peer's `srflx_endpoints` arrive on a *later* trickle
   than its join, so during that window a UDP-capable peer briefly looks
   UDP-blocked. The relay coordinator therefore stores the strategy each link was
