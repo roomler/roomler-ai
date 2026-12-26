@@ -6238,6 +6238,18 @@ export function useRemoteControl(
    *  `consent_asks`): `host`, `owner` or `both`. `null` = an `auto` grant or
    *  an older server, and the viewer keeps its host-prompt wording. */
   const consentAsks = ref<ConsentAsks | null>(null)
+  /** #3962 — the session whose consent question nothing on the device could
+   *  show (`rc:consent.no_surface`), as the device said it. */
+  const noSurfaceFor = ref<string | null>(null)
+  /** #3962 — the wait is for a question nobody at the device sees. Only while
+   *  it waits, and only this session's: an answer, or the end, takes it away.
+   *  It is no end. Someone there can still approve from the command line. */
+  const consentNoSurface = computed(
+    () =>
+      phase.value === 'awaiting_consent' &&
+      noSurfaceFor.value !== null &&
+      noSurfaceFor.value === sessionId.value,
+  )
   /** FR-97 P3b — what the host says its lock screen does with input: a Linux
    *  lock screen TAKES it (captured and typed into like any other screen), so
    *  the chip must not say input is suppressed; a Mac's is `unknown` (P2d-1).
@@ -9995,6 +10007,12 @@ export function useRemoteControl(
         hostLocked.value = true
       }
     })
+    // #3962 — nothing on the device could show the question. Noted by its
+    // session, whatever the phase: the page reads it through
+    // `consentNoSurface`. No timer and no phase moves here.
+    on('rc:consent.no_surface', (msg) => {
+      if (typeof msg.session_id === 'string') noSurfaceFor.value = msg.session_id
+    })
     // FR-52 P4e — the server refused the external session ask itself: the
     // login was already spent or expired, the device went away or is busy, or
     // an org gate closed since the login. It answers `rc:extauth.result`, not
@@ -10507,11 +10525,15 @@ export function useRemoteControl(
     // back before the request's gate. A hangup would free nothing the device
     // can hear, and wrote `controller_hangup` for a session nobody hung up
     // (#3604, AC4 cell (d)). A person's Disconnect still says it (`disconnect`).
+    // #4853 — and it says it is a redial's: the device's lock (`lock_on_end`)
+    // then waits for this page to be back, where a person's Disconnect locks
+    // at once. Only this hang-up says so, never `disconnect` or a release.
     if (opts.notifyServer !== false && sessionId.value && !hold.deviceDetached(sessionId.value)) {
       ws.sendRaw({
         t: 'rc:terminate',
         session_id: sessionId.value,
         reason: 'controller_hangup',
+        limit: 'redial',
       })
     }
     // FR-138 — a transport signal during a hold keeps today's meaning: the
@@ -15224,6 +15246,8 @@ export function useRemoteControl(
     hostLocked,
     /** #2810 — who this session's consent asks; `null` = host wording. */
     consentAsks,
+    /** #3962 — nothing on the device could show the question it waits on. */
+    consentNoSurface,
     /** FR-97 P3b — what the lock screen does with input: the chip says it. */
     hostLockedInput,
     keepBusy,
@@ -15573,9 +15597,14 @@ export type RelayProtocol = 'udp' | 'tcp' | 'tls'
  * proxy that passes port 443 alone) must say so, on `rc:decodestat`'s `relay`.
  *
  * The `relayProtocol` of the selected pair's local candidate, when that
- * candidate's `candidateType` is `relay`: exactly `udp`, `tcp` or `tls`, and
- * `null` in every other case (no selected pair, a local candidate that is no
- * relay, a relay with no `relayProtocol`, or any other value). The selected
+ * candidate's `candidateType` is `relay` or `prflx`: exactly `udp`, `tcp` or
+ * `tls`, and `null` in every other case (no selected pair, a `host` or `srflx`
+ * local candidate, one with no `relayProtocol`, or any other value). A `prflx`
+ * that has one is this viewer's relay too (#5290): the agent reaches the relay
+ * at another address than the one it hands out, as beside a relay behind a 1:1
+ * NAT, so the browser learns its own candidate from the check's answer and
+ * Chromium keeps the relay's protocol on it. A `prflx` learnt through a NAT on
+ * a direct path has none. The selected
  * pair is the one a `transport` report names in `selectedCandidatePairId`
  * (Chromium's shape); when no `transport` report names one, the
  * `candidate-pair` whose `selected` is `true` (Firefox's shape). Pure over one
@@ -15596,7 +15625,8 @@ export function selectedRelayProtocol(report: RTCStatsReport): RelayProtocol | n
   const pair = named !== undefined ? (report.get(named) as Record<string, unknown> | undefined) : flagged
   if (!pair || pair.type !== 'candidate-pair' || typeof pair.localCandidateId !== 'string') return null
   const local = report.get(pair.localCandidateId) as Record<string, unknown> | undefined
-  if (!local || local.type !== 'local-candidate' || local.candidateType !== 'relay') return null
+  if (!local || local.type !== 'local-candidate') return null
+  if (local.candidateType !== 'relay' && local.candidateType !== 'prflx') return null
   const p = local.relayProtocol
   return p === 'udp' || p === 'tcp' || p === 'tls' ? p : null
 }

@@ -700,11 +700,29 @@ by a standard single-use token — an ephemeral enrollment is refused once a
 config exists — with `roomlerd org overlay <label> tun` before the daemon's ONE
 clean start) and reads the counters over a 120 s window:
 
-| Cell | Knobs | Establishes | Measured 2026-09-04 (Δ over the window) |
-|---|---|---|---|
-| `multiorg` | defaults | the healthy pair — no eviction, no spare, two adapters with disjoint `/118`s and **no `/96` row** | `evicted +0 · spared +0 · waves +80` |
-| `multiorg-narrow` | `OVERLAY_V6_DEFEND_NARROW=0` | the exemption is load-bearing: two `::/96` rows, one per adapter, both surviving — one spare per wave | `evicted +0 · spared +80 · waves +80` |
-| `multiorg-war` | `…NARROW=0` + `OVERLAY_SIBLING_EXEMPT=0` | the negative control: the pre-#1246 war reproduces — the two adapters delete each other's `/96` every wave, so one row survives | `evicted +67 · spared +0 · waves +80` |
+| Cell | Knobs | Establishes | Measured 2026-09-04 (Δ over the window) | Measured 2026-12-26 on 0.4.260 |
+|---|---|---|---|---|
+| `multiorg` | defaults | the healthy pair — no eviction, no spare, two adapters with disjoint `/118`s and **no `/96` row** | `evicted +0 · spared +0 · waves +80` | `evicted +0 · spared +0 · waves +8` |
+| `multiorg-narrow` | `OVERLAY_V6_DEFEND_NARROW=0` + the two brakes off (below) | the exemption is load-bearing: two `::/96` rows, one per adapter, both surviving — one spare per wave | `evicted +0 · spared +80 · waves +80` | `evicted +0 · spared +8 · waves +8` |
+| `multiorg-war` | `…NARROW=0` + `OVERLAY_SIBLING_EXEMPT=0` + the two brakes off (below) | the negative control: the pre-#1246 war reproduces — the two adapters delete each other's `/96` every wave, so one row survives | `evicted +67 · spared +0 · waves +80` | `evicted +80 · spared +0 · waves +80` |
+
+⚠️ **The two controls run with settings no shipped device has.** `multiorg` keeps
+every default. Two brakes that came after the cells were written take away what the
+controls count, so both controls switch them off (#2204):
+`OVERLAY_ROUTE_EVICT_WINNERS_ONLY=0` (#1405, on since 0.4.122: the guard walks the
+route table only when a foreign route wins the lookup, and a sibling's is not
+foreign, so `spared` stays 0) and `OVERLAY_ROUTE_YIELD=0` (#1328, on since 0.4.65:
+after four lost rounds the guard stands down for 60 s and longer, so the war
+pauses). With both brakes on, as shipped, 0.4.260 reads `spared +0` in
+`multiorg-narrow`, which fails, and `evicted +4` in `multiorg-war`, which passes.
+A quiet guard waves once per adapter every 30 s since 0.4.120 (#1884), hence `+8`
+where the first reading had `+80`.
+
+The cell reads `roomler status --json`, never the text, whose `route guard` line is
+printed only once a counter is above zero. First it waits until every org is on
+`tun` with two adapters up and two `route guard armed` lines in the daemon's log.
+Then it judges the difference of two readings: at least one wave per 30 s
+heartbeat, plus the pair in the table.
 
 🔑 The negative control is a **PASS when the eviction counter climbs**, never an
 expected failure — a cell whose control does not reproduce the war is not
@@ -907,7 +925,19 @@ side now lets go of the other within seconds:
   - `Closed` never comes back: the wait ends there, `detached_for` answers
     `None`, and the dispatcher returns with no pump and no join (#5087).
   - A follower let go when its pipeline closed goes on at once while its peer
-    is still arriving or `Connected`, as before.
+    is still arriving or `Connected`, as before. One whose quiet owner was
+    let go reads its own viewer first (`until_its_viewer_answers`): the
+    owner's browser may have held both. The owner sent nothing for 4 s, so a
+    viewer that lives has acknowledged everything on `video-bytes`, and its
+    follower goes on at once. A viewer killed with the owner's leaves its last
+    frames unacknowledged, while ICE still reads it `Connected` for up to
+    1.2 s. Then the follower reads its peer and those bytes every 250 ms, for
+    2 s at the most (`SPILL_PEER_GRACE`): a peer that falls holds it as above,
+    and fewer bytes than at the reading before are the viewer's answer. Not
+    after an owner that ended or was evicted: it may have sent a moment ago,
+    and a healthy viewer then still owes its last frame.
+  - Not caught: a viewer that dies during the owner's 4 quiet seconds owes
+    nothing, so its follower runs a pump until ICE reads it down.
   - A spilled follower whose peer still reads `Connected` reads it on for 2 s
     (`SPILL_PEER_GRACE`, `:1519`) before its pump. A spill comes 4 s at the
     earliest after the viewer's last packet, its queue full at every read for

@@ -97,7 +97,7 @@ Three that must not be re-learned the hard way:
   - Read once a frame, it landed between the target reading Shift-down and reading the key Shift was for, and the character came out unshifted.
 - ⚠️ A keyboard hook cannot see this bug: every lost character shows Shift held, because the injected keys were right. Read what the target translated.
 
-### Host consent (FR-27, closed — the macOS native panel is still unverified)
+### Host consent (FR-27, closed)
 
 Moved from CLAUDE.md's Known Issues; the full field log is in `docs/fr/FR-27-consent-surfaces-and-desktop-companion.md`.
 
@@ -148,7 +148,7 @@ Moved from CLAUDE.md's Known Issues; the full field log is in `docs/fr/FR-27-con
 - `push` reaches the owner in-app AND by web push. Prod has had a push service since 2026-10-24.
 - Each browser opts in through the notification panel's *Turn on* (#2817); a page load never prompts.
 - The controller is told who is asked (`consent_asks` on `rc:session.created`, #2810), and words the wait and the outcome for that person.
-- The X11 panel was field-verified through Xwayland in FR-93 AC10 (0.4.141). Still unverified: the macOS native panel.
+- The X11 panel was field-verified through Xwayland in FR-93 AC10 (0.4.141), and the macOS panels in FR-149 on a one-row Mac (0.4.260, 2026-12-26): the session panel, and the root daemon's own (`panel=root`).
 - Detail: `docs/fr/FR-27-*.md`.
 
 ### Input: a Noop is not final (#2066, #3164)

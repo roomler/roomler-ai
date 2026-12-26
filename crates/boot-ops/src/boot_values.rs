@@ -107,6 +107,20 @@ pub fn read(key: &Key, value: &str) -> Result<Stored, u32> {
     Err(ERROR_MORE_DATA)
 }
 
+/// Both lists as they are now, in the order of [`pending_ops::VALUES`]: nothing for a
+/// value that is not there, and `Err` with the reason where one cannot be read. For
+/// whoever has to know all that waits.
+pub fn both(key: &Key) -> Result<[Vec<u16>; 2], String> {
+    let list = |value: &str| match read(key, value) {
+        Ok(Stored::Units(units)) => Ok(units),
+        Ok(Stored::Absent) => Ok(Vec::new()),
+        Ok(Stored::Foreign(why)) => Err(format!("{value}: {why}")),
+        Err(rc) => Err(format!("reading {value} failed (error {rc})")),
+    };
+    let [first, second] = pending_ops::VALUES;
+    Ok([list(first)?, list(second)?])
+}
+
 /// Write a value back, or delete it when no operation is left.
 fn write(key: &Key, value: &str, units: &[u16]) -> u32 {
     let name = wide(value);
@@ -212,7 +226,9 @@ pub fn rewrite(
 mod tests {
     use super::*;
     use std::cell::RefCell;
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegCreateKeyW, RegDeleteKeyW};
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, REG_SZ, RegCreateKeyW, RegDeleteKeyW,
+    };
 
     /// A key of this test's own below HKCU, gone with the guard. Never the
     /// Session Manager's.
@@ -309,6 +325,38 @@ mod tests {
         });
         assert_eq!(said.len(), 1);
         assert_eq!(said[0].0, Line::Event, "{said:?}");
+    }
+
+    /// #5216 — each list in its place: what waits in the second alone is seen, and a list
+    /// that is no list is an answer about neither.
+    #[test]
+    fn both_lists_are_read_or_the_reason_is_said() {
+        let key = Throwaway::new("both");
+        let [first, second] = pending_ops::VALUES;
+        assert_eq!(both(&key.1), Ok([Vec::new(), Vec::new()]));
+        let ours = units(r"\??\C:\ours|||");
+        write(&key.1, second, &ours);
+        assert_eq!(both(&key.1), Ok([Vec::new(), ours.clone()]));
+        let theirs = units(r"\??\C:\theirs|\??\C:\onto||");
+        write(&key.1, first, &theirs);
+        assert_eq!(both(&key.1), Ok([theirs.clone(), ours]));
+        for value in [second, first] {
+            let (name, text) = (wide(value), wide("text"));
+            // SAFETY: a value of this test's own key, with its length in bytes.
+            let rc = unsafe {
+                RegSetValueExW(
+                    key.1.0,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    text.as_ptr().cast(),
+                    (text.len() * 2) as u32,
+                )
+            };
+            assert_eq!(rc, ERROR_SUCCESS);
+            assert_eq!(both(&key.1), Err(format!("{value}: it is of type 1")));
+            write(&key.1, value, &theirs);
+        }
     }
 
     /// Another program adds an operation between the read and the write: the plan

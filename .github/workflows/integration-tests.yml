@@ -234,7 +234,7 @@ jobs:
           # ceiling: a bounded limit makes a future leak fail loudly and early
           # instead of quietly consuming a million descriptors. 64000 is
           # MongoDB's own documented production minimum.
-          docker run -d --name roomler-test-mongo -p 27019:27017 \
+          bash scripts/three-tries.sh docker pull -q mongo:7; docker run -d --name roomler-test-mongo -p 27019:27017 \
             --ulimit nofile=64000:64000 \
             "${data[@]}" \
             --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1})'" \
