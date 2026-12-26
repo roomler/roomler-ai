@@ -368,3 +368,165 @@ async fn read_all_requires_membership() {
         .unwrap();
     assert_eq!(resp.status().as_u16(), 403);
 }
+
+/// #5269: the caller's unread counts of one organisation, as the room list
+/// asks for them.
+async fn unread_counts(
+    app: &TestApp,
+    tenant_id: &str,
+    token: &str,
+) -> (u16, serde_json::Map<String, Value>) {
+    let resp = app
+        .auth_get(
+            &format!("/api/tenant/{tenant_id}/room/unread-counts"),
+            token,
+        )
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status().as_u16();
+    let body: Value = resp.json().await.unwrap_or_default();
+    let counts = body["counts"].as_object().cloned().unwrap_or_default();
+    (status, counts)
+}
+
+/// Join `room_id` as `token`'s user.
+async fn join(app: &TestApp, tenant_id: &str, room_id: &str, token: &str) {
+    let resp = app
+        .auth_post(
+            &format!("/api/tenant/{tenant_id}/room/{room_id}/join"),
+            token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200, "join {room_id}");
+}
+
+/// Send `n` messages to `room_id` as `token`'s user.
+async fn say(app: &TestApp, tenant_id: &str, room_id: &str, token: &str, n: usize) {
+    for i in 0..n {
+        let resp = app
+            .auth_post(
+                &format!("/api/tenant/{tenant_id}/room/{room_id}/message"),
+                token,
+            )
+            .json(&serde_json::json!({ "content": format!("Unread {i}") }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "message {i} to {room_id}");
+    }
+}
+
+/// #5269: one request answers the unread count of every room of the
+/// organisation the caller is a member of, and of no other room: not of a
+/// public room they never joined, and not of one they left. The count of a
+/// room is the one the route for that room alone still gives (a page from
+/// before the change asks that one).
+#[tokio::test]
+async fn unread_counts_hold_the_callers_rooms_only() {
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("unreadcounts1").await;
+    let tid = &tenant.tenant_id;
+    let admin = &tenant.admin.access_token;
+    let member = &tenant.member.access_token;
+    let [joined, quiet, other] = [0, 1, 2].map(|i| tenant.rooms[i].id.as_str());
+
+    for room in [joined, quiet, other] {
+        join(&app, tid, room, admin).await;
+    }
+    join(&app, tid, joined, member).await;
+    join(&app, tid, quiet, member).await;
+    say(&app, tid, joined, admin, 3).await;
+    say(&app, tid, other, admin, 2).await;
+
+    let (status, counts) = unread_counts(&app, tid, member).await;
+    assert_eq!(status, 200);
+    assert_eq!(counts.get(joined), Some(&Value::from(3)), "{counts:?}");
+    assert!(!counts.contains_key(other), "never joined: {counts:?}");
+    assert_eq!(
+        counts.get(quiet).and_then(Value::as_u64).unwrap_or(0),
+        0,
+        "nothing unread: {counts:?}"
+    );
+
+    // The route for one room gives the same number.
+    let one: Value = app
+        .auth_get(
+            &format!("/api/tenant/{tid}/room/{joined}/message/unread-count"),
+            member,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(one["count"], 3);
+
+    // The author's own messages are read.
+    let (status, counts) = unread_counts(&app, tid, admin).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        counts.values().filter_map(Value::as_u64).sum::<u64>(),
+        0,
+        "{counts:?}"
+    );
+
+    // A room that was left is no longer in the answer.
+    join(&app, tid, other, member).await;
+    let (_, counts) = unread_counts(&app, tid, member).await;
+    assert_eq!(counts.get(other), Some(&Value::from(2)), "{counts:?}");
+    let resp = app
+        .auth_post(&format!("/api/tenant/{tid}/room/{other}/leave"), member)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let (_, counts) = unread_counts(&app, tid, member).await;
+    assert!(!counts.contains_key(other), "left: {counts:?}");
+}
+
+/// #5269: an organisation the caller is not a member of answers 404, the same
+/// bytes as an organisation that does not exist, and a caller's own
+/// organisation holds none of its rooms.
+#[tokio::test]
+async fn unread_counts_of_a_foreign_organisation_are_a_404() {
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("unreadcounts2").await;
+    let outsider = app.seed_tenant("unreadcounts2b").await;
+    let tid = &tenant.tenant_id;
+    let room = tenant.rooms[0].id.as_str();
+    join(&app, tid, room, &tenant.admin.access_token).await;
+    join(&app, tid, room, &tenant.member.access_token).await;
+    say(&app, tid, room, &tenant.admin.access_token, 1).await;
+
+    // The positive control: the room has an unread message for its member.
+    let (status, counts) = unread_counts(&app, tid, &tenant.member.access_token).await;
+    assert_eq!(status, 200);
+    assert_eq!(counts.get(room), Some(&Value::from(1)), "{counts:?}");
+
+    let mut answers = Vec::new();
+    for org in [tid.as_str(), "0123456789abcdef01234567"] {
+        let resp = app
+            .auth_get(
+                &format!("/api/tenant/{org}/room/unread-counts"),
+                &outsider.admin.access_token,
+            )
+            .send()
+            .await
+            .unwrap();
+        answers.push((resp.status().as_u16(), resp.text().await.unwrap()));
+    }
+    assert_eq!(answers[0].0, 404, "{answers:?}");
+    assert_eq!(
+        answers[0], answers[1],
+        "a foreign org reads as a missing one"
+    );
+
+    let (status, counts) =
+        unread_counts(&app, &outsider.tenant_id, &outsider.admin.access_token).await;
+    assert_eq!(status, 200);
+    assert!(!counts.contains_key(room), "{counts:?}");
+}
