@@ -202,7 +202,7 @@ sequenceDiagram
     alt it was ended: a Disconnect on either side, an admin's end, a limit, a stop
         A->>OS: LockWorkStation() / loginctl lock-session
     else it was dropped: the peer, the socket or the picture was lost
-        A->>A: wait up to 20 s for the same controller (#4853, below)
+        A->>A: wait up to 20 s for the same controller (below)
         A->>OS: nobody back: LockWorkStation() / loginctl lock-session
     end
 ```
