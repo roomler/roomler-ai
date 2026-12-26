@@ -1955,9 +1955,9 @@ after it. Measured on a hosted runner, on MSIs edited to have the change:
 
 | The run | The program shares deleting | It shares reading only, as a scanner may |
 |---|---|---|
-| an upgrade | exit 0 | 3010. The old `roomlerd.exe` stays at the path, and the new one waits for the boot as a delete and a rename ([#5113](#an-older-replacement-never-goes-over-a-newer-file-5113)). Only where both products carry the same file version, as in the lab's edited MSIs, is nothing left pending |
+| an upgrade | exit 0 | 3010. The old `roomlerd.exe` stays at the path, and the new one waits for the boot as a delete and a rename ([#5113](#an-older-replacement-never-goes-over-a-newer-file-5113)). Only where both products carry the same file version, as in the lab's edited MSIs, is nothing left pending, and then no restart is asked for since [#5216](#a-restart-is-asked-for-only-where-a-file-waits-for-it-5216) |
 | a reinstall | exit 0 | not run |
-| a repair (`/fa`) | 3010, nothing pending | 3010, with a delete of `roomlerd.exe` and right after it the rename of the new copy onto it, so the boot leaves the file |
+| a repair (`/fa`) | exit 0 since [#5216](#a-restart-is-asked-for-only-where-a-file-waits-for-it-5216); up to then 3010, with nothing pending | 3010, with a delete of `roomlerd.exe` and right after it the rename of the new copy onto it, so the boot leaves the file |
 | an uninstall | exit 0 | 3010 and the delete pending, which is wanted |
 | a repair or an upgrade that fails | 1603, the service runs again | read: [#5113](#an-older-replacement-never-goes-over-a-newer-file-5113) |
 
@@ -1987,7 +1987,9 @@ worker left by itself in about 0.4 s, the whole stop took under a second, and th
 repairs in a row over the same processes ended 0, and one before them 3010, when a program nobody
 saw had `vcruntime140.dll` open. That happens to a repair now and then: in the lab's loop
 ([testing.md](testing.md#a-lost-windows-job-is-re-run-once-3810)) to 1 of about 310 with this
-change and to 4 of about 250 without it.
+change and to 4 of about 250 without it. All of that is from before
+[#5216](#a-restart-is-asked-for-only-where-a-file-waits-for-it-5216): since then a repair ends 3010
+only where something waits for the boot.
 
 Our own programs that the service does not end, a `roomler` call or a daemon process
 somebody started by hand, are no obstacle: Windows Installer moves a running image to
@@ -2661,15 +2663,23 @@ flowchart TD
   thing is known to need no restart, the delete of a copy that an EARLIER install left, which
   the actions of [#5113](#an-older-replacement-never-goes-over-a-newer-file-5113) and #5133 write.
 - **A restart another product waited for before the run** is neither hidden nor claimed. Windows
-  Installer never asked for it, its entry stays in the list, and the step leaves it alone.
+  Installer never asked for it, its entry stays in the list, and the step leaves it alone. The same
+  goes for a file that an earlier run of ours had moved aside: Windows Installer would not ask for it
+  a second time either.
 - **The package has no other reason for a restart**: no `ForceReboot`, no `ScheduleReboot`, no merge
   module, no row of the `ServiceInstall` table. The step could not tell such a reason apart, so a
   test holds that (`the_per_machine_msi_asks_for_a_restart_only_where_a_file_waits`,
-  `agents/roomlerd/src/app.rs`).
+  `agents/roomlerd/src/app.rs`). A `ScheduleReboot` that an administrator adds with a transform is
+  such a reason too, and its note goes as well where nothing waits.
 - The step fails no install: `Return="ignore"`, and any doubt leaves the note. It writes one line
   into the MSI log each way, `roomler_msi_ca: restart: no file waits for the next start: no restart
-  is asked for`, or `… 1 file waits for the next start (roomlerd.exe): Windows asks, …`. It names
-  files of the package and of Windows Installer's own, and only counts anybody else's.
+  is asked for`, or `… 1 file waits for the next start (roomlerd.exe): Windows asks, …`, and where
+  the lists cannot be read a second one with the reason. It names files of the package and of
+  Windows Installer's own, and only counts anybody else's.
+- **The exit code is what counts, not every line of the log.** The old product's removal inside an
+  upgrade writes "Windows Installer requires a system restart" into the MSI log before the step
+  runs, and that line stays where the run ends 0. Windows Installer has an event with the same words
+  for the Application log (1038; not read here), so a tool that goes by it may still see a restart.
 - It counts from the first update TO a release that has it, because it is the new package's step.
 
 **Our look at who holds a file cannot spare this.** Right before the removal the old product's stop
@@ -2678,7 +2688,7 @@ step waits up to 30 s, as LocalSystem, for whoever has a file of ours open
 moment comes after that look, in the last hundredths of a second before the delete.
 
 **How it is tested.** `scripts/installer-smoke/restart-question.ps1` opens the file in just that moment,
-and answers Windows Installer's question. In one run on a hosted runner ([51917324355](https://github.com/roomler/roomler-ai/actions/runs/51917324355)):
+and answers Windows Installer's question. In one run on a hosted runner ([51929653702](https://github.com/roomler/roomler-ai/actions/runs/51929653702)):
 
 | Case, on the same package | Runs | Question | Exit |
 |---|---|---|---|
@@ -2691,8 +2701,21 @@ and answers Windows Installer's question. In one run on a hosted runner ([519173
 | a repair while the old program still runs | 1 | – | 3010 |
 | an uninstall with a held file, `/qb` | 1 | yes | 3010 |
 
+The script has more cells since that run. Three make the same moment and something else that keeps the
+restart asked for, and each has to end 3010 with the step's own line for it: another program leaves
+two files to the boot meanwhile, one in each list; the second list is no list any more; and
+`REBOOT=Force`, with windows, where Windows Installer asks and does not restart by itself. And the
+next update after a held one meets the moment itself now, so the delete of the older copy is the one
+thing that comes in its run.
+
+The rule is unit-tested on every platform (`agents/roomler-msi-ca/src/restart.rs`), and the read of
+both lists on Windows, on a key of the test's own (`both`, `crates/boot-ops/src/boot_values.rs`). Every
+upgrade by hand in the smoke, the held one and the repair beside somebody else's program have to
+end with the step's own line for their exit code (`Get-StepFaults`, `scripts/installer-smoke/chance-3010.ps1`):
+a run in which the step did not run, could not read the lists or could not take the restart back fails.
+
 A hosted runner cannot start again, so the cells read the list the next start works through. A real
-restart is not in them.
+restart is not in them, and neither is a silent `REBOOT=Force`, which restarts the machine.
 
 ### An older replacement never goes over a newer file (#5113)
 
