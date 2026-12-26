@@ -71,7 +71,7 @@ static class P {
       if (File.Exists(flag + ".stop") || clock.Elapsed.TotalSeconds > 280) { File.AppendAllText(flag, Now() + "never opened\r\n"); return 3; }
       foreach (var path in Steps(steps)) if (News(path, read).Contains("the wait is over")) why = "our own look is over";
       if (why == null && News(log, read).Contains("ActionStart(Name=RemoveFiles")) why = "the removal of the files begins";
-      if (why == null) Thread.Sleep(1);
+      if (why == null) Thread.Sleep(0); // some 20 ms are all there is between that line and the delete
     }
     // Not while somebody has it open to write or to delete, our own look for one.
     FileStream open = null; int refused = 0;
@@ -131,6 +131,7 @@ static class P {
     return 0;
   }
   static int Main(string[] a) {
+    if (a[0] == "hold") Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.High;
     if (a[0] == "hold") return Hold(a[1], a[2], a[3], a[4], a[5]);
     if (a[0] == "image") return Image(a[1], a[2]);
     return Person(a[1], a[2]);
@@ -204,7 +205,7 @@ function New-Next([switch]$Without) {
 # The case itself: the delete of roomlerd.exe was left to the boot and our step took it out
 # again. A hold that came too late made no such run, and neither did one where a file that
 # Windows Installer had moved aside waits as well: then a restart stays asked for, rightly.
-# Those are made again, three times in all.
+# Those are made again, six times in all.
 $missed = 0
 function Invoke-Moment([string]$label, [string]$ui, [switch]$Without) {
   while ($true) {
@@ -213,7 +214,7 @@ function Invoke-Moment([string]$label, [string]$ui, [switch]$Without) {
     $script:missed++
     Write-Host "::notice title=#5216, a cell made again::$($r.Label): left to the boot: $($r.Left); taken out again: $($r.Dropped); moved aside: $($r.Aside -join ', '); exit $($r.Exit)"
     if ($r.Aside -and ($r.Exit -ne 0) -and -not ($r.Step -match 'files? waits? for the next start')) { if (-not $Without) { Add-Wrong "$($r.Label): a file was moved aside, and our step does not say that it waits: $($r.Step -join ' | ')" } }
-    if ($script:missed -gt 3) { throw "${label}: the case did not come about, so this cell proves nothing" }
+    if ($script:missed -gt 6) { throw "${label}: the case did not come about, so this cell proves nothing" }
   }
   Assert-Mode $r.Label $false $script:version
   if ((Get-ServiceFile $r.Label) -ne 'roomlerd.exe') { Add-Wrong "$($r.Label): the service does not run the file at the path" }
@@ -249,7 +250,7 @@ try { $r = Invoke-Moment 'asked-2-without-windows' '' -Without }
 finally { if ($traced) { & logman.exe stop 'NT Kernel Logger' -ets | Out-Null; $global:LASTEXITCODE = 0 } }
 if ($traced) {
   $clock = [Diagnostics.Stopwatch]::StartNew()
-  $who = Get-WhoOpened $traceFile 4
+  $who = @(Get-WhoOpened $traceFile)
   Write-Host "the trace says who opened roomlerd.exe ($([int]$clock.Elapsed.TotalSeconds) s): $($who -join ', ')"
   if (-not ($who -like 'smoke-asked.exe (*')) { Add-Wrong 'the trace beside the run does not say that smoke-asked.exe opened roomlerd.exe' }
   Remove-Item -LiteralPath $traceFile -Force
@@ -274,7 +275,7 @@ foreach ($ui in '', '/qb', '/qn') {
     $r = Invoke-Asked $label "/i `"$(New-Next)`" $ui".Trim() 'end'
     Assert-Mode $label $false $version
     $own = @($r.New | Where-Object { $_ -like "* -> *$exe" } | ForEach-Object { Split-Path -Leaf (($_ -split ' -> ')[0]) })
-  } while (-not ($r.Left -and $own.Count -eq 1) -and ++$missed -le 3)
+  } while (-not ($r.Left -and $own.Count -eq 1) -and ++$missed -le 6)
   $boots = Get-AfterBoot
   Write-Host "${label}: the boot would leave $boots; this install's own copy: $($own -join ', ')"
   if (-not $r.Left -or $own.Count -ne 1) { throw "${label}: the file was not held to the end, so this cell proves nothing" }
