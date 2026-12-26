@@ -7,8 +7,10 @@ use mediasoup::types::data_structures::DtlsState;
 use mediasoup::webrtc_transport::{
     WebRtcTransportListenInfos, WebRtcTransportOptions, WebRtcTransportRemoteParameters,
 };
+use mediasoup::worker::RequestError;
 use roomler_ai_config::MediasoupSettings;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::num::NonZero;
 use std::str::FromStr;
@@ -16,6 +18,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use super::answer::{Answers, NotAnswered};
 use super::view::{self, ViewState};
 use super::worker_pool::WorkerPool;
 
@@ -65,6 +68,11 @@ pub struct ParticipantMedia {
     ///
     /// ⚠️ Never a DashMap guard across an await instead (see `tests` below).
     ops: Arc<tokio::sync::Mutex<()>>,
+    /// #5302 — the consumers whose pause or resume the worker had not answered
+    /// when its report was given up. Their flag here may be older than the
+    /// worker's, so the next report sets each of them again, whatever its flag
+    /// says. The worker takes requests in order, so that one wins.
+    unsettled: HashSet<ConsumerId>,
 }
 
 /// FR-127 P1 — what `RoomManager::apply_view` did with a report.
@@ -79,6 +87,9 @@ pub enum ViewOutcome {
     Legacy,
     /// No such room or participant.
     NotFound,
+    /// #5302 — the media worker did not answer in time. The report may still
+    /// land; the next one sets every consumer it asked for again.
+    NotAnswered,
 }
 
 /// FR-127 P1 — one consumer's flags as plain data, for the tests and the
@@ -151,6 +162,8 @@ pub struct RoomManager {
     worker_pool: Arc<WorkerPool>,
     listen_ip: IpAddr,
     announced_ip: Option<String>,
+    /// #5302 — how long a person's message waits for the worker.
+    answers: Answers,
 }
 
 /// Stats PR-2 — one participant's cloned transport handles:
@@ -208,7 +221,16 @@ impl RoomManager {
             worker_pool,
             listen_ip,
             announced_ip,
+            answers: Answers::default(),
         }
+    }
+
+    /// #5302 — the cells' stand-in for a media worker that does not answer
+    /// (`Answers::hold`): the answers of `kind` come once the returned gate is
+    /// dropped. A deployment never calls it.
+    #[doc(hidden)]
+    pub fn hold_answers(&self, kind: &'static str) -> tokio::sync::watch::Sender<()> {
+        self.answers.hold(kind)
     }
 
     /// Creates a mediasoup Router for a room and stores it.
@@ -222,13 +244,15 @@ impl RoomManager {
             return Ok(serde_json::to_value(caps)?);
         }
 
-        let worker = self.worker_pool.get_worker();
+        let worker = self.worker_pool.get_worker().clone();
 
         let media_codecs = media_codecs();
         let router_options = RouterOptions::new(media_codecs);
-        let router = worker
-            .create_router(router_options)
-            .await
+        let router = self
+            .answers
+            .question(room_id, "create_router")
+            .answer(async move { worker.create_router(router_options).await })
+            .await?
             .map_err(|e| anyhow::anyhow!("Failed to create router: {}", e))?;
 
         // FR-127 P1.1 — two joins can both find no room above and both build a
@@ -315,8 +339,23 @@ impl RoomManager {
             .map(|room| room.router.clone())
             .ok_or_else(|| anyhow::anyhow!("Room not found"))?;
 
-        let send_transport = self.create_webrtc_transport(&router).await?;
-        let recv_transport = self.create_webrtc_transport(&router).await?;
+        // #5302 — both transports are one question: a pair of which one did not
+        // come in time is no pair, and the one that came is closed with it.
+        let (send_options, recv_options) = (
+            self.webrtc_transport_options(),
+            self.webrtc_transport_options(),
+        );
+        let on = router.clone();
+        let (send_transport, recv_transport) = self
+            .answers
+            .question(room_id, "create_transports")
+            .answer(async move {
+                let send = on.create_webrtc_transport(send_options).await?;
+                let recv = on.create_webrtc_transport(recv_options).await?;
+                Ok::<_, RequestError>((send, recv))
+            })
+            .await?
+            .map_err(|e| anyhow::anyhow!("Failed to create WebRtcTransport: {}", e))?;
 
         let send_opts = transport_to_options(&send_transport);
         let recv_opts = transport_to_options(&recv_transport);
@@ -340,6 +379,7 @@ impl RoomManager {
                     consumers: Vec::new(),
                     view: view_capable.then(ViewState::default),
                     ops: Arc::default(),
+                    unsettled: HashSet::new(),
                 },
             );
             // Still under the room's guard, so a `remove_room` cannot run
@@ -394,9 +434,11 @@ impl RoomManager {
 
         let remote_params = WebRtcTransportRemoteParameters { dtls_parameters };
 
-        transport
-            .connect(remote_params)
-            .await
+        let dialed = transport.clone();
+        self.answers
+            .question(*room_id, "connect_transport")
+            .answer(async move { dialed.connect(remote_params).await })
+            .await?
             .map_err(|e| anyhow::anyhow!("Failed to connect transport: {}", e))?;
 
         debug!(?room_id, %connection_id, transport_id, "transport connected");
@@ -476,9 +518,11 @@ impl RoomManager {
         };
 
         let producer_options = ProducerOptions::new(kind, rtp_parameters);
-        let producer = send_transport
-            .produce(producer_options)
-            .await
+        let producer = self
+            .answers
+            .question(*room_id, "produce")
+            .answer(async move { send_transport.produce(producer_options).await })
+            .await?
             .map_err(|e| anyhow::anyhow!("Failed to produce: {}", e))?;
 
         let producer_id = producer.id();
@@ -535,7 +579,8 @@ impl RoomManager {
                 .map(|p| p.ops.clone())
                 .ok_or_else(|| anyhow::anyhow!("Participant not found"))?
         };
-        let _turn = ops.lock().await;
+        let question = self.answers.question(*room_id, "consume");
+        let _turn = question.turn(&ops).await?;
 
         let (recv_transport, source, wanted) = {
             let room = self
@@ -587,19 +632,23 @@ impl RoomManager {
         // doc recommends `paused: true` for video so the first key frame does
         // not race the client's consumer — which is what a view client gets.
         consumer_options.paused = !wanted;
-        let consumer = recv_transport
-            .consume(consumer_options)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to consume: {}", e))?;
-
-        // Resumed on creation, as before this phase, for everything a view
-        // client shows and for all of a legacy client's consumers.
-        if wanted {
-            consumer
-                .resume()
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to resume consumer: {}", e))?;
-        }
+        let consumer = question
+            .answer(async move {
+                let consumer = recv_transport
+                    .consume(consumer_options)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to consume: {}", e))?;
+                // Resumed on creation, as before this phase, for everything a
+                // view client shows and for all of a legacy client's consumers.
+                if wanted {
+                    consumer
+                        .resume()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("Failed to resume consumer: {}", e))?;
+                }
+                Ok::<_, anyhow::Error>(consumer)
+            })
+            .await??;
 
         let info = ConsumerInfo {
             id: consumer.id().to_string(),
@@ -662,7 +711,10 @@ impl RoomManager {
         let Some(ops) = self.participant(room_id, connection_id, |p| p.ops.clone()) else {
             return ViewOutcome::NotFound;
         };
-        let _turn = ops.lock().await;
+        let question = self.answers.question(*room_id, "view");
+        let Ok(_turn) = question.turn(&ops).await else {
+            return ViewOutcome::NotAnswered;
+        };
 
         let changes: Vec<(Consumer, view::Change)> = {
             let Some(room) = self.rooms.get(room_id) else {
@@ -676,7 +728,10 @@ impl RoomManager {
                 return ViewOutcome::NotFound;
             };
             let ParticipantMedia {
-                view, consumers, ..
+                view,
+                consumers,
+                unsettled,
+                ..
             } = &mut *participant;
             // ⚠️ `None` is a legacy client: its consumers all flow, and a
             // report from it (a client that never declared `caps`) is ignored
@@ -694,12 +749,19 @@ impl RoomManager {
             // participant's lifetime. Dropped here, the one place the Vec is
             // held mutably on the view path.
             consumers.retain(|c| !c.closed());
+            // #5302 — a consumer the last report left unsettled is planned as
+            // if its flag were the wrong one, so that it is set again.
+            let unsettled = std::mem::take(unsettled);
             let lines: Vec<view::ConsumerLine> = consumers
                 .iter()
                 .map(|c| view::ConsumerLine {
                     producer_id: c.producer_id(),
                     kind: c.kind(),
-                    paused: c.paused(),
+                    paused: if unsettled.contains(&c.id()) {
+                        view.wanted.contains_key(&c.producer_id())
+                    } else {
+                        c.paused()
+                    },
                 })
                 .collect();
             view::plan(view, &lines)
@@ -715,15 +777,26 @@ impl RoomManager {
         // busy worker could outlast that, and a missed deadline prunes a live
         // owner's claim. The requests touch different consumers, so their order
         // does not matter.
-        let results =
-            futures::future::join_all(changes.into_iter().map(|(consumer, change)| async move {
-                let result = match change {
-                    view::Change::Resume => consumer.resume().await,
-                    view::Change::Pause => consumer.pause().await,
-                };
-                (consumer, change, result)
-            }))
+        let asked: Vec<ConsumerId> = changes.iter().map(|(consumer, _)| consumer.id()).collect();
+        let results = question
+            .answer(futures::future::join_all(changes.into_iter().map(
+                |(consumer, change)| async move {
+                    let result = match change {
+                        view::Change::Resume => consumer.resume().await,
+                        view::Change::Pause => consumer.pause().await,
+                    };
+                    (consumer, change, result)
+                },
+            )))
             .await;
+        let Ok(results) = results else {
+            self.participant_mut(room_id, connection_id, |p| {
+                if Arc::ptr_eq(&p.ops, &ops) {
+                    p.unsettled.extend(asked);
+                }
+            });
+            return ViewOutcome::NotAnswered;
+        };
         let (mut resumed, mut paused) = (0, 0);
         for (consumer, change, result) in results {
             match result {
@@ -846,19 +919,23 @@ impl RoomManager {
     /// Pausing server-side is half the point on its own: it stops forwarding
     /// to every consumer, so a participant with their camera off stops
     /// shipping black frames to everyone in the room.
+    ///
+    /// `Ok(false)`: the producer is not this participant's, or is gone.
+    /// #5302 — `NotAnswered`: it is theirs, and the worker has been asked but
+    /// did not answer in time.
     pub async fn set_producer_paused(
         &self,
         room_id: &ObjectId,
         connection_id: &str,
         producer_id: &ProducerId,
         paused: bool,
-    ) -> bool {
+    ) -> Result<bool, NotAnswered> {
         let producer = {
             let Some(room) = self.rooms.get(room_id) else {
-                return false;
+                return Ok(false);
             };
             let Some(participant) = room.participants.get(connection_id) else {
-                return false;
+                return Ok(false);
             };
             participant
                 .producers
@@ -868,20 +945,26 @@ impl RoomManager {
         };
 
         let Some(producer) = producer else {
-            return false;
+            return Ok(false);
         };
 
-        let result = if paused {
-            producer.pause().await
-        } else {
-            producer.resume().await
-        };
+        let result = self
+            .answers
+            .question(*room_id, "producer_pause")
+            .answer(async move {
+                if paused {
+                    producer.pause().await
+                } else {
+                    producer.resume().await
+                }
+            })
+            .await?;
 
         match result {
-            Ok(()) => true,
+            Ok(()) => Ok(true),
             Err(e) => {
                 warn!(?room_id, %connection_id, %paused, error = %e, "failed to set producer paused");
-                false
+                Ok(false)
             }
         }
     }
@@ -1168,8 +1251,8 @@ impl RoomManager {
         }
     }
 
-    /// Helper: creates a single WebRtcTransport on the given router.
-    async fn create_webrtc_transport(&self, router: &Router) -> anyhow::Result<WebRtcTransport> {
+    /// What each of a participant's two WebRtcTransports is created with.
+    fn webrtc_transport_options(&self) -> WebRtcTransportOptions {
         let udp_info = ListenInfo {
             protocol: Protocol::Udp,
             ip: self.listen_ip,
@@ -1201,13 +1284,7 @@ impl RoomManager {
         transport_options.enable_udp = true;
         transport_options.enable_tcp = true;
         transport_options.prefer_udp = true;
-
-        let transport = router
-            .create_webrtc_transport(transport_options)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to create WebRtcTransport: {}", e))?;
-
-        Ok(transport)
+        transport_options
     }
 }
 
@@ -1834,6 +1911,334 @@ mod tests {
                 return Err("the closed seat is still held".into());
             }
             Ok(())
+        });
+    }
+
+    // #5302 — a question the media worker does not answer in time. The cells
+    // hold the worker's answers back (`RoomManager::hold_answers`): the worker
+    // did what it was asked, so what a late answer brings is there to be closed.
+
+    /// The bound these cells give a question, in place of [`ANSWER_WITHIN`].
+    const SOON: Duration = Duration::from_secs(1);
+    /// Far past [`SOON`]: a wait that lasts this long has no bound.
+    const NO_BOUND: Duration = Duration::from_secs(6);
+
+    /// The manager's questions are given up after [`SOON`] from here on. Nothing
+    /// else holds the manager yet.
+    fn answer_soon(rm: &mut Arc<RoomManager>) -> Result<(), String> {
+        Arc::get_mut(rm)
+            .ok_or("the manager is shared")?
+            .answers
+            .within = SOON;
+        Ok(())
+    }
+
+    /// `step`, which must end by itself, unanswered.
+    async fn unanswered<T: std::fmt::Debug>(
+        what: &str,
+        step: impl Future<Output = anyhow::Result<T>>,
+    ) -> Result<(), String> {
+        match tokio::time::timeout(NO_BOUND, step).await {
+            Err(_) => Err(format!(
+                "{what}: still waiting for the worker after {} s",
+                NO_BOUND.as_secs()
+            )),
+            Ok(Err(e)) if e.is::<NotAnswered>() => Ok(()),
+            Ok(other) => Err(format!("{what}: {other:?}, expected no answer")),
+        }
+    }
+
+    /// Asks `now` until it is `wanted`, for up to 5 s.
+    async fn until<F>(what: &str, wanted: usize, now: impl Fn() -> F) -> Result<(), String>
+    where
+        F: Future<Output = Result<usize, RequestError>>,
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let found = now().await.map_err(|e| e.to_string())?;
+            if found == wanted {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() > deadline {
+                return Err(format!("{what}: {found}, expected {wanted}"));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// The first track of a join, unanswered: the person's message ends, and
+    /// the producer the worker made is closed when its answer comes, and is
+    /// recorded nowhere. The next produce works.
+    #[test]
+    fn a_produce_that_is_not_answered_ends_and_its_producer_is_closed_unrecorded() {
+        on_two_threads(|| async {
+            let (mut rm, rid, ..) = one_camera_one_viewer().await?;
+            answer_soon(&mut rm)?;
+            let transport = rm
+                .participant(&rid, &conn(1), |p| p.send_transport.clone())
+                .ok_or("the viewer")?;
+            let in_the_worker = || {
+                let transport = transport.clone();
+                async move { transport.dump().await.map(|d| d.producer_ids.len()) }
+            };
+            let viewer = conn(1);
+            let produce = |ssrc| {
+                let parameters = rtp_parameters(MediaKind::Audio, ssrc);
+                rm.produce(&rid, &viewer, MediaKind::Audio, parameters, "audio".into())
+            };
+
+            let held = rm.hold_answers("produce");
+            unanswered("the produce", produce(3000)).await?;
+            until("producers in the worker, its answer held", 1, in_the_worker).await?;
+            if !rm.producer_states(&rid, &viewer).is_empty() {
+                return Err("a producer was recorded though its answer never came".into());
+            }
+
+            drop(held);
+            until("producers in the worker, answered late", 0, in_the_worker).await?;
+            if !rm.producer_states(&rid, &viewer).is_empty() {
+                return Err("a late producer was recorded".into());
+            }
+
+            produce(3001)
+                .await
+                .map_err(|e| format!("the next produce: {e}"))?;
+            match rm.producer_states(&rid, &viewer).len() {
+                1 => Ok(()),
+                n => Err(format!("{n} producers recorded, expected the second one")),
+            }
+        });
+    }
+
+    /// The same with no answer held back: bursts of produces, given up while
+    /// the worker is at them. A request taken back at that moment would leave a
+    /// producer in the worker that nothing on this side can close.
+    #[test]
+    fn a_request_given_up_on_its_way_leaves_nothing_in_the_worker() {
+        on_two_threads(|| async {
+            let (mut rm, rid, ..) = one_camera_one_viewer().await?;
+            Arc::get_mut(&mut rm)
+                .ok_or("the manager is shared")?
+                .answers
+                .within = Duration::from_millis(1);
+            let transport = rm
+                .participant(&rid, &conn(1), |p| p.send_transport.clone())
+                .ok_or("the viewer")?;
+            let in_the_worker = || {
+                let transport = transport.clone();
+                async move { transport.dump().await.map(|d| d.producer_ids.len()) }
+            };
+
+            let (mut answered, mut given_up) = (0, 0);
+            for burst in 0..20 {
+                let produces: Vec<_> = (0..100)
+                    .map(|n| {
+                        let rm = rm.clone();
+                        let parameters = rtp_parameters(MediaKind::Audio, 10_000 + burst * 100 + n);
+                        tokio::spawn(async move {
+                            let audio = MediaKind::Audio;
+                            rm.produce(&rid, &conn(1), audio, parameters, "audio".into())
+                                .await
+                        })
+                    })
+                    .collect();
+                for produce in produces {
+                    match produce.await.map_err(|e| e.to_string())? {
+                        Ok(_) => answered += 1,
+                        Err(e) if e.is::<NotAnswered>() => given_up += 1,
+                        Err(e) => return Err(format!("a produce: {e}")),
+                    }
+                }
+            }
+            if given_up == 0 {
+                return Err("no produce was given up, so nothing was shown".into());
+            }
+            until("producers in the worker", answered, in_the_worker).await?;
+            match rm.producer_states(&rid, &conn(1)).len() {
+                n if n == answered => Ok(()),
+                n => Err(format!("{n} producers recorded, {answered} were answered")),
+            }
+        });
+    }
+
+    /// A consume, unanswered: it ends, it gives the viewer's turn back, so the
+    /// report behind it is applied, and its late consumer is closed and not
+    /// recorded.
+    #[test]
+    fn a_consume_that_is_not_answered_gives_the_turn_back_and_records_nothing() {
+        on_two_threads(|| async {
+            let (mut rm, rid, caps, camera) = one_camera_one_viewer().await?;
+            answer_soon(&mut rm)?;
+            let transport = rm
+                .participant(&rid, &conn(1), |p| p.recv_transport.clone())
+                .ok_or("the viewer")?;
+            let in_the_worker = || {
+                let transport = transport.clone();
+                async move { transport.dump().await.map(|d| d.consumer_ids.len()) }
+            };
+            let viewer = conn(1);
+
+            let held = rm.hold_answers("consume");
+            unanswered("the consume", rm.consume(&rid, &viewer, camera, &caps)).await?;
+            match tokio::time::timeout(NO_BOUND, rm.apply_view(&rid, &viewer, 1, vec![], 49)).await
+            {
+                Ok(ViewOutcome::Applied { .. }) => {}
+                other => return Err(format!("the report behind the consume: {other:?}")),
+            }
+
+            until(
+                "consumers in the worker, their answer held",
+                1,
+                in_the_worker,
+            )
+            .await?;
+            drop(held);
+            until("consumers in the worker, answered late", 0, in_the_worker).await?;
+            if rm.consumer_handles(&rid, &viewer) != 0 {
+                return Err("a late consumer was recorded".into());
+            }
+
+            rm.consume(&rid, &viewer, camera, &caps)
+                .await
+                .map_err(|e| format!("the next consume: {e}"))?;
+            match rm.consumer_handles(&rid, &viewer) {
+                1 => Ok(()),
+                n => Err(format!("{n} consumers recorded, expected the second one")),
+            }
+        });
+    }
+
+    /// A report the worker does not answer ends too, and what its consumers
+    /// were left at is not taken from their flags: the next report sets them
+    /// again, and the one after it finds nothing to do.
+    #[test]
+    fn a_report_that_is_not_answered_is_set_again_by_the_next_one() {
+        on_two_threads(|| async {
+            let (mut rm, rid, caps, camera) = one_camera_one_viewer().await?;
+            let viewer = conn(1);
+            rm.consume(&rid, &viewer, camera, &caps)
+                .await
+                .map_err(|e| format!("consume: {e}"))?;
+            answer_soon(&mut rm)?;
+            let report = |seq| rm.apply_view(&rid, &viewer, seq, vec![(camera, (320, 240))], 49);
+
+            let held = rm.hold_answers("view");
+            match tokio::time::timeout(NO_BOUND, report(1)).await {
+                Ok(ViewOutcome::NotAnswered) => {}
+                other => return Err(format!("the report, unanswered: {other:?}")),
+            }
+            drop(held);
+            for (seq, resumed) in [(2, 1), (3, 0)] {
+                let outcome = report(seq).await;
+                if outcome != (ViewOutcome::Applied { resumed, paused: 0 }) {
+                    return Err(format!(
+                        "report {seq}: {outcome:?}, expected {resumed} resumed"
+                    ));
+                }
+            }
+            Ok(())
+        });
+    }
+
+    /// The wait for the viewer's turn is part of the bound: a turn that does
+    /// not come ends a consume and a report as an answer that does not.
+    #[test]
+    fn a_turn_that_does_not_come_ends_the_wait_for_it() {
+        on_two_threads(|| async {
+            let (mut rm, rid, caps, camera) = one_camera_one_viewer().await?;
+            answer_soon(&mut rm)?;
+            let ops = rm
+                .participant(&rid, &conn(1), |p| p.ops.clone())
+                .ok_or("the viewer")?;
+            let _turn = ops.lock().await;
+            unanswered("the consume", rm.consume(&rid, &conn(1), camera, &caps)).await?;
+            match tokio::time::timeout(NO_BOUND, rm.apply_view(&rid, &conn(1), 1, vec![], 49)).await
+            {
+                Ok(ViewOutcome::NotAnswered) => Ok(()),
+                other => Err(format!("the report: {other:?}")),
+            }
+        });
+    }
+
+    /// The two steps of a `media:join`, unanswered: the room is not there and
+    /// nobody is seated in it, and the late router and transports are closed.
+    #[test]
+    fn a_join_that_is_not_answered_leaves_no_room_no_seat_and_nothing_in_the_worker() {
+        on_two_threads(|| async {
+            let mut rm = manager().await?;
+            answer_soon(&mut rm)?;
+            let rid = ObjectId::new();
+            let worker = rm.worker_pool.get_worker().clone();
+            let routers = || {
+                let worker = worker.clone();
+                async move { worker.dump().await.map(|d| d.router_ids.len()) }
+            };
+            let held = rm.hold_answers("create_router");
+            unanswered("the room", rm.create_room(rid)).await?;
+            if rm.has_room(&rid) {
+                return Err("a room was recorded though its answer never came".into());
+            }
+            drop(held);
+            until("routers in the worker, answered late", 0, routers).await?;
+            if rm.has_room(&rid) {
+                return Err("a late room was recorded".into());
+            }
+
+            rm.create_room(rid).await.map_err(|e| e.to_string())?;
+            let router = rm
+                .rooms
+                .get(&rid)
+                .map(|room| room.router.clone())
+                .ok_or("the room")?;
+            let transports = || {
+                let router = router.clone();
+                async move { router.dump().await.map(|d| d.transport_ids.len()) }
+            };
+            let held = rm.hold_answers("create_transports");
+            unanswered(
+                "the seat",
+                rm.create_transports(rid, ObjectId::new(), conn(0), true),
+            )
+            .await?;
+            until("transports in the worker, their answer held", 2, transports).await?;
+            drop(held);
+            until("transports in the worker, answered late", 0, transports).await?;
+            if rm.get_connection_room(&conn(0)).is_some() || !rm.connection_ids(&rid).is_empty() {
+                return Err("a seat was recorded with late transports".into());
+            }
+            Ok(())
+        });
+    }
+
+    /// The other two steps a person's message waits for, unanswered: a
+    /// transport's connect, and the owner's pause of a track, which says that
+    /// the track is theirs all the same.
+    #[test]
+    fn a_connect_and_a_pause_that_are_not_answered_end() {
+        on_two_threads(|| async {
+            let (mut rm, rid, _, camera) = one_camera_one_viewer().await?;
+            answer_soon(&mut rm)?;
+            let sender = conn(0);
+            let transport = rm
+                .participant(&rid, &sender, |p| p.send_transport.id().to_string())
+                .ok_or("the sender")?;
+            let dtls: DtlsParameters = serde_json::from_value(serde_json::json!({
+                "role": "client",
+                "fingerprints": [{ "algorithm": "sha-256", "value": vec!["AB"; 32].join(":") }],
+            }))
+            .map_err(|e| e.to_string())?;
+            let _connects = rm.hold_answers("connect_transport");
+            unanswered(
+                "the connect",
+                rm.connect_transport(&rid, &sender, &transport, dtls),
+            )
+            .await?;
+            let _pauses = rm.hold_answers("producer_pause");
+            let pause = rm.set_producer_paused(&rid, &sender, &camera, true);
+            match tokio::time::timeout(NO_BOUND, pause).await {
+                Ok(Err(NotAnswered)) => Ok(()),
+                other => Err(format!("the pause: {other:?}")),
+            }
         });
     }
 }

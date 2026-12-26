@@ -91,7 +91,7 @@ actively pruning its predecessor epoch's stale records). Envelope:
 ```
 
 - Request/reply with correlation ids; deadlines 2 s (5 s for
-  router-creating media ops). **The RPC deadline is the ACTIVE failure
+  the media ops that wait for the owner's media worker). **The RPC deadline is the ACTIVE failure
   detector**: expiry ⇒ owner presumed dead ⇒ compare-DEL the record acted
   on + subsystem fallback. Directory TTLs are the passive backstop;
   `pod-alive` is advisory (metrics/fast-fail), never the primary detector.
@@ -424,7 +424,7 @@ sequenceDiagram
 | a script that Redis lost in a restart | ≤ 3 × 3 s | the crate sends `EVALSHA`, and on `NOSCRIPT` sends `SCRIPT LOAD` and `EVALSHA` again, each bounded |
 | `claim_nx` | ≤ 4 × 3 s | `SET NX` then `GET`, sent once more when the holder vanished in between (`crates/core/src/cluster/directory.rs:116`) |
 | a request that awaits k commands one after another | ≤ k × 3 s | the paths below that loop |
-| a bus request | ≤ 3 s + its deadline (2 s, 5 s for a router-creating media op) | the request PUBLISH (`crates/core/src/cluster/bus.rs:233`) is awaited before the deadline starts (`:244`) |
+| a bus request | ≤ 3 s + its deadline (2 s, 5 s for a media op that waits for the owner's worker) | the request PUBLISH (`crates/core/src/cluster/bus.rs:233`) is awaited before the deadline starts (`:244`) |
 | Redis answering again → the server using it again | ≤ 8 s | an attempt in flight ends at its 3 s bound, then at most a 5 s wait (`REPLACE_WAIT_MAX`, `redis_conn.rs:67`); measured 2.8 s |
 | Redis listening again after a refusal → the server using it again | ≤ 5 s + one attempt | a refused attempt fails at once, then at most a 5 s wait |
 
@@ -560,8 +560,8 @@ connected 3 times in 10 s, and the relay's gave up after 3.0 s.
 - **Fan-out.** The events published between the connection going deaf and the new subscription do
   not reach that pod's sockets: at-most-once, as on any reconnect, but bounded now. None arrives
   twice.
-- **Bus.** A request to this pod in the gap ends at its deadline (2 s, 5 s for a router-creating
-  media op), and the requester treats this pod as gone, as in the table above; a reply due to this
+- **Bus.** A request to this pod in the gap ends at its deadline (2 s, 5 s for a media op
+  that waits for the owner's worker), and the requester treats this pod as gone, as in the table above; a reply due to this
   pod in the gap ends its own request at its deadline. A request is handled once or not at all. A
   false verdict would cost about 1 s plus a connect, so the tests hold the other side too: a healthy
   Redis whose replies are slowed by 1.5 s every 37 s, for 3 min at the default interval, and by

@@ -36,6 +36,13 @@ export interface RoomClosed {
   reason?: string
 }
 
+/** The messages this page waits for after a command, by the command (#5302). */
+const ANSWERS_TO: Record<string, string[]> = {
+  'media:join': ['media:router_capabilities', 'media:transport_created'],
+  'media:produce': ['media:produce_result'],
+  'media:consume': ['media:consumer_created'],
+}
+
 interface RemoteStream {
   userId: string
   connectionId: string
@@ -215,6 +222,7 @@ export const useConferenceStore = defineStore('conference', () => {
     ws.onMediaMessage('media:peer_left', handlePeerLeft)
     ws.onMediaMessage('media:producer_closed', handleProducerClosed)
     ws.onMediaMessage('media:producer_paused', handleProducerPaused)
+    ws.onMediaMessage('media:error', handleMediaError)
 
     let capabilitiesPromise = ws.waitForMessage('media:router_capabilities')
     let transportPromise = ws.waitForMessage('media:transport_created')
@@ -242,8 +250,7 @@ export const useConferenceStore = defineStore('conference', () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let transportMsg: any
     try {
-      capsMsg = await capabilitiesPromise
-      transportMsg = await transportPromise
+      ;[capsMsg, transportMsg] = await Promise.all([capabilitiesPromise, transportPromise])
     } catch (e) {
       // Field 2026-08-04: a join sent into a half-dead socket ("Connection
       // reset without closing handshake" — mobile radio blips, pod rolls)
@@ -270,8 +277,7 @@ export const useConferenceStore = defineStore('conference', () => {
       capabilitiesPromise = ws.waitForMessage('media:router_capabilities')
       transportPromise = ws.waitForMessage('media:transport_created')
       ws.send('media:join', joinData)
-      capsMsg = await capabilitiesPromise
-      transportMsg = await transportPromise
+      ;[capsMsg, transportMsg] = await Promise.all([capabilitiesPromise, transportPromise])
       console.warn('[conference] join retry succeeded on the reconnected socket')
     }
     stopIfLeft()
@@ -447,6 +453,19 @@ export const useConferenceStore = defineStore('conference', () => {
     // new view client's video paused until a report names it.
     scheduleView()
     startViewResend()
+  }
+
+  /**
+   * #5302 — the server says that a command failed, and why. One that names the
+   * command (`request`) ends the wait for its answer now, with the server's
+   * words, and not at the end of the page's 10 s with none. One that names
+   * nothing (an older server, a join refused, too many frames) is logged, and
+   * the page waits on.
+   */
+  function handleMediaError(data: { message?: string; request?: string } | undefined) {
+    console.warn('[conference] the server answered with an error:', data)
+    const why = new Error(data?.message || 'The media server refused the command')
+    for (const answer of ANSWERS_TO[data?.request ?? ''] ?? []) useWsStore().failWait(answer, why)
   }
 
   async function produceLocalMedia() {
@@ -842,6 +861,7 @@ export const useConferenceStore = defineStore('conference', () => {
     ws.offMediaMessage('media:peer_left')
     ws.offMediaMessage('media:producer_closed')
     ws.offMediaMessage('media:producer_paused')
+    ws.offMediaMessage('media:error')
 
     // The screen share's producer closed with the rest: sharing again needs
     // the person's own click (`getDisplayMedia` asks for a gesture).
