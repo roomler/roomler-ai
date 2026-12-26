@@ -55,6 +55,7 @@
 
 #![cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
 
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -213,6 +214,26 @@ impl Inner {
 /// it: read at each question.
 pub(super) struct Display {
     var: Var,
+    /// Read by the cells only, until the panel asks it.
+    #[allow(dead_code)]
+    server: Server,
+}
+
+/// Whose X server the panel may be on: how the account behind a connection is
+/// read, and the daemon's own.
+#[allow(dead_code)]
+struct Server {
+    uid: fn(&UnixStream) -> std::io::Result<u32>,
+    own: u32,
+}
+
+impl Server {
+    fn ours() -> Self {
+        Self {
+            uid: |_| Err(std::io::ErrorKind::Unsupported.into()),
+            own: 0,
+        }
+    }
 }
 
 /// One variable of an environment, by its name.
@@ -222,6 +243,7 @@ impl Display {
     fn ours() -> Self {
         Self {
             var: Box::new(|name| std::env::var(name).ok()),
+            server: Server::ours(),
         }
     }
 
@@ -782,8 +804,10 @@ fn paint<C: Connection>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Display, Inner, display_is_our_own_virtual_desktop};
+    use super::{Display, Inner, Server, Surface as _, display_is_our_own_virtual_desktop};
+    use crate::indicator::NotShown;
     use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
     use std::os::linux::net::SocketAddrExt as _;
     use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
     use std::sync::Arc;
@@ -878,7 +902,10 @@ mod tests {
 
     impl Onlooker {
         fn new() -> Self {
-            let (conn, screen) = x11rb::connect(None).expect("a second X connection");
+            Self::of(None)
+        }
+        fn of(display: Option<&str>) -> Self {
+            let (conn, screen) = x11rb::connect(display).expect("a second X connection");
             Self(conn, screen)
         }
         fn sees_the_panel(&self) -> bool {
@@ -919,16 +946,26 @@ mod tests {
     }
 
     /// A display of a test's own, by its number: a socket that counts the
-    /// connections made and open.
+    /// connections made and open, and the bytes a server that never answers
+    /// was sent.
     struct Socket {
         number: u32,
         made: Arc<AtomicUsize>,
         open: Arc<AtomicUsize>,
+        heard: Arc<AtomicUsize>,
+        file: Option<String>,
+    }
+
+    impl Drop for Socket {
+        fn drop(&mut self) {
+            if let Some(file) = &self.file {
+                let _ = std::fs::remove_file(file);
+            }
+        }
     }
 
     impl Socket {
         fn new(behind: Behind) -> Self {
-            let lane = (behind != Behind::Nobody).then(lanes_socket);
             // An abstract name, which an X client tries first: it needs no file
             // in `/tmp/.X11-unix`, and it ends with the process.
             let (number, listener) = (20_000..60_000)
@@ -938,18 +975,40 @@ mod tests {
                     Some((number, UnixListener::bind_addr(&name).ok()?))
                 })
                 .expect("a free display number");
+            Self::serve(number, listener, None, behind)
+        }
+
+        /// The file of display `number`, which an X client tries when the
+        /// abstract name does not do. Its folder is the lane's X server's.
+        fn file(number: u32, behind: Behind) -> Self {
+            let file = format!("/tmp/.X11-unix/X{number}");
+            let _ = std::fs::remove_file(&file);
+            let listener = UnixListener::bind(&file).expect("the display's file");
+            Self::serve(number, listener, Some(file), behind)
+        }
+
+        fn serve(
+            number: u32,
+            listener: UnixListener,
+            file: Option<String>,
+            behind: Behind,
+        ) -> Self {
+            let lane = (behind != Behind::Nobody).then(lanes_socket);
             let socket = Self {
                 number,
                 made: Arc::default(),
                 open: Arc::default(),
+                heard: Arc::default(),
+                file,
             };
             let (made, open) = (socket.made.clone(), socket.open.clone());
+            let heard = socket.heard.clone();
             std::thread::spawn(move || {
                 for client in listener.incoming() {
                     let mut client = client.unwrap();
                     made.fetch_add(1, SeqCst);
                     open.fetch_add(1, SeqCst);
-                    let (open, lane) = (open.clone(), lane.clone());
+                    let (open, lane, heard) = (open.clone(), lane.clone(), heard.clone());
                     std::thread::spawn(move || {
                         if let Some(lane) = lane {
                             let server = UnixStream::connect(lane).unwrap();
@@ -963,7 +1022,10 @@ mod tests {
                             }
                             let _ = server.shutdown(std::net::Shutdown::Both);
                         } else {
-                            let _ = std::io::copy(&mut client, &mut std::io::sink());
+                            let mut some = [0; 512];
+                            while let Ok(n @ 1..) = client.read(&mut some) {
+                                heard.fetch_add(n, SeqCst);
+                            }
                         }
                         open.fetch_sub(1, SeqCst);
                     });
@@ -1018,8 +1080,58 @@ mod tests {
                 "XDG_SESSION_TYPE" => Some(session_type.into()),
                 _ => None,
             }),
+            server: Server::ours(),
         }
     }
+
+    /// The X display `:number` over TCP alone: a listener on its port that
+    /// never answers, and counts who connects.
+    struct Tcp {
+        number: u16,
+        made: Arc<AtomicUsize>,
+    }
+
+    impl Tcp {
+        fn new() -> Self {
+            // Below every [`Socket`]'s number, and below the ports a client
+            // is given.
+            let (number, v4) = (12_000..19_000)
+                .find_map(|number| {
+                    let port = (Ipv4Addr::LOCALHOST, 6000 + number);
+                    Some((number, TcpListener::bind(port).ok()?))
+                })
+                .expect("a free port");
+            let made = Arc::new(AtomicUsize::new(0));
+            // `localhost` may name either address, and a client tries both.
+            let v6 = TcpListener::bind((Ipv6Addr::LOCALHOST, 6000 + number)).ok();
+            for listener in [Some(v4), v6].into_iter().flatten() {
+                let made = made.clone();
+                std::thread::spawn(move || {
+                    let mut held = Vec::new();
+                    for client in listener.incoming() {
+                        made.fetch_add(1, SeqCst);
+                        held.push(client);
+                    }
+                });
+            }
+            Self { number, made }
+        }
+    }
+
+    /// What `f` logs on this thread, with what it returned.
+    fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+        let log = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(log.clone()).finish();
+        let out = roomler_log_capture::with_default(subscriber, f);
+        (out, log.text())
+    }
+
+    /// A display's server read as an account that is neither this daemon's nor
+    /// root's.
+    const NOT_OURS: Server = Server {
+        uid: |_| Ok(4321),
+        own: 1000,
+    };
 
     fn lanes_display() -> String {
         std::env::var("DISPLAY").expect("the lane's DISPLAY")
@@ -1275,6 +1387,134 @@ mod tests {
         assert!(!admitted.0.sees_the_panel());
         assert!(soon(|| socket.count() == (1, 0)), "its connection stands");
         println!("x11-real: a panel the X server never put up was not said to be up");
+    }
+
+    /// #2029 — the panel uses its display's local socket, and nothing else: a
+    /// display that only a TCP port answers, by its number or by a host's
+    /// name, and one that nothing answers, are refused at once and never
+    /// connected to. The same for the kill switch's connect at the start.
+    #[test]
+    fn a_display_with_no_local_socket_is_refused_at_once() {
+        let tcp = Tcp::new();
+        for display in [
+            format!(":{}", tcp.number),
+            format!("localhost:{}", tcp.number),
+            // No other cell's number either.
+            ":19500".to_string(),
+        ] {
+            let asked = Instant::now();
+            let panel = started(desktop("x11", display.clone()), true).expect("the panel starts");
+            assert_eq!(ask(&panel, question("a")), Err(NotShown::NoPanel));
+            let took = asked.elapsed();
+            assert_eq!(tcp.made.load(SeqCst), 0, "{display}: connected over TCP");
+            assert!(took < Duration::from_secs(1), "{display}: {took:?}");
+            assert!(started(desktop("x11", display.clone()), false).is_none());
+            assert_eq!(tcp.made.load(SeqCst), 0, "{display}: at the start");
+        }
+    }
+
+    /// #2029 — the panel uses the session's own X server. One that is not is
+    /// sent nothing, no cookie and no byte of the X protocol, and the question
+    /// goes to the next surface at once, with one warning. The same for the
+    /// kill switch's connect at the start.
+    #[test]
+    fn a_server_that_is_not_the_sessions_own_gets_no_panel() {
+        let socket = Socket::new(Behind::Nobody);
+        let display = || Display {
+            server: NOT_OURS,
+            ..socket.display("x11")
+        };
+        let asked = Instant::now();
+        let panel = started(display(), true).expect("the panel starts");
+        assert_eq!(ask(&panel, question("a")), Err(NotShown::NoPanel));
+        assert!(asked.elapsed() < Duration::from_secs(1), "it waited for it");
+        assert!(started(display(), false).is_none(), "at the start");
+        let (opened, log) = logged(|| display().open());
+        assert!(opened.is_err());
+        assert_eq!(log.matches("WARN").count(), 1, "{log}");
+        assert!(soon(|| socket.count().1 == 0), "a connection stands");
+        assert_eq!(socket.heard.load(SeqCst), 0, "it was sent something");
+    }
+
+    /// #2029 — the abstract name of a display, then its file: where the first
+    /// is not the session's own server, the panel is on the second, and where
+    /// neither is there is no panel, with one warning for the two.
+    #[test]
+    fn a_displays_file_is_asked_after_its_abstract_name() {
+        if !on_the_x11_lane() {
+            return;
+        }
+        let admitted = Admitted::new();
+        let name = Socket::new(Behind::Nobody);
+        let file = Socket::file(name.number, Behind::TheLane);
+        let first_is_not = || Display {
+            server: Server {
+                uid: |server| {
+                    let abstract_name = server.peer_addr()?.as_abstract_name().is_some();
+                    Ok(if abstract_name { 4321 } else { 1000 })
+                },
+                own: 1000,
+            },
+            ..name.display("x11")
+        };
+        let panel = started(first_is_not(), true).expect("the panel starts");
+        assert_eq!(ask(&panel, question("a")), Ok(()));
+        assert!(admitted.0.sees_the_panel());
+        assert_eq!((name.heard.load(SeqCst), file.count()), (0, (1, 1)));
+        panel.dismiss("a");
+        assert!(soon(|| !admitted.0.sees_the_panel()));
+        let (opened, log) = logged(|| first_is_not().open());
+        assert!(opened.is_ok(), "{opened:?}");
+        assert_eq!(log.matches("WARN").count(), 0, "{log}");
+        drop(opened);
+
+        let neither_is = Display {
+            server: NOT_OURS,
+            ..name.display("x11")
+        };
+        let (opened, log) = logged(|| neither_is.open());
+        assert!(opened.is_err());
+        assert_eq!(log.matches("WARN").count(), 1, "{log}");
+        assert!(soon(|| file.count().0 == 3), "the file was not asked");
+        println!("x11-real: the panel came up on the display's file");
+    }
+
+    /// #2029 — the same with nothing stood in: a real X server that lets every
+    /// local client in and is not the session's own, which CI's X11 step
+    /// starts and names in `ROOMLERD_TEST_X11_NOT_OURS`.
+    #[test]
+    fn a_real_server_that_is_not_the_sessions_own_gets_no_panel() {
+        let Ok(display) = std::env::var("ROOMLERD_TEST_X11_NOT_OURS") else {
+            eprintln!("ROOMLERD_TEST_X11_NOT_OURS unset — skipping (the Xvfb lane sets it)");
+            return;
+        };
+        let onlooker = Onlooker::of(Some(&display));
+        let panel = started(desktop("x11", display.clone()), true).expect("the panel starts");
+        assert_eq!(ask(&panel, question("a")), Err(NotShown::NoPanel));
+        assert!(!onlooker.sees_the_panel());
+        assert!(started(desktop("x11", display), false).is_none());
+        println!("x11-real: a server that is not the session's own got no panel");
+    }
+
+    /// #2029 — a real X server that root runs, as a display manager may run
+    /// the session's, takes the panel. CI's X11 step starts it and names it in
+    /// `ROOMLERD_TEST_X11_ROOTS`.
+    #[test]
+    fn a_real_server_that_root_runs_takes_the_panel() {
+        let Ok(display) = std::env::var("ROOMLERD_TEST_X11_ROOTS") else {
+            eprintln!("ROOMLERD_TEST_X11_ROOTS unset — skipping (the Xvfb lane sets it)");
+            return;
+        };
+        let onlooker = Onlooker::of(Some(&display));
+        for per_question in [true, false] {
+            let panel =
+                started(desktop("x11", display.clone()), per_question).expect("the panel starts");
+            assert_eq!(ask(&panel, question("a")), Ok(()));
+            assert!(soon(|| onlooker.sees_the_panel()));
+            panel.dismiss("a");
+            assert!(soon(|| !onlooker.sees_the_panel()));
+        }
+        println!("x11-real: a server that root runs took the panel");
     }
 
     /// #2029 — an X server that takes the connection and never answers it
