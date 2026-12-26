@@ -927,6 +927,36 @@ impl PathMonitor {
             .is_some_and(|until| until > now)
     }
 
+    /// Everything this monitor remembers is `by` older.
+    #[cfg(test)]
+    pub(crate) fn test_age(&mut self, by: Duration) {
+        for p in self.peers.values_mut() {
+            for t in &mut p.tiers {
+                if let Some(pen) = &mut t.penalty {
+                    pen.at -= by;
+                }
+            }
+            for at in [
+                &mut p.last_lan_attempt,
+                &mut p.last_upward_attempt,
+                &mut p.relayed_instead_until,
+                &mut p.relayed_instead_at,
+                &mut p.hysteresis.last_switch,
+            ] {
+                *at = at.map(|at| at - by);
+            }
+        }
+    }
+
+    /// What the runtime dials next is dialled at once.
+    #[cfg(test)]
+    pub(crate) fn test_forget_attempts(&mut self, peer: &ObjectId) {
+        if let Some(p) = self.peers.get_mut(peer) {
+            p.last_lan_attempt = None;
+            p.last_upward_attempt = None;
+        }
+    }
+
     // -- the decision --------------------------------------------------------
 
     /// Eligibility-plane query: may `tier` be attempted for this peer now?
