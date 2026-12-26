@@ -57,6 +57,16 @@ sequenceDiagram
   `createRelAccumulator`). A high-DPI mouse moving slowly reports fractions, and rounding each one away
   would stall it. A fractional `mouse_rel` is a viewer bug: it does not parse, and the agent drops it
   with a debug line, as it drops any frame it cannot read.
+- **Each count once** (#5272). Chrome, Edge and Firefox tell the same motion twice: at once as `pointerrawupdate`,
+  and with the next frame as `pointermove`. The viewer takes the raw event where it carries a movement and the
+  move elsewhere ([`relativeMouse.ts:188`](../ui/src/composables/relativeMouse.ts#L188) `createMotionOnce`), so a
+  count goes out at once, and one time. Until #5272 it added up both, and the host's pointer went twice as far as
+  the mouse. Relative mode is half as fast since then as people were used to: whoever turned a game's
+  sensitivity down to make up for it has to turn it up again.
+  - ⚠️ That a browser has the raw event is not enough: Firefox 140 to 147 fires it with no movement in it.
+  - ⚠️ Chrome can send a raw event after the move that already holds its motion. The totals of the two agree,
+    the shares of one frame do not, so don't correct one by the other at each move: the pointer would jump
+    ahead and come back.
 - **A click must not move the pointer.** `mouse_button` carries a position, and every backend moves there
   before the button. In relative mode the viewer has no position to send, because the host app owns the
   cursor. So it presses with `mouse_press` and releases with `mouse_release`, neither of which moves.

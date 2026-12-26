@@ -131,7 +131,7 @@ P6 drives sends from a timer instead (`useRemoteControl.ts:7723`
 `INPUT_MOVE_GAP_MS`, `:7723` `schedulePendingMove`): send immediately when the
 min-gap has elapsed, else arm one `setTimeout` for the remainder; latest position
 wins. 8 ms ≈ a 125 Hz ceiling at ~60 B/message — noise even on a constrained
-relay. Where the browser supports it (Chromium), `pointerrawupdate` feeds the
+relay. Where the browser supports it (all but Safari), `pointerrawupdate` feeds the
 coalescer at device rate between rAF-aligned moves, so the freshest position is
 always queued (`useRemoteControl.ts:13772`). The gap is a per-browser knob,
 0 to 16 ms (`roomler-rc-input-gap`, `:2887` `storedInputGapMs`, from FR-98 C3); the

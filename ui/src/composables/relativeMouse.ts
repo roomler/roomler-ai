@@ -168,3 +168,81 @@ export function shouldAutoEnterRelative(s: AutoEnterState): boolean {
 export function relativeButtonMessage(btn: string, down: boolean): Record<string, unknown> {
   return down ? { t: 'mouse_press', btn } : { t: 'mouse_release', btn }
 }
+
+/** How many moves in a row may be newer than every raw event before the raw
+ *  events count as silent. Chrome sends one now and then. */
+const RAW_SILENT_MOVES = 3
+
+/** #5272 — how much of each event is motion not told yet, so that each count of
+ *  the mouse goes out once. A browser tells the same motion twice, at once as
+ *  `pointerrawupdate` and with the next frame as `pointermove`. Give it every
+ *  event of the surface, outside relative mode too: the lock can come between
+ *  the two that tell one motion.
+ *
+ *  The raw events tell it where they carry a movement, the moves elsewhere.
+ *  ⚠️ That a browser has the raw event is not enough: Firefox 140 to 147 fires
+ *  it with no movement.
+ *  ⚠️ Don't correct the sum at each move by the raw events since the last one.
+ *  Chrome can send a raw event after the move that already holds its motion, so
+ *  only the totals agree, and the pointer would jump ahead and come back. */
+export function createMotionOnce(): (
+  ev: Pick<PointerEvent, 'type' | 'pointerType' | 'movementX' | 'movementY' | 'timeStamp'>,
+) => { dx: number; dy: number } {
+  let byRaw = false
+  /** How new the newest motion is that the raw events told, and the moves. */
+  let rawAt = Number.NEGATIVE_INFINITY
+  let movesAt = Number.NEGATIVE_INFINITY
+  /** What the moves hold beyond the raw events, and for how many moves now no
+   *  raw event came. */
+  let openX = 0
+  let openY = 0
+  let silent = 0
+  /** How far the raw events moved since the last move. */
+  let since = 0
+  const none = { dx: 0, dy: 0 }
+  return ({ type, pointerType, movementX: dx, movementY: dy, timeStamp: at }) => {
+    if (!dx && !dy) return none
+    const raw = type === 'pointerrawupdate'
+    // No raw event tells the first step of a finger.
+    if (pointerType !== 'mouse') return raw ? none : { dx, dy }
+    if (raw) {
+      if (!byRaw) {
+        // A move that went out holds this motion.
+        if (at <= movesAt) return none
+        byRaw = true
+        openX = openY = 0
+      }
+      rawAt = at
+      silent = 0
+      since += Math.abs(dx) + Math.abs(dy)
+      openX -= dx
+      openY -= dy
+      return { dx, dy }
+    }
+    if (!byRaw) {
+      movesAt = at
+      return { dx, dy }
+    }
+    openX += dx
+    openY += dy
+    // At the same moment both have told everything. Else one is ahead, by a
+    // frame at most: without that limit, two that differ in size and never
+    // carry the same time would pile up a jump, for a silence to let out.
+    if (at === rawAt) openX = openY = 0
+    else if (since) {
+      const most = since + Math.abs(dx) + Math.abs(dy)
+      openX = Math.min(most, Math.max(-most, openX))
+      openY = Math.min(most, Math.max(-most, openY))
+    }
+    since = 0
+    if (at <= rawAt) {
+      silent = 0
+      return none
+    }
+    silent += 1
+    if (silent < RAW_SILENT_MOVES) return none
+    byRaw = false
+    movesAt = at
+    return { dx: openX, dy: openY }
+  }
+}
