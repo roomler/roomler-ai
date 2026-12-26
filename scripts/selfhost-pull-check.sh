@@ -24,6 +24,74 @@ bad() {
   FAIL=1
 }
 
+# The ports the compose file publishes that lie where Linux takes an outgoing
+# connection's port from (32768-60999): the media ports and the relay's.
+MEDIA=40000-40031
+RELAY=49152-49252
+SUDO=""
+[ "$(id -u)" = 0 ] || SUDO=sudo
+CROWD=()
+trap '[ ${#CROWD[@]} = 0 ] || kill "${CROWD[@]}" 2>/dev/null' EXIT
+
+# The document's lines for a host whose connections could take one of them ("Ports a
+# connection of the host can take"). First, because a connection that already has one
+# keeps it.
+RESERVED=/proc/sys/net/ipv4/ip_local_reserved_ports
+SYSCTL_FILE=/etc/sysctl.d/90-roomler.conf
+say "reserved ports before this run: '$(cat "$RESERVED")'"
+echo "net.ipv4.ip_local_reserved_ports = $MEDIA,$RELAY" | $SUDO tee "$SYSCTL_FILE" >/dev/null
+$SUDO sysctl -p "$SYSCTL_FILE" || bad "the published ports could not be reserved"
+
+# holders: every socket of this machine that sits on one of those ports.
+holders() {
+  $SUDO ss -Htuanp "( sport >= :${MEDIA%-*} and sport <= :${MEDIA#*-} ) or ( sport >= :${RELAY%-*} and sport <= :${RELAY#*-} )"
+}
+
+# crowd <tcp|udp> <first> <last>: 30 outgoing connections, held until the end, that
+# took their ports from first-last. A busy host's connections land on a published port by
+# chance; 30 out of 64 ports, half of them published, do every time, unless the
+# reservation keeps them off.
+crowd() {
+  local was out ports hit p
+  was="$(cat /proc/sys/net/ipv4/ip_local_port_range)"
+  out="$(mktemp)"
+  $SUDO sysctl -qw "net.ipv4.ip_local_port_range=$2 $3"
+  python3 -c '
+import socket, sys, time
+kind = socket.SOCK_STREAM if sys.argv[1] == "tcp" else socket.SOCK_DGRAM
+far = socket.socket(socket.AF_INET, kind)
+far.bind(("127.0.0.1", 20999))
+if sys.argv[1] == "tcp":
+    far.listen(64)
+near = []
+for _ in range(30):
+    s = socket.socket(socket.AF_INET, kind)
+    s.connect(("127.0.0.1", 20999))
+    near.append(s)
+print(*sorted(s.getsockname()[1] for s in near), flush=True)
+time.sleep(3600)' "$1" > "$out" &
+  CROWD+=($!)
+  for _ in $(seq 1 50); do
+    [ -s "$out" ] && break
+    sleep 0.2
+  done
+  $SUDO sysctl -qw "net.ipv4.ip_local_port_range=$was"
+  ports="$(cat "$out")"
+  rm -f "$out"
+  [ -n "$ports" ] || { bad "the $1 connections that make this host a busy one did not open"; return; }
+  hit=""
+  for p in $ports; do
+    { [ "$p" -ge "${MEDIA%-*}" ] && [ "$p" -le "${MEDIA#*-}" ]; } ||
+      { [ "$p" -ge "${RELAY%-*}" ] && [ "$p" -le "${RELAY#*-}" ]; } || continue
+    hit+=" $p"
+  done
+  if [ -n "$hit" ]; then
+    bad "outgoing $1 connections took ports the compose file publishes:$hit"
+  else
+    say "30 outgoing $1 connections, none on a published port: $ports"
+  fi
+}
+
 # ── every image is pinned ────────────────────────────────────────────────────
 # A digest, in both compose files. The one exception is the Roomler image, whose
 # default is a tag we publish ourselves: a digest there breaks `up -d --build`,
@@ -68,8 +136,12 @@ if ! "${DC[@]}" pull --quiet; then
   exit 1
 fi
 say "pull took $(($(date +%s) - T0)) s"
+crowd tcp 40000 40063
+crowd udp 49221 49284
 if ! "${DC[@]}" up -d; then
   bad "docker compose up -d failed"
+  echo "who holds a published port:"
+  holders
   "${DC[@]}" ps -a
   "${DC[@]}" logs --tail 40
   exit 1
@@ -184,5 +256,14 @@ for v in $(docker volume ls -q | sort | comm -13 "$VOLS_BEFORE" -); do
   bad "down -v left a volume this run created: $v $(docker volume inspect "$v" --format '{{json .Labels}} {{.CreatedAt}}')"
 done
 rm -f "$ENVF" "$OVR"
+
+# ── the reservation at boot, and the document's way back from it ─────────────
+$SUDO sysctl -qw net.ipv4.ip_local_reserved_ports=
+$SUDO systemctl restart systemd-sysctl # what reads the file at boot
+[ "$(cat "$RESERVED")" = "$MEDIA,$RELAY" ] || bad "$SYSCTL_FILE does not bring the reservation back: '$(cat "$RESERVED")'"
+$SUDO rm -f "$SYSCTL_FILE"
+$SUDO sysctl -qw net.ipv4.ip_local_reserved_ports=
+[ -z "$(cat "$RESERVED")" ] || bad "the document's way back leaves ports reserved: '$(cat "$RESERVED")'"
+
 [ "$FAIL" = 0 ] && say "the documented path works on $(uname -m)"
 exit "$FAIL"
