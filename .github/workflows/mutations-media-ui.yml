@@ -1,4 +1,4 @@
-# Throwaway (#5302): the page's cells and mutations.
+# Throwaway (#5302): the page's cells and mutations, and the request that is taken back.
 name: mutations-media-ui
 on:
   push:
@@ -16,4 +16,28 @@ jobs:
       - run: cd ui && bun install --frozen-lockfile
       - run: |
           set +e
-          (cd ui && node ../mut/dbg.cjs && timeout 120 bunx vitest run src/__tests__/views/ConferenceViewNoAnswer.dbg.spec.ts -t dbg 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -aE "DBG|STEP|✓|×|Error|Tests" | head -90; rm -f src/__tests__/views/ConferenceViewNoAnswer.dbg.spec.ts)
+          T="bunx vitest run src/__tests__/views/ConferenceViewNoAnswer.spec.ts"
+          (cd ui && $T) > /tmp/o.txt 2>&1; echo "MUT none rc=$?" | tee -a /tmp/m.txt; grep -aE "✓|×|Tests " /tmp/o.txt | tee -a /tmp/m.txt
+          for m in $(node mut/mutate.cjs list ui); do
+            node mut/mutate.cjs $m || { echo "MUT $m DID NOT APPLY" | tee -a /tmp/m.txt; continue; }
+            (cd ui && $T) > /tmp/o.txt 2>&1; rc=$?
+            echo "MUT $m rc=$rc" | tee -a /tmp/m.txt
+            sed 's/\x1b\[[0-9;]*m//g' /tmp/o.txt | grep -aE "^ *×|AssertionError|Tests  " | sort -u | head -12 | tee -a /tmp/m.txt
+            git checkout -q -- ui
+          done
+          echo ======; cat /tmp/m.txt
+      - run: cd ui && bunx vue-tsc --noEmit
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - run: sudo apt-get update -q && sudo apt-get install -y -q cmake libclang-dev clang ninja-build python3-pip
+      - run: |
+          set +e; set -o pipefail
+          T="cargo test -p roomler-ai-mod-conference --lib media::room_manager"
+          for i in 1 2 3; do $T > /tmp/o.txt 2>&1; echo "MUT none rc=$? $(grep -E 'test result|^error' /tmp/o.txt | head -3 | tr '\n' ' ')" | tee -a /tmp/m.txt; grep -E "FAILED$|panicked|expected" /tmp/o.txt | head | tee -a /tmp/m.txt; done
+          node mut/mutate.cjs unit_abort
+          for i in 1 2 3; do $T > /tmp/o.txt 2>&1; echo "MUT unit_abort rc=$? $(grep -E 'test result|^error' /tmp/o.txt | head -3 | tr '\n' ' ')" | tee -a /tmp/m.txt; grep -E "FAILED$|panicked|expected" /tmp/o.txt | head | tee -a /tmp/m.txt; done
+          echo ======; cat /tmp/m.txt
