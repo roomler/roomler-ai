@@ -126,6 +126,7 @@ JSON messages, `{"type": "...", ...}`.
 | `typing:start` | Typing indicators |
 | `notification:new` / `notification:unread_count` | Notification bell |
 | `task:update` | Background-task progress |
+| `media:error` | A `media:*` command did not run: `message` says why, `request` names the command it ends, so its page stops waiting for the answer (#5302, [below](#a-media-worker-that-does-not-answer-5302)). A join that was refused is not named: its page asks once more when its own wait ends |
 
 The mediasoup signalling (`media:*`) carries router RTP capabilities, transport
 parameters, and producer/consumer ids — the SFU forwards RTP between participants
@@ -172,7 +173,7 @@ sequenceDiagram
 | Moment | Where | What happens |
 |---|---|---|
 | Join | `ConferenceView.vue:675`, `stores/rooms.ts:273` `callConnectionId`, `:279` `joinCall`; server `call.rs:163`, `dao/room.rs:749` `join_participant` | The page waits up to `CALL_SOCKET_WAIT_MS` (`rooms.ts:263`, 10 s) for its socket's id (`stores/ws.ts:971` `waitForConnectionId`; the id comes with the `connected` frame, `ws.ts:407`), then starts the call and joins naming it. Past the bound it starts and joins nothing, and says why: "Failed to join call: Not connected to the server…" (`ConferenceView.vue:738`). A join on a connection that already holds a session closes that one first |
-| A join that fails | `ConferenceView.vue:747` `leaveFailedJoin` | The page goes back to "Ready to join?" and leaves nothing behind (#5274): the store's `leaveRoom` stops the camera and the microphone and leaves the media room, the page says why, and then `leaveCall` tells the server, once more after 2 s if that fails. Not when the session ended (the store has left by itself), and not without a socket (a leave with no id would close the person's sessions on other devices). The list of participants is not part of the join: the call opens, and a failed read of it is asked again after 2, 5 and 15 s (`:630` `readParticipants`). A refused camera, or none, is told by the first click, and the next click joins without it, to listen (`:692`) |
+| A join that fails | `ConferenceView.vue:763` `leaveFailedJoin` | The page goes back to "Ready to join?" and leaves nothing behind (#5274): the store's `leaveRoom` stops the camera and the microphone and leaves the media room, the page says why, and then `leaveCall` tells the server, once more after 2 s if that fails. The Join button waits for that leave, 5 s at most ([below](#a-media-worker-that-does-not-answer-5302)). Not when the session ended (the store has left by itself), and not without a socket (a leave with no id would close the person's sessions on other devices). The list of participants is not part of the join: the call opens, and a failed read of it is asked again after 2, 5 and 15 s (`:630` `readParticipants`). A refused camera, or none, is told by the first click, and the next click joins without it, to listen (`:692`) |
 | A shared screen | `stores/conference.ts:683` `startScreenShare` | Its picker and the server's answer both take their time, and what ends the share meanwhile wins (#5274): a hang-up, a rejoin (it brings another transport, which is what the share compares), or "Stop sharing" in the browser's own bar. The screen's track stops then, and nothing is said. A share that fails by itself stops the track too, and the page says why. One picker at a time |
 | Leave | `rooms.ts:288` `leaveCall`, `call.rs:236`, `finalize_call_leave_db` (`call.rs:313`), `leave_participant` (`dao/room.rs:951`) | Names the socket's id at leave time and closes that connection's open session. With no body (older clients) it closes every open session of the person in the room |
 | Socket close | `ws_media.rs:84` `on_closed` | The leave the page never sent. The room comes from the socket's media (`media:join`), else from Mongo by the connection id (`:137`), and the same leave runs naming the socket (`:144`) |
@@ -227,6 +228,62 @@ body, then a leave or a socket close; two devices; another person's session; a d
 already left, leaving again; a repeated leave; a socket never in the call. `ui/src/__tests__/stores/rooms.spec.ts:296`: the wait
 and the refusal. `ui/e2e/conference-fast-join.spec.ts` holds back the socket's frames until after
 the click, against a real API, and reads the outcome from the server's participant list.
+
+### A media worker that does not answer (#5302)
+
+One connection's messages run one after another (`crates/api/src/ws/handler.rs:496`),
+so a request to the media worker that is not answered holds everything the person sends
+behind it. On production the first track of one join had no answer for about a minute, and
+the `media:leave` sent behind it was acted on only after that. Whether the worker or the
+browser's side of the connection stood still that time is not known. The wait has an end
+either way: each step that asks the worker something for a person's message is answered
+within 3 s or given up.
+
+```mermaid
+sequenceDiagram
+    participant P as Call page
+    participant S as Server (this connection's messages)
+    participant T as The request's own task
+    participant W as Media worker
+    P->>S: media:produce
+    S->>T: ask
+    T->>W: produce
+    P->>S: media:leave (waits behind the produce)
+    Note over S: 3 s, one warning: room, kind, waited_ms
+    S-->>P: media:error {request: media:produce, message}
+    Note over P: says why, stops the camera and the microphone
+    S->>S: media:leave: the seat closes
+    W-->>T: the producer, late
+    Note over T: dropped, which closes it, and recorded nowhere
+```
+
+| `kind` in the log | The message that waits | What else its 3 s hold |
+|---|---|---|
+| `create_router` | the join, or `call/start`, that opens the room | |
+| `create_transports` | `media:join` | both transports: one without the other is no seat |
+| `connect_transport` | `media:connect_transport` | |
+| `produce` | `media:produce` | |
+| `consume` | `media:consume` | the wait for the viewer's turn, and the resume |
+| `view` | `media:view` | the wait for the viewer's turn. The consumers it asked for are set again by the next report, whatever their flag says (`unsettled`, `media/room_manager.rs:75`) |
+| `producer_pause` | `media:producer_pause` | the room is told of the pause all the same: it is what the person did |
+
+| Bound | Where | Why this long |
+|---|---|---|
+| 3 s a step | `ANSWER_WITHIN`, `media/answer.rs:33`; asked in `Question::answer` (`:124`) | A page waits 10 s for an answer (`stores/ws.ts:949` `waitForMessage`), and a join's first track waits for two steps in a row, its transport's connect and the produce. Both and the way there and back fit |
+| 120 s for a late answer | `LATE_WITHIN`, `media/answer.rs:39` | A request given up is not taken back, because the worker may still run it: its task waits on, and drops what comes, which closes it. After 120 s the task lets go, or a request that is never answered would keep a transport's ports for the life of the process |
+| 5 s on the bus | `forward_media_cmd`, `media_cluster.rs:222` | A command forwarded to the pod that serves the call waits longer than that pod waits for its worker. At the bus's usual 2 s a live pod with a slow worker was taken for a dead one, and lost its claim on the call |
+| 5 s for the leave | `LEAVE_WAIT_MS`, `ConferenceView.vue:743` | The Join button waits for the leave of a join that failed, so that a leave that arrives late does not end the next join. Past 5 s the page takes a new socket (`stores/ws.ts:345` `forceRedial`): the server ends the old connection's part of the call at its close, the next join waits for the new connection's id, and the late leave does not name that one |
+
+The page ends its wait for the command that `request` names (`stores/conference.ts:465`
+`handleMediaError`, `stores/ws.ts:972` `failWait`): a track that failed ends the join with
+the server's words, a join that failed is asked once more at once, and another person's track
+that failed no longer holds back the next one. A page that hears nothing at all says so after
+its own 10 s.
+
+In the server's log, `the media worker did not answer in time; the request is given up` is the
+one warning of a step that was given up, and `the media worker answered a request that was
+given up` says how long it took (`took_ms`). A page that waited in vain while its pod wrote
+neither was not kept waiting by the worker: look at its connection.
 
 ### A call follows its page's socket (#5041)
 
