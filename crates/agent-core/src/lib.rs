@@ -71,6 +71,10 @@ pub mod pairing;
 /// the `Join …? [y/N]` guard on `/dev/tty` or the Windows console, and
 /// `--pair-org` for a terminal that has none.
 pub mod pairing_terminal;
+/// Our program never waits for another program that has a file open: a start of
+/// a program keeps its file open, or has a row with its reason.
+#[cfg(test)]
+mod program_gate;
 pub mod recording_dir;
 /// #4865 — the gate on how this crate builds an HTTP client: by the one
 /// builder, which takes a bound.
