@@ -285,7 +285,8 @@ is often back within seconds. What the owner sees, and each end in a table:
   2 s at most (`LOCK_FIRST_BOUND`), and then that start reads the console as it is.
 - **Every way out takes a lock that waits:** a stop (`note_stopping`), the hard exits (`before_exit`), a sleep
   (`asleep`) and the switch turned off. `every_way_out_takes_a_lock_that_waits` reads each of those places. A crash or
-  a kill inside the wait takes no lock, as one inside a live session never did.
+  a kill inside the wait takes no lock, as one inside a live session never did; the Windows service's own kill of its
+  worker, when the console moves to another session, is one.
 - **The time is this device's own** (`Instant`), from the moment it knew of the loss. A session FR-138 kept has had it
   already, so the two waits never add up.
 - **The kill switch** is `lock_on_end_grace` (`crates/agent-core/src/config.rs:1736`), a tribool set, gated and re-seeded as
@@ -453,7 +454,8 @@ live probe.
   Settled for the build on 2026-12-26: only a CONNECTED session cancels; a session begun in the wait locks at its own
   end; another controller's start makes the lock fall first; the time a session was kept (FR-138) counts into the 20 s;
   every way out of the process takes the lock; and the page says which hang-up is a redial's, since the device cannot
-  tell. The server cannot tell a closed tab from a lost one, so a closed tab waits too.
+  tell. A closed tab waits too, by choice: the page does not hang up as it closes, and the server cannot tell a closed
+  tab from a browser that died, which is the case the wait is for.
 
 ## Out of scope
 

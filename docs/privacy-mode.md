@@ -268,8 +268,12 @@ stateDiagram-v2
   nothing.
 - A lost peer is noticed about 25 to 30 seconds after its last packet, so after a network that went away the screen
   locks 45 to 50 seconds after it.
+- **A closed tab counts as a drop, by choice.** The page does not hang up as it closes, and the server cannot tell a
+  closed tab from a browser that died, which is the case the wait is for. So after a closed tab the screen locks 20
+  seconds later. To lock at once, press **Disconnect** first.
 - ⚠️ **A daemon that crashes or is killed within the wait does not lock**, as one that dies while a session is live
-  never did.
+  never did. A Windows service also kills its worker outright when the console moves to another Windows session (a user
+  switch, a sign-out). A stop, a restart and an update are no kill: each takes the lock first.
 - When two controllers are dropped together, the lock waits for the one whose session ended last.
 - **The kill switch** is the device's own key `lock_on_end_grace` (on by default, live, never pushed; over the
   LocalAPI only the person at the console sets it). `roomler config set lock_on_end_grace false` locks at every end
