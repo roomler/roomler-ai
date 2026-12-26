@@ -554,7 +554,7 @@ cascade's guarantees while replacing its reactive counters:
   boringtun or `Unrouted`, and `Unrouted` sends the overlay after a healthy DIRECT pair onto
   the relay, with a hold-down that grows to 15 minutes. The test is
   `a_parked_hive_frame_is_dropped_and_never_unrouted`
-  ([`derp.rs:921`](../crates/tunnel-core/src/transport/derp.rs#L921)). ⚠️ Nothing outside `derp.rs` reads `hive_drops()`, so
+  ([`derp.rs:949`](../crates/tunnel-core/src/transport/derp.rs#L949)). ⚠️ Nothing outside `derp.rs` reads `hive_drops()`, so
   `roomler status` does not print it. ⚠️ The stub goes only once no deployed agent can send
   the magic: past the rollback reach of the last release that compiled Hive
   ([retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137)).

@@ -777,6 +777,14 @@ pub fn derp_quiet_enabled() -> bool {
     on_unless_switched_off("OVERLAY_DERP_QUIET")
 }
 
+/// #5321 — the `/derp` socket of the start reads down when it has not registered within
+/// 60 s (`ROOMLERD_OVERLAY_DERP_START_BOUND`, default ON;
+/// `DerpMux::down_unless_registered`). `=0` ⇒ it reads up until a socket it had closes,
+/// as before. It acts on this node only.
+pub fn derp_start_bound_enabled() -> bool {
+    on_unless_switched_off("OVERLAY_DERP_START_BOUND")
+}
+
 /// A default-ON node switch: only an explicit `0`/`false`/`no`/`off` turns it
 /// off.
 fn on_unless_switched_off(suffix: &str) -> bool {
