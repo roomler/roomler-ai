@@ -196,7 +196,7 @@ export const useRoomStore = defineStore('rooms', () => {
       current.value = null
       currentTenantId.value = null
     }
-    delete unreadCounts.value[roomId]
+    learnUnread(roomId, null)
   }
 
   async function joinRoom(tenantId: string, roomId: string) {
@@ -370,12 +370,31 @@ export const useRoomStore = defineStore('rooms', () => {
     Object.values(unreadCounts.value).reduce((sum, c) => sum + c, 0),
   )
 
+  // #5269 — an answer for every room is a picture of the moment it was asked,
+  // and it can take a while. What the page learnt about a room after that
+  // moment is newer. So each such fact is numbered with `unreadSeq`, as each
+  // request for every count is, and an answer keeps the facts numbered after
+  // its own request: a count that is known (the room was opened, counted by
+  // itself, or deleted) as it is, and a count that grew over the socket at
+  // least as high as it stands.
+  let unreadSeq = 0
+  let countsLandedSeq = 0
+  const unreadKnownAt = new Map<string, number>()
+  const unreadGrewAt = new Map<string, number>()
+
+  /** The room's unread count is known: `count`, or null once the room is gone. */
+  function learnUnread(roomId: string, count: number | null) {
+    unreadKnownAt.set(roomId, ++unreadSeq)
+    if (count === null) delete unreadCounts.value[roomId]
+    else unreadCounts.value[roomId] = count
+  }
+
   async function fetchUnreadCount(tenantId: string, roomId: string) {
     try {
       const data = await api.get<{ count: number }>(
         `/tenant/${tenantId}/room/${roomId}/message/unread-count`,
       )
-      unreadCounts.value[roomId] = data.count
+      learnUnread(roomId, data.count)
     } catch {
       // non-critical
     }
@@ -386,9 +405,39 @@ export const useRoomStore = defineStore('rooms', () => {
     // settles with it, and the shell's count after it would ask for the new
     // org's rooms under the previous org.
     if (!listIsOf(tenantId)) return
-    for (const room of rooms.value) {
-      fetchUnreadCount(tenantId, room.id)
+    // #5269 — one request, however many rooms: one a room ran into the
+    // server's limit for one address, and the next thing the person did was
+    // refused.
+    const mySeq = ++unreadSeq
+    let counts: Record<string, number>
+    try {
+      const data = await api.get<{ counts: Record<string, number> }>(
+        `/tenant/${tenantId}/room/unread-counts`,
+      )
+      if (!data?.counts) return
+      counts = data.counts
+    } catch {
+      // Non-critical: the counts stay as they are until the next request. A
+      // server from before the route answers 400 for the minutes of a roll.
+      // Never one request a room instead: that is what this one replaces.
+      return
     }
+    // The page has moved on to another org, or a newer answer landed first.
+    if (!listIsOf(tenantId) || mySeq < countsLandedSeq) return
+    countsLandedSeq = mySeq
+    const next: Record<string, number> = {}
+    for (const room of rooms.value) next[room.id] = 0
+    Object.assign(next, counts)
+    const before = unreadCounts.value
+    for (const [roomId, seq] of unreadGrewAt) {
+      if (seq > mySeq) next[roomId] = Math.max(next[roomId] ?? 0, before[roomId] ?? 0)
+    }
+    for (const [roomId, seq] of unreadKnownAt) {
+      if (seq < mySeq) continue
+      if (roomId in before) next[roomId] = before[roomId]!
+      else delete next[roomId]
+    }
+    unreadCounts.value = next
   }
 
   async function markMessagesRead(tenantId: string, roomId: string, messageIds: string[]) {
@@ -404,6 +453,7 @@ export const useRoomStore = defineStore('rooms', () => {
   }
 
   function incrementUnread(roomId: string) {
+    unreadGrewAt.set(roomId, ++unreadSeq)
     unreadCounts.value[roomId] = (unreadCounts.value[roomId] || 0) + 1
   }
 
@@ -413,7 +463,7 @@ export const useRoomStore = defineStore('rooms', () => {
   async function markAllRead(tenantId: string, roomId: string) {
     try {
       await api.post(`/tenant/${tenantId}/room/${roomId}/message/read-all`)
-      unreadCounts.value[roomId] = 0
+      learnUnread(roomId, 0)
     } catch {
       // non-critical
     }

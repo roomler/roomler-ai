@@ -691,6 +691,15 @@ did (`views/dashboard/TenantDashboard.vue:356-378`). The org switcher (`selectTe
 the dashboard fresh, on stores that may still hold the previous org's rows: the reason a page
 asks a store with an ensure.
 
+**A page load asks for the unread counts once** (#5269). `fetchAllUnreadCounts`
+(`stores/rooms.ts`) is one request, `GET …/room/unread-counts`, however many rooms the org has;
+one a room ran into the server's limit for one address. On a page load the org list's landing
+makes an org current, so the change above asks, and the mount asks only for an org that was
+current before it. The answer is a picture of the moment it was asked. What the page learnt after
+that stays: a room that was opened, deleted or counted by itself keeps its count, and a count that
+grew over the socket is never lowered. A server without the route answers 400 for the minutes of a
+roll, and the counts stay as they are until the next request, a reconnect's for one.
+
 The tests change the org under a mounted page and release org A's held answer after the
 change: `orgChangeTenantPages.spec.ts` (the routed views, through a memory router built from
 the app's own route records, under a stand-in for the shell's reloads),

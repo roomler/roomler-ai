@@ -761,6 +761,10 @@
       "methods": "GET,HEAD"
     },
     {
+      "path": "/api/tenant/{tenant_id}/room/unread-counts",
+      "methods": "GET,HEAD"
+    },
+    {
       "path": "/api/tenant/{tenant_id}/room/{room_id}",
       "methods": "DELETE,GET,HEAD,PUT"
     },

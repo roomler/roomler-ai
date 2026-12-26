@@ -385,6 +385,7 @@ permissions (24-bit bitfield — see [use-cases.md](use-cases.md#permission-syst
 |---|---|---|
 | GET/POST | `…/room` | List / create rooms (hierarchical: `parent_id`, `path`) |
 | GET | `…/room/explore` | Discoverable rooms |
+| GET | `…/room/unread-counts` | The caller's unread count for each room of the org they are a member of, in one answer: `{counts: {room_id: n}}` (#5269). A room that is not in it has none. An org the caller is not a member of is a 404 |
 | GET/PUT/DELETE | `…/room/{rid}` | Room CRUD |
 | POST | `…/room/{rid}/join` · `/leave` | Membership |
 | GET | `…/room/{rid}/member` | Room members |
@@ -398,7 +399,7 @@ permissions (24-bit bitfield — see [use-cases.md](use-cases.md#permission-syst
 | POST | `…/message/{mid}/reaction` | Add reaction |
 | DELETE | `…/message/{mid}/reaction/{emoji}` | Remove reaction |
 | POST | `…/message/read` · `/read-all` | Read markers |
-| GET | `…/message/unread-count` | Unread count |
+| GET | `…/message/unread-count` | Unread count of one room |
 | GET/POST | `…/room/{rid}/recording` | List / create recordings (the room guard, visibility included) |
 | DELETE | `…/recording/{rec_id}` | Delete a live recording of the path room: by whoever started it, or by a `MANAGE_CHANNELS` holder (403 for anyone else). A recording of another room or org, or a deleted one, answers 404, as a missing one does |
 
