@@ -20,6 +20,9 @@ pub(super) struct Machine {
     above: bool,
     /// Such a window comes to the front as the worker's next input goes in.
     comes_up: bool,
+    /// The window in front goes right behind the worker's next input, which it
+    /// has refused.
+    goes: bool,
     /// The worker takes the window for one that refuses its input, and it does
     /// not.
     wrongly: bool,
@@ -41,6 +44,7 @@ impl Machine {
         self.noted = Some(self.now);
         self.above |= std::mem::take(&mut self.comes_up);
         if self.above && !self.wrongly {
+            self.above = !std::mem::take(&mut self.goes);
             return;
         }
         self.last_input = self.now;
@@ -260,6 +264,35 @@ fn a_window_that_comes_up_with_the_release_is_seen_by_the_look_after_it() {
     worker.machine().above = false;
     assert_eq!(passes(&mut worker, SOON), [key(CTRL, false)]);
     assert!(worker.machine().down.is_empty());
+}
+
+/// The other way round: the window is in front as the key is let go, or as the
+/// viewer leaves with it down, and is gone a moment later. Only a look BEFORE
+/// the release goes in can say that it was refused: one behind it finds a normal
+/// window, and the key would stay down.
+#[test]
+fn a_window_that_goes_right_behind_the_release_has_refused_it() {
+    for leaves in [false, true] {
+        let (arbiter, mut worker, a) = one_viewer();
+        arbiter.event(a, key(CTRL, true));
+        worker.run();
+        worker.machine().above = true;
+        worker.machine().goes = true;
+        if leaves {
+            arbiter.session_closed(a);
+        } else {
+            arbiter.event(a, key(CTRL, false));
+        }
+        assert_eq!(worker.run(), [key(CTRL, false)], "leaves: {leaves}");
+        assert!(!worker.machine().above, "the window is gone");
+        assert_eq!(worker.machine().down, HashSet::from([Held::Key(CTRL)]));
+        assert_eq!(
+            passes(&mut worker, SOON),
+            [key(CTRL, false)],
+            "leaves: {leaves}"
+        );
+        assert!(worker.machine().down.is_empty(), "leaves: {leaves}");
+    }
 }
 
 /// The queue is full as the look comes: the injector is behind, and 512
