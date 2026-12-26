@@ -751,6 +751,12 @@ export const useConferenceStore = defineStore('conference', () => {
    * media that went with an earlier socket has no connection left to name.
    */
   function dropMedia(announce: boolean) {
+    // #5274 — the camera, the microphone and a shared screen stop first: if
+    // something after this throws, none of them may stay live.
+    localStream.value?.getTracks().forEach((t) => t.stop())
+    localStream.value = null
+    producers.get('screen')?.track?.stop()
+
     const ws = useWsStore()
 
     if (announce && roomId.value) {
@@ -778,12 +784,6 @@ export const useConferenceStore = defineStore('conference', () => {
     recvTransport.value?.close()
     sendTransport.value = null
     recvTransport.value = null
-
-    // Stop local stream
-    if (localStream.value) {
-      localStream.value.getTracks().forEach((t) => t.stop())
-      localStream.value = null
-    }
 
     remoteStreams.clear()
     remoteVideoPaused.clear()
