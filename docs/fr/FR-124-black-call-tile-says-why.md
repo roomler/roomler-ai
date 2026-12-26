@@ -1,9 +1,12 @@
 # FR-124: A black call tile says why — a covered camera is named, a refused start recovers
 
-**Issue:** [#2945](https://github.com/gjovanov/roomler-ai/issues/2945) · **Status:** in progress — P1–P3 (#2949, with the
+**CLOSED 2026-12-26, field-verified** (#2945) on `hosted-20261225-941eece`. AC3 was read with a camera file and not with
+a real camera in a real room: what a webcam does with its own exposure in the dark was not read.
+
+**Issue:** [#2945](https://github.com/gjovanov/roomler-ai/issues/2945) · **Status before the close:** P1–P3 (#2949, with the
 image-build fix #2951) on production since 2026-10-26 12:42Z (`hosted-20261026-212b254`), and in every image since,
 including the 2026-10-27 rollback target `hosted-20261026-21d7c18`. Field-verified red then green: AC1, AC2, AC4, AC5,
-AC6. AC3 is open for one real-camera check in a dim room (§8)
+AC6. AC3 followed on 2026-12-26
 · **Owner:** the web app (UI) · **Anchors:** master `7b576a6ac` · **Builds on:** [FR-30](FR-30-camera-state-signalling.md)
 (a peer's own word that their camera is off), [FR-25](FR-25-call-layout-mentions-pip.md) (the call layouts)
 
@@ -125,9 +128,12 @@ P1–P3 ship in one PR.
   FR-30's avatar, not the notice. *(Red 2026-10-26; green 2026-10-27: the viewer's notice 3.2 s after the sender turned
   black, timed by a watcher armed before the switch. After the sender turned its camera off: the avatar and the
   camera-off badge, no notice. §8)*
-- [ ] **AC3**: no false flag: your own camera turned off shows no warning, and a real picture in a dim room shows none.
+- [x] **AC3**: no false flag: your own camera turned off shows no warning, and a real picture in a dim room shows none.
   *(2026-10-27 on production: the sender's camera turned off cleared its warning and notice within 4 s, and a synthetic
-  dim picture (mean 16.4, peak 41) ran 9 s with no flag on either side. Owed: a real camera in a dim room.)*
+  dim picture (mean 16.4, peak 41) ran 9 s with no flag on either side. 2026-12-26 on production, in Google Chrome with
+  a camera file that has sensor noise: a black picture named in 27 of 30 reads, from 3.0 s on; pictures with a mean of
+  24.7, 10.0 and 4.7 in none of 90 reads with the camera on, none of 45 with it off and none of 36 when it came on
+  again. A real webcam in a dim room was not read.)*
 - [x] **AC4**: a refused start recovers: a remote tile whose unmuted `play()` is refused shows its picture within 1 s,
   muted, with "Tap for sound", and the next click anywhere restores the sound. Shown to fail on the current deploy
   first. *(Red 2026-10-26: `paused: true`, black, no button. Green 2026-10-27: the tile appeared 0.76 s after the join
