@@ -47,10 +47,11 @@ async fn send_microphone(ws: &mut UserWs, room_id: &str, ssrc: u32) {
     .await;
 }
 
-/// `media:join`, up to the transports.
-async fn media_join(ws: &mut UserWs, room_id: &str) {
-    send(ws, "media:join", json!({ "room_id": room_id })).await;
-    next_frame_of(ws, "media:transport_created").await;
+/// `media:join`, up to the transports, which it returns.
+async fn media_join(ws: &mut UserWs, room_id: &str) -> Value {
+    let join = json!({ "room_id": room_id, "caps": ["view"] });
+    send(ws, "media:join", join).await;
+    next_frame_of(ws, "media:transport_created").await
 }
 
 /// The error that ends `command`, in the person's words.
@@ -155,6 +156,50 @@ async fn a_join_the_worker_does_not_answer_is_told_and_the_next_one_works() {
     send(&mut page, "media:join", json!({ "room_id": elsewhere })).await;
     let refused = next_frame_of(&mut page, "media:error").await;
     assert!(refused["data"].get("request").is_none(), "{refused}");
+}
+
+/// The other commands that wait for the worker are told as well: a transport's
+/// connect, a view report, and a pause. The room hears of the pause all the
+/// same, since it is what the person did.
+#[tokio::test]
+async fn a_connect_a_view_and_a_pause_the_worker_does_not_answer_are_told() {
+    let app = TestApp::spawn().await;
+    let (tenant, mut host, mut page, _) = call_with_a_member(&app).await;
+    let room = &tenant.rooms[0].id;
+    let made = media_join(&mut page, room).await;
+    send_microphone(&mut page, room, 7004).await;
+    let track = next_frame_of(&mut page, "media:produce_result").await["data"]["id"].clone();
+
+    let rooms = &conf(&app).room_manager;
+    let fingerprint = json!({ "algorithm": "sha-256", "value": vec!["AB"; 32].join(":") });
+    for (kind, command, data) in [
+        (
+            "connect_transport",
+            "media:connect_transport",
+            json!({
+                "room_id": room,
+                "transport_id": made["data"]["send_transport"]["id"],
+                "dtls_parameters": { "role": "client", "fingerprints": [fingerprint] },
+            }),
+        ),
+        (
+            "view",
+            "media:view",
+            json!({ "room_id": room, "seq": 1, "video": [] }),
+        ),
+        (
+            "producer_pause",
+            "media:producer_pause",
+            json!({ "room_id": room, "producer_id": track, "paused": true }),
+        ),
+    ] {
+        let _held = rooms.hold_answers(kind);
+        send(&mut page, command, data).await;
+        assert_not_answered(&mut page, command).await;
+    }
+    let paused = next_frame_of(&mut host, "media:producer_paused").await;
+    assert_eq!(paused["data"]["producer_id"], track, "{paused}");
+    assert_eq!(paused["data"]["paused"], true, "{paused}");
 }
 
 /// The same track from a socket on the other pod: its pod waits for the pod

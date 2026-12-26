@@ -2010,6 +2010,57 @@ mod tests {
         });
     }
 
+    /// The same with no answer held back: bursts of produces, given up while
+    /// the worker is at them. A request taken back at that moment would leave a
+    /// producer in the worker that nothing on this side can close.
+    #[test]
+    fn a_request_given_up_on_its_way_leaves_nothing_in_the_worker() {
+        on_two_threads(|| async {
+            let (mut rm, rid, ..) = one_camera_one_viewer().await?;
+            Arc::get_mut(&mut rm)
+                .ok_or("the manager is shared")?
+                .answers
+                .within = Duration::from_millis(1);
+            let transport = rm
+                .participant(&rid, &conn(1), |p| p.send_transport.clone())
+                .ok_or("the viewer")?;
+            let in_the_worker = || {
+                let transport = transport.clone();
+                async move { transport.dump().await.map(|d| d.producer_ids.len()) }
+            };
+
+            let (mut answered, mut given_up) = (0, 0);
+            for burst in 0..20 {
+                let produces: Vec<_> = (0..100)
+                    .map(|n| {
+                        let rm = rm.clone();
+                        let parameters = rtp_parameters(MediaKind::Audio, 10_000 + burst * 100 + n);
+                        tokio::spawn(async move {
+                            let audio = MediaKind::Audio;
+                            rm.produce(&rid, &conn(1), audio, parameters, "audio".into())
+                                .await
+                        })
+                    })
+                    .collect();
+                for produce in produces {
+                    match produce.await.map_err(|e| e.to_string())? {
+                        Ok(_) => answered += 1,
+                        Err(e) if e.is::<NotAnswered>() => given_up += 1,
+                        Err(e) => return Err(format!("a produce: {e}")),
+                    }
+                }
+            }
+            if given_up == 0 {
+                return Err("no produce was given up, so nothing was shown".into());
+            }
+            until("producers in the worker", answered, in_the_worker).await?;
+            match rm.producer_states(&rid, &conn(1)).len() {
+                n if n == answered => Ok(()),
+                n => Err(format!("{n} producers recorded, {answered} were answered")),
+            }
+        });
+    }
+
     /// A consume, unanswered: it ends, it gives the viewer's turn back, so the
     /// report behind it is applied, and its late consumer is closed and not
     /// recorded.

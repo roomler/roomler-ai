@@ -115,9 +115,9 @@ impl Question<'_> {
         &self,
         ops: &'o tokio::sync::Mutex<()>,
     ) -> Result<MutexGuard<'o, ()>, NotAnswered> {
-        // Red: no bound yet.
-        let _ = self.answers.within;
-        Ok(ops.lock().await)
+        timeout_at(self.asked + self.answers.within, ops.lock())
+            .await
+            .map_err(|_| self.given_up())
     }
 
     /// Ask the worker, and wait for its answer until the bound.
@@ -144,8 +144,11 @@ impl Question<'_> {
                 info!(%room, kind, took_ms = ms(asked), "the media worker answered a request that was given up; what it brought is closed, not recorded");
             }
         });
-        // Red: no bound yet.
-        answer.await.map_err(|_| self.given_up())
+        match timeout_at(asked + self.answers.within, answer).await {
+            Ok(Ok(brought)) => Ok(brought),
+            // Out of time, or the task ended without an answer.
+            Ok(Err(_)) | Err(_) => Err(self.given_up()),
+        }
     }
 
     /// The one warning of a question that was not answered in time.
