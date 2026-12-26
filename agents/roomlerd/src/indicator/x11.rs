@@ -55,8 +55,8 @@
 //! display that `DISPLAY` names, and nothing else ([`Display::connect`]):
 //!
 //! - never over TCP, so a display that names a host has no panel;
-//! - only a server that runs as this daemon's account or as root, as the
-//!   kernel says of the connection, before a byte is sent on it ([`Server`]).
+//! - the server runs as this daemon's account or as root, as the kernel says
+//!   of the connection ([`Server`]).
 //!
 //! `ROOMLERD_CONSENT_PANEL_PER_QUESTION=0` is the kill switch, the behaviour
 //! before #2029: the panel connects when the daemon starts and holds that
@@ -1199,9 +1199,8 @@ mod tests {
         (out, log.text())
     }
 
-    /// A display's server read as an account that is neither this daemon's nor
-    /// root's.
-    const NOT_OURS: Server = Server {
+    /// A server of another number than this daemon's and root's.
+    const ANOTHER_NUMBER: Server = Server {
         uid: |_| Ok(4321),
         own: 1000,
     };
@@ -1486,15 +1485,14 @@ mod tests {
         }
     }
 
-    /// #2029 — the panel uses the session's own X server. One that is not is
-    /// sent nothing, no cookie and no byte of the X protocol, and the question
-    /// goes to the next surface at once, with one warning. The same for the
-    /// kill switch's connect at the start.
+    /// #2029 — the panel uses the session's own X server. With a server of
+    /// another number the question goes to the next surface at once, with one
+    /// warning. The same for the kill switch's connect at the start.
     #[test]
-    fn a_server_that_is_not_the_sessions_own_gets_no_panel() {
+    fn a_server_of_another_number_gets_no_panel() {
         let socket = Socket::new(Behind::Nobody);
         let display = || Display {
-            server: NOT_OURS,
+            server: ANOTHER_NUMBER,
             ..socket.display("x11")
         };
         let asked = Instant::now();
@@ -1506,11 +1504,11 @@ mod tests {
         assert!(opened.is_err());
         assert_eq!(log.matches("WARN").count(), 1, "{log}");
         assert!(soon(|| socket.count().1 == 0), "a connection stands");
-        assert_eq!(socket.heard.load(SeqCst), 0, "it was sent something");
+        assert_eq!(socket.heard.load(SeqCst), 0, "the connection was used");
     }
 
     /// #2029 — the session's own server runs as this daemon's account or as
-    /// root. Any other is not, and neither is one whose account is not read.
+    /// root, and its account is read.
     #[test]
     fn the_sessions_own_server_runs_as_this_account_or_as_root() {
         type Uid = fn(&UnixStream) -> std::io::Result<u32>;
@@ -1519,8 +1517,8 @@ mod tests {
             ("a person's own", |_| Ok(1000), 1000, true),
             ("root's, for a person's daemon", |_| Ok(0), 1000, true),
             ("root's, for a root daemon", |_| Ok(0), 0, true),
-            ("another account's", |_| Ok(1001), 1000, false),
-            ("a person's, for a root daemon", |_| Ok(1000), 0, false),
+            ("another number", |_| Ok(1001), 1000, false),
+            ("another number, for a root daemon", |_| Ok(1000), 0, false),
             (
                 "not read",
                 |_| Err(std::io::ErrorKind::Other.into()),
@@ -1557,9 +1555,9 @@ mod tests {
         }
     }
 
-    /// #2029 — the abstract name of a display, then its file: where the first
-    /// is not the session's own server, the panel is on the second, and where
-    /// neither is there is no panel, with one warning for the two.
+    /// #2029 — the abstract name of a display, then its file: the panel is on
+    /// the first of the two whose server's number does, and where neither's does
+    /// there is no panel, with one warning for the two.
     #[test]
     fn a_displays_file_is_asked_after_its_abstract_name() {
         if !on_the_x11_lane() {
@@ -1583,7 +1581,7 @@ mod tests {
         assert!(admitted.0.sees_the_panel());
         assert_eq!(file.count(), (1, 1));
         assert!(soon(|| name.count() == (1, 0)), "the name was not asked");
-        assert_eq!(name.heard.load(SeqCst), 0, "it was sent something");
+        assert_eq!(name.heard.load(SeqCst), 0, "the connection was used");
         panel.dismiss("a");
         assert!(soon(|| !admitted.0.sees_the_panel()));
         let (opened, log) = logged(|| first_is_not().open());
@@ -1592,7 +1590,7 @@ mod tests {
         drop(opened);
 
         let neither_is = Display {
-            server: NOT_OURS,
+            server: ANOTHER_NUMBER,
             ..name.display("x11")
         };
         let (opened, log) = logged(|| neither_is.open());
@@ -1602,13 +1600,13 @@ mod tests {
         println!("x11-real: the panel came up on the display's file");
     }
 
-    /// #2029 — the same with nothing stood in: a real X server that lets every
-    /// local client in and is not the session's own, which CI's X11 step
-    /// starts and names in `ROOMLERD_TEST_X11_NOT_OURS`.
+    /// #2029 — the same with nothing stood in: a second X server that is not
+    /// the display's, which CI's X11 step starts and names in
+    /// `ROOMLERD_TEST_X11_SECOND`.
     #[test]
-    fn a_real_server_that_is_not_the_sessions_own_gets_no_panel() {
-        let Ok(display) = std::env::var("ROOMLERD_TEST_X11_NOT_OURS") else {
-            eprintln!("ROOMLERD_TEST_X11_NOT_OURS unset — skipping (the Xvfb lane sets it)");
+    fn a_real_second_server_gets_no_panel() {
+        let Ok(display) = std::env::var("ROOMLERD_TEST_X11_SECOND") else {
+            eprintln!("ROOMLERD_TEST_X11_SECOND unset — skipping (the Xvfb lane sets it)");
             return;
         };
         let onlooker = Onlooker::of(Some(&display));
@@ -1616,7 +1614,7 @@ mod tests {
         assert_eq!(ask(&panel, question("a")), Err(NotShown::NoPanel));
         assert!(!onlooker.sees_the_panel());
         assert!(started(desktop("x11", display), false).is_none());
-        println!("x11-real: a server that is not the session's own got no panel");
+        println!("x11-real: a second server that is not the display's got no panel");
     }
 
     /// #2029 — a real X server that root runs, as a display manager may run

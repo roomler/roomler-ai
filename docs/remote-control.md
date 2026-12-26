@@ -4919,26 +4919,28 @@ daemon had last started. Now the display is looked at when a question is asked
 | Wayland | none runs, or the read fails | no connect, which would start one: the companion, then the notification |
 | X11, or an environment that says neither | `DISPLAY` is set | the panel |
 | any | no `DISPLAY`, or the daemon's own virtual desktop | no panel, as before |
-| any | the display has no local socket on this host, or its server is not the session's own (below) | no panel: the companion, then the notification |
+| any | the display's local socket has no server that the panel takes (below) | no panel: the next surface that is there |
 
 - The panel uses the session's own X server, over its local socket: the abstract
   name of the display that `DISPLAY` names, then its file, and never TCP
   (`x_connect_local`, `agents/roomlerd/src/capture/mod.rs`). The server is the
-  session's own when it runs as the daemon's account or as root, which the daemon
-  asks the kernel before it sends anything (`Server`,
-  `agents/roomlerd/src/indicator/x11.rs`). On any other there is no panel, and one
-  warning in the log. Which desktop that gives the panel, on a per-user install:
+  session's own when it runs as the daemon's account or as root, as the kernel says
+  of the connection (`Server`, `agents/roomlerd/src/indicator/x11.rs`). Where a
+  question then is:
 
-  | Desktop | A question is on |
+  | The daemon's `DISPLAY` | A question is on |
   |---|---|
-  | Wayland (GNOME, Plasma) with an Xwayland running | the panel |
-  | Wayland with none running | the companion |
-  | X11, the X server started by the person's own login (GNOME) | the panel |
-  | X11, with a display manager that runs the X server as root | the companion where the unit runs in a user namespace of its own ([`installation.md`](installation.md), "The sandbox is best-effort for a user unit"), else the panel |
-  | a `DISPLAY` that names a host (`ssh -X`) | the companion |
+  | Per-user daemon, Wayland (GNOME, Plasma) with an Xwayland running | the panel |
+  | Per-user daemon, Wayland with none running | the companion |
+  | Per-user daemon, X11, the X server started by the person's own login (GNOME) | the panel |
+  | Per-user daemon, X11, a login screen that runs the X server as root | the companion where the unit runs in a user namespace of its own, which has no number for root ([`installation.md`](installation.md), "The sandbox is best-effort for a user unit"), else the panel |
+  | One that names a host (`ssh -X`) | where somebody is signed in at this machine's own screen: the companion there, then the notification. Where nobody is, neither comes up, and `roomlerd consent` alone answers |
+  | A container that is given the host's X socket, its daemon root and the X server a person's | `roomlerd consent` alone: a container has neither the companion nor the notification |
+  | A root daemon with a `DISPLAY` set by hand, on a person's X server | the companion, as for every root daemon |
 
-  A display that nothing serves is refused at once. Where the companion is not up,
-  the notification and `roomlerd consent` are next, as for every question.
+  A display that nothing serves is refused at once. Where there is no panel, the log
+  says why. Where the companion is not up, the notification and `roomlerd consent`
+  are next, as for every question.
 - One question makes one connection, on a thread of its own, and never a second
   try. An Xwayland that ends between the look and the connect is started again by
   that connect, once, for one question.

@@ -3214,8 +3214,8 @@ pub(crate) enum NoXServer {
 
 /// Connect to the X server on `display` over its Unix sockets, the abstract
 /// name and then the file, as an X client does. `takes` is asked of each
-/// connection before anything is sent on it, and after an `Err` the next one
-/// is tried.
+/// connection first, and after an `Err` the next one is tried: what comes
+/// back is the first connection that the caller takes.
 ///
 /// ⚠️ Unix sockets ONLY — Xwayland is a local server. `x11rb::connect` falls
 /// back to TCP `localhost:6000+N` when the socket is missing, and where a
