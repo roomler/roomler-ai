@@ -653,7 +653,7 @@ describe('#5043 — rc.connect v4 says why an attempt that never painted ended',
     const [f] = records()
     expect(f).toBeDefined()
     expect([f!.v, f!.outcome, f!.stall, f!.recreate, f!.dc_bytes, f!.dc_kf]).toEqual([
-      4,
+      5,
       'retried',
       'transport',
       'stall',

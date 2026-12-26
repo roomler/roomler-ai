@@ -107,6 +107,9 @@ export interface RcConnectUploadContext {
   /** #5043 (v4) — the whole key frames it had counted, its channels summed;
    *  `null` on an unframed session too, which counts none. */
   dcKf?: number | null
+  /** #5275 (v5) — the forms of the ICE addresses this browser refused
+   *  (`iceAddressForm`), comma-separated; `null` when it took them all. */
+  iceRefused?: string | null
 }
 
 /** #5043 (v4) — why the page ended an attempt that did not paint: one word
@@ -155,6 +158,8 @@ const RANK_ARMS: readonly string[] = ['one', 'legacy']
 const UA_FAMILIES: readonly string[] = ['chromium', 'firefox', 'webkit', 'other']
 const PICK = /^(dc:(h264|hevc|av1|vp9):(yuv420|yuv444)|rtp:h264)$/
 const DECODE_ANSWERS = /^[YNU]{12}$/
+const ICE_FORM = '(?:(?:stun|turn)s?(?:\\?(?:transport=(?:udp|tcp)|other))?|other)'
+const ICE_FORMS = new RegExp(`^${ICE_FORM}(?:,${ICE_FORM})*$`)
 const STALL_CLASSES: readonly string[] = ['decode', 'transport']
 const RECREATE_REASONS: readonly string[] = RC_RECREATE_REASONS
 /** A count by shape: a whole number from 0, never a guess. */
@@ -196,8 +201,8 @@ export const RC_CONNECT_LOG_TARGET = 'rc.connect'
  *  2 (#3582): `build`. 3 (FR-135 R13): `painted_by`, `pick`, `rank`,
  *  `decodes`, `ua` and `mobile`. 4 (#5043): `stall`, `recreate`, `dc_bytes`
  *  and `dc_kf`, each optional: a v4 record is v3's plus those four, so a
- *  reader of v3 reads it unchanged. */
-export const RC_CONNECT_RECORD_VERSION = 4
+ *  reader of v3 reads it unchanged. 5 (#5275): `ice_refused`, optional too. */
+export const RC_CONNECT_RECORD_VERSION = 5
 export const RC_CONNECT_UPLOAD_PATH = '/api/log/browser'
 /** Well under the governor's 60/min per IP, and above anything the ladder
  *  can legitimately produce (its fastest steady state is one attempt per
@@ -268,6 +273,10 @@ export interface RcConnectRecordFields {
   /** 4 — the whole key frames it had counted, both video channels summed;
    *  absent on an unframed session, which counts none. */
   dc_kf?: number
+  /** 5 — the forms of the relay addresses this browser refused and the attempt
+   *  went on without, as `turn?transport=udp`: never a host, never a
+   *  credential. Absent when it took them all. */
+  ice_refused?: string
   /** Absolute ms from the attempt's start, in wait order; an unreached mark
    *  is ABSENT, never zero. The per-step deltas are in `msg`. */
   marks: Partial<Record<RcConnectMark, number>>
@@ -342,6 +351,8 @@ export function buildConnectTimingUpload(
   if (ctx.recreate && RECREATE_REASONS.includes(ctx.recreate)) fields.recreate = ctx.recreate
   if (isCount(ctx.dcBytes)) fields.dc_bytes = ctx.dcBytes
   if (isCount(ctx.dcKf)) fields.dc_kf = ctx.dcKf
+  // #5275 (v5): by shape, so no address can ride in.
+  if (ctx.iceRefused) fields.ice_refused = ICE_FORMS.test(ctx.iceRefused) ? ctx.iceRefused : 'other'
   const line: RcConnectLogLine = {
     ts: { $date: { $numberLong: String(Math.round(nowMs)) } },
     // An attempt that painted is information; one that did not is a warning

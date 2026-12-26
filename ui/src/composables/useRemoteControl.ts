@@ -5,6 +5,7 @@ import { useWsStore } from '@/stores/ws'
 import { api } from '@/api/client'
 import type { Agent } from '@/stores/agents'
 import { sdpFingerprint, transportMac, verifyTransportMac } from '@/utils/extauth'
+import { withUsableIceServers } from '@/utils/iceServers'
 import {
   applyPeerAuthVerdict,
   browserStorage,
@@ -897,6 +898,9 @@ export const EXTERNAL_LOGIN_GONE =
 /** The device's answer did not carry the login's seal over its certificate. */
 export const EXTERNAL_ANSWER_UNSEALED =
   'The device could not be verified, so the session was not started. Nothing was shown or sent.'
+/** #5275 — a connect threw: the browser made no peer connection at all. */
+const CONNECT_FAILED =
+  'This browser could not open the connection to the device. Try again; if it keeps failing, use another browser.'
 /** Every automatic retry ends here for an external session (spec decision 10). */
 export const EXTERNAL_SESSION_ENDED =
   'The session ended. A session from outside the organization cannot resume on its own: connect again with the device password.'
@@ -5676,6 +5680,13 @@ export function useRemoteControl(
    *  counted nothing. The key frames stay `null` on an unframed session. */
   let attemptDcBytes: number | null = null
   let attemptDcKf: number | null = null
+  /** #5275 (v5) — the forms of the ICE addresses this browser refused in the
+   *  attempt; it goes on with the others. Cleared per attempt. */
+  let attemptIceRefused: string | null = null
+  function noteIceRefused(forms: string[], error: unknown) {
+    attemptIceRefused = [...new Set([...(attemptIceRefused?.split(',') ?? []), ...forms])].join(',')
+    console.warn('[rc] this browser refuses ICE addresses of the form', forms.join(','), '- going on without them:', error)
+  }
   /** #5043 (v4) — raise the attempt's high-water to what its decode worker
    *  says it counted, from each message that carries a count: `stats` (at most
    *  once a second, on a chunk or a frame), `dc-counts` (before the first
@@ -5759,6 +5770,7 @@ export function useRemoteControl(
       recreate: outcome === 'retried' || outcome === 'abandoned' ? attemptRecreate : null,
       dcBytes: attemptDcBytes,
       dcKf: attemptDcKf,
+      iceRefused: attemptIceRefused,
     })
     // FR-22 - tell the OPERATOR, not just the console. A devtools line
     // is invisible during exactly the sessions this exists to explain,
@@ -9953,7 +9965,7 @@ export function useRemoteControl(
       const handed = handedLocalRelays(msg)
       if (handed.length > 0 && pc) {
         try {
-          pc.setConfiguration(withLocalRelays(pc.getConfiguration(), handed))
+          setIceServers(pc, withLocalRelays(pc.getConfiguration(), handed))
           console.info(
             '[rc] local-relay TURN handed over by the server',
             handed.map((d) => d.overlay_ip).join(', '),
@@ -10035,7 +10047,7 @@ export function useRemoteControl(
       // the uncharged pre-fetch.
       if (externalMode) {
         try {
-          livePc.setConfiguration(withSessionIceServers(livePc.getConfiguration(), msg.ice_servers))
+          setIceServers(livePc, withSessionIceServers(livePc.getConfiguration(), msg.ice_servers))
         } catch (e) {
           console.warn('[rc] could not take the session TURN credentials', e)
         }
@@ -10390,6 +10402,11 @@ export function useRemoteControl(
     // P3: remove only THIS composable's subscriptions (see rcUnsubs).
     for (const un of rcUnsubs) un()
     rcUnsubs = []
+  }
+
+  /** `cfg` on a peer that lives, without the ICE addresses this browser refuses. */
+  function setIceServers(peer: RTCPeerConnection, cfg: RTCConfiguration) {
+    withUsableIceServers(cfg.iceServers, (iceServers) => peer.setConfiguration({ ...cfg, iceServers }), noteIceRefused)
   }
 
   function failWith(message: string) {
@@ -10855,7 +10872,7 @@ export function useRemoteControl(
   // is a validated `ADMINISTRATOR`.
   const overrideReason = ref('')
 
-  async function connect(
+  async function openAttempt(
     agentId: string,
     // Multi-user P3: FILES is requested explicitly now that the agent
     // ENFORCES it (it was always implicitly granted under the legacy
@@ -10926,6 +10943,7 @@ export function useRemoteControl(
     attemptStall = null
     attemptDcBytes = null
     attemptDcKf = null
+    attemptIceRefused = null
     // FR-135 R13 (v3) — each attempt says its own row and its own painter.
     sessionPaintedBy = null
     sessionPick = null
@@ -11118,10 +11136,11 @@ export function useRemoteControl(
     // docs/tunnels.md), nor send a request on behalf of a torn-down state.
     if (gen !== connectGen) return
 
-    pc = new RTCPeerConnection({
-      iceServers: iceServers as RTCIceServer[],
-      bundlePolicy: 'max-bundle',
-    })
+    pc = withUsableIceServers(
+      iceServers as RTCIceServer[],
+      (usable) => new RTCPeerConnection({ iceServers: usable, bundlePolicy: 'max-bundle' }),
+      noteIceRefused,
+    )
     // e2e hook (FR-61): the live PC, so specs can assert framesDecoded via
     // getStats() instead of settling for currentTime heuristics — the hook
     // remote-session-smoke.spec.ts documents wishing it had.
@@ -12801,6 +12820,23 @@ export function useRemoteControl(
     armSignalingTimeout()
   }
 
+  /** #5275 — `openAttempt`, with an end the person can read. Where the browser
+   *  makes no peer it throws, and the page stood at "Requesting session" for
+   *  good. A redial's throw stays with `fireReconnectAttempt`, which goes on. */
+  async function connect(...args: Parameters<typeof openAttempt>): Promise<void> {
+    const opening = openAttempt(...args)
+    const gen = connectGen
+    try {
+      await opening
+    } catch (e) {
+      if (args[2]) throw e
+      console.error('[rc] the connection could not be opened:', e)
+      if (gen !== connectGen) return
+      attemptErrorCode = 'connect_failed'
+      failWith(CONNECT_FAILED)
+    }
+  }
+
   /**
    * FR-52 P4e — start an EXTERNAL session on `auth`, the login the `/connect`
    * page just completed. Only on an instance created with `{ external: true }`.
@@ -13282,6 +13318,9 @@ export function useRemoteControl(
     let pointerInside = false
     function onPointerEnter() {
       pointerInside = true
+      // #5277 — but not from the soft keyboard's own field: it types into the
+      // session, and the keyboard closes when it loses the focus.
+      if (isSoftKeyboardTarget(document.activeElement)) return
       // rc.18: steal focus from whatever the operator clicked last
       // (typically a left-panel nav-drawer item) so Enter / Space /
       // Arrow keys pressed over the viewer DON'T fire the focused

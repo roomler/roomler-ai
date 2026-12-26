@@ -5,6 +5,7 @@ import { onScopeDispose, shallowRef, ref, reactive } from 'vue'
 import { Device, type types as msTypes } from 'mediasoup-client'
 import { useWsStore } from './ws'
 import { buildViewReport, type TileVisibility } from '@/utils/viewReport'
+import { withUsableIceServers } from '@/utils/iceServers'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { onSessionEnded } from '@/api/session'
 
@@ -297,7 +298,7 @@ export const useConferenceStore = defineStore('conference', () => {
     //   Failed to construct 'RTCPeerConnection': '' is not a valid URL
     // — so the call could not be joined at all, reported only by a snackbar
     // that fades. Fixed server-side too; this keeps an older server harmless.
-    const iceServers = transportMsg.ice_servers?.length
+    let iceServers: RTCIceServer[] | undefined = transportMsg.ice_servers?.length
       ? transportMsg.ice_servers
           .map((s: { urls: string[] | string; username: string; credential: string }) => ({
             urls: (Array.isArray(s.urls) ? s.urls : [s.urls]).filter(
@@ -342,14 +343,24 @@ export const useConferenceStore = defineStore('conference', () => {
 
     // Create send transport
     const sendParams = transportMsg.send_transport
-    const st = dev.createSendTransport({
-      id: sendParams.id,
-      iceParameters: sendParams.ice_parameters,
-      iceCandidates: sendParams.ice_candidates,
-      dtlsParameters: sendParams.dtls_parameters,
+    // #5275 — the peer is made in this call, and the browser refuses the whole
+    // list over one address: what it takes serves both transports.
+    const st = withUsableIceServers(
       iceServers,
-      iceTransportPolicy,
-    })
+      (usable) => {
+        iceServers = usable
+        return dev.createSendTransport({
+          id: sendParams.id,
+          iceParameters: sendParams.ice_parameters,
+          iceCandidates: sendParams.ice_candidates,
+          dtlsParameters: sendParams.dtls_parameters,
+          iceServers,
+          iceTransportPolicy,
+        })
+      },
+      (forms, error) =>
+        console.warn('[conference] this browser refuses ICE addresses of the form', forms.join(','), '- going on without them:', error),
+    )
 
     st.on('connectionstatechange', async (state: string) => {
       console.log('[conference] sendTransport connectionState:', state)
