@@ -196,7 +196,7 @@ pub(super) mod stand_in {
 mod tests {
     use super::Logind;
     use super::stand_in::Session;
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
@@ -212,7 +212,7 @@ mod tests {
     #[test]
     fn a_session_counts_by_its_uid_its_type_its_state_and_its_display() {
         let ours = (1000, "x11", "active", ":0");
-        let rows: [(&str, &[Session<'_>], &str, bool); 17] = [
+        let rows: [(&str, &[Session<'_>], &str, bool); 18] = [
             ("the account's", &[ours], ":0", true),
             ("its display with a screen", &[ours], ":0.0", true),
             ("its display with a host", &[ours], "unix:0", false),
@@ -255,6 +255,7 @@ mod tests {
                 ":0",
                 false,
             ),
+            ("of type tty", &[(1000, "tty", "active", ":0")], ":0", false),
             (
                 "a longer number",
                 &[(1000, "x11", "active", ":10")],
@@ -297,7 +298,7 @@ mod tests {
     /// its display, as an account's does.
     #[test]
     fn anyones_session_counts_by_its_type_its_state_and_its_display() {
-        let rows: [(&str, &[Session<'_>], bool); 9] = [
+        let rows: [(&str, &[Session<'_>], bool); 10] = [
             ("a person's", &[(1000, "x11", "active", ":0")], true),
             ("another person's", &[(1001, "x11", "active", ":0")], true),
             (
@@ -322,6 +323,7 @@ mod tests {
                 &[(1000, "wayland", "active", ":0")],
                 false,
             ),
+            ("of type tty", &[(1000, "tty", "active", ":0")], false),
             ("with no display", &[(1000, "x11", "active", "")], false),
         ];
         let anyone = |logind: &Logind| logind.has_session(None, ":0", Instant::now() + SOON);
@@ -344,17 +346,42 @@ mod tests {
         assert!(why.contains("loginctl is not installed"), "{why}");
     }
 
-    /// The session's own `User` is read too, not only the list it is in.
+    /// The session's own `User` is read too, the whole of it, and not only the
+    /// list it is in.
     #[test]
     fn a_session_named_for_the_account_says_the_same_of_itself() {
-        let logind = Logind::that(|args| {
-            Ok(match args {
-                ["show-user", "1000"] => "UID=1000\nSessions=c1\n",
-                _ => "Id=c1\nUser=1001\nDisplay=:0\nType=x11\nState=active\n",
+        for (user, has) in [("1000", true), ("1001", false), ("10001", false)] {
+            let logind = Logind::that(move |args| {
+                Ok(match args {
+                    ["show-user", "1000"] => "UID=1000\nSessions=c1\n".into(),
+                    _ => format!("Id=c1\nUser={user}\nDisplay=:0\nType=x11\nState=active\n"),
+                })
+            });
+            assert_eq!(asked(&logind, ":0", SOON), Ok(has), "{user}");
+        }
+    }
+
+    /// Each question reads anew: a session that came since the last one counts,
+    /// and one that closed since does not.
+    #[test]
+    fn each_question_reads_anew() {
+        for whose in [Some(1000), None] {
+            let on = Arc::new(AtomicBool::new(false));
+            let is = on.clone();
+            let logind = Logind::that(move |args| {
+                let state = if is.load(SeqCst) { "active" } else { "closing" };
+                Ok(match args[0] {
+                    "show-user" => "Sessions=c1\n".into(),
+                    "list-sessions" => "c1 1000 u1000 seat0\n".into(),
+                    _ => format!("User=1000\nDisplay=:0\nType=x11\nState={state}\n"),
+                })
+            });
+            for there in [true, false, true, false] {
+                on.store(there, SeqCst);
+                let said = logind.has_session(whose, ":0", Instant::now() + SOON);
+                assert_eq!(said, Ok(there), "{whose:?}");
             }
-            .into())
-        });
-        assert_eq!(asked(&logind, ":0", SOON), Ok(false));
+        }
     }
 
     /// A session that ended between the two reads is none, and the next one is
@@ -367,6 +394,21 @@ mod tests {
             _ => Err(anyhow::anyhow!("No session 'c1' known")),
         });
         assert_eq!(asked(&logind, ":0", SOON), Ok(true));
+    }
+
+    /// A session that logind names and that cannot be read is none, the
+    /// account's or anyone's.
+    #[test]
+    fn a_session_that_cannot_be_read_is_none() {
+        for whose in [Some(1000), None] {
+            let logind = Logind::that(|args| match args[0] {
+                "show-user" => Ok("Sessions=c1\n".into()),
+                "list-sessions" => Ok("c1 1000 u1000 seat0\n".into()),
+                _ => Err(anyhow::anyhow!("No session 'c1' known")),
+            });
+            let said = logind.has_session(whose, ":0", Instant::now() + SOON);
+            assert_eq!(said, Ok(false), "{whose:?}");
+        }
     }
 
     /// Without an answer it is not known, and never a yes or a no: a host with
