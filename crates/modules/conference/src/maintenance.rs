@@ -40,7 +40,7 @@ const NAMED: usize = 20;
 /// Ended calls as the log names them: the ids of the first [`NAMED`] rooms, as
 /// `room = %id` prints one, and how many more there were.
 fn named(rooms: &[ObjectId]) -> (String, usize) {
-    let ids: Vec<String> = rooms.iter().take(NAMED).map(ObjectId::to_hex).collect();
+    let ids: Vec<String> = rooms.iter().take(NAMED).map(|id| id.to_hex()).collect();
     (ids.join(","), rooms.len().saturating_sub(NAMED))
 }
 
