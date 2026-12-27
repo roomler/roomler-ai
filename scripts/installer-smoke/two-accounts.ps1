@@ -1,0 +1,247 @@
+# #5348 - an account's uninstall of the per-user package takes everything it put there:
+# with another account that has the same package, after updates in either order, and with
+# an older version of the same account that is still registered.
+#
+# Published packages and this build, on accounts of this file's own that are no
+# administrators, and for the cells with a daemon on this script's own account. Runs on a
+# throwaway Windows runner, as an administrator, with no Roomler product installed.
+# $New: the per-user MSI under test, any build of it.
+param([string]$New)
+. $env:INSTALLER_RUN
+. $env:PM_CELLS
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$share = "$env:SystemDrive\smoke-5348"
+New-Item -ItemType Directory -Path $share -Force | Out-Null
+if (-not $New) {
+  $found = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP 'fr133\branch-*-peruser.msi'))
+  if ($found.Count -ne 1) { throw 'want the per-user MSI of the FR-133 step' }
+  $New = $found[0].FullName
+}
+$branch = $New
+. "$PSScriptRoot\per-user.ps1"
+$wrong = @()
+function Add-Wrong([string]$what) { $script:wrong += $what; Write-Host "::error title=#5348, one package for more than one account::$what" }
+# A cell that cannot go on is wrong, and the ones after it still run.
+$script:cell = 0
+function Invoke-Cell([string]$name, [scriptblock]$body) {
+  $script:cell++
+  Write-Host "=== $script:cell. $name"
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  try { & $body } catch { Add-Wrong "cell $script:cell, ${name}: $($_.Exception.Message)" }
+  Write-Host "=== $script:cell took $([int]$clock.Elapsed.TotalSeconds) s"
+}
+function New-Pair { (New-Person "smoke-$script:cell-a"), (New-Person "smoke-$script:cell-b") }
+# What a cell starts from. Without it the cell proves nothing.
+function Install-First($who, [string]$label, [string]$msi, [string]$sum) {
+  $state = Invoke-TheirMsi $who $label '/i' $msi ''
+  if ($state.Exit -ne 0 -or $state.Sum -ne $sum) { throw "${label}: exited $($state.Exit), with roomlerd.exe '$($state.Sum)': this cell proves nothing" }
+}
+function Update($who, [string]$label, [string]$msi, [string]$sum) {
+  $state = Invoke-TheirMsi $who $label '/i' $msi ''
+  if ($state.Exit -ne 0) { Add-Wrong "${label}: the update exited $($state.Exit)" }
+  Test-Whole $label $state $sum
+  $state
+}
+function Uninstall($who, [string]$label, [string]$msi) { Test-Gone $label (Invoke-TheirMsi $who $label '/x' $msi '') }
+function Get-State($who, [string]$label) { Invoke-Person $who $label '' }
+
+# An older version that an update could not remove: its package is gone from this
+# computer (docs/installation.md, "When a per-user upgrade fails"). Hands back what
+# brings it back.
+function Hide-Package($who, [string]$msi) {
+  $version = Get-MsiValue $msi "SELECT ``Value`` FROM ``Property`` WHERE ``Property``='ProductVersion'"
+  $cached = Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\$($who.Sid)\Products" |
+    ForEach-Object { Get-ItemProperty "$($_.PSPath)\InstallProperties" } | Where-Object DisplayVersion -eq $version | ForEach-Object LocalPackage
+  if (-not $cached) { throw "no package of $version is kept for $($who.Name)" }
+  foreach ($file in $cached, $msi) { Move-Item -LiteralPath $file -Destination "$file.away" }
+  $cached, $msi
+}
+function Show-Package([string[]]$files) { foreach ($file in $files) { Move-Item -LiteralPath "$file.away" -Destination $file } }
+# A copy of a published package for one cell, which may take it away.
+function Copy-Package([string]$msi) {
+  $path = "$share\cell-$script:cell-$(Split-Path $msi -Leaf)"
+  Copy-Item -LiteralPath $msi -Destination $path
+  $path
+}
+# The update with an older version that stays registered: what the cells behind it need.
+function Update-KeepingOlder($who, [string]$label, [string]$old, [string]$msi, [string]$sum) {
+  $files = Hide-Package $who $old
+  $state = Update $who $label $msi $sum
+  if ($state.Records.Users -lt 2) { throw "${label}: the older version did not stay registered, so this cell proves nothing" }
+  $files
+}
+
+$policyWas = Enable-UserInstalls
+Disable-RestartManager
+$p261 = Save-Published '0.4.261'
+$p262 = Save-Published '0.4.262'
+$new = New-Build '0.4.9501' 'new.msi' @()
+$later = New-Build '0.4.9502' 'later.msi' @()
+$fails = New-FailingBuild '0.4.9503' 'fails.msi'
+try {
+  # roomlerd.exe of each package, so that a cell can tell whose files are there.
+  $who = New-Person 'smoke-sums'
+  $sums = @{}
+  foreach ($msi in $p261, $p262, $new) {
+    $label = "sums-$([IO.Path]::GetFileNameWithoutExtension($msi))"
+    $state = Invoke-TheirMsi $who $label '/i' $msi ''
+    if ($state.Exit -ne 0 -or -not $state.Sum) { throw "${label}: exited $($state.Exit)" }
+    $sums[$msi] = $state.Sum
+    Uninstall $who "$label-uninstall" $msi
+  }
+  $sums[$later] = $sums[$new]
+  if (@($sums.Values | Sort-Object -Unique).Count -ne 3) { throw 'two packages have the same roomlerd.exe, so nothing here can tell them apart' }
+
+  Invoke-Cell 'an older published version stays registered, and the uninstall takes everything' {
+    $one = New-Person "smoke-$script:cell"; $old = Copy-Package $p262
+    Install-First $one 'older-1-published' $old $sums[$p262]
+    $null = Update-KeepingOlder $one 'older-2-update' $old $new $sums[$new]
+    Uninstall $one 'older-3-uninstall' $new
+  }
+
+  Invoke-Cell 'that older version is removed later, by hand, and the current files stay' {
+    $one = New-Person "smoke-$script:cell"; $old = Copy-Package $p262
+    Install-First $one 'later-1-published' $old $sums[$p262]
+    Show-Package (Update-KeepingOlder $one 'later-2-update' $old $new $sums[$new])
+    $state = Invoke-TheirMsi $one 'later-3-older-out' '/x' $old ''
+    if ($state.Exit -ne 0) { throw "later-3-older-out: exited $($state.Exit): this cell proves nothing" }
+    Test-Whole 'later-3-older-out' $state $sums[$new] -NoTask
+    Uninstall $one 'later-4-uninstall' $new
+  }
+
+  Invoke-Cell 'the same by sweep-old-versions' {
+    $one = New-Person "smoke-$script:cell"; $old = Copy-Package $p261
+    Install-First $one 'sweep-1-published' $old $sums[$p261]
+    Show-Package (Update-KeepingOlder $one 'sweep-2-update' $old $new $sums[$new])
+    $state = Invoke-Person $one 'sweep-3-older-out' '& "$env:LOCALAPPDATA\Programs\Roomler\roomlerd.exe" sweep-old-versions --flavour peruser; "EXIT $LASTEXITCODE"'
+    if ($state.Records.Versions -contains '0.4.261') { throw 'sweep-3-older-out: 0.4.261 is still registered: this cell proves nothing' }
+    Test-Whole 'sweep-3-older-out' $state $sums[$new] -NoTask
+    Uninstall $one 'sweep-4-uninstall' $new
+  }
+
+  foreach ($order in 'first', 'second') {
+    Invoke-Cell "two accounts on one version, and the $order one uninstalls first" {
+      $a, $b = New-Pair
+      Install-First $a "same-$order-1-a" $new $sums[$new]
+      Install-First $b "same-$order-1-b" $new $sums[$new]
+      if ($order -eq 'second') { $a, $b = $b, $a }
+      Uninstall $a "same-$order-2-out" $new
+      Test-Whole "same-$order-3-other" (Get-State $b "same-$order-3-other") $sums[$new]
+      Uninstall $b "same-$order-4-out" $new
+    }
+    foreach ($from in $p262, $new) {
+      $to = if ($from -eq $new) { $later } else { $new }
+      $name = "$([IO.Path]::GetFileNameWithoutExtension($from))-$order"
+      Invoke-Cell "two accounts update from $([IO.Path]::GetFileName($from)), the $order one first" {
+        $a, $b = New-Pair
+        Install-First $a "$name-1-a" $from $sums[$from]
+        Install-First $b "$name-1-b" $from $sums[$from]
+        if ($order -eq 'second') { $a, $b = $b, $a }
+        $null = Update $a "$name-2-update" $to $sums[$to]
+        Test-Whole "$name-3-other" (Get-State $b "$name-3-other") $sums[$from]
+        $state = Update $b "$name-4-update" $to $sums[$to]
+        # Between two builds nothing older stays behind.
+        if ($from -eq $new -and $state.Records.Users -ne 1) { Add-Wrong "$name-4-update: $($state.Records.Users) products count as users of the component, want 1" }
+        Uninstall $b "$name-5-out" $to
+        Test-Whole "$name-6-other" (Get-State $a "$name-6-other") $sums[$to]
+        Uninstall $a "$name-7-out" $to
+      }
+    }
+  }
+
+  Invoke-Cell 'an uninstall that failed for good, then this build over it, then its uninstall' {
+    $a, $b = New-Pair
+    Install-First $a 'stuck-1-a' $p262 $sums[$p262]
+    Install-First $b 'stuck-1-b' $p262 $sums[$p262]
+    Uninstall $b 'stuck-2-b-out' $p262
+    $state = Invoke-TheirMsi $a 'stuck-3-a-stuck' '/x' $p262 ''
+    if ($state.Exit -ne 1603 -or $state.Records.Versions) { throw "stuck-3-a-stuck: exited $($state.Exit), registered '$($state.Records.Versions)': this cell proves nothing" }
+    $null = Update $a 'stuck-4-this-build' $new $sums[$new]
+    Uninstall $a 'stuck-5-out' $new
+  }
+
+  Invoke-Cell 'three releases with the oldest still registered, a repair, and one uninstall' {
+    $one = New-Person "smoke-$script:cell"; $old = Copy-Package $p262
+    Install-First $one 'three-1-published' $old $sums[$p262]
+    $null = Update-KeepingOlder $one 'three-2-update' $old $new $sums[$new]
+    $null = Update $one 'three-3-update' $later $sums[$later]
+    $null = Invoke-Person $one 'three-4-damage' 'Remove-Item -LiteralPath "$env:LOCALAPPDATA\Programs\Roomler\roomler.exe", "$env:LOCALAPPDATA\Programs\Roomler\wintun.dll", "$([Environment]::GetFolderPath(''Programs''))\Roomler\Roomler.lnk"'
+    $state = Invoke-TheirMsi $one 'three-5-repair' '/f' $later ''
+    if ($state.Exit -ne 0) { Add-Wrong "three-5-repair: exited $($state.Exit)" }
+    Test-Whole 'three-5-repair' $state $sums[$later]
+    Uninstall $one 'three-6-out' $later
+  }
+
+  Invoke-Cell 'a published version lives through an update that fails' {
+    $one = New-Person "smoke-$script:cell"
+    Install-First $one 'fails-1-published' $p262 $sums[$p262]
+    $state = Invoke-TheirMsi $one 'fails-2-update' '/i' $fails ''
+    if ($state.Exit -ne 1603) { throw "fails-2-update: exited $($state.Exit): this cell proves nothing" }
+    Test-Whole 'fails-2-update' $state $sums[$p262]
+  }
+  Invoke-Cell 'this build lives through an update that fails' {
+    $one = New-Person "smoke-$script:cell"
+    Install-First $one 'fails-3-build' $new $sums[$new]
+    $state = Invoke-TheirMsi $one 'fails-4-update' '/i' $fails ''
+    if ($state.Exit -ne 1603) { throw "fails-4-update: exited $($state.Exit): this cell proves nothing" }
+    Test-Whole 'fails-4-update' $state $sums[$new]
+  }
+
+  # A running daemon, on this script's own account. Nothing answers on this port, so the
+  # daemon retries and stays up, and it looks for no release.
+  $me = Get-Me
+  $folder = "$env:LOCALAPPDATA\Programs\Roomler"
+  $config = Join-Path $env:APPDATA 'roomler\roomler\config'
+  $env:ROOMLERD_AUTO_UPDATE = '0'
+  [Environment]::SetEnvironmentVariable('ROOMLERD_AUTO_UPDATE', '0', 'Machine')
+  function Get-Daemon { @(Get-CimInstance Win32_Process -Filter "Name='roomlerd.exe'" -OperationTimeoutSec 60 | Where-Object { $_.ExecutablePath -like "$folder\*" -and $_.CommandLine -match ' run( |$)' }) }
+  function Start-Daemon([string]$label) {
+    New-Item -ItemType Directory -Force -Path $config | Out-Null
+    $none = "0" * 24
+    @('server_url = "http://localhost:9"', 'agent_token = "smoke"', "agent_id = `"$none`"", "tenant_id = `"$none`"",
+      'machine_id = "smoke"', 'machine_name = "smoke"') | Set-Content -Encoding ascii -Path (Join-Path $config 'config.toml')
+    Start-Process -FilePath "$folder\roomlerdw.exe" -ArgumentList 'run', '--supervisor', 'task'
+    Start-Sleep -Seconds 45
+    $up = @(Get-Daemon)
+    if ($up.Count -ne 1) { throw "${label}: want one daemon, found $($up.Count): this cell proves nothing" }
+    $up[0]
+  }
+  # The daemon after a run of the installer: not $old, and up within 150 s.
+  function Test-Daemon([string]$label, $old) {
+    if (Get-Process -Id $old.ProcessId -ErrorAction SilentlyContinue | Where-Object ProcessName -eq 'roomlerd') { Add-Wrong "${label}: the old daemon runs on" }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do { $up = @(Get-Daemon | Where-Object ProcessId -ne $old.ProcessId); if ($up) { break }; Start-Sleep -Seconds 3 } while ($clock.Elapsed.TotalSeconds -lt 150)
+    $task = Get-ScheduledTask -TaskName "Roomler-$($me.Sid)" -ErrorAction SilentlyContinue | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue
+    Write-Host "${label}: $($up.Count) daemon(s) after $([int]$clock.Elapsed.TotalSeconds) s; the task last ran $($task.LastRunTime), result $($task.LastTaskResult), next $($task.NextRunTime)"
+    if ($up.Count -ne 1) { Add-Wrong "${label}: want one new daemon, found $($up.Count)" }
+  }
+  function Stop-Everything { Get-Process roomlerd, roomlerdw, roomler-desktop -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
+  foreach ($from in $p262, $new) {
+    $to = if ($from -eq $new) { $later } else { $new }
+    $name = "daemon-$([IO.Path]::GetFileNameWithoutExtension($from))"
+    Invoke-Cell "an update from $([IO.Path]::GetFileName($from)) over a running daemon" {
+      Install-First $me "$name-1" $from $sums[$from]
+      $old = Start-Daemon "$name-2"
+      $state = Invoke-TheirMsi $me "$name-3-update" '/i' $to ''
+      if ($state.Exit -notin 0, 3010) { Add-Wrong "$name-3-update: exited $($state.Exit)" }
+      Test-Whole "$name-3-update" $state $sums[$to]
+      Test-Daemon "$name-3-update" $old
+    }
+    Invoke-Cell "an update of $([IO.Path]::GetFileName($to)) that fails, over a running daemon" {
+      $old = @(Get-Daemon)[0]
+      if (-not $old) { $old = Start-Daemon "$name-4" }
+      $state = Invoke-TheirMsi $me "$name-5-fails" '/i' $fails ''
+      if ($state.Exit -ne 1603) { throw "$name-5-fails: exited $($state.Exit): this cell proves nothing" }
+      Test-Whole "$name-5-fails" $state $sums[$to]
+      Test-Daemon "$name-5-fails" $old
+    }
+    $null = Invoke-TheirMsi $me "$name-6-out" '/x' $to ''
+    Stop-Everything
+    Remove-Item -LiteralPath $config -Recurse -Force -ErrorAction SilentlyContinue
+  }
+} finally {
+  Restore-UserInstalls $policyWas
+}
+if ($wrong) { throw "#5348: $($wrong -join ' | ')" }
+Write-Host 'OK: an account''s uninstall takes its own package whole, whoever else has it and whatever older version is still registered'
