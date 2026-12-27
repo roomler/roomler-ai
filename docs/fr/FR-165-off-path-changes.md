@@ -281,7 +281,7 @@ Each switch is also shown to restore master's lines.
   socket within 20 s.
 - [ ] **AC5 (P4, P5).** Each of these runs only after a control-path Major, or after a lost plane address:
   - the overlay's DNS kick;
-  - its Major fast lane: `from_major=true` on the forced revalidation (`establish.rs:554-559`) and netcheck's
+  - its Major fast lane: `from_major=true` on the forced revalidation (`establish.rs:600-605`) and netcheck's
     invalidation (`netcheck.rs:129`);
   - a tunnel flow's retry now (`client_mgr.rs:2159-2162`);
   - the reconciler's pass (`route_reconciler.rs:334`).

@@ -4386,13 +4386,8 @@ impl OverlayRuntime {
                         // clean slate: its old strike counts were measured
                         // against dial conditions that no longer exist.
                         for p in &peers {
-                            if let Some(old) = old_peers.get(&p.node_id)
-                                && direct_endpoints_changed(old, p)
-                            {
-                                // P3 PR-A — same clean slate in the monitor
-                                // (penalties, strikes AND quality — F1).
-                                self.shadow(|s| s.mon.on_endpoint_change(&p.node_id));
-                                debug!(peer = %p.node_id, "overlay: peer's direct endpoints changed — cleared its path-monitor evidence");
+                            if let Some(old) = old_peers.get(&p.node_id) {
+                                self.peer_moved(&mut wg, &mut upgrade_probes, old, p).await;
                             }
                         }
                         // The full netmap is AUTHORITATIVE: anything we still
@@ -4469,13 +4464,8 @@ impl OverlayRuntime {
                         for p in &upserts {
                             // rc.225 — endpoint change ⇒ clean cooldown slate
                             // (see the Netmap arm / `direct_endpoints_changed`).
-                            if let Some(old) = current_peers.insert(p.node_id, p.clone())
-                                && direct_endpoints_changed(&old, p)
-                            {
-                                // P3 PR-A — same clean slate in the monitor
-                                // (penalties, strikes AND quality — F1).
-                                self.shadow(|s| s.mon.on_endpoint_change(&p.node_id));
-                                debug!(peer = %p.node_id, "overlay: peer's direct endpoints changed — cleared its path-monitor evidence");
+                            if let Some(old) = current_peers.insert(p.node_id, p.clone()) {
+                                self.peer_moved(&mut wg, &mut upgrade_probes, &old, p).await;
                             }
                         }
                         // P4 — a delta can change a peer's grant without any
@@ -8248,6 +8238,114 @@ mod tests {
                 assert_eq!(wg.probe_count(), 1, "shared={shared}: {what}");
                 assert!(!by_node[&nid].is_direct, "shared={shared}: {what}");
             }
+        }
+    }
+
+    /// #5336 — a peer moves to another address while a probe is out to its old
+    /// one. As soon as the netmap says so the probe ends, and the initiation the
+    /// peer sends from its new address is taken, not dropped until the probe's
+    /// deadline. A probe to an address the peer still names stays, and so does
+    /// one to a source it never named (its NAT's) or to a relay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_probe_to_an_address_the_peer_left_makes_room_for_its_own() {
+        use DirectTier::{Lan, Relay, Srflx};
+        let _env = direct::MBB_ENV.lock().await;
+        // What the peer names (of its two addresses), before and after.
+        let (old_one, new_one, both, none) = ([true, false], [false, true], [true; 2], [false; 2]);
+        for (what, tier, named, names_now, taken) in [
+            ("it moved", Lan, old_one, new_one, true),
+            ("it has a second address now", Lan, old_one, both, false),
+            ("nothing changed", Lan, old_one, old_one, false),
+            (
+                "its NAT's address, never named",
+                Srflx,
+                none,
+                new_one,
+                false,
+            ),
+            ("a relay's address", Relay, old_one, new_one, false),
+        ] {
+            let our = WgKeypair::generate();
+            let peer_kp = WgKeypair::generate();
+            let (out_tx, _out_rx) = mpsc::channel::<ClientMsg>(16);
+            let (tun_mock, _inj, _del) = MockTun::new();
+            let tf: TunFactory = {
+                let m = tun_mock.clone();
+                Box::new(move |_, _, _| Ok(m.clone() as Arc<dyn TunIo>))
+            };
+            let rt = OverlayRuntime::new_relay(our.clone(), out_tx, tf, 1280);
+            let tun: Arc<dyn TunIo> = tun_mock;
+            let (mut wg, _rx) = WgDevice::new(our.secret.clone());
+            let mut events = wg.take_direct_events().unwrap();
+            let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let at = [
+                UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+                UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            ];
+            let addr = [0, 1].map(|n: usize| at[n].local_addr().unwrap());
+            let mut old = peer(&peer_kp, "100.64.0.7");
+            let names = |which: [bool; 2]| {
+                let of = addr.iter().zip(which).filter(|(_, named)| *named);
+                of.map(|(a, _)| a.to_string()).collect::<Vec<_>>()
+            };
+            old.lan_endpoints = names(named);
+            let mut new = old.clone();
+            new.lan_endpoints = names(names_now);
+
+            let (nid, ip) = (old.node_id, Ipv4Addr::new(100, 64, 0, 7));
+            let key = peer_kp.public.to_bytes();
+            let relayed = Installed::base(key, ip, Relay, Instant::now());
+            let mut by_node = HashMap::from([(nid, relayed)]);
+            wg.ensure_direct_demux(sock.clone());
+            wg.start_direct_probe(sock.clone(), key, ip, addr[0], true)
+                .await;
+            assert_eq!(wg.probe_count(), 1, "{what}: the probe is out");
+            let out = UpgradeProbe {
+                pubkey: key,
+                overlay_ip: ip,
+                dst: addr[0],
+                tier,
+                since: Instant::now(),
+                initiated: true,
+                local: sock.local_addr().ok(),
+                follow: None,
+                beside: None,
+            };
+            let mut probes = HashMap::from([(nid, out)]);
+
+            rt.peer_moved(&mut wg, &mut probes, &old, &new).await;
+            assert_eq!(probes.is_empty(), taken, "{what}: the probe");
+            assert_eq!(wg.probe_count(), usize::from(!taken), "{what}: its session");
+
+            rt.handle_direct_inbound(
+                &mut wg,
+                &mut by_node,
+                &mut None,
+                &tun,
+                &HashMap::from([(nid, new)]),
+                &mut probes,
+                &mut test_relay_bq(),
+                crate::overlay::wg::DirectInbound {
+                    src: addr[1],
+                    sock: sock.clone(),
+                    packet: crate::overlay::wg::test_genuine_init(
+                        &peer_kp.secret,
+                        our.public.to_bytes(),
+                    ),
+                },
+            )
+            .await;
+            let wait = Duration::from_millis(if taken { 5_000 } else { 200 });
+            let mut buf = [0u8; 256];
+            let reply = tokio::time::timeout(wait, at[1].recv_from(&mut buf)).await;
+            assert_eq!(
+                reply.is_ok() && buf[0] == 2,
+                taken,
+                "{what}: a handshake response at the new address?"
+            );
+            assert!(events.try_recv().is_err(), "{what}: dealt with");
+            assert_eq!(probes[&nid].dst, addr[usize::from(taken)], "{what}");
+            assert!(!by_node[&nid].is_direct, "{what}: the relay is held");
         }
     }
 

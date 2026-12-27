@@ -338,6 +338,20 @@ cascade's guarantees while replacing its reactive counters:
   bilateral 60 s LAN punch cadence is pinned in the probe scheduler
   independent of any score (the hibernate-recovery cadence survives mixed
   fleets by construction).
+- **An attempt counts only for the sockets and the address it was made with
+  (#5336).** The 60 s run from the last LAN attempt, and two events forget it:
+  - *Our own sockets are bound anew* (`on_local_rebuild`). The attempt left
+    through one that is gone. Kept, it held the LAN back behind the second of
+    two address changes within a minute, since the return from the first is an
+    attempt too. What paces the probes behind a rebuild is the cap of 16 at once
+    and the 30 s between two rebuilds.
+  - *The peer no longer names the address a probe is out to* (`probe_outrun`).
+    The probe ends as soon as the netmap says so, without a verdict. Left to its
+    deadline it would turn away the initiation the peer sends from its new
+    address: 33 s without contact instead of 23 s, once in eight measured
+    changes. Only the addresses of the peer's own interfaces are asked about.
+    The server drops the ones its NAT gives it at every join, and they mostly
+    come back as they were.
 - **Active revalidation (Stage 2).** The health sweep pokes an established
   carrier with a forced WG rekey when it has been silent > 30 s, or when no
   *initiator-role* handshake has completed in 120 s (initiator-role only —
