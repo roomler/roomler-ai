@@ -1174,7 +1174,8 @@ async fn a_person_who_is_back_while_the_sweep_waits_for_redis_keeps_the_call() {
     let (_page, id) = connect(&app, admin).await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
-    fwd.delay_next_reply(std::time::Duration::from_millis(1_500));
+    let serves = roomler_ai_api::cluster::directory::media_key(rid);
+    fwd.delay_reply_to(serves, std::time::Duration::from_millis(1_500));
     let state = conf(&app).clone();
     let sweep = tokio::spawn(async move { maintenance::end_calls_nobody_carries(&state).await });
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
@@ -1184,6 +1185,7 @@ async fn a_person_who_is_back_while_the_sweep_waits_for_redis_keeps_the_call() {
 
     assert_eq!(ended.unwrap().unwrap(), 0, "ended under the person");
     assert_eq!(room_call(&app, rid).await, ("in_progress".to_string(), 1));
+    assert_eq!(fwd.delayed(), 1, "the sweep did not wait");
 }
 
 /// Redis does not answer, so nothing says who serves a call: a start ends
