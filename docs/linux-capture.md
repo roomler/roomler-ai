@@ -615,7 +615,7 @@ counted. `machines.total` beside it says how many devices there are.
 On a Wayland desktop the X server is an Xwayland. GNOME starts it **on demand**, for
 the first client that connects, and then connects helper programs of its own, which
 hold it until the person signs out. So one read that connects and lets go at once is
-enough. Until #2029 a per-user daemon made that connection in three places, wherever
+enough. Until #2029 a per-user daemon made that connection in five places, wherever
 it had `DISPLAY` in its environment, as it has after every restart and every update
 (a daemon that a boot starts has none):
 
@@ -624,6 +624,8 @@ it had `DISPLAY` in its environment, as it has after every restart and every upd
 | the consent panel | at the daemon's start, and held | at a question ([`remote-control.md`](remote-control.md#112-consent) §11.2) |
 | the hello's look at the attached screens (`displays::enumerate`, scrap, an X11 client on Linux) | before each hello | asks the rule below |
 | the brief's `input_reach` (§1.3) | once the person's session went to the background: logind then has no type for the desktop, and that counted as X11 | asks the rule below |
+| keep busy ([`keep-busy.md`](keep-busy.md) §4) | while it is on: tried every 5 to 30 s, and held | asks the rule, and leaves an Xwayland that runs too |
+| the presence sampler of display match ([`display-match.md`](display-match.md)) | from the daemon's start, where `DISPLAY` is set and `WAYLAND_DISPLAY` is not: tried every 30 s, and held | asks the rule, and leaves an Xwayland that runs too |
 
 The rule is `connect_starts_none` (`agents/roomlerd/src/xwayland.rs`). The first line
 that holds decides, and nothing it reads is a connection:
@@ -643,9 +645,15 @@ carries after a boot, and nothing reads that list
 another road reaches. `roomlerd displays` prints the same list. An Xwayland that ends
 between the look at `/proc` and the connect is started again by it, once.
 
+Keep busy and the sampler ask `is_xwayland`, which adds the second line's other half:
+an Xwayland that runs is of no use to them, so they do not connect to that one either.
+
 ⚠️ This is about a daemon that nobody uses. A **session** may still start an
 Xwayland: its input verdict (`rc:input-reach`), the X11 arm and the guard before it
-(§1.1), the X11 injector and the clipboard ask X. So does **keep busy** while it is on.
+(§1.1), the X11 injector and the clipboard ask X. And one start is left: a daemon
+**without** a `DISPLAY` (a system install, or one that a boot started) looks for the
+person's X display with `wmctrl -m`, where that is installed, to say in its hello
+whether Remote Apps work (`apps/linux.rs`, `discover`).
 
 ## 2. The X11 arm, and the virtual desktop
 
@@ -3182,7 +3190,7 @@ is still in its file (`scripts/code-map-audit.sh`).
 |---|---|
 | `agents/roomlerd/src/capture/mod.rs` | `ScreenCapture`, `open_default`, `open_default_async` and the cascade (`open_with`); the FR-80 failure classifier (`classify_capture_failure`); FR-93's verdicts: `linux_no_pixels_code`, `xwayland_verdict`, the Xwayland guard (in `open_with`) and its socket-only probe (`x_server_query`), the hints (`wayland_hint`, `wayland_not_enabled_detail`); P2's automatic arm: `wayland_plan`, `open_auto_mutter`, and P2d-3's `open_auto_portal` with `auto_portal_unusable` and P4b's `auto_portal_input`; P3d's Wayland-only idle skip, decided at the DRM open (in `open_with`); P5b's and P3e's wait through a state of the host (`open_through_wait`, for a dark display `open_through_dark`, the states `HostWait`, `GNOME_LOCK` and `DISPLAY_OFF`, bounded by `HOST_WAIT_MAX` and retried by `HOST_WAIT_RETRY`), a running capture's own wait (`ScreenCapture::waits_for`), what a parked open waits for (`OpenWait`, `WaitFor`) the session behind it (`open_has_session`; nothing else waits) and how it learns that session left (`open_abandoned`); FR-93 P5g: this user's session in the background still plans the automatic arm (`OwnSession`, `own_session_in`), and an open waits for it before either arm (`wait_while_away` over `SESSION_AWAY`, called in `open_with`), its hook firing once per wait (`OnOpenWait`, `tell_open_waiting`); FR-93 P6c: a stop at the screen, typed for the pumps (`StoppedAtScreen`, `stopped_at_screen`) |
 | `agents/roomlerd/src/desktop_brief.rs` | FR-93 P2b: the hello's `desktop` brief, its `desktop-brief` refresher (`start`) and the session a controller would see (`seen_session`); P3d's `seen_is_wayland`; #3787: when the brief's read of logind began (`current_read`), and who is at the screen now, read at once for a missing display's line (`seen_now`, [`remote-control.md`](remote-control.md) §6.1b); `planned_arm`, P4's `planned_input_route` and `arm_facts` live beside the cascade in `capture/mod.rs` |
-| `agents/roomlerd/src/xwayland.rs` | what the daemon tells of an X display without connecting to it: whether a connect starts no X server (`connect_starts_none`, §1.4), and the consent panel's question whether an Xwayland serves a display (`xwayland_serves`) |
+| `agents/roomlerd/src/xwayland.rs` | what the daemon tells of an X display without connecting to it: whether a connect starts no X server (`connect_starts_none`, §1.4), whether the display is an Xwayland or would become one (`is_xwayland`), and the consent panel's question whether an Xwayland serves a display (`xwayland_serves`) |
 | `agents/roomlerd/src/keep_busy/logind.rs` | the logind facts the cascade, the brief and keep busy read (`Session`, `parse_show`, `sessions`); FR-93 P5g: a session in the background, never one closing (`in_background`) |
 | `agents/roomlerd/src/capture/scrap_backend.rs` · `x11_damage.rs` | the X11 arm and its damage listener; #3671: a capture whose X server went away answers no frame and says so once (`connection_lost`), and a damage watcher on a dead connection stays blind (`blind`) |
 | `agents/roomlerd/src/capture/x11_cursor.rs` | FR-97 P3a: the X11 pointer for the cursor channel (`X11Cursor::open`, `publish`), its shape (`shape_of`) and its CSS keyword (`css_for`) |

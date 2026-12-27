@@ -181,7 +181,7 @@ An injector without permission is dropped and opened again, so a first event bef
 
 On GNOME Wayland the first client that connects to `DISPLAY` starts an Xwayland, and GNOME's own programs then hold it until the person signs out. One read that lets go at once is enough.
 
-- ⚠️ Before the daemon connects to X on its own account (no question, no session), it asks `xwayland::connect_starts_none` (`docs/linux-capture.md` §1.4). `scrap::Display` is an X11 client on Linux too.
+- ⚠️ Before the daemon connects to X on its own account (no question, no session), it asks `xwayland::connect_starts_none`, or `is_xwayland` where an Xwayland is of no use (`docs/linux-capture.md` §1.4). `scrap::Display` is an X11 client on Linux too.
 - ⚠️ "Not Wayland" is not "X11": logind has no type for a session in the background, and taken for X11 it lets a read start an Xwayland at a user switch.
 
 ### The virtual desktop's X server exit (#3671, #3918)
