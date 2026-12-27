@@ -218,11 +218,21 @@ pub(super) fn run_by_line(
     mut line: impl FnMut(&str),
 ) -> std::io::Result<(bool, String, String)> {
     use std::io::{BufRead as _, BufReader, Read as _};
-    let mut child = cmd
-        .stdin(Stdio::null())
+    #[cfg(all(test, windows))]
+    if let Some(answer) = crate::start::stand_in(&cmd) {
+        let out = answer?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.lines().for_each(line);
+        let errors = String::from_utf8_lossy(&out.stderr).into_owned();
+        return Ok((out.status.success(), text, errors));
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    let mut child = crate::start::spawn_kept(&mut cmd)?;
+    #[cfg(not(windows))]
+    let mut child = cmd.spawn()?;
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let mut text = String::new();
     let errors = std::thread::scope(|s| {
@@ -284,17 +294,19 @@ pub(super) fn revert() -> bool {
             stood: !(now.nat.is_empty() && now.forwarding.is_empty()),
             whole: gone.is_empty(),
         });
-        super::hidden_command(&[
+        let mut powershell = super::hidden_command(&[
             "powershell".into(),
             "-NoProfile".into(),
             "-Command".into(),
             undo_script(&if_indexes, &nat, record.as_ref()),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        ]);
+        powershell
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        crate::start::spawn_kept(&mut powershell)
+            .and_then(|mut child| child.wait())
+            .is_ok_and(|s| s.success())
     };
     // A second try for one that failed: the exit's purge leaves the router to
     // the next start then, and a device that is stopped may not have one.

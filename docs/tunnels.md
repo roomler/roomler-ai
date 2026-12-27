@@ -3323,7 +3323,7 @@ request and answer in `tunnel_enroll.rs`; `a_windows_machine_names_itself_from_t
 |---|---|---|
 | two Linux machines, one name, `HOSTNAME` not set | one row for both | two rows |
 | one Linux machine, `HOSTNAME` set and then not set | two rows | one row |
-| a client from before FR-159, updated and enrolled again (Linux; Windows through the wizard) | a guard, no failing read | the same row; on macOS not read yet |
+| a client from before FR-159, updated and enrolled again (Linux; macOS; Windows through the wizard) | a guard, no failing read | the same row |
 | two machines that shared one row, both enrolled again | one row | two rows, and the first to enroll keeps the old one |
 | two Windows machines with names of their own, one enrolled again | a guard, no failing read | two rows, then two |
 

@@ -1211,9 +1211,251 @@ fn pick_config_path(
 /// #3609 — why the SystemContext ladder named the machine config although it
 /// failed the machine tree's check, set once by [`resolve_config_path`]. A
 /// SYSTEM worker (`Run`) refuses to load the config while this holds a
-/// reason; every other command runs as before.
+/// reason ([`not_run_as_system`]); every other command runs as before.
 #[cfg(all(feature = "system-context", target_os = "windows"))]
-static MACHINE_CONFIG_REFUSED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static MACHINE_CONFIG_REFUSED: std::sync::OnceLock<roomler_node_core::machine_tree::Refusal> =
+    std::sync::OnceLock::new();
+
+/// The clean run's marks in the config as it is now: this version is the last known good
+/// one, and the crash count starts again. A config that another program has open is asked
+/// for again each [`CLEAN_RUN_AGAIN`]: nothing else in this run makes these marks, and
+/// without them its end counts as a crash. `false` once the daemon stops.
+async fn promote_clean_run(
+    path: &std::path::PathBuf,
+    version: &str,
+    gate: &roomlerd::one_row::write::Gate,
+    lock: &tokio::sync::Mutex<()>,
+    stops: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    let mut said = false;
+    loop {
+        let every = roomlerd::one_row::write::RETRY_EVERY;
+        let forever = std::time::Duration::MAX;
+        let Ok(permit) = gate.take_within(forever, every, Some(stops.clone())).await else {
+            return false;
+        };
+        // P6: reload-modify-save under the daemon-wide write lock so this
+        // save can't drop a route the LocalAPI just persisted (and vice versa).
+        let guard = lock.lock().await;
+        let promoted = config::load(path).and_then(|mut current| {
+            config::record_clean_run_at(&mut current, version);
+            config::save(path, &current)
+        });
+        drop(guard);
+        drop(permit);
+        match promoted {
+            Ok(()) => {
+                tracing::info!(
+                    last_known_good = %version,
+                    "clean-run threshold reached; promoted to last-known-good"
+                );
+                // #3332 — the crash word clears on the next beat, not up to a
+                // refresh later.
+                roomlerd::health_words::refresh_soon();
+                return true;
+            }
+            Err(e) if config::is_in_use(&e) => {
+                if !std::mem::replace(&mut said, true) {
+                    tracing::warn!(
+                        error = %format!("{e:#}"),
+                        "the config is in use: the clean run is not marked now, and is tried again"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %format!("{e:#}"),
+                    "could not mark the clean run in the config"
+                );
+                return true;
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(CLEAN_RUN_AGAIN) => {}
+            _ = stops.changed() => return false,
+        }
+    }
+}
+
+const CLEAN_RUN_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What a run does once it has been clean for long enough: its `marks` in the config
+/// ([`promote_clean_run`]), and what it settles in the records of the installs. They
+/// write different files, and any of those can be in use for as long as another program
+/// likes, so neither waits for the other.
+async fn once_clean(marks: impl Future<Output = ()>, records: impl Future<Output = ()>) {
+    tokio::join!(marks, records);
+}
+
+#[cfg(all(test, windows))]
+mod clean_run_in_use_tests {
+    use super::*;
+    use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+    use std::time::Duration;
+
+    const CONFIG: &str = "server_url = \"https://r\"\nws_url = \"wss://r/ws\"\n\
+        agent_token = \"t\"\nagent_id = \"a\"\ntenant_id = \"t\"\nmachine_id = \"m\"\n\
+        machine_name = \"h\"\nlast_run_unhealthy = true\n";
+
+    /// The config is in use when the run has been clean for long enough: the marks are
+    /// made once it is free, in the same run.
+    #[test]
+    fn a_clean_run_is_marked_once_the_config_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, CONFIG).unwrap();
+        let holder = Holder::of(&path, Kind::Batch).lets_go(Duration::from_millis(1500));
+        let of = path.clone();
+        let goes_on = within(Duration::from_secs(30), move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            let (_running, mut stops) = tokio::sync::watch::channel(false);
+            let (gate, lock) = (roomlerd::one_row::write::Gate::off(), Default::default());
+            rt.block_on(promote_clean_run(&of, "0.4.999", &gate, &lock, &mut stops))
+        });
+        holder.join().unwrap();
+        assert_eq!(goes_on, Some(true), "it waits for the other program");
+        let marked = config::load(&path).unwrap();
+        assert_eq!(marked.last_known_good_version.as_deref(), Some("0.4.999"));
+        assert!(!marked.last_run_unhealthy);
+    }
+
+    /// The records of the installs are settled while the config is in use: they are there
+    /// before the marks are.
+    #[test]
+    fn the_install_records_do_not_wait_for_a_config_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, CONFIG).unwrap();
+        let holder = Holder::of(&path, Kind::Batch).lets_go(Duration::from_millis(1500));
+        let of = path.clone();
+        let marked_first = within(Duration::from_secs(30), move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            let (_running, mut stops) = tokio::sync::watch::channel(false);
+            let (gate, lock) = (roomlerd::one_row::write::Gate::off(), Default::default());
+            let (marked, first) = (std::cell::Cell::new(false), std::cell::Cell::new(None));
+            let marks = async {
+                marked.set(promote_clean_run(&of, "0.4.999", &gate, &lock, &mut stops).await);
+            };
+            rt.block_on(once_clean(marks, async { first.set(Some(marked.get())) }));
+            assert!(marked.get(), "the marks are made too");
+            first.get().unwrap()
+        });
+        holder.join().unwrap();
+        assert_eq!(
+            marked_first,
+            Some(false),
+            "the records waited for the marks"
+        );
+    }
+}
+
+/// What `Run` ends with for a machine config that was `refused`: that another
+/// program has it open is an error of its own, which the host does not count.
+#[cfg(all(feature = "system-context", target_os = "windows"))]
+fn not_run_as_system(
+    path: &std::path::Path,
+    refused: &roomler_node_core::machine_tree::Refusal,
+) -> anyhow::Error {
+    use roomler_node_core::machine_tree::Refusal;
+    match refused {
+        Refusal::Held(why) => roomlerd::daemon_error::ConfigInUse {
+            path: path.to_path_buf(),
+            why: why.clone(),
+        }
+        .into(),
+        Refusal::NotPrivate(why) => anyhow::anyhow!(
+            "the machine config at {} is not run as SYSTEM: {why}",
+            path.display()
+        ),
+        // Not kept: with no machine config there is nothing to refuse.
+        Refusal::Absent => roomlerd::daemon_error::NoConfig::at(path).into(),
+    }
+}
+
+/// [`pick_config_path`] over the machine config of `tree`: the config to run, and why it
+/// is not to be run where that is the machine's and it was refused or is in use.
+#[cfg(all(feature = "system-context", target_os = "windows"))]
+fn pick_over(
+    tree: &roomler_node_core::machine_tree::MachineTree,
+    switches: roomler_node_core::machine_tree::Switches,
+    explicit: Option<PathBuf>,
+    is_sc: bool,
+    default: &Path,
+    system_profile: &Path,
+) -> (PathBuf, Option<roomler_node_core::machine_tree::Refusal>) {
+    use roomler_node_core::machine_tree::Refusal;
+    let machine = tree.config();
+    let refused = std::cell::RefCell::new(None);
+    let chosen = pick_config_path(
+        explicit,
+        is_sc,
+        Some(machine.as_path()),
+        default,
+        system_profile,
+        |p| match roomlerd::win_service::supervisor::rung(tree, switches, p) {
+            Ok(()) => true,
+            Err(Refusal::Absent) => false,
+            Err(why) => {
+                // One in use is there: no other config is taken for it, and
+                // it is not run before it has been judged.
+                let there = matches!(why, Refusal::Held(_));
+                *refused.borrow_mut() = Some(why);
+                there
+            }
+        },
+    );
+    let refused = refused.into_inner().filter(|_| chosen == machine);
+    (chosen, refused)
+}
+
+/// The SYSTEM worker's ladder at a machine config in use, with an enrollment of the
+/// SYSTEM profile's after it: it stays with the machine's, and says why that is not to
+/// be run, which `Run` ends with. Once it is free there is nothing to say.
+#[cfg(all(test, feature = "system-context", target_os = "windows"))]
+#[test]
+fn a_ladder_that_met_a_config_in_use_says_so() {
+    use roomler_node_core::machine_tree::{MachineTree, Refusal, Switches};
+    use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+    // What this account may read is taken, so no administrator is needed.
+    let by_its_open = Switches {
+        repair: false,
+        check: false,
+        held: true,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let tree = MachineTree::under(root.path());
+    std::fs::create_dir_all(tree.folder()).unwrap();
+    std::fs::write(tree.config(), "x").unwrap();
+    let system_profile = root.path().join("systemprofile");
+    let profile = system_profile.join("config.toml");
+    std::fs::create_dir_all(&system_profile).unwrap();
+    std::fs::write(&profile, "x").unwrap();
+    let pick = || {
+        let (tree, profile, system) = (tree.clone(), profile.clone(), system_profile.clone());
+        let pick = move || pick_over(&tree, by_its_open, None, true, &profile, &system);
+        within(std::time::Duration::from_secs(8), pick).expect("it waits for the other program")
+    };
+    let holder = Holder::of(&tree.config(), Kind::Batch);
+    let (chosen, refused) = pick();
+    assert_eq!(chosen, tree.config());
+    let Some(why @ Refusal::Held(_)) = refused else {
+        panic!("{refused:?}");
+    };
+    let code = roomlerd::daemon_error::exit_code(&not_run_as_system(&chosen, &why));
+    assert_eq!(code, Some(roomlerd::daemon_error::CONFIG_IN_USE_EXIT_CODE));
+    drop(holder);
+    let (chosen, refused) = pick();
+    assert_eq!(chosen, tree.config());
+    assert!(refused.is_none(), "{refused:?}");
+}
 
 /// Resolve the config path by wiring [`pick_config_path`] to the real
 /// environment: the worker-role probe, the candidate paths, and a read open.
@@ -1246,27 +1488,15 @@ fn resolve_config_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
         // the machine config #3609's repair, then its check. The SYSTEM
         // worker never runs a machine config that fails it: the last rung
         // still names the machine path, and `Run` refuses to load it then.
-        let tree = roomler_node_core::machine_tree::MachineTree::here();
+        // A worker has nothing else to do before it has its config, so it asks
+        // longer than the host for one that another program has open.
+        let until = roomler_node_core::no_wait::Deadline::after(roomlerd::post_install::HELD_WAIT);
+        let tree = roomler_node_core::machine_tree::MachineTree::here().asking_until(until);
         let switches = roomler_node_core::machine_tree::Switches::from_env();
-        let refused = std::cell::RefCell::new(None);
-        let chosen = pick_config_path(
-            explicit,
-            is_sc,
-            Some(machine_global.as_path()),
-            &default,
-            &roomlerd::appdirs::system_profile(),
-            |p| match roomlerd::win_service::supervisor::rung(&tree, switches, p) {
-                Ok(()) => true,
-                Err(roomler_node_core::machine_tree::Refusal::NotPrivate(why)) => {
-                    *refused.borrow_mut() = Some(why);
-                    false
-                }
-                Err(roomler_node_core::machine_tree::Refusal::Absent) => false,
-            },
-        );
-        if chosen == machine_global
-            && let Some(why) = refused.into_inner()
-        {
+        let system_profile = roomlerd::appdirs::system_profile();
+        let (chosen, refused) =
+            pick_over(&tree, switches, explicit, is_sc, &default, &system_profile);
+        if let Some(why) = refused {
             let _ = MACHINE_CONFIG_REFUSED.set(why);
         }
         tracing::info!(
@@ -1484,6 +1714,29 @@ pub fn main() -> Result<()> {
     let (error, exit_code) = step_outcome(&res);
     logging::end_step(error.as_deref(), exit_code);
     roomlerd::daemon_error::leave(res)
+}
+
+#[cfg(all(test, feature = "system-context", target_os = "windows"))]
+mod machine_config_refused_tests {
+    use roomler_node_core::machine_tree::Refusal;
+    use roomlerd::daemon_error::{CONFIG_IN_USE_EXIT_CODE, exit_code, record_worker_exit};
+
+    /// A machine config that another program has open ends the worker with a code
+    /// of its own and no crash record. One that fails its check ends it as before.
+    #[test]
+    fn a_machine_config_in_use_ends_the_worker_with_its_own_code() {
+        let path = std::path::Path::new(r"C:\ProgramData\roomler\config.toml");
+        let ends = |refused: Refusal| {
+            let e = super::not_run_as_system(path, &refused);
+            let mut recorded = false;
+            record_worker_exit(&e, |_| recorded = true);
+            assert!(e.to_string().contains(r"roomler\config.toml"), "{e:#}");
+            (exit_code(&e), recorded)
+        };
+        let in_use = Refusal::Held("in use".into());
+        assert_eq!(ends(in_use), (Some(CONFIG_IN_USE_EXIT_CODE), false));
+        assert_eq!(ends(Refusal::NotPrivate("not".into())), (None, true));
+    }
 }
 
 /// #3230 — the log role of the command this process runs, which decides where
@@ -1996,15 +2249,13 @@ async fn daemon_main() -> Result<()> {
             let _ = gpu_pin_event;
             // #3609 — a SYSTEM worker loads the machine config only while it
             // passes the machine tree's check. The host asks the same question
-            // before it starts one, so this answers only a tree that changed
-            // in between; the host then runs the device as one with no machine
-            // enrollment.
+            // before it starts one, so this answers a tree that changed in
+            // between (the host then runs the device as one with no machine
+            // enrollment), and one that another program has open, which the host
+            // takes for the config to go by: it starts this worker again.
             #[cfg(all(feature = "system-context", target_os = "windows"))]
-            if let Some(why) = MACHINE_CONFIG_REFUSED.get() {
-                bail!(
-                    "the machine config at {} is not run as SYSTEM: {why}",
-                    config_path.display()
-                );
+            if let Some(refused) = MACHINE_CONFIG_REFUSED.get() {
+                return Err(not_run_as_system(&config_path, refused));
             }
             run_cmd(
                 &config_path,
@@ -2999,7 +3250,7 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
     // present the SAME fingerprint so the server's `(tenant_id, machine_id)`
     // key recognises the box across orgs (and across the %PROGRAMDATA% vs
     // %APPDATA% path drift that re-enroll's rc.52 BLOCKER-6 guards against).
-    // FR-66: `read_if_present`, NOT `load(..).ok()`. A FIRST enrollment has no
+    // FR-66: a probe's reader, NOT `load(..).ok()`. A FIRST enrollment has no
     // config by definition, and `load` announces a missing one at ERROR, with
     // advice to enroll (again) — so enrolling a clean machine told the
     // operator to re-enroll it, mid-enrollment. Behaviour is unchanged: absent
@@ -3041,7 +3292,8 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
             | config::MergeBase::Denied { .. } => None,
         }
     } else {
-        config::read_if_present(&target_path)
+        config::read_if_free(&target_path)
+            .context("nothing was enrolled, and the enrollment token is still unused")?
     };
     // FR-51 P3 — an ephemeral enrollment is a FRESH identity by definition:
     // folding it into an existing config would either hand this machine's
@@ -4830,7 +5082,7 @@ async fn run_cmd(
                     // #3346 — first the release this leaves, so that the older one
                     // does not take it again at its next check. Not in the config: the
                     // clean-run promotion resets what that knows of the crash loop.
-                    // It waits for a record in use, so not on this thread.
+                    // It asks for a record in use, so not on this thread.
                     let held = roomlerd::held_release::Store::here();
                     let noted = held.clone();
                     let why = format!("{} crashes; back to {target}", cfg.crash_count);
@@ -4838,9 +5090,7 @@ async fn run_cmd(
                         noted.rolled_back(env!("CARGO_PKG_VERSION"), &why)
                     })
                     .await;
-                    if let Err(e) =
-                        updater::spawn_installer_with_watch(&installer_path, Some(&latest))
-                    {
+                    if let Err(e) = updater::start_a_rollback(installer_path, latest).await {
                         tracing::error!(error = %e, "rollback installer spawn failed");
                         held.did_not_leave(current_pkg);
                         // FR-53: the build being accused, so a later healthy
@@ -4857,7 +5107,7 @@ async fn run_cmd(
                     } else {
                         // Installer is running, agent is about to exit.
                         // The post-install watcher (spawned by
-                        // spawn_installer_with_watch) will record the
+                        // start_a_rollback) will record the
                         // verdict in last-install.json; the new binary
                         // can surface it on next start. #3289 — this exit is
                         // our own, so the next start must not count it.
@@ -4869,6 +5119,7 @@ async fn run_cmd(
                 updater::CheckOutcome::Skipped(reason)
                 | updater::CheckOutcome::HeldBack { why: reason, .. }
                 | updater::CheckOutcome::WaitsForRestart { why: reason, .. }
+                | updater::CheckOutcome::PutOff { why: reason, .. }
                 | updater::CheckOutcome::Unreachable(reason) => {
                     tracing::error!(%reason, "rollback fetch skipped — operator action required");
                     let _ = notify::raise_rollback_attention(
@@ -5930,7 +6181,6 @@ async fn run_cmd(
         let org_http_for_join = org_http.clone();
         let org_views_for_join = org_views.clone();
         let enc = encoder_preference;
-        let config_path_for_join = config_path.clone();
         // label -> that org loop's own shutdown sender, so a config change can
         // cycle ONE enrollment without disturbing the others.
         let org_stops: std::sync::Arc<
@@ -5945,21 +6195,30 @@ async fn run_cmd(
             config_path: config_path.clone(),
             write_lock: cfg_write_lock.clone(),
             gate: write_gate.clone(),
-            spawn_org: Box::new(move |org: config::OrgEntry| {
+            // `org_cfg` is the org's config from the file as the join has just saved
+            // it, so operator knobs (including `overlay_multi_org`) apply to the
+            // newcomer exactly as they do to boot-time orgs. Nothing is read here:
+            // another program can have the file open again by now, and the loop that
+            // runs would be stopped for one that then does not start.
+            spawn_org: Box::new(move |org: config::OrgEntry, org_cfg: config::AgentConfig| {
                 // A re-spawn for a label that is already running must STOP the
                 // old loop first: two loops on one enrollment would open two
                 // WS with the same agent token, and the server's displacement
                 // would evict one of them non-deterministically. Each loop gets
                 // its own shutdown channel (fed by the global one) so exactly
                 // this org can be cycled without touching the others.
-                if let Some(prev) = org_stops.lock().ok().and_then(|mut m| m.remove(&org.label)) {
-                    let _: &tokio::sync::watch::Sender<bool> = &prev;
+                let (org_sd_tx, org_sd_rx) = tokio::sync::watch::channel(false);
+                let my_stop = org_sd_tx.clone();
+                let Ok(prev) = org_stops
+                    .lock()
+                    .map(|mut m| m.insert(org.label.clone(), org_sd_tx))
+                else {
+                    tracing::error!(org = %org.label, "org supervisor: the loops' stop handles are lost; not spawning");
+                    return false;
+                };
+                if let Some(prev) = prev {
                     let _ = prev.send(true);
                     tracing::info!(org = %org.label, "org supervisor: stopping the previous loop before re-spawn");
-                }
-                let (org_sd_tx, org_sd_rx) = tokio::sync::watch::channel(false);
-                if let Ok(mut m) = org_stops.lock() {
-                    m.insert(org.label.clone(), org_sd_tx);
                 }
                 // Global shutdown must still reach this loop.
                 {
@@ -6016,28 +6275,6 @@ async fn run_cmd(
                     &org_http_for_join,
                     roomlerd::self_view::OrgHttp::secondary(&org, true, org_ctx.token.clone()),
                 );
-                // The per-org config is synthesized from the CURRENT on-disk
-                // config, so operator knobs (including `overlay_multi_org`)
-                // apply to the newcomer exactly as they do to boot-time orgs.
-                // FR-155 P3b — a read: it writes nothing, so it takes no lock.
-                let base = match config::load_without_writing(&config_path_for_join) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        // The join already wrote this file, so a failure here
-                        // means something else broke it. Skip the spawn
-                        // rather than run an org on an invented config — the
-                        // entry is on disk and comes up at the next start.
-                        tracing::error!(
-                            org = %org.label, error = %format!("{e:#}"),
-                            "join: config reload failed; the new org connects at the next start"
-                        );
-                        if let Ok(mut t) = terminal.lock() {
-                            *t = Some(format!("config reload failed: {e:#}"));
-                        }
-                        return;
-                    }
-                };
-                let org_cfg = base.for_org(&org);
                 // #4461 — the org's own channel, when its loop is re-spawned.
                 let org_view_tx = localapi_state::org_view(&org_views_for_join, &org);
                 let org_slot: signaling::RttSampleSlot = Default::default();
@@ -6052,14 +6289,6 @@ async fn run_cmd(
                 let cleanup_stops = org_stops.clone();
                 let cleanup_label = org.label.clone();
                 let cleanup_tenant = org.tenant_id.clone();
-                let my_stop = match org_stops.lock() {
-                    Ok(m) => m.get(&org.label).cloned(),
-                    Err(_) => None,
-                };
-                let Some(my_stop) = my_stop else {
-                    tracing::error!(org = %org.label, "org supervisor: lost our own stop handle; not spawning");
-                    return;
-                };
                 let broker = broker.clone();
                 // Per-spawn clone: the async block below MOVES its capture,
                 // and this closure runs once per join.
@@ -6133,6 +6362,7 @@ async fn run_cmd(
                     },
                     span,
                 ));
+                true
             }),
         });
     }
@@ -6182,68 +6412,40 @@ async fn run_cmd(
                 _ = tokio::time::sleep(std::time::Duration::from_secs(
                     config::CLEAN_RUN_THRESHOLD_SECS,
                 )) => {
-                    // FR-155 P3b (W10) — after the start's settle has ended,
-                    // so this run's marks never land over its promotion; then
-                    // the one-row lock, tried every `RETRY_EVERY` until it is
-                    // free or the daemon stops.
-                    let go_on = tokio::select! {
-                        _ = start_settled.wait_for(|ended| *ended) => true,
-                        _ = shutdown.changed() => false,
-                    };
-                    let taken = if go_on {
-                        write_gate
-                            .take_within(
-                                std::time::Duration::MAX,
-                                roomlerd::one_row::write::RETRY_EVERY,
-                                Some(shutdown.clone()),
-                            )
-                            .await
-                            .ok()
-                    } else {
-                        None
-                    };
-                    let Some(_permit) = taken else {
-                        return;
-                    };
-                    // P6: reload-modify-save under the daemon-wide write
-                    // lock so this save can't drop a route the LocalAPI
-                    // just persisted (and vice versa).
-                    let _write_guard = write_lock.lock().await;
-                    match config::load(&path) {
-                        Ok(mut current) => {
-                            config::record_clean_run_at(&mut current, &pkg);
-                            if let Err(e) = config::save(&path, &current) {
-                                tracing::warn!(error = %e, "could not persist clean-run promotion");
-                            } else {
-                                tracing::info!(
-                                    last_known_good = %pkg,
-                                    "clean-run threshold reached; promoted to last-known-good"
-                                );
-                                // #3332 — the crash word clears on the next beat,
-                                // not up to a refresh later.
-                                roomlerd::health_words::refresh_soon();
-                            }
+                    let mut stops = shutdown.clone();
+                    let marks = async {
+                        // FR-155 P3b (W10) — after the start's settle has ended,
+                        // so this run's marks never land over its promotion; then
+                        // the one-row lock, tried every `RETRY_EVERY` until it is
+                        // free or the daemon stops.
+                        let go_on = tokio::select! {
+                            _ = start_settled.wait_for(|ended| *ended) => true,
+                            _ = stops.changed() => false,
+                        };
+                        if go_on {
+                            promote_clean_run(&path, &pkg, &write_gate, &write_lock, &mut stops)
+                                .await;
                         }
-                        Err(e) => tracing::warn!(error = %e, "could not reload config for clean-run promotion"),
-                    }
-                    drop(_write_guard);
-                    drop(_permit);
-                    // #3302 — a watcher stopped before its verdict leaves the record
-                    // at InProgress for good. Healthy this long, this daemon can say.
-                    // FR-67 P5 — and the install word says what it settled.
-                    let again = post_install::settle_record(&pkg);
-                    // #5125 — the start says nothing while an installer is at work.
-                    roomlerd::held_release::Store::here().found_running(&pkg);
-                    roomlerd::health_words::refresh_soon();
-                    if let Some(wait) = again {
+                    };
+                    let records = async {
+                        // #3302 — a watcher stopped before its verdict leaves the record
+                        // at InProgress for good. Healthy this long, this daemon can say.
+                        // FR-67 P5 — and the install word says what it settled.
+                        let again = post_install::settle_record(&pkg);
+                        // #5125 — the start says nothing while an installer is at work.
+                        roomlerd::held_release::Store::here().found_running(&pkg);
+                        roomlerd::health_words::refresh_soon();
+                        let look = || {
+                            let again = post_install::settle_record(&pkg);
+                            roomlerd::health_words::refresh_soon();
+                            again
+                        };
                         tokio::select! {
-                            _ = tokio::time::sleep(wait) => {
-                                let _ = post_install::settle_record(&pkg);
-                                roomlerd::health_words::refresh_soon();
-                            }
+                            _ = post_install::until_settled(again, look) => {}
                             _ = shutdown.changed() => {}
                         }
-                    }
+                    };
+                    once_clean(marks, records).await;
                 }
                 _ = shutdown.changed() => {}
             }
@@ -6674,9 +6876,14 @@ fn service_install_as_service() -> Result<()> {
     // and upgrade runs (the MSI's RegisterService CA, as LocalSystem). A fresh
     // install has no companion beside us yet and writes nothing; the SCM
     // host's start-up self-heal adds it once the installer has placed it.
-    roomlerd::companion::sync_machine_autostart_logged(
-        roomlerd::companion::scm_companion_autostart(),
-    );
+    // One that is in use says nothing of the switch: the host's start-up looks again.
+    match roomlerd::companion::scm_companion_autostart() {
+        Ok(on) => roomlerd::companion::sync_machine_autostart_logged(on),
+        Err(e) => tracing::warn!(
+            error = %format!("{e:#}"),
+            "the config is in use: the companion's login start is left as it is"
+        ),
+    }
     Ok(())
 }
 
@@ -6748,7 +6955,7 @@ const SYSTEM_CONTEXT_ENV_VAR: &str = "ROOMLERD_ENABLE_SYSTEM_SWAP";
 /// install; cut to 60 s when running in CI without Defender in the
 /// loop.
 #[cfg(target_os = "windows")]
-const DEFAULT_RESTART_TIMEOUT_SECS: u64 = 120;
+pub(crate) const DEFAULT_RESTART_TIMEOUT_SECS: u64 = 120;
 
 /// #5122 — the switch could not be written. The per-Machine MSI has stopped the
 /// service before this step, in a repair and a reinstall too, where nothing after
@@ -6890,21 +7097,34 @@ fn disable_system_context_cmd(_no_restart: bool) -> Result<()> {
 /// An unreadable record reads as "off": that is what an install with no
 /// property always did, so no host is worse off than before. #3609 — the
 /// record's folder is repaired first, and a record that SYSTEM and
-/// Administrators are not alone to change reads as unreadable, so as off.
+/// Administrators are not alone to change reads as unreadable, so as off. One
+/// that another program has open changes nothing: the switch stays as the
+/// service has it, and the record as it is.
 #[cfg(target_os = "windows")]
 fn keep_system_context_cmd(no_restart: bool) -> Result<()> {
     use roomlerd::win_service::system_context_attempt as attempt;
 
     // #3230 — a warning, so the installer log has it: Windows Installer keeps
     // nothing on stderr.
-    let last = attempt::read_last_private().unwrap_or_else(|e| {
+    let last = attempt::read_last_private();
+    let Some(on) = attempt::switch_to_keep(&last) else {
+        tracing::warn!(
+            "keep-system-context: another program has {} open, so the last switch is not \
+             known; SystemContext is left as it is",
+            attempt::path().display()
+        );
+        logging::answer(
+            "keep-system-context: the record of the last switch is in use -> nothing is changed",
+        );
+        return Ok(());
+    };
+    let last = last.unwrap_or_else(|e| {
         tracing::warn!(
             "keep-system-context: cannot read {} ({e}); treating it as off",
             attempt::path().display()
         );
         None
     });
-    let on = attempt::last_switched_on(last.as_ref());
     match &last {
         Some(a) => logging::answer(format!(
             "keep-system-context: the last recorded switch was `{}` ({:?}) at {} -> SystemContext {}",
@@ -7174,14 +7394,14 @@ async fn self_update_cmd(check_only: bool, retry_held: bool, config_path: &PathB
             installer_path,
             ..
         } if !check_only => {
-            // rc.18: route through spawn_installer_with_watch so the
+            // rc.18: route through spawn_update_with_watch so the
             // manual self-update produces a `last-install.json` trail
             // (matches the BG auto-update path). The watcher subprocess
             // outlives this process and records the installer's exit
             // code + the new binary's --version result. Diagnoses the
             // perMachine UAC-declined / silent-fail case that bit
             // the field-test host on 2026-05-10.
-            updater::spawn_installer_with_watch(&installer_path, Some(&latest))
+            updater::spawn_update_with_watch(&installer_path, Some(&latest))
                 .context("spawning installer")?;
             // P5/A2 — this process::exit bypasses RAII; drop any exit-node
             // split-default so the update window can't blackhole egress (the new

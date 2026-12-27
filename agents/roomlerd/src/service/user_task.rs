@@ -520,6 +520,10 @@ pub(crate) fn listed_names(listing: &str) -> Vec<String> {
         .collect()
 }
 
+/// How often, and how many times, the launcher check is looked at for its answer.
+pub(crate) const LAUNCHER_CHECK_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+pub(crate) const LAUNCHER_CHECK_LOOKS: u32 = 20;
+
 /// A task library in memory, for the tests here and the per-user clean-up's
 /// (`install_cleanup.rs`).
 #[cfg(test)]

@@ -59,6 +59,10 @@ pub mod machine_key;
 /// #3609 — the chain a Windows background service loads its machine
 /// enrollment from: repaired, then checked, and written only through new files.
 pub mod machine_tree;
+/// Opens of a file that never wait for another program that has it open
+/// (`crates/no-wait`).
+#[cfg(windows)]
+pub use roomler_no_wait as no_wait;
 pub mod notify;
 /// FR-129 — the device-pairing client (`/api/pair/start`, `/api/pair/poll`):
 /// the wizard's half in A3, the daemon's `enroll --pair` in A4.
@@ -67,6 +71,10 @@ pub mod pairing;
 /// the `Join …? [y/N]` guard on `/dev/tty` or the Windows console, and
 /// `--pair-org` for a terminal that has none.
 pub mod pairing_terminal;
+/// Our program never waits for another program that has a file open: a start of
+/// a program keeps its file open, or has a row with its reason.
+#[cfg(test)]
+mod program_gate;
 pub mod recording_dir;
 /// #4865 — the gate on how this crate builds an HTTP client: by the one
 /// builder, which takes a bound.

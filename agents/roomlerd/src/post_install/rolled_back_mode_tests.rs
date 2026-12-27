@@ -4,7 +4,7 @@
 //! when it is somebody else's doing, on a scripted host with a virtual clock.
 
 use super::super::missing_service::Tried;
-use super::super::{ServiceHandle, ServiceLook, ServiceVerdict, failed_lately};
+use super::super::{NotDone, ServiceHandle, ServiceLook, ServiceVerdict, failed_lately};
 use super::*;
 use crate::updater::STARTUP_UPDATE_COOLDOWN;
 use std::cell::{Cell, RefCell};
@@ -28,11 +28,11 @@ fn with(state: Before, on: bool) -> ServiceBefore {
     ServiceBefore::new(state, Some(entries))
 }
 
-fn off_at(at_unix: i64) -> Option<LastSwitch> {
-    Some(LastSwitch {
+fn off_at(at_unix: i64) -> Recorded {
+    Recorded::Is(Some(LastSwitch {
         turned_off: true,
         at_unix,
-    })
+    }))
 }
 
 /// The record `watch` has written when it asks whether a rollback ran.
@@ -58,6 +58,7 @@ fn rolled_back() -> FailedInstall {
     FailedInstall {
         before: with(Before::Registered, true),
         started_unix: STARTED,
+        ended_unix: Some(STARTED + 92),
         last_switch: off_at(ROLLED_BACK),
     }
 }
@@ -67,11 +68,15 @@ fn rolled_back() -> FailedInstall {
 struct Host {
     clock: Rc<Cell<Duration>>,
     now: ServiceBefore,
-    last_switch: Option<LastSwitch>,
+    last_switch: Recorded,
     installer_until: Duration,
     /// What a person, or another installer, leaves at an instant.
-    later: Option<(Duration, ServiceBefore, Option<LastSwitch>)>,
+    later: Option<(Duration, ServiceBefore, Recorded)>,
     exe: bool,
+    /// Until when another program has the installed binary open, and the record
+    /// of the last switch.
+    exe_in_use_until: Duration,
+    record_in_use_until: Duration,
     enable: Result<(), String>,
     /// How long that takes, until the service runs again.
     enable_takes: Duration,
@@ -87,6 +92,8 @@ impl Host {
             installer_until: Duration::ZERO,
             later: None,
             exe: true,
+            exe_in_use_until: Duration::ZERO,
+            record_in_use_until: Duration::ZERO,
             enable: Ok(()),
             enable_takes: Duration::ZERO,
             did: Vec::new(),
@@ -98,6 +105,13 @@ impl Host {
             self.now = now;
             self.last_switch = last;
         }
+    }
+
+    /// Whether what is in use `until` then is free within one ask of 5 s.
+    fn free(&mut self, until: Duration) -> bool {
+        let left = until.saturating_sub(self.clock.get());
+        self.clock.set(self.clock.get() + left.min(secs(5)));
+        left <= secs(5)
     }
 }
 
@@ -133,10 +147,16 @@ impl RegisterHandle for Host {
         unreachable!("its Environment is there")
     }
 
-    fn enable_system_context(&mut self, exe: &Path) -> Result<(), String> {
+    fn enable_system_context(&mut self, exe: &Path) -> Result<(), NotDone> {
+        if !self.free(self.exe_in_use_until) {
+            return Err(NotDone {
+                in_use: true,
+                why: "not started".to_string(),
+            });
+        }
         self.did.push(format!("enable {}", exe.display()));
         self.clock.set(self.clock.get() + self.enable_takes);
-        self.enable.clone()
+        self.enable.clone().map_err(NotDone::from)
     }
 }
 
@@ -146,7 +166,10 @@ impl ModeHandle for Host {
         self.now.clone()
     }
 
-    fn last_switch(&mut self) -> Option<LastSwitch> {
+    fn last_switch(&mut self) -> Recorded {
+        if !self.free(self.record_in_use_until) {
+            return Recorded::InUse;
+        }
         self.pass();
         self.last_switch.clone()
     }
@@ -166,7 +189,7 @@ fn run_with(
         failed,
         || clock.get(),
         |d| tick.set(tick.get() + d),
-        |s| said.push(s.to_string()),
+        |s| said.extend(s),
     );
     (settle, said.join("; "))
 }
@@ -377,11 +400,11 @@ fn a_mode_a_person_turned_off_after_the_install_is_left() {
 #[test]
 fn a_mode_no_rollback_turned_off_is_left() {
     let before_the_install = i64::try_from(STARTED).unwrap() - 1;
-    let on = Some(LastSwitch {
+    let on = Recorded::Is(Some(LastSwitch {
         turned_off: false,
         at_unix: ROLLED_BACK,
-    });
-    for last_switch in [off_at(before_the_install), on, None] {
+    }));
+    for last_switch in [off_at(before_the_install), on, Recorded::Is(None)] {
         let mut host = Host::rolled_back();
         host.last_switch = last_switch.clone();
         host.installer_until = secs(100);
@@ -436,6 +459,108 @@ fn another_installer_is_waited_for_and_what_it_leaves_counts() {
     let (settle, said) = run(&mut host);
     assert!(settle.is_none() && host.did.is_empty());
     assert!(said.contains("still ran 180 s later"), "{said}");
+}
+
+/// The binary in use has not been asked for anything yet: it is asked again, and
+/// the record is written again right before that.
+#[test]
+fn the_mode_is_turned_on_once_the_binary_is_free() {
+    let mut host = Host::rolled_back();
+    host.exe_in_use_until = secs(200);
+    let (clock, tick) = (host.clock.clone(), host.clock.clone());
+    let (mut said, mut written) = (Vec::new(), Vec::new());
+    let settle = put_the_mode_back(
+        "Roomler",
+        &mut host,
+        true,
+        &rolled_back(),
+        || clock.get(),
+        |d| tick.set(tick.get() + d),
+        |s| {
+            said.extend(s);
+            written.push(clock.get());
+        },
+    );
+    assert_eq!(settle.unwrap().verdict, ServiceVerdict::Running);
+    assert_eq!(host.did, [format!("enable {EXE}")]);
+    let said = said.join("; ");
+    assert_eq!(said.matches("not started").count(), 1, "{said}");
+    assert!(said.ends_with("enable-system-context: done"), "{said}");
+    // The last but one, for the last is what came of it.
+    let before_the_verb = written[written.len() - 2];
+    assert!(before_the_verb >= secs(190), "{written:?}");
+}
+
+/// In use for good: the mode stays as it is, and the record says so.
+#[test]
+fn a_mode_whose_binary_stays_in_use_is_left_and_that_is_said() {
+    let mut host = Host::rolled_back();
+    host.exe_in_use_until = secs(100_000);
+    let (settle, said) = run(&mut host);
+    assert!(settle.is_some() && host.did.is_empty());
+    assert!(said.contains("not asked for any longer"), "{said}");
+    assert!(host.clock.get() <= secs(330), "{:?}", host.clock.get());
+}
+
+/// What a person does while the binary is in use counts.
+#[test]
+fn a_mode_a_person_turned_off_while_the_binary_was_in_use_is_left() {
+    let mut host = Host::rolled_back();
+    host.exe_in_use_until = secs(100);
+    host.later = Some((
+        secs(50),
+        with(Before::Registered, false),
+        off_at(ROLLED_BACK + 200),
+    ));
+    let (settle, said) = run(&mut host);
+    assert!(settle.is_none() && host.did.is_empty());
+    assert!(said.contains("switched again after the install"), "{said}");
+}
+
+/// The record of the last switch was in use when the verdict was known: it is
+/// asked for again. A switch from before the installer's end is the rollback's
+/// still, and a later one is a person's.
+#[test]
+fn a_record_in_use_at_the_verdict_is_read_when_it_is_free() {
+    for (switched_at, turned_on) in [(ROLLED_BACK, true), (ROLLED_BACK + 3, false)] {
+        let mut host = Host::rolled_back();
+        host.last_switch = off_at(switched_at);
+        host.record_in_use_until = secs(100);
+        let failed = FailedInstall {
+            last_switch: Recorded::InUse,
+            ..rolled_back()
+        };
+        let (settle, said) = run_with(&mut host, true, &failed);
+        assert_eq!(settle.is_some(), turned_on, "{said}");
+        assert_eq!(host.did.len(), usize::from(turned_on), "{said}");
+        let left = said.contains("not this install's rollback");
+        assert_eq!(left, !turned_on, "{said}");
+    }
+}
+
+/// It is in use at the end: nobody knows whether the mode was switched again, so
+/// it is asked for, and left where that stays so.
+#[test]
+fn a_record_in_use_at_the_end_is_asked_for_again() {
+    let mut host = Host::rolled_back();
+    host.record_in_use_until = secs(100);
+    let (settle, said) = run(&mut host);
+    assert!(settle.is_some(), "{said}");
+    assert_eq!(host.did, [format!("enable {EXE}")]);
+
+    for last_switch in [Recorded::InUse, off_at(ROLLED_BACK)] {
+        let mut host = Host::rolled_back();
+        host.record_in_use_until = secs(100_000);
+        let failed = FailedInstall {
+            last_switch,
+            ..rolled_back()
+        };
+        let (settle, said) = run_with(&mut host, true, &failed);
+        assert!(settle.is_none() && host.did.is_empty());
+        assert!(said.contains("is left as it is"), "{said}");
+        assert!(said.contains("in use"), "{said}");
+        assert!(host.clock.get() <= secs(330), "{:?}", host.clock.get());
+    }
 }
 
 /// Uninstalled meanwhile: there is no verb to run.

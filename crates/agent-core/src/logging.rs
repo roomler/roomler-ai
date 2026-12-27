@@ -903,7 +903,7 @@ mod stderr_file {
     /// process that holds `dir` (FR-145 P2); by path elsewhere.
     fn point_at_the_day(dir: &Path, date: &str) -> std::io::Result<()> {
         match held_logs::held_dir(dir) {
-            Some(held) => point_stderr(|| held.append_file(&rolling_name(date))),
+            Some(held) => point_stderr(|| held.append_file_once(&rolling_name(date))),
             None => point_stderr_at(&rolling_file(dir, date)),
         }
     }
@@ -931,10 +931,12 @@ mod stderr_file {
         })
     }
 
-    /// [`point_stderr_at`], each of the two handles from `open`.
+    /// [`point_stderr_at`], each of the two handles from `open`. Together they
+    /// are the two opens that a file of ours is appended to through
+    /// ([`crate::no_wait::Twice`]).
     fn point_stderr(open: impl Fn() -> std::io::Result<std::fs::File>) -> std::io::Result<()> {
-        let for_rust = open()?.into_raw_handle();
-        let for_crt = open()?.into_raw_handle();
+        let (for_rust, for_crt) = (open()?, open()?);
+        let (for_rust, for_crt) = (for_rust.into_raw_handle(), for_crt.into_raw_handle());
         // SAFETY: `_open_osfhandle` takes ownership of `for_crt`, and `_dup2`,
         // `_close` and `_get_osfhandle` run under the C runtime's own per-fd locks.
         // `for_rust` is a valid handle, owned from here on by the process's
@@ -1129,12 +1131,47 @@ fn newest_service_log(dir: &Path, source: &str) -> Option<PathBuf> {
     newest_file_matching(&[dir.to_path_buf()], |name| name.starts_with(base))
 }
 
+/// A file of a log folder, opened to read. On Windows one that another program
+/// still has open after 250 ms is an error that `no_wait::is_held` knows, and
+/// never "not there".
+#[cfg(windows)]
+pub fn open_to_read(path: &Path) -> std::io::Result<crate::no_wait::Twice> {
+    crate::no_wait::open_to_read(path, crate::no_wait::Deadline::for_a_start())
+}
+
+/// A file of a log folder, opened to read.
+#[cfg(not(windows))]
+pub fn open_to_read(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+/// The text of a file of ours in a log folder (a cache, a record, a marker).
+/// FR-145 P2: in a process that holds its `service-logs`, read below the held
+/// folder, never through a link nor from a file of more than one name; by path
+/// elsewhere ([`open_to_read`]).
+pub fn read_text(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    /// Far above any real one.
+    #[cfg(windows)]
+    const MAX_HELD_READ: u64 = 4 * 1024 * 1024;
+    #[cfg(windows)]
+    if let Some((held, name)) = held_logs::held_file(path) {
+        let bytes = held
+            .read_file(name, MAX_HELD_READ)?
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        return String::from_utf8(bytes).map_err(std::io::Error::other);
+    }
+    let mut text = String::new();
+    open_to_read(path)?.read_to_string(&mut text)?;
+    Ok(text)
+}
+
 /// S2 — read the last ≤`cap` bytes of `path` as lossy UTF-8, starting on
 /// a line boundary when the cut landed mid-line. Returns the file's
 /// TOTAL size alongside (the client polls it to detect growth).
 pub fn read_tail(path: &Path, cap: u64) -> std::io::Result<(u64, String)> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path)?;
+    let mut f = open_to_read(path)?;
     let size = f.metadata()?.len();
     let start = size.saturating_sub(cap);
     f.seek(SeekFrom::Start(start))?;
@@ -1877,6 +1914,25 @@ mod tests {
         assert_eq!(resolve_log_dir(), None);
         init();
         assert_eq!(log_dir(), None);
+    }
+
+    /// A log that another program has open is said to be, and not waited for.
+    #[cfg(windows)]
+    #[test]
+    fn a_log_in_use_is_not_waited_for() {
+        use crate::no_wait::test_support::{Holder, Kind, done_beside};
+        for kind in Kind::STOP_A_READ {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("t.log");
+            std::fs::write(&path, "a line\n").unwrap();
+            let holder = Holder::of(&path, kind);
+            let later = std::time::Duration::from_secs(3);
+            let said = done_beside(Some(&holder), later, move || read_tail(&path, 4096));
+            let e = said
+                .unwrap_or_else(|| panic!("{kind:?}: waited for the other program"))
+                .expect_err("it is in use");
+            assert!(crate::no_wait::is_held(&e), "{kind:?}: {e}");
+        }
     }
 
     #[test]

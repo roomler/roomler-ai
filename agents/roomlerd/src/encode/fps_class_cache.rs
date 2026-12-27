@@ -73,7 +73,7 @@ pub(crate) fn path() -> Option<PathBuf> {
 
 /// The verdicts that still hold under `key` at `now_unix`; empty on any miss.
 pub(crate) fn load(path: &Path, key: &CacheKey, now_unix: u64) -> Vec<Entry> {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = crate::logging::read_text(path) else {
         return Vec::new();
     };
     let Ok(file) = serde_json::from_str::<CacheFile>(&text) else {
@@ -146,6 +146,33 @@ mod tests {
             encoder: encoder.to_string(),
             long_edge: 3840,
             fps,
+        }
+    }
+
+    /// Verdicts that another program has open are none, and are not waited for.
+    #[cfg(windows)]
+    #[test]
+    fn verdicts_in_use_are_not_waited_for() {
+        use roomler_node_core::no_wait::test_support::{Holder, Kind, done_beside};
+        for kind in Kind::STOP_A_READ {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(FILE_NAME);
+            record(
+                &path,
+                &key("b"),
+                class("av1_nvenc", 120),
+                Verdict::Proven,
+                1,
+            )
+            .unwrap();
+            let read = {
+                let path = path.clone();
+                move || load(&path, &key("b"), 1).len()
+            };
+            assert_eq!(read(), 1);
+            let holder = Holder::of(&path, kind);
+            let later = std::time::Duration::from_secs(3);
+            assert_eq!(done_beside(Some(&holder), later, read), Some(0), "{kind:?}");
         }
     }
 
