@@ -1604,8 +1604,8 @@ match this node`), and an org-relay grant that needs them is refused.
     package's LaunchAgent set `RUST_LOG=roomlerd=info,warn`, which drops every
     other `tunnel_core` INFO and, until #4380, dropped these two as well; the
     Windows service sets no `RUST_LOG` (the default keeps `tunnel_core` at
-    INFO), and the macOS root daemon sets `info`. No other line uses the
-    target, so nothing else of `tunnel_core` comes with them. The kill
+    INFO), and the macOS root daemon sets `info`. Only #5318's line (below) uses
+    the target too, so nothing else of `tunnel_core` comes with them. The kill
     switch's line is said on every OS, the holder's on Linux and macOS only.
 
   How each OS restores one:
@@ -1884,13 +1884,58 @@ joins with the key it has and keeps its overlay address.
 | What happened to the interface | The read | The mesh |
 |---|---|---|
 | deleted | ends at once | back on a new device after the next keepalive |
-| its link is down (`ip link set … down`) | waits on | carries nothing, and goes on when the link is up again: the kernel puts the block's route back, the route guard the peers'. Packets that come in meanwhile are refused by the kernel (EIO) and lost; through 0.4.260 the first one ended the inbound path until a restart. The kernel drops the overlay's IPv6 address on the way down, and only the next bring-up puts it back |
+| its link is down (`ip link set … down`) | waits on | carries nothing, and goes on when the link is up again: the kernel puts the block's route back, the route guard the peers'. Packets that come in meanwhile are refused by the kernel (EIO) and lost; through 0.4.260 the first one ended the inbound path until a restart. The IPv6 address and its route come back too ([below](#an-interface-that-was-down-has-its-ipv6-address-again-5318)) |
 | its address was removed | waits on | stays without it until the next bring-up. Nothing watches the address |
 
 A macOS utun lives as long as the descriptor the daemon holds. On Windows a read
 of a Wintun adapter that is being removed answers with an error (`wintun.h`,
 `ERROR_HANDLE_EOF`), and `is_alive` has asked for the adapter since rc.280. Neither
 was tried for #5253.
+
+### An interface that was down has its IPv6 address again (#5318)
+
+Linux takes an interface's IPv6 addresses away when its link goes down, and
+puts none back when it comes up. The IPv4 ones it keeps. Through 0.4.262 a down
+of a few seconds therefore left a device without its overlay IPv6 address until
+the daemon's next start. Every other device still got that address first for its
+name, and waited on it.
+
+Now the kernel puts it back itself. At the bring-up the daemon sets
+`keep_addr_on_down` (Linux 4.6) for its own interface (`keep_v6_over_a_down`,
+`crates/tunnel-core/src/overlay/tun.rs:13280`). There is no event to hear and no
+timer, so two quick downs and ups are not missed either.
+
+| Gone while the link is down | Put back when it is up again by |
+|---|---|
+| the block's IPv4 route | the kernel |
+| the IPv6 address and its route, which is the road to every peer's IPv6 | the kernel, since #5318 |
+| the peers' `/32` routes and the router peers' subnets | the route guard's next wave |
+
+The IPv4 address and the MTU stay through it.
+
+| | On the host |
+|---|---|
+| Written | `/proc/sys/net/ipv6/conf/<interface>/keep_addr_on_down`, from 0 to 1, once a device. The name is the kernel's answer for the daemon's own TUN descriptor (`ask_to_keep_v6`, `tun.rs:13296`) |
+| Taken back at a stop | nothing is left to take back: the value goes with the interface, and the interface with the daemon, after a crash too |
+| Never touched | `all`, `default`, and any other interface. A value that is not 0, which is an administrator's |
+
+| Where, or when | What happens |
+|---|---|
+| A container with `/proc/sys` read-only (Docker's default) | the kernel cannot be told. One INFO line at the bring-up, `overlay: the kernel was not told to keep the IPv6 address …` with the reason, on the route guard's target, which the packaged log keeps, and a down takes the address until the daemon's next start |
+| The daemon without root | it makes no TUN, so nothing is written. `CAP_NET_ADMIN`, which a TUN needs, is enough for the value too |
+| A kernel before 4.6 | as in the container |
+| Another program made the TUN beforehand (`ip tuntap add`) | the same line. That interface outlives the daemon, and so would the value and a kept address |
+| `keep_addr_on_down` is -1 for `all` or `default` | the administrator's word stands, and nothing is said |
+| The device's overlay address changes, or an organization leaves, while the link is down | the old interface goes, and its address with it |
+| IPv6 is off on the host at the bring-up | the bring-up's WARN `derived-IPv6 assign failed`, once, and the mesh runs on IPv4 |
+| Somebody takes the address away while the link is up | it stays away, also after a later down and up |
+
+⚠️ **What is left.** `disable_ipv6` set to 1 and back to 0 takes the address too,
+and so does an MTU set below 1280 and back. The kernel keeps nothing over either
+one, and the address is back only with the daemon's next start.
+
+`down_up_tun_kernel_tests` (`agents/roomlerd/src/overlay.rs`) checks the tables
+against a real kernel in CI, as root, each cell in a network namespace of its own.
 
 ### A Mac's utun: its own address as peer, and the block routed on it (#4117)
 
