@@ -6,9 +6,86 @@
 //! On a Wayland desktop the X server is Xwayland, and GNOME starts it on
 //! demand, for the first client that connects. So a read that connects can
 //! itself be what starts one, and a connection somebody holds is what keeps
-//! it. Two readers ask here first whether one runs already: the desktop
-//! brief's prediction (`input::reach::predicted`), and the X11 consent panel
-//! at each question (`indicator::x11`).
+//! it. GNOME's own programs connect with it too and hold it until the person
+//! signs out, so one read that lets go at once is enough.
+//!
+//! Three readers ask here first: the hello's look at the screens
+//! (`displays::enumerate`) and the desktop brief's prediction
+//! (`input::reach::predicted`) through [`connect_starts_none`], and the X11
+//! consent panel at each question (`indicator::x11`).
+
+/// Whether a connect to this process's own X display (`DISPLAY`) starts no X
+/// server (#2029). For a read that can go without its answer. `kind` is
+/// logind's type for the session a controller would see
+/// (`desktop_brief::seen_kind`), asked for only when it decides.
+///
+/// - An X server that `/proc` shows for this display runs already: an Xwayland,
+///   Xorg, or the virtual desktop's Xvfb, whatever session is beside it.
+/// - None is seen: on a Wayland desktop ([`on_wayland`]) the compositor would
+///   start one, so no. Anywhere else the server is a real one that `/proc` does
+///   not name (a display manager's Xorg, one outside this container), so yes.
+/// - No `DISPLAY`: there is nothing to connect to, and so nothing to start.
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "enigo-input", feature = "scrap-capture")
+))]
+pub(crate) fn connect_starts_none(kind: impl FnOnce() -> String) -> bool {
+    let var = |name| std::env::var(name).ok();
+    let Some(display) = var("DISPLAY") else {
+        return true;
+    };
+    let runs = |number: &str| serves(number, |program| program.starts_with('X'));
+    display_number(&display).is_some_and(runs)
+        || !on_wayland(
+            &kind(),
+            var("XDG_SESSION_TYPE").as_deref(),
+            var("WAYLAND_DISPLAY").as_deref(),
+            compositor_listens,
+        )
+}
+
+/// Whether the desktop behind this process's display is a Wayland one: by
+/// logind's word (`kind`), which is the newest. Without one (`none`: the
+/// session is in the background, or logind does not answer) by the
+/// environment's. Where that says nothing either (a unit that was given
+/// `DISPLAY` alone) by a compositor that listens in the person's runtime
+/// folder. Without any of them it is none: a container or a virtual desktop has
+/// a real X server there, and must keep it.
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "enigo-input", feature = "scrap-capture")
+))]
+fn on_wayland(
+    kind: &str,
+    session_type: Option<&str>,
+    wayland_display: Option<&str>,
+    compositor_listens: impl FnOnce() -> bool,
+) -> bool {
+    let says = match kind {
+        "wayland" | "x11" => Some(kind),
+        _ => session_type,
+    };
+    let x11 = says.is_some_and(|t| t.trim().eq_ignore_ascii_case("x11"));
+    wayland_session(says, wayland_display) || (!x11 && compositor_listens())
+}
+
+/// Whether a Wayland compositor listens in this account's runtime folder
+/// (`$XDG_RUNTIME_DIR/wayland-0`), read from the kernel's list of sockets: a
+/// file that a compositor left behind is not in it.
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "enigo-input", feature = "scrap-capture")
+))]
+fn compositor_listens() -> bool {
+    let Some(dir) = std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|dir| dir.starts_with('/'))
+    else {
+        return false;
+    };
+    let socket = format!(" {}/wayland-", dir.trim_end_matches('/'));
+    std::fs::read_to_string("/proc/net/unix").is_ok_and(|all| all.contains(&socket))
+}
 
 /// Whether the session an environment describes is a Wayland one, from its
 /// `XDG_SESSION_TYPE` and `WAYLAND_DISPLAY`. A session that says X11 is X11,
@@ -31,7 +108,11 @@ pub(crate) fn wayland_session(session_type: Option<&str>, wayland_display: Optio
 #[cfg_attr(
     not(all(
         target_os = "linux",
-        any(feature = "enigo-input", feature = "viewer-indicator-x11")
+        any(
+            feature = "enigo-input",
+            feature = "scrap-capture",
+            feature = "viewer-indicator-x11"
+        )
     )),
     allow(dead_code)
 )]
@@ -48,7 +129,11 @@ pub(crate) fn display_number(display: &str) -> Option<&str> {
 #[cfg_attr(
     not(all(
         target_os = "linux",
-        any(feature = "enigo-input", feature = "viewer-indicator-x11")
+        any(
+            feature = "enigo-input",
+            feature = "scrap-capture",
+            feature = "viewer-indicator-x11"
+        )
     )),
     allow(dead_code)
 )]
@@ -60,17 +145,28 @@ pub(crate) fn cmdline_serves(cmdline: &[u8], number: &str) -> bool {
 /// Is an Xwayland process serving display `:number`? Read from `/proc` (its
 /// `comm` and command line, which a sandboxed daemon may read), never by
 /// connecting. A `/proc` that cannot be read counts as none running.
+#[cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
+pub(crate) fn xwayland_serves(number: &str) -> bool {
+    serves(number, |program| program == "Xwayland")
+}
+
+/// [`xwayland_serves`], for whichever X server `is_server` takes by its
+/// program's name.
 #[cfg(all(
     target_os = "linux",
-    any(feature = "enigo-input", feature = "viewer-indicator-x11")
+    any(
+        feature = "enigo-input",
+        feature = "scrap-capture",
+        feature = "viewer-indicator-x11"
+    )
 ))]
-pub(crate) fn xwayland_serves(number: &str) -> bool {
+fn serves(number: &str, is_server: impl Fn(&str) -> bool) -> bool {
     let Ok(procs) = std::fs::read_dir("/proc") else {
         return false;
     };
     procs.flatten().any(|p| {
         let path = p.path();
-        std::fs::read_to_string(path.join("comm")).is_ok_and(|c| c.trim() == "Xwayland")
+        std::fs::read_to_string(path.join("comm")).is_ok_and(|c| is_server(c.trim()))
             && std::fs::read(path.join("cmdline")).is_ok_and(|c| cmdline_serves(&c, number))
     })
 }

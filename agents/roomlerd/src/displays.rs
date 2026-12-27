@@ -32,6 +32,13 @@ use roomler_ai_remote_control::models::DisplayInfo;
 /// `DisplayInfo` — a `1920×1080` "primary" stub on builds without
 /// `scrap-capture` or hosts where enumeration failed.
 ///
+/// ⚠️ It starts no X server (#2029). On Linux scrap asks X, and on a
+/// Wayland desktop that connection is what starts an Xwayland, which GNOME's
+/// own programs then hold until the person signs out. There only an X server
+/// that runs already is asked (`xwayland::connect_starts_none`), and without
+/// one the list is the stub, as it is after a boot. No page, route or viewer
+/// reads the list.
+///
 /// ⚠️ Never on a runtime thread (#3471). It takes milliseconds on an idle
 /// computer, but on Windows `CreateDXGIFactory1` asks a service first, and on
 /// a busy one that wait held the hello for 27 s. The hello asks through
@@ -39,6 +46,11 @@ use roomler_ai_remote_control::models::DisplayInfo;
 pub fn enumerate() -> Vec<DisplayInfo> {
     #[cfg(feature = "scrap-capture")]
     {
+        #[cfg(target_os = "linux")]
+        if !crate::xwayland::connect_starts_none(crate::desktop_brief::seen_kind) {
+            tracing::debug!("displays: no X server runs, and asking would start one; using stub");
+            return vec![stub_primary()];
+        }
         match scrap::Display::all() {
             Ok(displays) if !displays.is_empty() => {
                 return displays

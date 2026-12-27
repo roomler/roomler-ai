@@ -708,7 +708,7 @@ enum Command {
     /// the same logs an operator would see in the first session).
     Caps,
     /// Enumerate attached displays and print what roomlerd will
-    /// report in `rc:agent.hello`. Cross-platform via `scrap`.
+    /// report in `rc:agent.hello`: one of 1920x1080 where it cannot tell.
     Displays,
     /// (M3 A1) Print the peer-presence lock's state. This command
     /// reads only: it writes and removes nothing. A worker running

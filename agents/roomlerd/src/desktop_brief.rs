@@ -80,15 +80,7 @@ fn wait_for_the_next_refresh(every: std::time::Duration) {
 /// now. A greeter counts, a tty or nobody signed in does not.
 #[cfg(target_os = "linux")]
 pub fn seen_is_wayland() -> bool {
-    if let Some(brief) = current() {
-        return brief.kind == "wayland";
-    }
-    // SAFETY: `geteuid` reads the caller's own credentials; it cannot fail.
-    let uid = unsafe { libc::geteuid() };
-    crate::keep_busy::logind::sessions()
-        .as_deref()
-        .and_then(|all| pick::seen_session(all, uid == 0, uid))
-        .is_some_and(|s| s.kind == "wayland")
+    seen_kind() == "wayland"
 }
 
 /// FR-113 P1 — whether the desktop a controller would see is an X11 one, read
@@ -96,15 +88,23 @@ pub fn seen_is_wayland() -> bool {
 /// not this, keeps an automatic capture off the login screen.
 #[cfg(target_os = "linux")]
 pub fn seen_is_x11() -> bool {
-    if let Some(brief) = current() {
-        return brief.kind == "x11";
-    }
-    // SAFETY: `geteuid` reads the caller's own credentials; it cannot fail.
-    let uid = unsafe { libc::geteuid() };
-    crate::keep_busy::logind::sessions()
-        .as_deref()
-        .and_then(|all| pick::seen_session(all, uid == 0, uid))
-        .is_some_and(|s| s.kind == "x11")
+    seen_kind() == "x11"
+}
+
+/// The type of the session a controller would see, as the brief's `kind` says
+/// it: `wayland`, `x11`, or `none`, which stands for nobody at a desktop, for a
+/// session in the background, and for a logind that does not answer. Read as
+/// [`seen_is_wayland`] says: the cached brief's, else logind asked now, which
+/// can hang ([`seen_now`]).
+///
+/// ⚠️ So `none` is not X11: whoever asks in order to connect to the X display
+/// asks `xwayland::connect_starts_none`, which knows the environment's word too.
+#[cfg(target_os = "linux")]
+pub(crate) fn seen_kind() -> String {
+    current()
+        .map(|brief| brief.kind)
+        .or_else(|| seen_now().map(|(_, kind)| kind))
+        .unwrap_or_else(|| "none".into())
 }
 
 /// #3787 — who is at the screen now, as the brief would carry it: logind's
@@ -204,8 +204,8 @@ mod pick {
 /// Is `next` the same desktop as `prev`, all but the input reach?
 ///
 /// The reach is the one field that costs something to read: it talks to the X
-/// server (and, on a Wayland desktop, only to an Xwayland already running:
-/// GNOME starts one on demand for any client that connects, see
+/// server (and never by the connection that starts one: GNOME starts an
+/// Xwayland on demand for any client that connects, see
 /// `reach::predicted`). So it is read again only when the rest of the brief
 /// changed (a login, a logout, the greeter, a different arm), which also
 /// spares the server a re-announce every time an on-demand Xwayland comes or
@@ -249,7 +249,7 @@ mod linux {
         };
         next.input_reach = match prev {
             Some(p) if super::same_desktop(p, &next) => p.input_reach.clone(),
-            _ => crate::input::reach::predicted(route, next.kind == "wayland", facts.auto_system)
+            _ => crate::input::reach::predicted(route, &next.kind, facts.auto_system)
                 .reach
                 .wire()
                 .to_string(),
