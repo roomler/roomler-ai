@@ -96,6 +96,7 @@ Three that must not be re-learned the hard way:
 ### A notice belongs to the session that sees the picture (#5337, #5345)
 
 - Sessions of one profile share a pump. What its capture finds out goes to every session on the pipeline, through `Pipeline::opened`, `tell_waiting`, `tell_unavailable` and `session_notices` (`docs/multi-org.md` §6.2). A pump that tells only its own session leaves the others without a word.
+- ⚠️ Never keep the answer on how far the input reaches for who joins later: a permission granted or lost since makes it untrue, and the page keeps a warning until it is closed. Ask again, at the joiner's first picture (while the capture is opened again the input route is gone). A page that is loaded again shares its own old session's pump for up to 25 s: it is left to its own open (`may_be_its_owner_again`).
 - ⚠️ An `asking` mark is set and ended under the pipeline's lock, and nothing under that lock waits, sends or asks the desktop. Set after the lock, it can outlive the first picture, and the "Being viewed" banner stays away while somebody watches.
 
 ### Input: typed text never attaches per frame (#3047)
