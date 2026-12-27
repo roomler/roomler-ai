@@ -244,10 +244,7 @@ pub async fn run_install(
 /// enroll will reach it (a remote `http://` is upgraded to `https://`, a
 /// loopback one left alone), without a trailing slash.
 pub(crate) fn diagnostics_server(server: &str) -> String {
-    roomler_ai_remote_control::server_url::secure(server, false)
-        .url
-        .trim_end_matches('/')
-        .to_string()
+    crate::features::origin(server)
 }
 
 async fn run_install_inner(
@@ -874,7 +871,7 @@ fn anchor_args(server: &str, token: &str, agent_id: &str) -> Vec<String> {
         "anchor",
         "create",
         "--server",
-        server.trim().trim_end_matches('/'),
+        &crate::features::origin(server),
         "--token",
         token,
         "--device",

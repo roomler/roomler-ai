@@ -396,7 +396,7 @@ pub fn privileged_args(spec: &PrivilegedSpec<'_>) -> Vec<OsString> {
         OsString::from("--role"),
         OsString::from("daemon"),
         OsString::from("--server"),
-        OsString::from(spec.server),
+        OsString::from(crate::features::origin(spec.server)),
         OsString::from("--name"),
         OsString::from(spec.device_name),
         OsString::from("--desktop"),
@@ -875,7 +875,7 @@ pub fn take_kept(
     let mut g = KEPT.lock().unwrap_or_else(|p| p.into_inner());
     let kept = g.take()?;
     if kept.scope == scope
-        && kept.server == server
+        && crate::features::same_server(&kept.server, server)
         && kept.device_name == device_name
         && kept.layout == layout
     {
@@ -896,8 +896,9 @@ pub fn take_kept(
 /// `install_macos_one_row_half`). A look, never a take.
 pub fn kept_one_row(server: &str) -> bool {
     let g = KEPT.lock().unwrap_or_else(|p| p.into_inner());
-    g.as_ref()
-        .is_some_and(|k| k.layout == Layout::OneRow && k.server == server)
+    g.as_ref().is_some_and(|k| {
+        k.layout == Layout::OneRow && crate::features::same_server(&k.server, server)
+    })
 }
 
 /// Drop whatever is kept: the wizard's exit, a success.

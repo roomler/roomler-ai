@@ -287,7 +287,7 @@ impl PairStore {
                     .to_string(),
             );
         }
-        if s.server != server {
+        if !crate::features::same_server(&s.server, server) {
             return Err(
                 "the approved pairing is for a different server — start the pairing again"
                     .to_string(),

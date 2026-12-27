@@ -209,9 +209,9 @@ pub fn refuse_if_no_session_folder(args: &LaunchArgs) {
 }
 
 /// The arguments the limited copy hands the elevated one: the role, the
-/// server only when it is a fit one that differs from `default_server`, the
-/// limited copy's local app-data folder when it is a fit one, and the limited
-/// copy's own pid.
+/// server as every step uses it ([`crate::features::origin`]) or
+/// `default_server` when there is no fit one, the limited copy's local
+/// app-data folder when it is a fit one, and the limited copy's own pid.
 pub fn relaunch_args(
     role: Role,
     server: Option<&str>,
@@ -220,16 +220,10 @@ pub fn relaunch_args(
     pid: u32,
 ) -> Vec<String> {
     let mut args = vec![ROLE_FLAG.to_string(), role.wire().to_string()];
-    let same = |a: &str, b: &str| {
-        a.trim_end_matches('/')
-            .eq_ignore_ascii_case(b.trim_end_matches('/'))
-    };
-    if let Some(server) = server.and_then(safe_server)
-        && !same(server, default_server)
-    {
-        args.push(SERVER_FLAG.to_string());
-        args.push(server.to_string());
-    }
+    let server = server.map(crate::features::origin);
+    let server = server.as_deref().and_then(safe_server);
+    args.push(SERVER_FLAG.to_string());
+    args.push(server.unwrap_or(default_server).to_string());
     if let Some(folder) = session_data.and_then(safe_folder) {
         args.push(SESSION_DATA_FLAG.to_string());
         args.push(folder.to_string());

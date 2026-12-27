@@ -355,7 +355,7 @@ async fn run_install_inner(
                  `curl -fsSL {}/api/setup/install.sh | sh -s -- --role daemon …`, pick the \
                  tunnel client, or choose another server.",
                 os.wire(),
-                server.trim_end_matches('/')
+                crate::reinstall_guard::terminal_server(&server)
             )),
         ));
     }

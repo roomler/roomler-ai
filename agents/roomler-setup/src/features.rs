@@ -178,11 +178,18 @@ pub fn features_url(server: &str) -> String {
     format!("{}{ROUTE}", origin(server))
 }
 
-/// `server`'s origin as [`features_url`] reads it, without the trailing slash:
-/// the key its clock reading is kept under ([`crate::server_clock`]).
+/// The server's address as every step uses it: the enrollment's own reading of
+/// it (https, loopback left alone, no trailing slash). Whatever hands the
+/// address on, shows it for pasting or compares it takes it from here, and the
+/// page through [`crate::commands::cmd_server_origin`]. It is also the key the
+/// server's clock reading is kept under ([`crate::server_clock`]).
 pub fn origin(server: &str) -> String {
-    let origin = roomler_ai_remote_control::server_url::secure(server, false).url;
-    origin.trim_end_matches('/').to_string()
+    roomlerd::enrollment::normalize_server_url(server.trim())
+}
+
+/// Whether two addresses are one server, as every step reads them.
+pub fn same_server(a: &str, b: &str) -> bool {
+    origin(a) == origin(b)
 }
 
 /// The answer as the switches: a 2xx whose body is a JSON object, with each
