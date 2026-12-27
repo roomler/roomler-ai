@@ -3379,9 +3379,9 @@ jobs:
           # executed, so nothing would have caught it but a release.
           find stage/roomlerd.app/Contents/Frameworks -type f -name '*.dylib' -print0 \
             | while IFS= read -r -d '' dylib; do
-                codesign --force --sign "Developer ID Application" --options runtime --timestamp "$dylib"
+                bash scripts/signing/codesign-retry.sh --force --sign "Developer ID Application" --options runtime --timestamp "$dylib"
               done
-          codesign --force --sign "Developer ID Application" \
+          bash scripts/signing/codesign-retry.sh --force --sign "Developer ID Application" \
                    --options runtime --timestamp \
                    --entitlements agents/roomlerd/packaging/macos/entitlements.plist \
                    "stage/roomlerd.app/Contents/MacOS/roomlerd"
@@ -3392,7 +3392,7 @@ jobs:
           # while every key was false; FR-97 P2f's candidate found it, a
           # Developer-ID, hardened-runtime roomlerd with no audio-input, which is
           # a microphone the system refuses.
-          codesign --force --sign "Developer ID Application" \
+          bash scripts/signing/codesign-retry.sh --force --sign "Developer ID Application" \
                    --options runtime --timestamp \
                    --entitlements agents/roomlerd/packaging/macos/entitlements.plist \
                    "stage/roomlerd.app"
@@ -3404,7 +3404,7 @@ jobs:
           # The CLI shim ships in the same .pkg, outside the bundle. Sign it
           # HERE: nothing may `cargo build` after this point (a relink strips
           # signatures), and pkgbuild harvests it in the very next step.
-          codesign --force --sign "Developer ID Application" \
+          bash scripts/signing/codesign-retry.sh --force --sign "Developer ID Application" \
                    --options runtime --timestamp \
                    "target/aarch64-apple-darwin/release/roomler-shim"
 
@@ -3423,10 +3423,10 @@ jobs:
           # `status: Invalid` -- because Roomler.app inside it was self-signed.
           find "stage/Roomler.app/Contents" -type f -name '*.dylib' -print0 2>/dev/null \
             | while IFS= read -r -d '' nested; do
-                codesign --force --sign "Developer ID Application" \
+                bash scripts/signing/codesign-retry.sh --force --sign "Developer ID Application" \
                          --options runtime --timestamp "$nested"
               done
-          codesign --force --sign "Developer ID Application" \
+          bash scripts/signing/codesign-retry.sh --force --sign "Developer ID Application" \
                    --options runtime --timestamp \
                    "stage/Roomler.app"
           codesign --verify --strict "stage/Roomler.app"
