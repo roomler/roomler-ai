@@ -45,7 +45,7 @@ use crate::rc_resume_claim_tests::{
     pair, row, scope, scope_all, tenant_of, wait_audit, wait_row,
 };
 use crate::rc_resume_rejoin_tests::{
-    controller, live_session, rejoin, rejoin_answer, request, send, terminate_route,
+    controller, live_session, open_session, rejoin, rejoin_answer, send, terminate_route,
 };
 
 /// The remote module's state on `app`.
@@ -751,10 +751,7 @@ async fn at_window_zero_a_no_prompt_surface_end_reads_so_on_its_row() {
     let seeded = app.seed_tenant("fr138nps").await;
     let (agent_id, token) = enroll(&app, &seeded, "fr138-nps").await;
     let mut agent = hello(&app, &token, &[RESUME], &[]).await;
-    let mut ctl = controller(&app, &seeded.admin.access_token).await;
-    let created = request(&mut ctl, agent_id, None).await;
-    assert_eq!(created["t"], "rc:session.created", "{created}");
-    let sid = oid(created["session_id"].as_str().expect("a session id"));
+    let (mut ctl, sid, _) = open_session(&app, &seeded.admin.access_token, agent_id).await;
     next_of(&mut agent, "rc:request", WITHIN)
         .await
         .expect("the device is asked");
