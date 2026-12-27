@@ -160,10 +160,10 @@ pub const POST_INSTALL_SETTLE: Duration = Duration::from_secs(2);
 /// settle. Past this nothing is going to write a verdict.
 pub const WATCHER_LIFETIME: Duration = Duration::from_secs(25 * 60);
 
-/// How long an update asks for a program of ours that another program has open:
-/// the updater before it makes the watcher's copy, and the watcher before each
-/// start of the installed binary (`roomler_node_core::no_wait`). Past it the
-/// step is not made, and that is what the log and the record say.
+/// How long an update asks for files that another program has open: the updater for
+/// all that it replaces, and the watcher before each start of the installed binary
+/// (`roomler_node_core::no_wait`). Past it the step is not made, and that is what the
+/// log and the record say.
 #[cfg(target_os = "windows")]
 pub(crate) const HELD_WAIT: Duration = Duration::from_secs(5);
 

@@ -175,12 +175,18 @@ they copy or start with a call that answers at once, ask again for at most 5 s (
 
 - The watcher's copy is made before the `update-attempt` marker is written and before the installer starts.
   `msiexec` itself is opened before the marker too, and stays open until it has started (`keep_what_installs`).
-- A check opens the files that an install starts with before it downloads anything (`unless_in_use`,
-  `agents/roomlerd/src/updater.rs`), and the install opens them again before it begins (`spawn_update_with_watch`).
-  An update begins with all of them, or not at all (`CheckOutcome::PutOff`): no attempt is recorded then, and the
+- An update is put off while another program has one of the files open that it replaces: a program, a library or
+  a text file of the package, or `msiexec`, which installs it (`files_of_an_update`,
+  `agents/roomlerd/src/updater.rs`; a test compares the list with both packages). One that is not there is passed
+  over, and a program of the package that runs, as `roomler` and the launcher do, is not in use by that. The 5 s
+  are for all of the files together.
+- A check asks for them before it downloads anything (`unless_in_use`). The install asks again before it begins,
+  and keeps them open until its installer has started (`spawn_update_with_watch`). An update begins with all of
+  them, or not at all (`CheckOutcome::PutOff`), and the log names the file: no attempt is recorded then, and the
   loop looks again by itself (`PutOffs`). It installed nothing, so the count of defers stays what it was
   (`act_and_look_again`). A push stays `waiting` meanwhile, and the attention file tells the person
-  when it goes on. The crash-loop rollback goes on (`spawn_installer_with_watch`).
+  when it goes on. The crash-loop rollback goes on, and asks only for what it starts and copies
+  (`spawn_installer_with_watch`).
 - The record `last-install.json` is read the same way (`logging::read_text`): `status` answers what it said before,
   a settle looks again until the record is settled (`until_settled`), beside the clean run's marks in the config
   and not after them (`once_clean`), and a daemon that has just started checks after its cooldown.
