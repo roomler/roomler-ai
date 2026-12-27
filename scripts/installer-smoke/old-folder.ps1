@@ -104,11 +104,18 @@ function Install-Old([string]$label, [string]$msi, [string]$folder) {
   }
 }
 $lineOf = 'clean-old-folder: '
+# What the step wrote since the last time this was asked.
+$script:lines = 0
+function Write-StepLine([string]$label) {
+  $logs = @(Get-ChildItem (Join-Path $env:LOCALAPPDATA 'roomler\roomler\data\logs') -Filter 'roomlerd.log*' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime)
+  $said = @($logs | ForEach-Object { Select-String -LiteralPath $_.FullName -SimpleMatch $lineOf } | ForEach-Object { $_.Line })
+  $new = @($said | Select-Object -Skip $script:lines)
+  $script:lines = $said.Count
+  Write-Host "${label}: the step says: $(if ($new) { $new -join ' | ' } else { 'nothing' })"
+}
 function Update([string]$label, [string]$msi) {
   Invoke-Msi '/i' $msi (Join-Path $logDir "$label.log") ''
-  $log = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'roomler\roomler\data\logs') -Filter 'roomlerd.log*' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
-  $said = if ($log) { Select-String -LiteralPath $log.FullName -SimpleMatch $lineOf | Select-Object -Last 1 }
-  Write-Host "${label}: the step's last line: $(if ($said) { $said.Line } else { 'none' })"
+  Write-StepLine $label
 }
 # The end of a cell. What it left is said, and then taken away: the next one starts clean.
 function Uninstall([string]$label, [string]$msi) {
@@ -136,19 +143,24 @@ $p260 = Save-Published '0.4.260' '14803259e9de7b6ee19c5a74510e341b38f1f5b8cb8ff5
 $p261 = Save-Published '0.4.261' 'fa3466107632027da1b4b9c7c280b446a06a96e7292322876ae92f56b39fd19f'
 $new = New-Build '0.4.9401' 'new.msi' @()
 $next = New-Build '0.4.9402' 'next.msi' @()
+$later = New-Build '0.4.9403' 'later.msi' @()
 # The task's registration, the last step ahead of the commit, asks for a verb there is
 # not, and its failure counts (64 is "continue").
 $type = [int](Get-MsiValue $branch "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action``='RegisterAutostart'")
 $failing = "UPDATE ``CustomAction`` SET ``Type``=$($type -band -bnot 64), ``Target``='no-such-verb' WHERE ``Action``='RegisterAutostart'"
 $fails = New-Build '0.4.9401' 'fails.msi' @($failing)
-# The same, with the step before the commit: an ordinary deferred action (512 is
-# "commit"), right ahead of the one that fails.
+# The same failure one step later, with this step before the commit: an ordinary
+# deferred action (512 is "commit"), right after the task's registration. Ahead of it the
+# step leaves the folder alone, because the task still starts the launcher in there.
 $last = [int](Get-MsiValue $branch "SELECT ``Sequence`` FROM ``InstallExecuteSequence`` WHERE ``Action``='RegisterAutostart'")
+$fail = $type -band -bnot 64
 $type = [int]"0$(Get-MsiValue $branch "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action``='CleanOldFolder'")"
 $tooEarly = New-Build '0.4.9401' 'too-early.msi' @(
-  $failing,
   "UPDATE ``CustomAction`` SET ``Type``=$($type -band -bnot 512) WHERE ``Action``='CleanOldFolder'",
-  "UPDATE ``InstallExecuteSequence`` SET ``Sequence``=$($last - 1) WHERE ``Action``='CleanOldFolder'"
+  "UPDATE ``InstallExecuteSequence`` SET ``Sequence``=$($last - 2) WHERE ``Action``='RegisterAutostart'",
+  "UPDATE ``InstallExecuteSequence`` SET ``Sequence``=$($last - 1) WHERE ``Action``='CleanOldFolder'",
+  "INSERT INTO ``CustomAction`` (``Action``, ``Type``, ``Source``, ``Target``) VALUES ('FailHere', $fail, 'roomlerdw_exe', 'no-such-verb')",
+  "INSERT INTO ``InstallExecuteSequence`` (``Action``, ``Condition``, ``Sequence``) VALUES ('FailHere', 'NOT (REMOVE=`"ALL`")', $last)"
 )
 # This build without the step.
 $without = New-Build '0.4.9401' 'without.msi' @("DELETE FROM ``InstallExecuteSequence`` WHERE ``Action``='CleanOldFolder'")
@@ -187,12 +199,13 @@ function Update-Failing([string]$label, [string]$msi) {
   $failed = $null
   try { Invoke-Msi '/i' $msi (Join-Path $logDir "$label.log") '' -NoAnnotation } catch { $failed = $_.Exception.Message }
   if ($failed -notlike '*exited 1603*') { throw "CONTROL FAILED: the update that has to fail ended with '$failed'" }
+  Write-StepLine $label
 }
 $f = "$base\3\Roomler"
 Install-Old 'old-3-control' $p261 $f
 Update-Failing 'old-3-too-early' $tooEarly
 if (@(Get-Files $f)) { throw "CONTROL FAILED: the step ran before the commit, and the old version still has $(Get-Files $f)" }
-Write-Host 'old-3: with the step before the commit, a failed update leaves nothing of the old version'
+Write-Host 'old-3: with the step before the commit, a failed update leaves no file of the old version'
 Invoke-Msi '/x' $p261 (Join-Path $logDir 'old-3-control-uninstall.log') ''
 Clear-Cell
 
@@ -208,17 +221,21 @@ if ($window -notlike "$f\roomler.exe *0.4.261*") { Add-Wrong "old-3-fails: a new
 $mine = [ordered]@{ 'notes.txt' = 'mine'; 'sub\roomler.exe' = 'mine too' }
 New-Item -ItemType Directory -Path "$f\sub" | Out-Null
 foreach ($name in $mine.Keys) { Set-Content -LiteralPath (Join-Path $f $name) -Value $mine[$name] -NoNewline }
-# Nothing answers on this port, so the daemon retries and stays up, and it looks for no
-# release.
+# The old launcher and its daemon, up and out of $f. Nothing answers on this port, so the
+# daemon retries and stays up, and it looks for no release.
 $config = Join-Path $env:APPDATA 'roomler\roomler\config'
-New-Item -ItemType Directory -Force -Path $config | Out-Null
-@('server_url = "http://127.0.0.1:9"', 'agent_token = "smoke"', 'agent_id = "000000000000000000000000"', 'tenant_id = "000000000000000000000000"',
-  'machine_id = "smoke"', 'machine_name = "smoke"') | Set-Content -Encoding ascii -Path (Join-Path $config 'config.toml')
 $env:ROOMLERD_AUTO_UPDATE = '0'
-Start-Process -FilePath "$f\roomlerdw.exe" -ArgumentList 'run', '--supervisor', 'task'
-Start-Sleep -Seconds 45
-$up = @(Get-Daemon $f)
-if ($up.Count -lt 2) { throw "old-3: want the old launcher and its daemon running out of $f, found $($up.Count)" }
+function Start-OldDaemon([string]$label) {
+  New-Item -ItemType Directory -Force -Path $config | Out-Null
+  @('server_url = "http://127.0.0.1:9"', 'agent_token = "smoke"', 'agent_id = "000000000000000000000000"', 'tenant_id = "000000000000000000000000"',
+    'machine_id = "smoke"', 'machine_name = "smoke"') | Set-Content -Encoding ascii -Path (Join-Path $config 'config.toml')
+  Start-Process -FilePath "$f\roomlerdw.exe" -ArgumentList 'run', '--supervisor', 'task'
+  Start-Sleep -Seconds 45
+  $up = @(Get-Daemon $f)
+  if ($up.Count -lt 2) { throw "${label}: want the old launcher and its daemon running out of $f, found $($up.Count)" }
+  $up
+}
+$null = Start-OldDaemon 'old-3'
 Update 'old-3-update' $new
 $up = @(Get-Daemon $f)
 if ($up) { Add-Wrong "old-3-update: $($up.Name -join ' and ') still run out of $f" }
@@ -230,20 +247,35 @@ Uninstall 'old-3-uninstall' $new
 @(Get-Daemon '*') | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Remove-Item -LiteralPath $config -Recurse -Force
 
-# 4. A file of the old folder is open: all of it stays, behind the new one, and the next
-#    update takes it.
+# 4. Something still uses the old folder: all of it stays, behind the new one, and the next
+#    update looks again. First its daemon, up and hung, so that the update cannot stop it.
+#    Then one file, open. Then nothing.
+function Test-Kept([string]$label, [string]$before) {
+  $entries = (Get-OurEntries) -join ';'
+  Write-Host "${label}: PATH, ours: $entries; $f holds $((Get-Files $f).Count) files"
+  if ((Get-Sums $f) -ne $before) { Add-Wrong "${label}: $f is in use, and it is not whole: $(Get-Files $f)" }
+  if ($entries -ne "$own\;$f\") { Add-Wrong "${label}: PATH has '$entries', want the new folder and then $f\" }
+  Test-New $label
+}
+Add-Type -Namespace Smoke -Name Native -MemberDefinition '[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr process);'
 $f = "$base\4\Roomler"
 Install-Old 'old-4-published' $p261 $f
 $before = Get-Sums $f
+$hung = @(Start-OldDaemon 'old-4' | ForEach-Object { Get-Process -Id $_.ProcessId })
+foreach ($p in $hung) { if ([Smoke.Native]::NtSuspendProcess($p.Handle)) { throw "old-4: pid $($p.Id) was not suspended" } }
+Update 'old-4-hung' $new
+$still = @(Get-Daemon $f)
+if ($still.Count -lt $hung.Count) { throw "old-4-hung: only $($still.Count) of $($hung.Count) old processes are left, so this cell proves nothing" }
+Test-Kept 'old-4-hung' $before
+# Without the config, a start of the new daemon ends at once and holds none of its files.
+Remove-Item -LiteralPath $config -Recurse -Force
+foreach ($p in $hung) { $p.Kill(); $null = $p.WaitForExit(10000) }
+
 $open = [IO.File]::Open("$f\wintun.dll", 'Open', 'Read', 'Read')
-try { Update 'old-4-open' $new; $during = Get-Sums $f } finally { $open.Close() }
-if ($during -ne $before) { Add-Wrong "old-4-open: a file was open, and the folder is not whole: $(Get-Files $f)" }
-$entries = (Get-OurEntries) -join ';'
-if ($entries -ne "$own\;$f\") { Add-Wrong "old-4-open: PATH has '$entries', want the new folder and then $f\" }
-Test-New 'old-4-open'
-Update 'old-4-next' $next
-Test-Clean 'old-4-next' $f @()
-Uninstall 'old-4-uninstall' $next
+try { Update 'old-4-open' $next; Test-Kept 'old-4-open' $before } finally { $open.Close() }
+Update 'old-4-later' $later
+Test-Clean 'old-4-later' $f @()
+Uninstall 'old-4-uninstall' $later
 
 # 5. Another account, no administrator, with a folder of its own choosing in its profile.
 $two = New-Person 'smoke-5330'
