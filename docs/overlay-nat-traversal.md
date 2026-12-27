@@ -498,8 +498,8 @@ cascade's guarantees while replacing its reactive counters:
       D[any netstate delta] --> W{is an address worth a socket<br/>left that has one?}
       W -- "yes, or there is none at all" --> N[the sockets stay]
       W -- no --> G{did all of them stand there<br/>before, beside one that had?}
-      G -- no --> P{is the pace free?}
-      G -- yes --> T[wait 10 s: the lost one<br/>may come back]
+      G -- no --> P{is the pace free, or is there<br/>no socket at all?}
+      G -- yes --> T[wait until it is there alone<br/>for 10 s: the lost one<br/>may come back]
       P -- yes --> R[bind the direct sockets anew,<br/>once for all organisations]
       P -- no --> L[look again when it is, with<br/>the addresses as they are then]
       T --> L
@@ -510,8 +510,8 @@ cascade's guarantees while replacing its reactive counters:
   |---|---|
   | its address changes, the old one gone first or with it | move at once |
   | the new one comes first, and the old one goes later | move 10 s after the old one went |
-  | it has an address and no socket at all: a start without a network, a wake from sleep | are bound at once |
-  | its address goes, and the same one comes back | stay: Linux compares a bound address by its value, so the socket works again |
+  | an address comes, and there is no socket at all | are bound: at once after a start without a network, and 5 s behind the resume's own bind when that one found no address |
+  | its address goes, and the same one comes back, with no other one in between | stay: Linux compares a bound address by its value, so the socket works again |
   | it only gains one: a cable beside the Wi-Fi, a card for a cluster's pods, a failover address | stay. The new one gets its socket with the next control connection (`CarrierPlane::follow_lan`), as before |
   | containers, services, VPN clients and IPv6 addresses come and go | stay |
 
@@ -531,18 +531,22 @@ cascade's guarantees while replacing its reactive counters:
 
   The pace (`lan_follow::Pace`) is for a host whose own address never rests: at
   once, then not within 30 s of any other rebuild, and each one right behind the
-  last doubles that, to 5 minutes at the most. An address that waits is not
+  last doubles that, to 5 minutes at the most. A host without any socket has no
+  carrier to lose, so its first try waits only 5 s behind the last rebuild; one
+  that got no socket either goes by the pace. An address that waits is not
   forgotten. The look behind a new control connection asks no pace, so the
   slowest case is what every change was before.
 
   Still only the control connection's look follows these, as every change before:
   - one of two cards changes its address, and the other keeps its own;
-  - an address is gone for more than 10 s beside another one without a socket,
-    and comes back;
+  - an address comes back after another one took over: one that stood there
+    without a socket was alone for more than 10 s, or a new one came in the gap;
   - a second LAN on a bridge, bond or VLAN the traffic does not leave by, a
     host connected by one while a full-tunnel VPN has its default route and the
     one to the server, and a modem that carries raw IP;
   - a cloud machine with two `/32` on one card;
+  - a bridge whose network cable is pulled while a guest's port on it lives: the
+    kernel calls that link up, so its address counts as left;
   - a host with `overlay_shared_carrier = false`, the rollback switch.
 
   The log says once why the sockets stay: "a LAN address has no direct socket,
@@ -567,9 +571,9 @@ cascade's guarantees while replacing its reactive counters:
   | another address, beside an inside bridge that keeps its own | 3.0 s |
   | bridges, a veth, service and failover addresses, a TUN, a TAP, IPv6, come and go for 40 s | 13 changes heard, no rebuild |
   | another address comes beside it, and the first one is gone for 4 s | no rebuild |
-  | the monitor's child ends just before the change | 3.8 s |
+  | the monitor's child ends just before the change | 1.7 s |
   | the new address first, then the old one goes, right behind a rebuild | 27.0 s, the pace |
-  | an address comes to a host that has no socket at all | 50.0 s, the pace |
+  | an address comes to a host that has no socket at all, 8 s behind the resume's bind | 5.0 s |
 - **Demote-follow (#27) — the other end.** Fast conviction on ONE end is not
   enough, because a transition's outage is `max(both ends)`, not `min`. The end
   whose network did **not** change gets no Major, so it has no fast lane at all
