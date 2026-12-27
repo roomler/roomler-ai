@@ -98,10 +98,13 @@ move it answers `HTTP 404`, and this one verifies it.
 
 ## Where downloads come from
 
-Installers and updates are served through **your server's own origin** rather
-than from GitHub. That is not vanity: it means a corporate allow-list only has
-to trust one hostname, which is the difference between a daemon that can update
-itself on a managed network and one that cannot.
+The Windows installer and the tunnel CLI are served through **your server's own
+origin** rather than from GitHub, so for those a corporate allow-list only has to
+trust one hostname. The other packages and every automatic update come from
+GitHub's release downloads, and the daemon finds its updates on `roomler.ai`,
+whichever server the device is enrolled with. A managed network that blocks one
+of them has a daemon that cannot update itself: see [the hosts an allow-list
+needs](/docs/reference/ports-and-firewall/#allow-listing-by-hostname).
 
 ## No key material in CI
 
