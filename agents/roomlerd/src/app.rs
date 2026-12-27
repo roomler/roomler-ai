@@ -8909,7 +8909,10 @@ mod tests {
         );
         // Spooled ahead of RemoveExistingProducts with no flush, those two fail every
         // upgrade with Error 2613. Measured on signed candidates; ICE63 only warns.
-        assert!(wxs.contains("<InstallExecute After='AutostartBackOnRollback' />"));
+        // #5348: only in an update.
+        assert!(wxs.contains(
+            "<InstallExecute After='AutostartBackOnRollback'>WIX_UPGRADE_DETECTED</InstallExecute>"
+        ));
         assert!(wxs.contains("Schedule='afterInstallExecute'"));
     }
 
