@@ -1930,8 +1930,8 @@ a press's `ActionInvoked` comes after that reply. Until #3942 the helper took th
 closed the notification and returned, so such a press reached no one.
 
 Now the daemon's close starts a take-down
-([`:1499`](../agents/roomlerd/src/indicator/notify.rs#L1499); `take_down`,
-[`:1533`](../agents/roomlerd/src/indicator/notify.rs#L1533)). The helper sends
+([`:1626`](../agents/roomlerd/src/indicator/notify.rs#L1626); `take_down`,
+[`:1660`](../agents/roomlerd/src/indicator/notify.rs#L1660)). The helper sends
 `CloseNotification` at once, so the notification comes down as early as before. Then it reads
 the server's signals until the server says the notification closed. On the one stream, a press
 the server took while the notification was up comes before the `NotificationClosed` that the
@@ -1946,16 +1946,16 @@ close brings, so the helper passes it on, as an `ACTION` line, and exits.
 | nothing, until the wait is over | exits |
 
 - **The wait** ends 500 ms after the helper heard the daemon's close, at most (`TAKE_DOWN_WAIT`,
-  [`:1268`](../agents/roomlerd/src/indicator/notify.rs#L1268)). That is half of the daemon's 1 s
+  [`:1395`](../agents/roomlerd/src/indicator/notify.rs#L1395)). That is half of the daemon's 1 s
   grace. The other half is margin for the helper's exit and for the daemon's read of it on a
   loaded host, so the helper exits before the kill. It lasts at least 50 ms after the helper's
-  own close (`TAKE_DOWN_LEAST`, [`:1275`](../agents/roomlerd/src/indicator/notify.rs#L1275)).
+  own close (`TAKE_DOWN_LEAST`, [`:1402`](../agents/roomlerd/src/indicator/notify.rs#L1402)).
   That matters for a `Notify` that answered later than the 500 ms. A bus that stalled delivers
   the answer and a press behind it at once, and the press comes off the bus on the signals' own
   thread. A server that keeps the spec says the notification closed within milliseconds of the
   close, and the wait ends there.
 - **The close is sent without waiting for its reply** (`call_noreply`,
-  [`:1313`](../agents/roomlerd/src/indicator/notify.rs#L1313)). A reply on the slow bus could
+  [`:1440`](../agents/roomlerd/src/indicator/notify.rs#L1440)). A reply on the slow bus could
   otherwise hold the helper past the grace. The call returns once the whole message is written to
   the bus's socket, so the close is on its way before the helper exits. That holds on every path
   that closes: an answer, the lifetime's end, the daemon's close (the close goes before the wait),
@@ -2000,9 +2000,9 @@ sequenceDiagram
 |---|---|---|
 | the give-up | `put_up`, [`indicator/notify.rs:543`](../agents/roomlerd/src/indicator/notify.rs#L543); the stdin's drop, [`:616`](../agents/roomlerd/src/indicator/notify.rs#L616) | no "up" line within `SHOW_BUDGET`: the helper's stdin is dropped, which is what takes any of its notifications down, and the verdict is returned at once, as before: `the session helper did not post it within 5 s` |
 | the kill, 1 s later | `let_go`, [`:665`](../agents/roomlerd/src/indicator/notify.rs#L665); `Ended`, [`:632`](../agents/roomlerd/src/indicator/notify.rs#L632); `GIVE_UP_GRACE`, [`:319`](../agents/roomlerd/src/indicator/notify.rs#L319) | a thread named `notify-let-go` waits up to 1 s for the helper's stdout to close, and sends `SIGKILL` only if it has not. The reader marks that close under a lock before it reaps the helper ([`:596`](../agents/roomlerd/src/indicator/notify.rs#L596)), and the kill is sent under the same lock only while unmarked: it reaches our own unreaped child, never a process that took its pid. With no thread for the wait, the kill comes at once, as before |
-| the helper's side | `helper::run`, [`:1363`](../agents/roomlerd/src/indicator/notify.rs#L1363); `serve`, [`:1449`](../agents/roomlerd/src/indicator/notify.rs#L1449) | the helper listens for its stdin's close from its start. A close that comes while it is still reaching the session bus posts nothing, and its stderr says `the daemon took it down before it was posted; nothing posted`. After its `Notify` has answered, the close starts the take-down |
-| the take-down (#3942) | `serve`, [`:1499`](../agents/roomlerd/src/indicator/notify.rs#L1499); `take_down`, [`:1533`](../agents/roomlerd/src/indicator/notify.rs#L1533); the close, [`:1313`](../agents/roomlerd/src/indicator/notify.rs#L1313) | the close goes at once, its reply not waited for. Then the server's signals are read until it says the notification closed: 500 ms from the daemon's close at most, 50 ms from the helper's own close at least. A press the server took before the close is passed on, and the stderr says `passed on a press of notification N that came after the daemon's close` |
-| the expiry | `expire_timeout`, [`:1609`](../agents/roomlerd/src/indicator/notify.rs#L1609); the question's end, [`:1356`](../agents/roomlerd/src/indicator/notify.rs#L1356) | the question is posted to expire at its end: what is left of `lifetime_ms`, counted from the request's arrival, and never 0, which is "never expires". A server that keeps the spec's `expire_timeout` then takes down a notification whose helper was killed with its `Notify` still in flight |
+| the helper's side | `helper::run`, [`:1490`](../agents/roomlerd/src/indicator/notify.rs#L1490); `serve`, [`:1576`](../agents/roomlerd/src/indicator/notify.rs#L1576) | the helper listens for its stdin's close from its start. A close that comes while it is still reaching the session bus posts nothing, and its stderr says `the daemon took it down before it was posted; nothing posted`. After its `Notify` has answered, the close starts the take-down |
+| the take-down (#3942) | `serve`, [`:1626`](../agents/roomlerd/src/indicator/notify.rs#L1626); `take_down`, [`:1660`](../agents/roomlerd/src/indicator/notify.rs#L1660); the close, [`:1440`](../agents/roomlerd/src/indicator/notify.rs#L1440) | the close goes at once, its reply not waited for. Then the server's signals are read until it says the notification closed: 500 ms from the daemon's close at most, 50 ms from the helper's own close at least. A press the server took before the close is passed on, and the stderr says `passed on a press of notification N that came after the daemon's close` |
+| the expiry | `expire_timeout`, [`:1736`](../agents/roomlerd/src/indicator/notify.rs#L1736); the question's end, [`:1483`](../agents/roomlerd/src/indicator/notify.rs#L1483) | the question is posted to expire at its end: what is left of `lifetime_ms`, counted from the request's arrival, and never 0, which is "never expires". A server that keeps the spec's `expire_timeout` then takes down a notification whose helper was killed with its `Notify` still in flight |
 
 - **The bounds:** the verdict comes at 5 s, as before, so the viewer's `no_prompt_surface` keeps
   its timing against the hub's timer (5 s past the window). The 1 s runs on its own thread, after
@@ -2027,7 +2027,7 @@ sequenceDiagram
   Disconnect passed on after its session ended ends nothing (above).
 - **Tested** in rust-agent's "Test agent under vp9-444" (`portal-capture`), with `sh` standing in
   for the helper and a file for its notification: `indicator::notify::parent::given_up_tests`
-  ([`:970`](../agents/roomlerd/src/indicator/notify.rs#L970)). A helper that posts and answers
+  ([`:1097`](../agents/roomlerd/src/indicator/notify.rs#L1097)). A helper that posts and answers
   only after the give-up gets the verdict "not up" at the give-up, then takes its notification
   down and is gone. It was red before #3886: killed at the give-up, with its notification left
   up. The controls: a helper that ignores its stdin is still killed within the bound, and one
@@ -2035,9 +2035,9 @@ sequenceDiagram
   `indicator::notify::helper::tests::the_notification_expires_with_its_question` pins the
   expiry: never 0, and capped at `i32::MAX`, never wrapped.
 - **Tested (#3942)** in the same step, with a stand-in for the notification server behind the
-  helper's `Server` seam ([`:1294`](../agents/roomlerd/src/indicator/notify.rs#L1294)) and no
+  helper's `Server` seam ([`:1421`](../agents/roomlerd/src/indicator/notify.rs#L1421)) and no
   session bus: `indicator::notify::helper::tests`
-  ([`:1614`](../agents/roomlerd/src/indicator/notify.rs#L1614)).
+  ([`:1741`](../agents/roomlerd/src/indicator/notify.rs#L1741)).
   - `a_press_behind_a_late_notify_answer_is_passed_on`: the server answers `Notify` after the
     daemon's close, with a press behind its answer. The press is passed on and the notification
     closed once, also for an answer later than the wait. Red before #3942: the helper returned at
@@ -2054,7 +2054,7 @@ sequenceDiagram
   - `after_a_late_notify_answer_the_helper_reads_a_moment_after_its_close`: after a late answer
     the helper still reads 50 ms after its close.
   - On the daemon's side, `given_up_tests::a_press_passed_on_after_the_give_up_reaches_the_consent_sender`
-    ([`:1163`](../agents/roomlerd/src/indicator/notify.rs#L1163)): a press the helper passes on
+    ([`:1290`](../agents/roomlerd/src/indicator/notify.rs#L1290)): a press the helper passes on
     after the give-up reaches the consent sender within the grace.
 - **Field cells:** a Linux system install with no companion and a session bus slowed so that the
   helper answers after 5 s: after the viewer is told `no_prompt_surface`, no consent
@@ -3464,7 +3464,7 @@ private-network view (§6).
 Wayland the desktop's own screen-sharing indicator (GNOME's pill, KDE's tray icon) shows for
 the portal and mutter arms, but the DRM arm reads the scanout below the compositor, so neither
 appears. A session that needs no prompt also never started the companion, so nothing at the
-screen said anyone was watching. Now each pump, once its capture opens on DRM, starts the
+screen said anyone was watching. Now the daemon, once a capture opens on DRM, starts the
 companion (`companion::ensure_running`), whose banner lists every live session. Where no
 companion can run, the daemon posts a notification instead: *"This screen is being viewed —
 Alice is viewing this screen and can use its keyboard and mouse."*, with **Disconnect**, which
@@ -3473,6 +3473,7 @@ banner counts only once the person's companion has read the session from the dae
 6 s, and the notification goes up when it has not, or when it then stops reading (§12.5).
 The notification stays on screen (critical urgency),
 comes down with the session, and stays down for that session once the person closes it.
+Each session that sees the picture has its own notice on the screen.
 The kill switch is `ROOMLERD_VIEWING_NOTICE=0`.
 A per-user install, and a supervised Mac through its worker (FR-43), never had this problem.
 
@@ -3482,12 +3483,16 @@ registered the moment it connects, and the banner used to come up then. It said 
 while nothing was shared yet. On a desktop that centres new windows, it also sat right over the
 dialog the person had to answer. Measured on Plasma 6.6, its **Disconnect** sat beside the
 dialog's **Approve**. Now the capture open's wait hook marks its session `asking` while that
-dialog is the wait (`agents/roomlerd/src/peer.rs:6192`, `AskingMark`
+dialog is the wait (`agents/roomlerd/src/peer.rs:6451`, `AskingMark`
 `agents/roomlerd/src/rc_sessions.rs:43`). The LocalAPI row carries the mark (`asking`,
-`crates/localapi/src/lib.rs:1525`), and the banner comes up only for a session that sees the
-screen (`wants_banner`, `agents/roomler-desktop/src/main.rs:539`). The mark goes
+`crates/localapi/src/lib.rs:1584`), and the banner comes up only for a session that sees the
+screen (`wants_banner`, `agents/roomler-desktop/src/main.rs:546`). The mark goes
 when the open does, whether the dialog was approved, denied or timed out, so a dialog nobody
-answers still ends with the banner. The kill switch is `ROOMLERD_BANNER_WAITS_FOR_DIALOG=0`.
+answers still ends with the banner. A viewer who shares the first one's picture has no open of
+their own, and is marked with them, also when they join while the dialog is open (#5345). If the
+first one leaves, the dialog stays and the mark with it, until the open of the one who stays is
+over. Where a capture that ran is opened again and the desktop asks again, every mark goes as that
+open returns: all of them saw the desktop before it ([`multi-org.md` §6.2](multi-org.md#62-what-each-session-is-told-whoever-runs-the-pump-5337-5345)). The kill switch is `ROOMLERD_BANNER_WAITS_FOR_DIALOG=0`.
 
 ⚠️ **On a system install this banner is what lets a Wayland desktop be captured by itself**
 (FR-95 P2, [`linux-capture.md`](linux-capture.md) §1.2.1). With no capture key set, a root

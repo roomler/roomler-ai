@@ -154,7 +154,7 @@ On the master of 2026-12-13, six entries had code, and only `stats` and `media_p
 | R0, instruments | `stats` | its delete, on FR-135 §7.1's gate |
 | R2, `rc:media-plan` | `media_plan` | its delete; the grant cap shipped off, so its turn-on and its pair are left (FR-135 §14) |
 | R4a, the capture wait (#4545) | `capture_wait` | #3275's A/B on FR-98 cells 3 and 4, its flip in a release of its own, and its delete. #3275 is FR-98's C7; it closes with FR-135 on 2026-12-13, and AC5 and AC25 carry its boxes here |
-| R4b, the capture stage (#4782) | `capture_stage`, which stands on `capture_wait` | its pair on 0.4.248 (§3.4), a canary, and its flip. Its old code goes in R8's delete PR, FR-170's, which waits for this pair |
+| R4b, the capture stage (#4782) | `capture_stage`, which stands on `capture_wait` | its pair on 0.4.248 (§3.4), a canary, and its flip. Before it is on by default, a picture sent again while the capture is opened again must not count as a joiner's first picture (`whom_to_ask_for`, #5337). Its old code goes in R8's delete PR, FR-170's, which waits for this pair |
 | R17 PR 2, the COPY-queue readback (#4836) | `copy_readback` | AC22's read, a clean fleet week per panel-adapter vendor, its flip, and its delete, with `Map` kept as the fallback |
 | R17 PR 3, the route across adapters (#4851) | `cross_adapter` | AC21's and AC23's reads, the class's other hosts read or named, its flip, and its delete on forced sessions on neo16 |
 
