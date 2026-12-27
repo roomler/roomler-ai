@@ -338,27 +338,36 @@ async fn who_joins_the_new_pump_is_asking_until_its_open_is_over() {
 
 /// A viewer joins in the very moment the first picture comes. Whichever is
 /// first, nobody is `asking` afterwards: the mark is set under the lock that the
-/// picture takes to end it.
+/// picture takes to end it. The picture's moment goes through the whole join, by
+/// what the join before it took, so that it falls into every part of one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_join_beside_the_first_picture_leaves_nobody_asking() {
     let _s = test_serial();
     let key = PipelineKey::FfmpegDc("TEST-5345-RACE");
     let device = Device::new();
     let first = device.connects("first");
-    for round in 0..300 {
+    let mut a_join = Duration::ZERO;
+    for round in 0..1_000u32 {
         let owner = Arc::new(Pipeline::register(key, first.id));
         owner.tell_waiting(DIALOG);
         let second = device.connects("second");
         let together = Arc::new(std::sync::Barrier::new(2));
         let picture = std::thread::spawn({
             let (owner, together) = (owner.clone(), together.clone());
+            let after = a_join * (round % 50) / 25;
             move || {
                 together.wait();
+                let since = std::time::Instant::now();
+                while since.elapsed() < after {
+                    std::hint::spin_loop();
+                }
                 owner.on_frame();
             }
         });
         together.wait();
+        let since = std::time::Instant::now();
         let follower = second.joins(key);
+        a_join = since.elapsed().min(Duration::from_millis(1));
         picture.join().expect("the picture");
         assert_eq!(device.asking(), NOBODY, "round {round}");
         drop((follower, owner));
