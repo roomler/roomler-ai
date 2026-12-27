@@ -185,6 +185,9 @@ sequenceDiagram
 | Pod gone | `maintenance.rs` `end_call_sessions_of_gone_pods`, on every pod: at boot, whoever holds the lease, and each minute | A dying pod runs no socket's close, so its people's sessions stay open. Each one whose connection a gone process held leaves the call as its socket's close would have had it leave ([below](#what-a-pod-that-is-gone-leaves-open-5056-5059)) |
 | Room deleted | `crates/modules/chat/src/room.rs:373`, `dao/room.rs:348` `cascade_delete` | The room's `room_members` rows go with its document, and their sessions with them. The call ends for everyone in it, on the pod serving it ([below](#a-room-deleted-mid-call-ends-its-call)) |
 
+When the sweep's read of the rooms in progress fails, the pass closes nothing and says so in one
+warning; the next cycle asks again (#5332).
+
 What a leave naming connection C may close:
 
 | The open session | Closed? |
