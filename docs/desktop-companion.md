@@ -3455,11 +3455,12 @@ private-network view (§6).
 Wayland the desktop's own screen-sharing indicator (GNOME's pill, KDE's tray icon) shows for
 the portal and mutter arms, but the DRM arm reads the scanout below the compositor, so neither
 appears. A session that needs no prompt also never started the companion, so nothing at the
-screen said anyone was watching. Now each pump, once its capture opens on DRM, starts the
+screen said anyone was watching. Each session that sees the picture has its own notice on
+the screen: once a capture opens on DRM, the daemon starts the
 companion (`companion::ensure_running`), whose banner lists every live session. Where no
 companion can run, the daemon posts a notification instead: *"This screen is being viewed —
 Alice is viewing this screen and can use its keyboard and mouse."*, with **Disconnect**, which
-ends the session as the banner's does. Since #2531 a companion that runs is not enough: the
+ends that session as the banner's does, and no other. Since #2531 a companion that runs is not enough: the
 banner counts only once the person's companion has read the session from the daemon, within
 6 s, and the notification goes up when it has not, or when it then stops reading (§12.5).
 The notification stays on screen (critical urgency),
@@ -3473,12 +3474,15 @@ registered the moment it connects, and the banner used to come up then. It said 
 while nothing was shared yet. On a desktop that centres new windows, it also sat right over the
 dialog the person had to answer. Measured on Plasma 6.6, its **Disconnect** sat beside the
 dialog's **Approve**. Now the capture open's wait hook marks its session `asking` while that
-dialog is the wait (`agents/roomlerd/src/peer.rs:6192`, `AskingMark`
+dialog is the wait (`agents/roomlerd/src/peer.rs:6451`, `AskingMark`
 `agents/roomlerd/src/rc_sessions.rs:43`). The LocalAPI row carries the mark (`asking`,
-`crates/localapi/src/lib.rs:1525`), and the banner comes up only for a session that sees the
-screen (`wants_banner`, `agents/roomler-desktop/src/main.rs:539`). The mark goes
+`crates/localapi/src/lib.rs:1584`), and the banner comes up only for a session that sees the
+screen (`wants_banner`, `agents/roomler-desktop/src/main.rs:546`). The mark goes
 when the open does, whether the dialog was approved, denied or timed out, so a dialog nobody
-answers still ends with the banner. The kill switch is `ROOMLERD_BANNER_WAITS_FOR_DIALOG=0`.
+answers still ends with the banner. A viewer who shares the first one's picture has no open of
+their own, and is marked with them, also when they join while the dialog is open (#5345). If the
+first one leaves, the dialog stays and the mark with it, until the open of the one who stays is
+over ([`multi-org.md` §6.2](multi-org.md#62-what-each-session-is-told-whoever-runs-the-pump-5337-5345)). The kill switch is `ROOMLERD_BANNER_WAITS_FOR_DIALOG=0`.
 
 ⚠️ **On a system install this banner is what lets a Wayland desktop be captured by itself**
 (FR-95 P2, [`linux-capture.md`](linux-capture.md) §1.2.1). With no capture key set, a root

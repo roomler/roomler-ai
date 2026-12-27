@@ -93,6 +93,11 @@ Three that must not be re-learned the hard way:
 - ⚠️ **A gate applies at every entry point, or it is a courtesy.** The cell denylist was probe-only until 0.4.90, and a session opened a denied cell the hello never advertised.
 - ⚠️ **A probe proves an OPEN; only a SESSION proves a CELL.**
 
+### A notice belongs to the session that sees the picture (#5337, #5345)
+
+- Sessions of one profile share a pump. What its capture finds out goes to every session on the pipeline, through `Pipeline::opened`, `tell_waiting`, `tell_unavailable` and `session_notices` (`docs/multi-org.md` §6.2). A pump that tells only its own session leaves the others without a word.
+- ⚠️ An `asking` mark is set and ended under the pipeline's lock, and nothing under that lock waits, sends or asks the desktop. Set after the lock, it can outlive the first picture, and the "Being viewed" banner stays away while somebody watches.
+
 ### Input: typed text never attaches per frame (#3047)
 
 `KeyText` reads the target's CapsLock through `AttachThreadInput`, and that call resets the target's key state.

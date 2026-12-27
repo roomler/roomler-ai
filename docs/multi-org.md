@@ -970,7 +970,8 @@ side now lets go of the other within seconds:
   read at `:2165`): before #5081 it drained up to 12 queued frames of the
   pipeline it left onto the same channel as the session's next stream.
 - rc.443's eviction: a joiner that finds the owner silent for 10 s evicts it,
-  as before. Since #5081 the entry leaves the registry before the followers are
+  as before, unless the owner's open waits for the desktop's own dialog (#5345,
+  [§6.2](#62-what-each-session-is-told-whoever-runs-the-pump-5337-5345)). Since #5081 the entry leaves the registry before the followers are
   told, as at the owner's own end. Told first, one of them could ask for the key
   three times while the closed pipeline still held it, and run a pump of its own
   beside the next owner's. A gated owner beats in its gate, so only the
@@ -1033,6 +1034,67 @@ sequenceDiagram
   it.
 - **Off:** `shared_encoder = false` (`ROOMLERD_SHARED_ENCODER=0`). Nobody joins, and
   every session runs a pump of its own.
+
+### 6.2 What each session is told, whoever runs the pump (#5337, #5345)
+
+A notice belongs to the session that sees the picture, not to the session whose
+pump makes it. The pump's capture finds something out once, and the pipeline
+tells every session on it, the owner and its followers alike. Each session has a
+`SessionNotices` (`agents/roomlerd/src/session_notices.rs:48`) that its
+dispatcher makes before it joins or owns a pipeline and holds for as long as its
+media task runs. So a session that takes the pump over still knows what it was
+told as a follower.
+
+| | A session joins | It takes the pump over | It leaves |
+|---|---|---|---|
+| **why there is no picture, or what the capture waits for** (§6) | what stands, a wait with the time it has left | what its own open comes to | – |
+| **the desktop's dialog is open**: its row in the device's list of live sessions reads `asking`, and the "Being viewed" banner stays away ([desktop-companion.md §12](desktop-companion.md#12-the-session-banner-and-the-red-frame-fr-27-p9)) | marked if the pipeline's kept notice is a dialog | the mark goes along, because the desktop's request outlives who asked, and ends when the new open returns, whatever it returns | the mark goes with the session |
+| **how far its input reaches** (`rc:input-reach`, [remote-control.md §6.1](remote-control.md#61-the-wayland-problem)) | the answer, or together with the owner where the open has not returned yet | only an answer that differs from the last one it was told | – |
+| **the notice at the screen** that it is viewing, with its own Disconnect, where the capture is DRM | one for this session | the same one stays up | it goes with this session, and the others stay |
+
+- Both pumps tell the pipeline once, right after their first open
+  (`Pipeline::opened`, `agents/roomlerd/src/media_share.rs:1014`). The RTP
+  track pump shares nothing and tells its own session.
+- An `asking` mark ends with the first captured frame, with a refusal, with any
+  other wait, and for the owner as its open returns. On the encode stage the
+  first frame sent ends it.
+- An input that reaches everything is not told, also not after an answer that
+  said otherwise: the page shows whatever it hears here as a warning.
+- ⚠️ **The mark is set under the pipeline's lock, everything else is told after
+  it.** The first frame takes the same lock to end the marks. So a session that
+  joins in that moment is either marked and unmarked, or never marked, and never
+  marked after the picture. Nothing under the lock waits, sends or asks the
+  desktop:
+
+```mermaid
+sequenceDiagram
+    participant J as a session that joins
+    participant L as the pipeline, under its lock
+    participant O as the owner's pump
+    alt the join is first
+        J->>L: read the notice (a dialog): mark, and be a follower
+        O->>L: first frame: the notice ends, and every mark with it
+    else the picture is first
+        O->>L: first frame: the notice ends, and every mark with it
+        J->>L: no notice stands: no mark
+    end
+    Note over J: after the lock: rc:media-waiting, rc:input-reach,<br/>the notice at the screen
+```
+
+**An owner that waits for a person is not a corpse.** Its open holds its pump,
+which does not beat meanwhile, and rc.443 would have a joiner evict it after
+10 s and open a capture of its own. That takes the desktop's one request over
+([linux-capture.md §4.6](linux-capture.md#46-one-request-per-host-and-an-open-that-holds-no-worker-fr-93-p2d)),
+so the first viewer's open ends with nothing. While the kept notice is a dialog
+with time left, the joiner joins instead (`waits_for_the_person`,
+`agents/roomlerd/src/media_share.rs:329`):
+
+| | What bounds it |
+|---|---|
+| nobody answers | the request's own deadline, 120 s from when the desktop was asked. Who is told later is told what is left, so no joiner and no take-over puts it off |
+| the owner's session ends, or its pump panics | the pipeline goes with the pump's task: the next viewer owns one at once |
+| the owner's viewer is gone, its session not yet | its peer reads `Disconnected`, `Failed` or `Closed`, as in §6.1, and the eviction is due as before |
+| the person answers | the return of the open counts as a beat. Allowed, everyone sees the one capture. Refused, everyone is told so, and nobody is let go into an open that would ask again |
 
 ## 7. P6 — InputArbiter (shipped rc.305/306, #329 + #334)
 

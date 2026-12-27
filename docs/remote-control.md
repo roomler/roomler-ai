@@ -897,7 +897,8 @@ With `capture_stage` on (FR-135 R4b) the FFmpeg pump's
 reopens run on its capture stage, with the same hook. Unchanged by #3423: an
 open blocks the owner's loop, so 10 s into one the pipeline reads stale
 (rc.443), and a viewer that joins after that evicts it and opens a capture of
-its own
+its own. Not while the desktop's own dialog is open (#5345): then it joins, and
+waits with the first
 ([`linux-capture.md` §4.6](linux-capture.md#46-one-request-per-host-and-an-open-that-holds-no-worker-fr-93-p2d)).
 A staged reopen blocks nothing: the loop beats through it.
 
@@ -3558,7 +3559,11 @@ does. Until then the agent already says `full`, because it reads the file.
 When `reach` is anything but `full`, the agent sends `rc:input-reach {reach,
 reason}` once over the control DC, with the same retry-until-open as FR-80's
 notice. A session that reaches everything sends nothing, and an older viewer
-ignores the message. The viewer then shows a closable warning on any session
+ignores the message. Each session that sees the picture is told, also one that
+shares another session's pump, and one that takes the pump over later is told
+again only if the answer is another one (#5337,
+[`multi-org.md` §6.2](multi-org.md#62-what-each-session-is-told-whoever-runs-the-pump-5337-5345)).
+An answer that goes back to `full` is not sent. The viewer then shows a closable warning on any session
 that has input: *"Your mouse and keyboard do not reach this device's desktop."*,
 followed by the agent's reason, which names the key that would fix it.
 
