@@ -4448,7 +4448,9 @@ mod win_console {
 
         let (process, pid, out_t, err_t, stdin_pipe, job) = match spawned {
             Ok(Ok(v)) => v,
-            Ok(Err(e)) => return ExecOutcome::failed(format!("spawn as console user failed: {e}")),
+            Ok(Err(e)) => {
+                return ExecOutcome::failed(format!("spawn as console user failed: {e:#}"));
+            }
             Err(e) => return ExecOutcome::failed(format!("spawn task panicked: {e}")),
         };
 
@@ -4741,6 +4743,7 @@ mod session_job {
     use std::future::Future;
     use std::path::Path;
 
+    use roomler_node_core::no_wait::{self, Deadline};
     use tracing::warn;
     use windows_sys::Win32::Foundation::HANDLE;
 
@@ -4775,7 +4778,8 @@ mod session_job {
 
     /// [`supervisor::spawn_in_session_captured`], in a job when `session_owned`,
     /// with [`start`]'s fallback: a process that could not join its job never
-    /// ran, so starting it again has no double effect.
+    /// ran, so starting it again has no double effect. A program that another
+    /// program has open is the answer of both ([`no_wait::keep_program_of`]).
     ///
     /// # Safety
     /// `token` must be a live primary token, kept alive across the call.
@@ -4786,6 +4790,7 @@ mod session_job {
         cwd: Option<&Path>,
         with_stdin: bool,
     ) -> anyhow::Result<(CapturedChild, Option<JobObject>)> {
+        let until = Deadline::for_a_start();
         if session_owned {
             let started = JobObject::kill_on_close().and_then(|job| {
                 // SAFETY: the caller's promise about `token`.
@@ -4797,18 +4802,21 @@ mod session_job {
                         &[],
                         with_stdin,
                         &job,
+                        until,
                     )
                 }?;
                 Ok((child, job))
             });
             match started {
                 Ok((child, job)) => return Ok((child, Some(job))),
+                Err(e) if no_wait::comes_from_held(&e) => return Err(e),
                 Err(e) => warn!(%e, "{NO_JOB}"),
             }
         }
         // SAFETY: the caller's promise about `token`.
-        let child =
-            unsafe { supervisor::spawn_in_session_captured(token, cmdline, cwd, with_stdin) }?;
+        let child = unsafe {
+            supervisor::spawn_in_session_captured(token, cmdline, cwd, with_stdin, until)
+        }?;
         Ok((child, None))
     }
 

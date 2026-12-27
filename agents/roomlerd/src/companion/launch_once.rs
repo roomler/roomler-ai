@@ -591,6 +591,7 @@ mod windows {
     use crate::win_service::{companion_spawn, environment, supervisor};
     use roomler_node_core::companion_autostart::FIRST_RUN_ARG;
     use roomler_node_core::machine_tree::{MachineTree, Switches};
+    use roomler_node_core::no_wait::Deadline;
 
     fn sibling_companion() -> Option<std::path::PathBuf> {
         let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
@@ -682,8 +683,9 @@ mod windows {
             // SAFETY: `token` is a live user token from WTSQueryUserToken,
             // held for the duration of the call. `spawn_in_session` passes
             // bInheritHandles = FALSE and attaches winsta0\default.
+            let until = Deadline::for_a_start();
             let child =
-                unsafe { supervisor::spawn_in_session(token.raw(), exe, &[FIRST_RUN_ARG]) }?;
+                unsafe { supervisor::spawn_in_session(token.raw(), exe, &[FIRST_RUN_ARG], until) }?;
             tracing::info!(
                 pid = child.pid,
                 "companion launch-once: started in the console session"
@@ -717,7 +719,8 @@ mod windows {
             let exe = exe
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("no companion path"))?;
-            let pid = companion_spawn::spawn_detached_no_inherit(exe, &[FIRST_RUN_ARG])?;
+            let until = Deadline::for_a_start();
+            let pid = companion_spawn::spawn_detached_no_inherit(exe, &[FIRST_RUN_ARG], until)?;
             tracing::info!(pid, "companion launch-once: started (no inherited handles)");
             Ok(())
         });

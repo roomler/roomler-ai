@@ -4102,14 +4102,13 @@ fn machine_merge_base(
             };
             return after_keeping_aside(tree, Outgoing::Kept, switches, denied);
         }
+        // It may be perfectly good, so nothing is written in its place.
+        ConfigOpen::Held(why) => return stopped_by_a_holder(&why),
         ConfigOpen::Failed(why) => {
             if let Err(not) = crate::machine_tree::may_recover(tree, path, switches) {
                 return not_folded(not);
             }
-            return MergeBase::Unreadable {
-                reason: one_line(&why),
-                recovered: copy(&prev_path(path)).ok(),
-            };
+            return recovered_from(copy(&prev_path(path)), one_line(&why));
         }
         ConfigOpen::NotAFile(why) => {
             // A link or a folder at a name in the machine folder itself is
@@ -4132,14 +4131,35 @@ fn machine_merge_base(
     let loaded = match config.read_bytes(u64::MAX) {
         Ok(Some(bytes)) => parse_bytes(bytes, path),
         Ok(None) => Err(anyhow::anyhow!("{} is too large", path.display())),
-        Err(why) => Err(anyhow::anyhow!("{why}")),
+        Err(why) => Err(why.into()),
     };
     match loaded {
         Ok(cfg) => MergeBase::Loaded(cfg),
-        Err(e) => MergeBase::Unreadable {
-            reason: one_line(&format!("{e:#}")),
-            recovered: copy(&prev_path(path)).ok(),
+        Err(e) if crate::no_wait::comes_from_held(&e) => stopped_by_a_holder(&format!("{e:#}")),
+        Err(e) => recovered_from(copy(&prev_path(path)), one_line(&format!("{e:#}"))),
+    }
+}
+
+/// [`MergeBase::Unreadable`] for a config that does not load (`reason`), with
+/// its `copy` where that loads. A copy that another program has open may hold
+/// this device's settings: the writer stops.
+#[cfg(windows)]
+fn recovered_from(copy: Result<AgentConfig>, reason: String) -> MergeBase {
+    match copy {
+        Err(e) if crate::no_wait::comes_from_held(&e) => stopped_by_a_holder(&format!("{e:#}")),
+        copy => MergeBase::Unreadable {
+            reason,
+            recovered: copy.ok(),
         },
+    }
+}
+
+/// [`MergeBase::Stopped`], because another program has open what the writer has
+/// to read (`why`).
+#[cfg(windows)]
+fn stopped_by_a_holder(why: &str) -> MergeBase {
+    MergeBase::Stopped {
+        reason: one_line(&crate::machine_tree::stopped_by_a_holder(why)),
     }
 }
 
@@ -4727,17 +4747,22 @@ fn merge_unknown_keys(
 
 /// #3609 — `file`'s text, when it is a plain file that SYSTEM and
 /// Administrators alone may change (`machine_tree::read_checked`, through the
-/// handle it was checked on); `None` otherwise, or when it is not there.
-fn private_text(file: &std::path::Path) -> Option<String> {
+/// handle it was checked on); `None` otherwise, or when it is not there. One
+/// that another program has open is an `Err`: what it holds is not known, and a
+/// save that went on would drop it.
+fn private_text(file: &std::path::Path) -> Result<Option<String>> {
     #[cfg(windows)]
     {
-        let bytes = crate::machine_tree::read_checked(file, 1 << 20).ok()??;
-        String::from_utf8(bytes).ok()
+        let bytes = match crate::machine_tree::read_checked(file, 1 << 20) {
+            Err(not) if not.held => return Err(not.into()),
+            read => read.ok().flatten(),
+        };
+        Ok(bytes.and_then(|bytes| String::from_utf8(bytes).ok()))
     }
     #[cfg(not(windows))]
     {
         let _ = file;
-        None
+        Ok(None)
     }
 }
 
@@ -4776,19 +4801,21 @@ fn serialise_for(
         let raw = if machine {
             private_text(file)?
         } else {
-            std::fs::read_to_string(file).ok()?
+            std::fs::read_to_string(file).ok()
         };
-        let unknown = unknown_keys(&raw)?;
-        Some((raw, unknown))
+        anyhow::Ok(raw.and_then(|raw| {
+            let unknown = unknown_keys(&raw)?;
+            Some((raw, unknown))
+        }))
     };
     // No file yet: a first save, nothing to keep.
     if matches!(base.try_exists(), Ok(false)) {
         return Ok(plain);
     }
     let copy = prev_path(path);
-    let (raw, base, unknown) = if let Some((raw, unknown)) = read(base) {
+    let (raw, base, unknown) = if let Some((raw, unknown)) = read(base)? {
         (raw, base, unknown)
-    } else if let Some((raw, unknown)) = read(&copy) {
+    } else if let Some((raw, unknown)) = read(&copy)? {
         (raw, copy.as_path(), unknown)
     } else {
         // Said with a fixed string: a parse error quotes the line it stopped
@@ -5466,23 +5493,27 @@ pub fn read_machine_config(
     tree: &crate::machine_tree::MachineTree,
     switches: crate::machine_tree::Switches,
 ) -> MachineConfig {
-    use crate::machine_tree::ConfigOpen;
+    use crate::machine_tree::{ConfigOpen, NotFolded};
     let path = tree.config();
     let config = match crate::machine_tree::open_config(tree, &path) {
         ConfigOpen::Absent => return MachineConfig::Absent,
         ConfigOpen::Denied(why) => return MachineConfig::Denied(one_line(&why)),
-        ConfigOpen::Failed(why) => return MachineConfig::Failed(one_line(&why)),
+        ConfigOpen::Failed(why) | ConfigOpen::Held(why) => {
+            return MachineConfig::Failed(one_line(&why));
+        }
         ConfigOpen::NotAFile(why) => return MachineConfig::NotTheMachines(one_line(&why)),
         ConfigOpen::File(config) => config,
     };
-    if let Err(why) = crate::machine_tree::may_load(tree, &config, switches) {
-        return MachineConfig::NotTheMachines(one_line(&why));
+    match crate::machine_tree::may_load(tree, &config, switches) {
+        Ok(()) => {}
+        Err(NotFolded::Refused(why)) => return MachineConfig::NotTheMachines(one_line(&why)),
+        Err(NotFolded::Stopped(why)) => return MachineConfig::Failed(one_line(&why)),
     }
     let read = match config.read_bytes(u64::MAX) {
         Ok(Some(bytes)) => String::from_utf8(bytes)
             .map_err(|e| format!("reading config at {}: {e}", path.display())),
         Ok(None) => Err(format!("{} is too large", path.display())),
-        Err(why) => Err(why),
+        Err(not) => Err(not.why),
     };
     MachineConfig::TheMachines(read.and_then(|raw| {
         let cfg = parse_raw(&raw, &path.display().to_string()).map_err(|e| format!("{e:#}"))?;
@@ -5536,7 +5567,7 @@ fn machine_load_as_found(
     switches: crate::machine_tree::Switches,
     writes: bool,
 ) -> Result<Option<AgentConfig>> {
-    use crate::machine_tree::ConfigOpen;
+    use crate::machine_tree::{ConfigOpen, NotFolded};
     let config = match crate::machine_tree::open_config(tree, path) {
         ConfigOpen::Absent => None,
         ConfigOpen::Denied(why) => anyhow::bail!(
@@ -5545,18 +5576,23 @@ fn machine_load_as_found(
             path.display(),
             one_line(&why)
         ),
-        ConfigOpen::Failed(why) => anyhow::bail!(
+        ConfigOpen::Failed(why) | ConfigOpen::Held(why) => anyhow::bail!(
             "the machine config at {} is not loaded, and nothing was sent: it could not be \
              opened ({}). Run this again",
             path.display(),
             one_line(&why)
         ),
         ConfigOpen::NotAFile(why) => return Err(not_the_machines(path, &why)),
-        ConfigOpen::File(config) => {
-            crate::machine_tree::may_load(tree, &config, switches)
-                .map_err(|why| not_the_machines(path, &why))?;
-            Some(config)
-        }
+        ConfigOpen::File(config) => match crate::machine_tree::may_load(tree, &config, switches) {
+            Ok(()) => Some(config),
+            Err(NotFolded::Refused(why)) => return Err(not_the_machines(path, &why)),
+            Err(NotFolded::Stopped(why)) => anyhow::bail!(
+                "the machine config at {} is not loaded, and nothing was sent: it could not be \
+                 judged ({})",
+                path.display(),
+                one_line(&why)
+            ),
+        },
     };
     #[cfg(any(test, feature = "test-fixtures"))]
     crate::machine_tree::test_support::run_between();
@@ -6072,7 +6108,7 @@ fn load_private_prev(prev: &std::path::Path) -> Result<AgentConfig> {
     match crate::machine_tree::read_checked(prev, 1 << 20) {
         Ok(Some(bytes)) => parse_bytes(bytes, prev),
         Ok(None) => Err(not_there(prev)),
-        Err(why) => anyhow::bail!("{why}"),
+        Err(not) => Err(not.into()),
     }
 }
 
@@ -6172,12 +6208,10 @@ fn load_written_since(path: &PathBuf) -> Result<AgentConfig> {
         "config: a machine config was written while its copy was being restored; the restore \
          is dropped, and the config that was written is loaded"
     );
+    use crate::machine_tree::{Refusal, Switches, private_machine_config};
     if let Some(tree) = machine_config_tree(path)
-        && let Err(crate::machine_tree::Refusal::NotPrivate(why)) =
-            crate::machine_tree::private_machine_config(
-                &tree,
-                crate::machine_tree::Switches::from_env(),
-            )
+        && let Err(Refusal::NotPrivate(why) | Refusal::Held(why)) =
+            private_machine_config(&tree, Switches::from_env())
     {
         anyhow::bail!(
             "the machine config at {} is not loaded: {why}",
@@ -6386,7 +6420,8 @@ fn copy_beside_the_config(
     use crate::machine_tree::Refusal;
     let config = tree.config();
     let refused = match crate::machine_tree::copy_inherits_as_found(tree) {
-        Ok(()) | Err(Refusal::Absent) => None,
+        // The read of a copy that another program has open says so itself.
+        Ok(()) | Err(Refusal::Absent | Refusal::Held(_)) => None,
         Err(Refusal::NotPrivate(why)) => Some(why),
     };
     move |prev: &PathBuf| match refused {
@@ -9866,7 +9901,7 @@ tenant_id = "tid2"
             let starts = match private_machine_config(tree, Switches::ON) {
                 Ok(()) => true,
                 Err(Refusal::Absent) => previous_copy(&tree.config()) == PreviousCopy::Enrolled,
-                Err(Refusal::NotPrivate(_)) => false,
+                Err(Refusal::NotPrivate(_) | Refusal::Held(_)) => false,
             };
             match starts.then(|| load(&tree.config())) {
                 Some(Ok(cfg)) if cfg.machine_name == THE_CONFIG => Runs::TheConfig,
@@ -10071,16 +10106,26 @@ tenant_id = "tid2"
             assert_eq!(sddl(&tree.config()), as_set);
         }
 
-        /// A machine config that does not open is still judged: here a handle
-        /// with no read sharing holds it for the whole call. With the check on
-        /// it is refused (`NotPrivate`); with the check off it is a config that
-        /// does not load (`Unreadable`).
+        /// A machine config that another program has open for the whole call
+        /// stops the writer, with the check on or off: it may be a good one, so
+        /// nothing is judged or written, and what the folder holds stays as it
+        /// is. One whose permissions refuse this process is not "in use": it is
+        /// denied, and nobody is told to close anything.
         #[test]
-        fn a_machine_config_that_does_not_open_is_still_judged() {
+        fn a_machine_config_in_use_stops_the_writer_and_a_refused_one_is_denied() {
             use std::os::windows::fs::OpenOptionsExt as _;
-            if !elevated_or_skip("a machine config that does not open") {
+            if !elevated_or_skip("a machine config in use, and one that is refused") {
                 return;
             }
+            crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
+            let names = |tree: &MachineTree| {
+                let mut names: Vec<_> = std::fs::read_dir(tree.folder())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                names.sort();
+                names
+            };
             let mut wrong = Vec::new();
             for switches in [
                 Switches::ON,
@@ -10091,6 +10136,11 @@ tenant_id = "tid2"
             ] {
                 let root = tempfile::tempdir().unwrap();
                 let tree = config_present(root.path(), ConfigPresent::Sealed);
+                let found = (
+                    names(&tree),
+                    sddl(&tree.config()),
+                    std::fs::read(tree.config()).unwrap(),
+                );
                 let held = std::fs::OpenOptions::new()
                     .read(true)
                     .share_mode(0)
@@ -10098,13 +10148,26 @@ tenant_id = "tid2"
                     .unwrap();
                 let got = machine_merge_base(&tree.config(), &tree, switches);
                 drop(held);
-                let as_wanted = if switches.check {
-                    matches!(got, MergeBase::NotPrivate { .. })
-                } else {
-                    matches!(got, MergeBase::Unreadable { .. })
-                };
-                if !as_wanted {
-                    wrong.push(format!("{switches:?}: {got:?}"));
+                let stopped = matches!(&got, MergeBase::Stopped { reason }
+                    if reason.contains("config.toml") && reason.contains("Nothing is changed"));
+                if !stopped {
+                    wrong.push(format!("in use, {switches:?}: {got:?}"));
+                }
+                let left = (
+                    names(&tree),
+                    sddl(&tree.config()),
+                    std::fs::read(tree.config()).unwrap(),
+                );
+                if left != found {
+                    wrong.push(format!("in use, {switches:?}: {left:?}, was {found:?}"));
+                }
+
+                set_dacl(&tree.config(), "D:P(A;;FA;;;SY)");
+                let got = machine_merge_base(&tree.config(), &tree, switches);
+                let denied = matches!(&got, MergeBase::Denied { reason }
+                    if !reason.contains("close what has it open"));
+                if !denied {
+                    wrong.push(format!("refused, {switches:?}: {got:?}"));
                 }
             }
             assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
@@ -13330,5 +13393,109 @@ tenant_id = "tid2"
         let mut writes = StartupWrites::after_load(&path);
         writes.save(&view).expect("the ordinary save");
         assert_eq!(load(&path).unwrap().agent_token, "SECRET", "control");
+    }
+}
+
+/// The machine config, or its copy, open in another program that has not let
+/// go of it: it may be perfectly good, so it is no config that does not load,
+/// and none that is not there.
+#[cfg(all(windows, test))]
+mod in_use_tests {
+    use super::*;
+    use crate::machine_tree::{MachineTree, Switches};
+    use crate::no_wait::test_support::{Holder, Kind, within};
+    use std::time::Duration;
+
+    const GOOD: &str = r#"
+        server_url = "https://r"
+        ws_url = "wss://r/ws"
+        agent_token = "t"
+        agent_id = "aid"
+        tenant_id = "tid"
+        machine_id = "mid"
+        machine_name = "host"
+    "#;
+
+    /// Nothing judged, so no case needs an administrator.
+    const BY_ITS_OPEN: Switches = Switches {
+        repair: false,
+        check: false,
+        held: true,
+    };
+
+    fn a_tree(root: &std::path::Path, config: &str) -> MachineTree {
+        let tree = MachineTree::under(root);
+        std::fs::create_dir_all(tree.folder()).expect("the folder");
+        std::fs::write(tree.config(), config).expect("the config");
+        std::fs::write(tree.prev(), GOOD).expect("its copy");
+        tree
+    }
+
+    fn ends<T: Send + 'static>(act: impl FnOnce() -> T + Send + 'static) -> T {
+        within(Duration::from_secs(8), act).expect("it waits for the other program")
+    }
+
+    fn merge_base(tree: &MachineTree) -> MergeBase {
+        let tree = tree.clone();
+        ends(move || machine_merge_base(&tree.config(), &tree, BY_ITS_OPEN))
+    }
+
+    /// A save over a config in use, or over one that does not load beside a
+    /// copy in use, stops: it writes no fresh config in their place.
+    #[test]
+    fn a_save_stops_at_a_config_or_a_copy_in_use() {
+        let root = tempfile::tempdir().unwrap();
+        let tree = a_tree(root.path(), GOOD);
+        assert!(matches!(merge_base(&tree), MergeBase::Loaded(_)), "control");
+        let holder = Holder::of(&tree.config(), Kind::Batch);
+        let got = merge_base(&tree);
+        let MergeBase::Stopped { reason } = &got else {
+            panic!("{got:?}");
+        };
+        assert!(reason.contains("config.toml"), "{reason}");
+        assert!(reason.contains("Nothing is changed"), "{reason}");
+        drop(holder);
+
+        std::fs::write(tree.config(), "not toml [").unwrap();
+        let got = merge_base(&tree);
+        let unreadable = matches!(&got, MergeBase::Unreadable { .. });
+        assert!(unreadable, "control: {got:?}");
+        let _holder = Holder::of(&tree.prev(), Kind::Batch);
+        let got = merge_base(&tree);
+        let MergeBase::Stopped { reason } = &got else {
+            panic!("{got:?}");
+        };
+        assert!(reason.contains("config.toml.prev"), "{reason}");
+    }
+
+    /// What reads the config for a command or for the desktop companion says
+    /// that it could not be opened, not that it is not there or not the
+    /// machine's.
+    #[test]
+    fn a_reader_says_that_a_config_in_use_could_not_be_opened() {
+        let root = tempfile::tempdir().unwrap();
+        let tree = a_tree(root.path(), GOOD);
+        let _holder = Holder::of(&tree.config(), Kind::Batch);
+        let of = tree.clone();
+        let read = ends(move || read_machine_config(&of, BY_ITS_OPEN));
+        assert!(matches!(&read, MachineConfig::Failed(_)), "{read:?}");
+        let loaded = ends(move || machine_load_as_found(&tree.config(), &tree, BY_ITS_OPEN, true));
+        let why = format!("{:#}", loaded.expect_err("not loaded"));
+        assert!(why.contains("could not be opened"), "{why}");
+    }
+
+    /// A save that cannot read the keys this build does not know is not made:
+    /// it would drop them.
+    #[test]
+    fn a_save_that_cannot_read_the_keys_it_would_keep_is_not_made() {
+        let root = tempfile::tempdir().unwrap();
+        let tree = a_tree(root.path(), GOOD);
+        let path = tree.config();
+        let cfg = try_load(&path).unwrap();
+        assert!(serialise_for(&path, &path, &cfg, true).is_ok(), "control");
+        let _holder = Holder::of(&path, Kind::Batch);
+        let of = path.clone();
+        let e = ends(move || serialise_for(&of, &of, &cfg, true)).expect_err("not made");
+        assert!(crate::no_wait::comes_from_held(&e), "{e:#}");
     }
 }

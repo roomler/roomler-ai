@@ -1096,6 +1096,9 @@ fn report_removal(
     for (at, why) in removal.left {
         match why {
             Why::Io(e) => report.errors.push(format!("rmdir {}: {e}", at.display())),
+            Why::Held => report
+                .errors
+                .push(format!("rmdir {}: it {why}", at.display())),
             why => report.skipped.push(format!(
                 "{what} {shown} left in place: {} {why}",
                 at.display()
@@ -2729,6 +2732,28 @@ mod tests {
         );
         assert_eq!(ended, Some(Ended::Stopped), "{seen:?}");
         assert!(gone, "the child is gone once stopped");
+    }
+
+    /// A file that another program has open is an error of the clean-up, as
+    /// one that cannot be removed for another reason is: it is not reported as
+    /// something left on purpose.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_tree_with_a_file_in_use_is_reported_as_an_error() {
+        use roomler_node_core::machine_tree::{TreeRemoval, Why};
+        let mut report = CleanupReport::default();
+        let removal = TreeRemoval {
+            present: true,
+            left: vec![(std::path::PathBuf::from(r"C:\dir\file.txt"), Why::Held)],
+            ..TreeRemoval::default()
+        };
+        let tree = Path::new(r"C:\dir");
+        report_removal("dir", tree, Ok(Some(removal)), false, &mut report);
+        assert!(report.skipped.is_empty() && report.removed.is_empty());
+        let [error] = report.errors.as_slice() else {
+            panic!("{:?}", report.errors);
+        };
+        assert!(error.contains("file.txt") && error.contains("open in another program"));
     }
 }
 // RETIRED-NAME-ANCHOR-END

@@ -1212,3 +1212,280 @@ fn the_takes_second_open_opens_a_folder_that_keeps_administrators_out_and_never_
     );
     println!("{CHECKED}: the second open");
 }
+
+/// Entries that another program has open and has not let go of.
+mod in_use {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::machine_tree::held::Refusal;
+    use crate::no_wait::test_support::{Holder, Kind, within};
+    use crate::no_wait::{Deadline, is_held};
+
+    /// Far more than a call here takes that waits for nobody.
+    const AT_ONCE: Duration = Duration::from_secs(8);
+    const NAME: &str = "file.txt";
+
+    type Call = fn(&HeldPath) -> Result<(), Refusal>;
+
+    /// Each call that opens one file below a held folder, and whether it only
+    /// reads.
+    const CALLS: [(&str, bool, Call); 7] = [
+        ("read", true, |d| d.read_file(NAME, 64).map(drop)),
+        ("read the end", true, |d| {
+            d.read_file_tail(NAME, 64).map(drop)
+        }),
+        ("append", false, |d| {
+            d.append_file(NAME, Seal::Private).map(drop)
+        }),
+        ("rename", false, |d| d.rename_file(NAME, d, "to.txt", false)),
+        ("rename as itself", false, |d| {
+            d.rename_entry_where_none_is(NAME, d, "to.txt").map(drop)
+        }),
+        ("remove", false, |d| d.remove_file(NAME).map(drop)),
+        ("remove one certain file", false, |d| {
+            let entries = d.entries()?;
+            let entry = entries.iter().find(|e| e.name == NAME).expect("listed");
+            d.remove_file_if(NAME, entry.id, || true).map(drop)
+        }),
+    ];
+
+    fn a_file(dir: &Path) -> PathBuf {
+        let path = dir.join(NAME);
+        std::fs::write(&path, "kept").expect("write the file");
+        path
+    }
+
+    /// It is there and stays, and the answer is no other refusal: neither
+    /// "it is not there" nor an error a caller may read as one.
+    #[test]
+    fn a_file_that_another_program_has_open_is_held_and_stays_as_it_is() {
+        let mut wrong = Vec::new();
+        for (what, reads, call) in CALLS {
+            for kind in [Kind::Batch, Kind::Filter, Kind::Rwh] {
+                if reads && !Kind::STOP_A_READ.contains(&kind) {
+                    continue;
+                }
+                let root = tempfile::tempdir().unwrap();
+                let path = a_file(root.path());
+                let dir = base_of(root.path());
+                let holder = Holder::of(&path, kind);
+                let done = within(AT_ONCE, move || call(&dir));
+                drop(holder);
+                match done {
+                    None => wrong.push(format!("{what}, {kind:?}: it waits")),
+                    Some(Err(r)) if matches!(r.why, Why::Held) => {
+                        let e = std::io::Error::from(r);
+                        if !is_held(&e) || !e.to_string().contains(NAME) {
+                            wrong.push(format!("{what}, {kind:?}: said as {e:?}"));
+                        }
+                        if std::fs::read(&path).ok().as_deref() != Some(b"kept") {
+                            wrong.push(format!("{what}, {kind:?}: changed"));
+                        }
+                    }
+                    Some(done) => wrong.push(format!("{what}, {kind:?}: {done:?}")),
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// The base of a walk, open in a program that lists it and shares it with
+    /// nobody: held, however the walk begins.
+    #[test]
+    fn a_base_in_use_is_held() {
+        type Reach = fn(&Path) -> Result<(), Refusal>;
+        const TO_LIST: u32 = 0x8000_0000;
+        let ways: [(&str, Reach); 3] = [
+            ("base", |b| HeldPath::base(b).map(drop)),
+            ("below", |b| HeldPath::below(b, &b.join("sub")).map(drop)),
+            ("a walk to make", |b| {
+                HeldPath::machine_from(b, &b.join("sub"), Some(Seal::Private), false).map(drop)
+            }),
+        ];
+        for kind in [Kind::R, Kind::Rh] {
+            let root = tempfile::tempdir().unwrap();
+            let at = root.path().join("base");
+            std::fs::create_dir_all(at.join("sub")).unwrap();
+            let holder = Holder::with(&at, kind, TO_LIST, 0).expect("nobody has it");
+            for (what, reach) in ways {
+                let base = at.clone();
+                let done = within(AT_ONCE, move || reach(&base));
+                let refused = done.unwrap_or_else(|| panic!("{what}, {kind:?}: it waits"));
+                let refused = refused.expect_err(what);
+                assert!(
+                    matches!(refused.why, Why::Held),
+                    "{what}, {kind:?}: {refused}"
+                );
+                assert!(!at.join("sub").join("sub").exists());
+            }
+            drop(holder);
+            assert!(HeldPath::base(&at).is_ok(), "{kind:?}");
+        }
+    }
+
+    /// A pass over the files of a folder that is held for longer: its asking
+    /// ends for all of them together, and the folder's own calls keep theirs.
+    #[test]
+    fn a_pass_over_files_in_use_has_one_deadline() {
+        let root = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..6).map(|n| format!("{n}.txt")).collect();
+        let mut holders = Vec::new();
+        for name in &names {
+            let path = root.path().join(name);
+            std::fs::write(&path, "kept").unwrap();
+            holders.push(Holder::of(&path, Kind::Batch));
+        }
+        let dir = base_of(root.path());
+        let took = |dir: HeldPath| {
+            let names = names.clone();
+            let done = within(AT_ONCE, move || {
+                let began = Instant::now();
+                for name in &names {
+                    let refused = dir.read_file(name, 64).expect_err("it is held");
+                    assert!(matches!(refused.why, Why::Held), "{refused}");
+                }
+                began.elapsed()
+            });
+            done.expect("it waits")
+        };
+        let pass = took(dir.for_one_pass().unwrap());
+        let each = took(dir);
+        let alone = crate::no_wait::START_WAIT;
+        assert!(pass < alone * 5, "one pass: {pass:?}");
+        assert!(each >= alone * 6, "a call each: {each:?}");
+    }
+
+    /// A program that shares its file with nobody is the same answer.
+    #[test]
+    fn a_file_that_another_program_shares_with_nobody_is_held() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let path = a_file(root.path());
+        let dir = base_of(root.path());
+        let _open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        for (what, _, call) in CALLS {
+            let refused = call(&dir).expect_err(what);
+            assert!(matches!(refused.why, Why::Held), "{what}: {refused}");
+        }
+    }
+
+    /// One that lets go within the time is waited for, and the call is done.
+    #[test]
+    fn a_file_that_is_let_go_of_in_time_is_opened() {
+        for (what, _, call) in CALLS {
+            let root = tempfile::tempdir().unwrap();
+            let path = a_file(root.path());
+            let dir = base_of(root.path()).asking_until(Deadline::after(AT_ONCE));
+            let holder = Holder::of(&path, Kind::Batch).lets_go(Duration::from_millis(300));
+            let done = within(AT_ONCE * 2, move || call(&dir));
+            holder.join().unwrap();
+            assert!(matches!(done, Some(Ok(()))), "{what}: {done:?}");
+        }
+    }
+
+    /// A folder below one with a deadline has the same.
+    #[test]
+    fn a_deadline_is_handed_down() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("sub")).unwrap();
+        let path = a_file(&root.path().join("sub"));
+        let until = Deadline::after(Duration::from_millis(1500));
+        let dir = base_of(root.path()).asking_until(until);
+        let _holder = Holder::of(&path, Kind::Batch);
+        let start = Instant::now();
+        let refused = within(AT_ONCE, move || {
+            let sub = dir.open_dir("sub").unwrap().expect("there");
+            sub.read_file(NAME, 64).expect_err("held")
+        })
+        .expect("ends");
+        assert!(matches!(refused.why, Why::Held), "{refused}");
+        assert!(start.elapsed() > Duration::from_millis(1200), "asked until");
+    }
+
+    /// The files of one call share its time: a folder full of files in use
+    /// takes no longer than one.
+    #[test]
+    fn a_call_over_many_files_in_use_takes_the_time_of_one() {
+        const MANY: usize = 16;
+        type Over = fn(&HeldPath) -> Vec<(PathBuf, Why)>;
+        let calls: [(&str, Over); 2] = [
+            ("remove the tree", |d| {
+                let done = d.remove_tree("sub", false).expect("the folder opens");
+                assert!(done.present && !done.root_removed, "{done:?}");
+                done.left
+            }),
+            ("keep what is plain", |d| {
+                let sub = d.open_dir("sub").unwrap().expect("there");
+                let said = sub.keep_only_plain(|_| true, Seal::Private);
+                said.into_iter().map(|r| (r.at, r.why)).collect()
+            }),
+        ];
+        for (what, call) in calls {
+            let root = tempfile::tempdir().unwrap();
+            let sub = root.path().join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            let held: Vec<(PathBuf, Holder)> = (0..MANY)
+                .map(|n| {
+                    let path = sub.join(format!("{n}.txt"));
+                    std::fs::write(&path, "kept").unwrap();
+                    let holder = Holder::of(&path, Kind::Batch);
+                    (path, holder)
+                })
+                .collect();
+            let dir = base_of(root.path());
+            let start = Instant::now();
+            let left = within(AT_ONCE, move || call(&dir)).expect("ends");
+            let took = start.elapsed();
+            assert!(took < Duration::from_millis(2500), "{what}: {took:?}");
+            for (path, _) in &held {
+                let said = left
+                    .iter()
+                    .any(|(at, why)| at == path && matches!(why, Why::Held));
+                assert!(said, "{what}: {} in {left:?}", path.display());
+                assert!(path.exists(), "{what}: {} stays", path.display());
+            }
+        }
+    }
+
+    /// The repair's open says it the way the standard library does.
+    #[test]
+    fn an_entry_that_the_repair_opens_is_held() {
+        let root = tempfile::tempdir().unwrap();
+        let path = a_file(root.path());
+        let dir = base_of(root.path());
+        let _holder = Holder::of(&path, Kind::Batch);
+        let below = within(AT_ONCE, move || {
+            dir.open_any_below(NAME, super::super::READ_CONTROL | super::super::MOVE)
+        })
+        .expect("ends");
+        assert!(
+            matches!(&below, Err(Below::Failed(e)) if is_held(e)),
+            "{below:?}"
+        );
+    }
+
+    /// The take gives the right back between two asks, and says it the same.
+    #[test]
+    fn an_entry_that_the_take_opens_is_held() {
+        if !elevated_or_skip("the take of an entry in use") {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let path = a_file(root.path());
+        let dir = base_of(root.path());
+        let _holder = Holder::of(&path, Kind::Batch);
+        let below = within(AT_ONCE, move || {
+            dir.open_any_below_to_take(NAME, super::super::MOVE)
+        })
+        .expect("ends");
+        assert!(
+            matches!(&below, Err(Below::Failed(e)) if is_held(e)),
+            "{below:?}"
+        );
+    }
+}
