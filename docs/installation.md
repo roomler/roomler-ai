@@ -3233,10 +3233,36 @@ Since FR-169 the per-Machine MSI ships the launcher the per-user MSI has run sin
 (`LauncherExe`, `agents/roomlerd/wix-perMachine/main.wxs:203`, in the feature at `:345`), and
 all seven of its EXE custom actions run it. `roomlerdw.exe` is a windows-subsystem program, so it
 gets no console; it starts its sibling `roomlerd.exe` with `CREATE_NO_WINDOW` and `NUL` for stdio
-(`agents/roomlerdw/src/main.rs:167-199`), waits for it once, and leaves with its exit code
+(`agents/roomlerdw/src/main.rs:203-235`), waits for it once, and leaves with its exit code
 (`wait_once`, `agents/roomlerdw/src/ends.rs:139-144`). The step is still `roomlerd.exe` with the
 same verb, so its role, its log, the service's image path (`current_exe`) and what it answers are
-as before. Each step's start line says whether its console has a window (`console_window`,
+as before.
+
+While another program has `roomlerd.exe` or one of its libraries open, the launcher asks for them,
+all together, for 5 s (`ASKS_FOR`). Some of the installer's steps ask longer for our own files,
+because nothing makes up for them later: 30 s (`THEY_ASK_FOR`), and the launcher knows them by
+their exact arguments. After that a step gives up with the code 127000032 below.
+
+| Package | Step | Command | Not done when it gives up |
+|---|---|---|---|
+| per Machine | `StopServiceForUpgrade` | `service stop --as-service --for-upgrade` | the service was not stopped before its files are replaced |
+| per Machine | `UnregisterService` | `service uninstall --as-service` | the entry stays in the list of services until a later install writes it again |
+| per Machine | `RegisterService` | `service install --as-service` | a first install has no service |
+| per Machine | `RestartServiceOnRollback` | `restart-service --timeout-secs 60` | after a failed upgrade the service is not started again |
+| per Machine | `EnableSystemContext` | `enable-system-context` | the install fails and is rolled back (`Return='check'`), for a file that may be let go of a moment later |
+| per Machine | `DisableSystemContext`, `KeepSystemContext` | `disable-system-context`, `keep-system-context` | the mode is not set, and in a repair or a reinstall the service is not started again |
+| per user | `RegisterAutostart` | `service install` | there is no task, so nothing starts at the next sign-in |
+| per user | `StopOldDaemon` | `service stop --for-upgrade` | the old daemon runs on until the next sign-in |
+
+One of the three SystemContext steps runs in an install. `RollbackSystemContext` runs the first or
+the second of their commands, so it asks as long. The per-user package's two rollback steps,
+`AutostartBackOnRollback` and `DaemonBackOnRollback`, are not in the table: Windows Installer
+starts `roomlerd.exe` itself there, because an older release has no launcher. Two tests add up
+what the steps of an update's installer can take at their limits
+(`an_updates_installer_has_the_time_for_its_steps` and
+`a_per_user_updates_installer_has_the_time_for_its_steps`).
+
+Each step's start line says whether its console has a window (`console_window`,
 `crates/agent-core/src/logging.rs:708`), so a device's own installer log shows what an update
 did.
 
@@ -3251,7 +3277,7 @@ line in the installer log, never ran: the launcher could not start `roomlerd.exe
 |---|---|---|---|
 | 127000002 | 2 | file not found | no `roomlerd.exe` beside the launcher |
 | 127000005 | 5 | access denied | something on the host refused the start, or the file's permissions do |
-| 127000032 | 32 | in use by another process | a file that the start needs is open in another program. Run the step again |
+| 127000032 | 32 | in use by another process | a file that the start needs is open in another program, and stayed so for as long as the launcher asks (5 s, or 30 s in some of the installer's steps). Run the step again |
 | 127000193, 127000216, 127001392 | 193, 216, 1392 | not a valid application, not one for this Windows, or corrupted | the file is damaged: a file cut short gave 193, a text file 216, one full of zeros 1392. No dialog ([which starts could show one](#damaged-daemon)) |
 | 127001260 | 1260 | blocked by group policy | a software restriction or AppLocker rule names it. Expect it from the per-user task: AppLocker does not check the installer's token |
 | 127 | none | | no number: a release before this (#5098), whatever the reason; or an error without one |
@@ -3280,7 +3306,7 @@ the launcher beside stand-in files, its installer steps in small MSIs of their o
 |---|---|---|
 | msiexec, a deferred step of either MSI | no dialog, in any release: msiexec starts the step with them off | no dialog; the step ends with 0xC0000135 (-1073741515 in the log) |
 | Task Scheduler, the per-user task | no dialog, in any release, for the same reason | no dialog; 0xC0000135 for a missing DLL, 0xC000012F for a damaged one |
-| Explorer: the per-user Start menu entry (`service start`) | none since the launcher turns them off for the start itself (`with_no_error_dialog`, `agents/roomlerdw/src/main.rs:233`); before that a dialog, and the launcher waited for it | a dialog that names the DLL, and the launcher waits for it |
+| Explorer: the per-user Start menu entry (`service start`) | none since the launcher turns them off for the start itself (`with_no_error_dialog`, `agents/roomlerdw/src/main.rs:269`); before that a dialog, and the launcher waited for it | a dialog that names the DLL, and the launcher waits for it |
 
 The last column is Windows' loader, which reports to the daemon that has already started, in the
 daemon's own mode. The launcher turns the dialogs off for its own thread only, so it does not

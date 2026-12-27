@@ -3244,6 +3244,106 @@ mod tests {
         assert!(whole < crate::updater::STALE_STAGING_DIR_AGE, "{whole:?}");
     }
 
+    /// The limit `name` in `source`: the package's DLL and the launcher are programs
+    /// of their own, so theirs are read where they stand.
+    #[cfg(target_os = "windows")]
+    fn limit_in(source: &str, name: &str) -> Duration {
+        let value = source.split(&format!("const {name}: ")).nth(1);
+        let secs = value
+            .and_then(|value| value.split(';').next()?.split("from_secs(").nth(1))
+            .and_then(|secs| secs.split(')').next()?.parse().ok());
+        Duration::from_secs(secs.unwrap_or_else(|| panic!("{name} is not there")))
+    }
+
+    /// The per-Machine package's steps, each at its own limit, are over within the
+    /// time that the watcher gives an update's installer. Every sum is exact, so a
+    /// limit that changes shows here.
+    ///
+    /// ⚠️ These are the limits of our own steps alone. Windows Installer's own time,
+    /// its look at the files and the copying, comes on top, so the room that is left
+    /// is small: whoever adds a step or a second takes it from somewhere. Whoever needs
+    /// room takes it from the two 120 s of the restart, and not from the 30 s.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn an_updates_installer_has_the_time_for_its_steps() {
+        use crate::win_service::lifecycle::STOP_WAIT_BOUND;
+        let secs = Duration::from_secs;
+        let wxs = include_str!("../wix-perMachine/main.wxs");
+        let launcher = include_str!("../../roomlerdw/src/main.rs");
+        let [asks, asks_longer] = ["ASKS_FOR", "THEY_ASK_FOR"].map(|name| limit_in(launcher, name));
+        let dll = include_str!("../../roomler-msi-ca/src/stop_first.rs");
+        let dll = |names: &[&str]| -> Duration { names.iter().map(|n| limit_in(dll, n)).sum() };
+
+        // `StopServiceFirst`, then `StopServiceForUpgrade`: its launcher, the stop,
+        // and the files that another program has open.
+        let first = dll(&["LAUNCHER_BOUND", "AGAIN_BOUND", "STOP_BOUND", "START_BOUND"]);
+        let stop = asks_longer + STOP_WAIT_BOUND + crate::held_files::LET_GO_BOUND;
+        let old_files_go = first + stop;
+        assert_eq!(old_files_go, secs(274));
+        assert!(old_files_go * 2 <= INSTALLER_BUDGET);
+
+        // `CleanupLegacyPerUser`, `RegisterService`, and one of the three SystemContext
+        // steps, for their conditions leave room for one: it stops the service, where
+        // it still runs, and starts it.
+        for (step, when) in [
+            ("EnableSystemContext", "ENABLE_SYSTEM_CONTEXT=\"1\""),
+            ("DisableSystemContext", "ENABLE_SYSTEM_CONTEXT=\"0\""),
+            ("KeepSystemContext", "NOT ENABLE_SYSTEM_CONTEXT"),
+        ] {
+            let runs = wxs.split(&format!("<Custom Action='{step}'")).nth(1);
+            let runs = runs.and_then(|runs| runs.split_once('>')?.1.split('<').next());
+            let when = format!("{when} AND NOT (REMOVE=\"ALL\")");
+            assert_eq!(runs.map(str::trim), Some(when.as_str()), "{step}");
+        }
+        let restart = secs(crate::app::DEFAULT_RESTART_TIMEOUT_SECS);
+        // Not in it: `RegisterService` waits twice more (`MARKED_WAIT_BOUND`), for a
+        // service of the old name and for an entry that is being deleted. Only an old
+        // product from before `StopServiceForUpgrade` leaves either, and its removal
+        // has no such step.
+        let whole = old_files_go + asks + asks_longer * 2 + restart * 2;
+        assert_eq!(whole, secs(579));
+        assert!(whole < INSTALLER_BUDGET);
+
+        // One that fails as late as it can is rolled back after that, and is not over
+        // in time: `RollbackSystemContext`, the old product's `RestartServiceOnRollback`,
+        // each with a start that may still be under way, and `StartServiceAfterError`.
+        // The watcher ends such an installer and runs the package once more
+        // ([`recover_wedged_install`]).
+        let again = "ExeCommand='restart-service --timeout-secs ";
+        let again = wxs
+            .split(again)
+            .nth(1)
+            .and_then(|s| s.split('\'').next()?.parse().ok());
+        let again = secs(again.expect("the rollback's restart has a limit"));
+        let back = dll(&["STOP_BOUND", "START_BOUND"]);
+        let rolled_back = whole + (asks_longer + restart * 3) + (asks_longer + again * 3) + back;
+        assert_eq!(rolled_back, secs(1251));
+        assert!(rolled_back > INSTALLER_BUDGET);
+    }
+
+    /// The same for the per-user package, whose steps leave most of that time. What
+    /// `schtasks` takes has no limit of its own.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_per_user_updates_installer_has_the_time_for_its_steps() {
+        use crate::service::user_task::{LAUNCHER_CHECK_EVERY, LAUNCHER_CHECK_LOOKS};
+        use crate::service::windows::USER_STOP_GRACE;
+        let secs = Duration::from_secs;
+        let launcher = include_str!("../../roomlerdw/src/main.rs");
+        let [asks, asks_longer] = ["ASKS_FOR", "THEY_ASK_FOR"].map(|name| limit_in(launcher, name));
+        // The old product's `UnregisterAutostart`, then `CleanupLegacyPerMachine`,
+        // `StopOldDaemon` and `RegisterAutostart`.
+        let registers = LAUNCHER_CHECK_EVERY * LAUNCHER_CHECK_LOOKS;
+        let whole = asks * 2 + (asks_longer + USER_STOP_GRACE) + (asks_longer + registers);
+        assert_eq!(whole, secs(95));
+        // Failed as late as it can: `AutostartBackOnRollback` registers once more, and
+        // `DaemonBackOnRollback` starts. Windows Installer starts `roomlerd.exe` itself
+        // there, so no launcher asks.
+        let rolled_back = whole + registers;
+        assert_eq!(rolled_back, secs(105));
+        assert!(rolled_back * 5 <= INSTALLER_BUDGET);
+    }
+
     // P4b: pure path derivation behind the folder-rename fallback.
     // LOCALAPPDATA / ProgramFiles are always set on a real Windows
     // session (and on the Windows CI runners), so asserting suffixes

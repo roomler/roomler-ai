@@ -6937,7 +6937,7 @@ const SYSTEM_CONTEXT_ENV_VAR: &str = "ROOMLERD_ENABLE_SYSTEM_SWAP";
 /// install; cut to 60 s when running in CI without Defender in the
 /// loop.
 #[cfg(target_os = "windows")]
-const DEFAULT_RESTART_TIMEOUT_SECS: u64 = 120;
+pub(crate) const DEFAULT_RESTART_TIMEOUT_SECS: u64 = 120;
 
 /// #5122 — the switch could not be written. The per-Machine MSI has stopped the
 /// service before this step, in a repair and a reinstall too, where nothing after
