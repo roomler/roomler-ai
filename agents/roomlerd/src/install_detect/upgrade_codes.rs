@@ -16,6 +16,14 @@ pub const PERUSER_UPGRADE_CODE: &str = "1F2D7B1C-8B2F-4D2E-B1A3-6B1E2C7E4D91";
 /// UpgradeCode for the per-machine MSI flavour.
 pub const PERMACHINE_UPGRADE_CODE: &str = "2A8E9C2D-3F1A-5E3F-C2B4-7C2F3D8F5E02";
 
+/// #5330 — the per-user MSI's component `AgentExe` of every release. `roomlerd.exe`
+/// is in one of its own since #5348 (`AgentExeFile`), which no older package has.
+/// Windows Installer has a record of this one for each account that has the package.
+pub const PERUSER_DAEMON_COMPONENT: &str = "3A8C9F21-4E7D-4A8E-9F3B-8D1C2E7F5A62";
+
+/// #5330 — the same of the per-machine MSI, whose record names the file.
+pub const PERMACHINE_DAEMON_COMPONENT: &str = "6E4F5B23-7A3D-4F2C-8E5D-9F2C3E5F7A04";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -45,6 +53,20 @@ mod tests {
     fn permachine_constant_matches_wix() {
         let wix = include_str!("../../wix-perMachine/main.wxs");
         assert_eq!(extract_upgrade_code(wix), PERMACHINE_UPGRADE_CODE);
+    }
+
+    #[test]
+    fn the_daemons_component_is_the_wix_sources() {
+        for (wix, component) in [
+            (include_str!("../../wix/main.wxs"), PERUSER_DAEMON_COMPONENT),
+            (
+                include_str!("../../wix-perMachine/main.wxs"),
+                PERMACHINE_DAEMON_COMPONENT,
+            ),
+        ] {
+            let line = format!("<Component Id='AgentExe' Guid='{component}'");
+            assert!(wix.contains(&line), "{line}");
+        }
     }
 
     /// #5348 — each thing the per-user package puts on the computer: the component of

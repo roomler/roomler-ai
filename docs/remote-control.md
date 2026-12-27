@@ -258,7 +258,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 > ⚠️ **A supervised Mac's GUI worker runs no overlay** (FR-43: a GUI-session process cannot create a `utun`), yet it builds the peer for two kinds of session, and each needs the overlay's blocks by a different route:
 >
 > - **A session delegated from the daemon:** the daemon resolves the decision *with* its blocks (`agents/roomlerd/src/signaling.rs:5257`) and sends both in `SessionParams.rc_overlay` (`delegate.rs:753`).
-> - **The worker's OWN enrollment's sessions** (the per-user row) never cross the daemon, so the worker resolves them against its own footprint registry. The daemon fills it with `DelegateFrame::OverlayFootprint`: right after `Attached`, then the moment the daemon's footprint grows, ahead of any frame queued for the worker after it grew, and behind a `Pong` should the set have grown unannounced (`delegate.rs:2520`, `delegate.rs:2550`, `delegate.rs:2563`, `delegate.rs:2587`; the worker side is `delegate_worker.rs:524`, wired at `app.rs:5309`). Measured on 0.4.122, before this frame existed: the user row's session logged `overlay_blocks=0` and still offered the `utunN` v4 address, while a daemon-row session logged `overlay_blocks=1` and offered no overlay candidate at all.
+> - **The worker's OWN enrollment's sessions** (the per-user row) never cross the daemon, so the worker resolves them against its own footprint registry. The daemon fills it with `DelegateFrame::OverlayFootprint`: right after `Attached`, then the moment the daemon's footprint grows, ahead of any frame queued for the worker after it grew, and behind a `Pong` should the set have grown unannounced (`delegate.rs:2520`, `delegate.rs:2550`, `delegate.rs:2563`, `delegate.rs:2587`; the worker side is `delegate_worker.rs:524`, wired at `app.rs:5571`). Measured on 0.4.122, before this frame existed: the user row's session logged `overlay_blocks=0` and still offered the `utunN` v4 address, while a daemon-row session logged `overlay_blocks=1` and offered no overlay candidate at all.
 >
 > **Both kinds filter by the worker's footprint as it stands (#3359)**, unioned with what the session carried, so a delegated session handed an empty copy keeps the overlay out from the moment the daemon's push lands. The worker does not wait for a first push before it gathers: the daemon records the blocks before it creates the adapter and pushes them at once, and it writes the push ahead of any frame it queues for the worker afterwards, so an offer never reaches the worker ahead of a block the daemon already had. What is left is the push's own transit: a host candidate the worker gathers after the daemon's adapter has its address but before the push lands. That needs the push (a local socket, read by a worker loop that may be busy with another frame) to take longer than the adapter's creation and its address. The remote-side window above applies to the worker too.
 >
@@ -298,7 +298,7 @@ A session and a tunnel peer offer a host candidate on exactly the IPv6 addresses
 
 | Layout | The process that builds the peers | The switch it follows |
 |---|---|---|
-| Windows, the service | the worker the service starts in the console's session: as SYSTEM where SystemContext runs the machine's own enrollment, else as the person signed in there | the worker's own file, the machine's (`%ProgramData%`) for a SYSTEM worker and the person's (`%APPDATA%`) for the person's (`pick_config_path`, `agents/roomlerd/src/app.rs:1173`), unless the service's environment sets a value: the service reads no file for it, and hands that value on (FR-156's `LIVE_WORK_SWITCHES`, `crates/tunnel-core/src/env.rs:341`) |
+| Windows, the service | the worker the service starts in the console's session: as SYSTEM where SystemContext runs the machine's own enrollment, else as the person signed in there | the worker's own file, the machine's (`%ProgramData%`) for a SYSTEM worker and the person's (`%APPDATA%`) for the person's (`pick_config_path`, `agents/roomlerd/src/app.rs:1178`), unless the service's environment sets a value: the service reads no file for it, and hands that value on (FR-156's `LIVE_WORK_SWITCHES`, `crates/tunnel-core/src/env.rs:341`) |
 | Linux, a root daemon or a per-user one; Windows, a daemon run without the service | the daemon | its own file (`/etc/roomler/config.toml` for a Linux root daemon) and environment |
 | A one-row Mac | the root daemon, and the screen worker it starts for the person | the root daemon follows its own read. The worker, which is not root, is on only while the root daemon's status and its own read both say on, as the next row says; the root daemon hands the value it reads, from its environment or else its file, on to the worker as its environment (`worker_env_args`, `agents/roomlerd/src/macos_supervisor.rs:478`), which beats the worker's own file. So the worker's file counts only where the root daemon sets no value |
 | A two-row Mac, with the supervisor off (the default) or on | the per-user half, or the worker the root half supervises: a process that is not root and holds no overlay address | the root half's word and its own read: on only while both are on. The root half's status says the switch it follows (`NodeStatus::ice_host_ipv6`, `crates/localapi/src/lib.rs:535`), and the half's footprint feed (#4591) asks for that status and notes it (`record_machine_switch`, `agents/roomlerd/src/person_socket.rs:1200`), at start, at the next two-second look after the root half's socket is new, and at least once a minute. Until the first answer, and beside a root half older than the field, its own read stands alone; with no answer it keeps the last word it heard. With the supervisor on, the root half hands a value it sets on to the worker as its environment, as on a one-row Mac |
@@ -853,15 +853,15 @@ capture of its own.
 | Who | How it is told | Where |
 |---|---|---|
 | the owner's own viewer | `spawn_capture_unavailable_notice`, as before | `agents/roomlerd/src/peer.rs:7183` |
-| the followers already on the pipeline | the owner calls `Pipeline::tell_unavailable`, which also keeps the reason | `agents/roomlerd/src/media_share.rs:929` |
-| a viewer that joins later | `try_join` reads the kept reason under the same lock as the join, so a follower is told once either way | `agents/roomlerd/src/media_share.rs:1751` |
+| the followers already on the pipeline | the owner calls `Pipeline::tell_unavailable`, which also keeps the reason | `agents/roomlerd/src/media_share.rs:1072` |
+| a viewer that joins later | `try_join` reads the kept reason under the same lock as the join, so a follower is told once either way | `agents/roomlerd/src/media_share.rs:2039` |
 
 Each follower's notice goes through the owner's retrying sender, under the
 follower's own session. A follower joins while its peer is being built, before
 it has any control channel.
 
 Both pumps tell the pipeline at the same point, beside the owner's own notice
-right after the open (`agents/roomlerd/src/peer.rs:7186`, `:4205`). They own it
+right after the open (`agents/roomlerd/src/peer.rs:7186`, `:4209`). They own it
 before they open the capture, so a viewer can join during a slow open and hears
 the reason as that open ends. Until #5081 the VP9 pump registered its pipeline
 only after the open and the transport's detection
@@ -874,15 +874,15 @@ dialog, a locked screen, a display switched off or another user's session
 A follower's viewer got no frame and no reason, so its watchdog re-created the
 session every 10 s for as long as the wait lasted, and each new session
 followed the same silent pipeline. The pipeline now keeps the owner's notice as
-one of two kinds (`OwnerNotice`, `agents/roomlerd/src/media_share.rs:194`). A
+one of two kinds (`OwnerNotice`, `agents/roomlerd/src/media_share.rs:199`). A
 wait differs from a reason twice: it ends, and it has a deadline.
 
 | | a reason (#3260) | a wait (#3423) |
 |---|---|---|
 | the owner tells the pipeline | when its open returns no capture (above) | when `CaptureWait::hold` tells the owner's own viewer, in the owner's loop (`agents/roomlerd/src/peer.rs:6412`), or from the wait hook of either pump's opens (`shared_media_waiting_hook`, `agents/roomlerd/src/peer.rs:6484`) |
-| the followers are told by | `Pipeline::tell_unavailable` | `Pipeline::tell_waiting` (`agents/roomlerd/src/media_share.rs:951`), through the same retrying sender as the owner's own notice |
-| it is kept | until the owner's next frame, unless a wait replaces it | until the owner's next frame (`Pipeline::on_frame`, `agents/roomlerd/src/media_share.rs:978`), unless a reason replaces it |
-| a later joiner hears | the reason | the time the wait has left, not the owner's whole wait, and nothing once that has run out (`try_join`, `agents/roomlerd/src/media_share.rs:1751`) |
+| the followers are told by | `Pipeline::tell_unavailable` | `Pipeline::tell_waiting` (`agents/roomlerd/src/media_share.rs:1133`), through the same retrying sender as the owner's own notice |
+| it is kept | until the owner's next frame, unless a wait replaces it | until the owner's next frame (`Pipeline::on_frame`, `agents/roomlerd/src/media_share.rs:1160`), unless a reason replaces it |
+| a later joiner hears | the reason | the time the wait has left, not the owner's whole wait, and nothing once that has run out (`try_join`, `agents/roomlerd/src/media_share.rs:2039`) |
 
 ⚠️ **A frame clears a kept reason too.** Only `NoopCapture` carries one, and it
 captures nothing, so a frame means a reopen found a capture after all: the
@@ -897,7 +897,8 @@ With `capture_stage` on (FR-135 R4b) the FFmpeg pump's
 reopens run on its capture stage, with the same hook. Unchanged by #3423: an
 open blocks the owner's loop, so 10 s into one the pipeline reads stale
 (rc.443), and a viewer that joins after that evicts it and opens a capture of
-its own
+its own. Not while the desktop's own dialog is open (#5345): then it joins, and
+waits with the first
 ([`linux-capture.md` §4.6](linux-capture.md#46-one-request-per-host-and-an-open-that-holds-no-worker-fr-93-p2d)).
 A staged reopen blocks nothing: the loop beats through it.
 
@@ -928,7 +929,7 @@ reconnects (§6.1c).
 pipeline whose capture read the dead server would hand its last picture to
 every new viewer of its profile. Where the device's plan is the virtual
 desktop, the supervisor retires every registered pipeline
-(`media_share::retire_all`, `agents/roomlerd/src/media_share.rs:2014`) after
+(`media_share::retire_all`, `agents/roomlerd/src/media_share.rs:2319`) after
 the stop grace, before the sessions are told, and again once the restarted
 desktop is up, which catches what registered while it was down (`retire_if`,
 `virtual_desktop.rs:545`). A retired pipeline takes no joiner and its key is
@@ -940,7 +941,7 @@ and only when it retired something. ⚠️ **The lock order is a pipeline's lock
 then the registry, never the other way round**: the spill gate counts the
 registry while it holds a pipeline, so `retire_all` takes the entries out
 under the registry's lock and closes each pipeline only after that lock is
-released (`media_share.rs:2005-2008`), and `try_join`'s refusal below lets the
+released (`media_share.rs:2310-2313`), and `try_join`'s refusal below lets the
 pipeline's lock go before it takes the registry.
 
 ⚠️ **A pipeline whose owner is marked takes a joiner only when its capture
@@ -948,10 +949,11 @@ reads no X server** (#3918). A session open at an X server exit is marked
 (§6.1c), and so is a session told that it has no picture of the virtual
 desktop. A marked owner's capture may be reading the X server that went
 away, so `try_join` refuses a new viewer of its pipeline, after the stale
-owner's eviction (an owner silent for 10 s is evicted first, as before), unless
-the capture is known not to read one (`media_share.rs:1821`). The pipeline
+owner's eviction (an owner silent for 10 s is evicted first, as before, but not
+one whose open waits for the desktop's own dialog, #5345), unless
+the capture is known not to read one (`media_share.rs:2113`). The pipeline
 knows that from what its owner published: `publish_video_info` reads the arm
-that `rc:video-info` names (`names_a_capture_off_x`, `media_share.rs:1735`)
+that `rc:video-info` names (`names_a_capture_off_x`, `media_share.rs:2023`)
 before it takes the pipeline's lock and stores the payload and the fact under
 one hold. It fails closed: `x11`, an arm this build does not know, a payload
 without the field and one that is not JSON all read as an X client, and so
@@ -960,7 +962,7 @@ server is decided in one place with no wildcard
 (`CaptureArm::reads_an_x_server`, `agents/roomlerd/src/capture/mod.rs:875`), and
 the test `media_share::tests::every_capture_arm_is_decided_on_or_off_x_and_what_is_unknown_fails_closed`
 walks every arm: a new `CaptureArm` does not compile until it is decided
-there and beside the tests' list (`media_share.rs:5241-5250`). A refused
+there and beside the tests' list (`media_share.rs:5557-5566`). A refused
 viewer runs a capture and an encoder of its own: one more of each, and on a
 portal host without a restore token one more consent dialog. While the
 owner's portal request is still pending, that viewer's open takes the request
@@ -1185,7 +1187,7 @@ A supervised Mac's root daemon serves its sessions through a screen worker:
 one-row Mac whose worker never started read the same on their rows:
 `no-gui-session`. Since P1, a Mac's daemon also says whether its worker is
 attached, and why not. The word is `AgentCaps.gui_worker`
-([`models.rs:686`](../crates/remote_control/src/models.rs#L686)), sent as the
+([`models.rs:713`](../crates/remote_control/src/models.rs#L713)), sent as the
 caps key `gui_worker` of `rc:agent.hello` and `rc:agent.heartbeat`:
 
 ```json
@@ -1204,23 +1206,47 @@ caps key `gui_worker` of `rc:agent.hello` and `rc:agent.heartbeat`:
 
 `one_row` is the daemon's `macos_one_row`, left out when false. The
 spellings are `GuiWorkerBrief::STATES` and `::REASONS`
-([`models.rs:2180-2188`](../crates/remote_control/src/models.rs#L2180-L2188)),
+([`models.rs:2304-2312`](../crates/remote_control/src/models.rs#L2304-L2312)),
 locked by `gui_worker_spellings_are_locked` and only ever added to. The daemon
 names each one through the constants beside them
-([`models.rs:2199-2214`](../crates/remote_control/src/models.rs#L2199-L2214)),
+([`models.rs:2323-2338`](../crates/remote_control/src/models.rs#L2323-L2338)),
 never through a literal of its own.
 
+**From the supervisor to the page:**
+
+```mermaid
+flowchart TD
+    D["the supervisor's last decision,<br/>the delegation channel, the switches"] --> W["gui_worker_word:<br/>state, reason, one_row"]
+    W --> S["roomler status --json,<br/>on the Mac itself"]
+    W --> B["rc:agent.hello, and each rc:agent.heartbeat<br/>on which the word changed"]
+    B --> C[("the server keeps it<br/>with the device's caps")]
+    C --> Q{"ROOMLER__RC__GUI_WORKER_READ"}
+    Q -- "off" --> N["no answer carries the word,<br/>and ?gui_worker= is a 400"]
+    Q -- "on, the default" --> R["the device list: the row's word,<br/>and the ?gui_worker= filter"]
+    Q -- "on, the default" --> O["gui_workers in the org's<br/>and the platform's overview"]
+    R --> P{"a Mac that is online<br/>and says not-attached?"}
+    P -- "yes" --> H["the chip:<br/>screen worker not attached: why"]
+    P -- "no" --> E["no chip"]
+```
+
+| Step | Where |
+|---|---|
+| the word leaves every device answer while the switch is off | `caps_as_served`, [`fleet/src/agent.rs:3199`](../crates/modules/fleet/src/agent.rs#L3199) |
+| the list and its filter | `list_agents`, [`fleet/src/agent.rs:2002`](../crates/modules/fleet/src/agent.rs#L2002); the answers are in [api.md](api.md) |
+| the counts | `gui_workers_if_read`, [`stats.rs:431`](../crates/api/src/routes/stats.rs#L431) |
+| the chip, its colour and its tooltip | `screenWorkerChip`, [`agentCodecChips.ts:122`](../ui/src/components/admin/agentCodecChips.ts#L122); the page is in [ui.md](ui.md#the-devices-lists-needs-a-person-chips) |
+
 **One function builds it.** `gui_worker_word`
-([`macos_supervisor.rs:197-233`](../agents/roomlerd/src/macos_supervisor.rs#L197-L233))
+([`macos_supervisor.rs:210-246`](../agents/roomlerd/src/macos_supervisor.rs#L210-L246))
 reads three facts the daemon already holds. The first is its switches: root,
 `macos_supervise_gui_worker` and `macos_one_row`, set once at start
-([`app.rs:5298-5305`](../agents/roomlerd/src/app.rs#L5298-L5305)). The second
+([`app.rs:5668-5672`](../agents/roomlerd/src/app.rs#L5668-L5672)). The second
 is whether a worker holds the delegation channel. The third is the
 supervisor's last `Action`. It is pure, so it is tested on every OS. The map
 from `Action` is one `match` with no catch-all arm, so a new `Action` cannot
 compile without a word. The row and `roomler status` both read it through the
 delegate host (`DelegateHost::gui_worker_word` and `worker_status`,
-[`delegate.rs:2357-2374`](../agents/roomlerd/src/delegate.rs#L2357-L2374),
+[`delegate.rs:2357-2359`](../agents/roomlerd/src/delegate.rs#L2357-L2359),
 [`:2311-2323`](../agents/roomlerd/src/delegate.rs#L2311-L2323)), so the two
 never disagree.
 
@@ -1232,9 +1258,9 @@ never disagree.
 | any other OS | any | none |
 
 Each connection decides this once, in `connect_once`
-([`signaling.rs:2526-2532`](../agents/roomlerd/src/signaling.rs#L2526-L2532),
+([`signaling.rs:2584-2590`](../agents/roomlerd/src/signaling.rs#L2584-L2590),
 `says_word` and `word_without_host` at
-[`macos_supervisor.rs:241-260`](../agents/roomlerd/src/macos_supervisor.rs#L241-L260)).
+[`macos_supervisor.rs:254-273`](../agents/roomlerd/src/macos_supervisor.rs#L254-L273)).
 
 ```mermaid
 sequenceDiagram
@@ -1255,17 +1281,17 @@ sequenceDiagram
 ```
 
 **When it moves.** `Announcer::now` reads the word with the other words
-([`signaling.rs:9358-9363`](../agents/roomlerd/src/signaling.rs#L9358-L9363)),
+([`signaling.rs:9364-9369`](../agents/roomlerd/src/signaling.rs#L9364-L9369)),
 and `Announced` compares it with them
-([`:9247-9252`](../agents/roomlerd/src/signaling.rs#L9247-L9252)). So the hello
+([`:9248-9253`](../agents/roomlerd/src/signaling.rs#L9248-L9253)). So the hello
 carries it, and so does every beat on which it changed
-([`stub_caps`, `:9595`](../agents/roomlerd/src/signaling.rs#L9595)). A beat on
+([`stub_caps`, `:9607`](../agents/roomlerd/src/signaling.rs#L9607)). A beat on
 which it did not change sends no caps for it. Three things wake the loops that
 hold the host, so the heartbeat announces the word at once:
 
 - **The supervisor's new decision.** The supervisor tells the host at the
   transition it already logs once
-  ([`macos_supervisor.rs:1960-1964`](../agents/roomlerd/src/macos_supervisor.rs#L1960-L1964)),
+  ([`macos_supervisor.rs:2019-2023`](../agents/roomlerd/src/macos_supervisor.rs#L2019-L2023)),
   never on its 5 s tick. The host wakes the loops only when the decision
   differs from the last one
   ([`note_supervisor`, `delegate.rs:2337-2350`](../agents/roomlerd/src/delegate.rs#L2337-L2350)).
@@ -1279,19 +1305,33 @@ hold the host, so the heartbeat announces the word at once:
   Before P1 the end woke the loops only when the worker had sent its caps.
 
 The heartbeat's caps line logs the word as `gui_worker`
-([`signaling.rs:3545-3557`](../agents/roomlerd/src/signaling.rs#L3545-L3557)).
+([`signaling.rs:3609-3623`](../agents/roomlerd/src/signaling.rs#L3609-L3623)).
 
 ⚠️ **The word is a claim by the host, like `desktop`.** No session decision,
 consent check, permission or ACL reads it. The server reads it only while
-`ROOMLER__RC__GUI_WORKER_READ` is on (FR-157 P2, off by default), and an older
-server drops the key.
+`ROOMLER__RC__GUI_WORKER_READ` is on (FR-157 P2): by default since the release after
+0.4.262, in production since 2026-12-26. An older server drops the key.
+
+**Read in the field** on 0.4.262 (2026-12-27, two lab Macs, both virtual
+machines), from the server's device list and the page:
+
+| The Mac | Its row | The chip | From the host's own line to the row |
+|---|---|---|---|
+| one row, a person signed in | `attached` | none | |
+| one row, the person signs out | `not-attached`, `no-console-user` | `nobody signed in`, grey | 2.0 s |
+| the same, the person signs in again | `attached` | none | 1.2 s |
+| one row, the worker cannot start | `not-attached`, `gave-up` | `gave up`, yellow | 1.1 s |
+| two rows, both halves | `unsupervised` | none | |
+
+After a sign-out the row says `starting` for up to about 6 s first, because the
+worker is gone before the supervisor's next look, which comes every 5 s.
 
 ⚠️ **`permissions` keeps its meaning.** It still says what a session would get,
 and the word says why. With no worker attached, a Mac's root row still says
 `no-gui-session`.
 
 `roomler status --json` gives the same `state` and `reason` under `gui_worker`
-(FR-157 D5, [`crates/localapi/src/lib.rs:574-585`](../crates/localapi/src/lib.rs#L574-L585)),
+(FR-157 D5, [`crates/localapi/src/lib.rs:622-633`](../crates/localapi/src/lib.rs#L622-L633)),
 beside `attached`, `permissions` and `one_row`, whose meaning does not change.
 That `one_row` is the host's: both switches on. The word's `one_row` is the
 config's `macos_one_row` alone, so the two differ only on a root daemon with
@@ -1510,7 +1550,7 @@ Who asks, what each asks, and what each does when nothing answers:
 |---|---|---|---|
 | `lock_on_end`'s `auto` (FR-99) | locked, or a secure desktop; and nobody at the computer | `console_lock_or_secure_desktop` through presence ([`lock_on_end.rs:479`](../agents/roomlerd/src/lock_on_end.rs#L479); at a session's start, from its kind's read in flight, [`lock_on_end.rs:496`](../agents/roomlerd/src/lock_on_end.rs#L496)), and a person's idle time from presence's tracker, which leaves out the controller's input and keep busy's moves ([`lock_on_end.rs:444`](../agents/roomlerd/src/lock_on_end.rs#L444)) | locks when the session ends |
 | keep busy (FR-92) | the lock screen or a secure desktop | `console_lock_or_secure_desktop` ([`keep_busy/host_win.rs:88`](../agents/roomlerd/src/keep_busy/host_win.rs#L88)) | waits as `locked` |
-| presence, and through it display match (FR-108) | the secure desktop is up | `console_lock_or_secure_desktop` ([`presence.rs:369`](../agents/roomlerd/src/presence.rs#L369)) | `Locked`: display match refuses and waits for the unlock |
+| presence, and through it display match (FR-108) | the secure desktop is up | `console_lock_or_secure_desktop` ([`presence.rs:379`](../agents/roomlerd/src/presence.rs#L379)) | `Locked`: display match refuses and waits for the unlock |
 | consent's notice, `rc:consent.pending{host_locked}` (§11.2) | the console is locked | `console_lock` ([`signaling.rs:5857`](../agents/roomlerd/src/signaling.rs#L5857)), on a task of its own (`tell_if_locked`, [`signaling.rs:10438`](../agents/roomlerd/src/signaling.rs#L10438)) | no notice: it is advisory |
 | the cross-adapter trigger (FR-135 R17) | the console is locked, then its own desktop question | `console_lock` ([`gpu_cross.rs:451`](../agents/roomlerd/src/system_context/gpu_cross.rs#L451)) | waits: `the console's lock cannot be read (source=none)` |
 | the capture path's monitor | both, a row each (the next table) | each poll is an `Observed` ([`lock_state.rs:886`](../agents/roomlerd/src/lock_state.rs#L886)) | a User worker holds on its desktop reading; the SystemContext worker holds nothing |
@@ -2227,7 +2267,7 @@ flowchart LR
 | A capture that moves to another rung: a reopen onto another backend, or the SYSTEM-context capture's fall from DXGI to GDI inside its worker and its climb back | nothing says so | one ladder step in `rc:media-plan` (from, to, why, with `kind: "capture"`: at most 4 a session, past which the arm still moves) and one INFO line. The rung is the capture's `ScreenCapture::rung`: its backend, or for the SYSTEM-context capture the arm its worker answered on last (`dxgi-direct`, `dxgi-scrap`, `gdi`), read after every ask and at every reopen. Rungs compare by family: a pixel-format change in place, HDR or ACM turned on or off, moves `dxgi-direct` to `dxgi-direct-fp16` and back, and is no step. It shows in its own INFO line, and at a reopen as that line's `from` and `to`. Its `backend()` stays `system-context`, and the plan's `capture.arm` takes the step's `to` until the encoder next opens, which writes the backend there again. The media window counts the steps (`capture_rungs`), but no line prints that count in R4b |
 | A reopen that finds no capture | the pump waits on it for an hour, and nobody is told | the stage stops. The pump sends FR-80's notice to its viewer and the followers, the plan's `stopped` reads `no_capture` with the code and the backend's words, and the pump ends |
 | The transport flip's reopen | the pump reopens, in its `recapture` timer | the pump asks the stage, which reopens on its own thread. A rate the pump asks while the reopen waits is the rate it opens at. Once the reopen lands, with the new capture's facts written, the pump sends `rc:video-info` again with the new capture's arm (`Stage::take_reopens`, read in the heartbeat), and a payload it read before the reopen began stores no capture off X (`Pipeline::publish_staged_video_info`: #3918's join gate fails closed) |
-| The pipeline's liveness beat | an open holds the pump's loop, so 10 s into one the pipeline reads stale (rc.443) | a reopen holds nothing: the loop beats through it |
+| The pipeline's liveness beat | an open holds the pump's loop, so 10 s into one the pipeline reads stale (rc.443), but not while it waits for the desktop's own dialog (#5345) | a reopen holds nothing: the loop beats through it |
 | The session's end, or an aborted pump | the capture drops with the pump | the pump's end stops the stage and waits up to 1 s (`STOP_WAIT`) for it to let go of its capture, on its own thread. An ask or an open in flight is cancelled at once; one whose call holds the stage's thread finishes first, and nothing bounds that: a Windows open (the SYSTEM-context worker's desktop and seat retries, its device) or a portal ask whose helper has exited can run past 1 s. The drop then returns with one WARN, and the stage drops the capture on its own thread when the call comes back. The pump's own clock waited out the same open inline |
 
 **What an ask came back with.** A capture's `Ok(None)` had six meanings, and the
@@ -2326,8 +2366,8 @@ as the thread's name does:
 | `agents/roomlerd/src/peer.rs:8495`, `:8537` | the count of the capture's opens, read before the payload's arm, and the staged publish |
 | `agents/roomlerd/src/peer.rs:10854`, `:10860`, `:11122` | the rungs into the window, `rc:video-info` again after a reopen, the heartbeat's `capture_stage` |
 | `agents/roomlerd/src/media_plan.rs:813`, `:820` | the ladder step and `no_capture` |
-| `agents/roomlerd/src/media_share.rs:1020`, `:1193` | `CaptureOpens`: the pipeline's hook for an open that outlives the pump's borrow |
-| `agents/roomlerd/src/media_share.rs:876`, `:891`, `:918` | `Pipeline::opens_epoch`, `publish_staged_video_info`, and `capture_opens_again`, which counts each open: a staged payload stores no capture off X once an open began after its arm was read |
+| `agents/roomlerd/src/media_share.rs:1239`, `:1412` | `CaptureOpens`: the pipeline's hook for an open that outlives the pump's borrow |
+| `agents/roomlerd/src/media_share.rs:1019`, `:1034`, `:1061` | `Pipeline::opens_epoch`, `publish_staged_video_info`, and `capture_opens_again`, which counts each open: a staged payload stores no capture off X once an open began after its arm was read |
 
 Pinned by `capture::stage::tests`, red at the branch's seam commit and green with
 the stage: the cadence (`a_frame_is_never_held_for_its_tick`,
@@ -3227,7 +3267,7 @@ say whether a stage will run, so the pump says it (#5011's review, M1):
 | The FFmpeg pump's first open | its stage decision, `stage::dc_capture_stage`, read before the open ([`peer.rs:7168`](../agents/roomlerd/src/peer.rs#L7168)) | the capture goes on the stage just after it opens |
 | The stage's own opener (a reopen on its thread) | `true` | the stage paces what it opens |
 | The FFmpeg pump's reopens (a rate flip, a capture error) | `false`, each made on the hold that reopen read again (FR-167 D32; [`peer.rs:8395`](../agents/roomlerd/src/peer.rs#L8395), [`peer.rs:9208`](../agents/roomlerd/src/peer.rs#L9208)) | they run only with no stage |
-| The VP9-444 pump's first open, and on `encode_stage` its stage's reopen | its stage decision, `vp9_stage::Opens`, read before the open ([`peer.rs:4191`](../agents/roomlerd/src/peer.rs#L4191)); the first open is made on the hold read at that open (`Opens::first`, [`vp9_stage.rs:218`](../agents/roomlerd/src/peer/vp9_stage.rs#L218)), and the stage's opener ([`vp9_stage.rs:304`](../agents/roomlerd/src/peer/vp9_stage.rs#L304)) opens it again on the hold that reopen read again (`Opens::restage`, FR-167 D32: `dc_restage` with `false`, [`vp9_stage.rs:229`](../agents/roomlerd/src/peer/vp9_stage.rs#L229)) | #5033: on `encode_stage` (R8's second part, #5009) the capture goes on R4b's stage just after it opens, and a reopen there never gates otherwise than the first open. A Mac keeps R4a's hold: this pump reads its stage after R4a's answer |
+| The VP9-444 pump's first open, and on `encode_stage` its stage's reopen | its stage decision, `vp9_stage::Opens`, read before the open ([`peer.rs:4195`](../agents/roomlerd/src/peer.rs#L4195)); the first open is made on the hold read at that open (`Opens::first`, [`vp9_stage.rs:218`](../agents/roomlerd/src/peer/vp9_stage.rs#L218)), and the stage's opener ([`vp9_stage.rs:304`](../agents/roomlerd/src/peer/vp9_stage.rs#L304)) opens it again on the hold that reopen read again (`Opens::restage`, FR-167 D32: `dc_restage` with `false`, [`vp9_stage.rs:229`](../agents/roomlerd/src/peer/vp9_stage.rs#L229)) | #5033: on `encode_stage` (R8's second part, #5009) the capture goes on R4b's stage just after it opens, and a reopen there never gates otherwise than the first open. A Mac keeps R4a's hold: this pump reads its stage after R4a's answer |
 | The VP9-444 pump's own reopen (a capture error) | `false`, made on the hold that reopen read again (FR-167 D32, `dc_reopen`; [`peer.rs:4904`](../agents/roomlerd/src/peer.rs#L4904)) | it runs only with no stage |
 | The RTP pump, and every open outside a pump | none: a `bool` open (`Open::from`) never carries `paced_by_stage` | they run no stage |
 
@@ -3276,7 +3316,7 @@ that needs it. It is closed when the stage's run ends. Three kinds, the first th
 The wait splits each tick in two ([`split`, `hires_wait.rs:65`](../agents/roomlerd/src/capture/hires_wait.rs#L65)).
 It sleeps on tokio until 2 ms before the tick, where a stop or a command still wakes it, and then
 waits the rest on the timer. Only those ≤ 2 ms block the thread. The daemon's process already
-holds `timeBeginPeriod(1)` from its start (rc.92, [`app.rs:1637`](../agents/roomlerd/src/app.rs#L1637)),
+holds `timeBeginPeriod(1)` from its start (rc.92, [`app.rs:1896`](../agents/roomlerd/src/app.rs#L1896)),
 and this adds none. A timer that fails warns once, and the stage then sleeps for the rest of its
 life. The session's line `FR-135 R12: this session's capture is paced by the stage's cadence
 alone` names the timer's kind.
@@ -3558,7 +3598,12 @@ does. Until then the agent already says `full`, because it reads the file.
 When `reach` is anything but `full`, the agent sends `rc:input-reach {reach,
 reason}` once over the control DC, with the same retry-until-open as FR-80's
 notice. A session that reaches everything sends nothing, and an older viewer
-ignores the message. The viewer then shows a closable warning on any session
+ignores the message. Each session that sees the picture is told. One that shares
+another session's pump is asked for afresh at its first picture, so it hears what
+holds then. One that takes the pump over later is told
+again only if the answer is another one (#5337,
+[`multi-org.md` §6.2](multi-org.md#62-what-each-session-is-told-whoever-runs-the-pump-5337-5345)).
+An answer that goes back to `full` is not sent. The viewer then shows a closable warning on any session
 that has input: *"Your mouse and keyboard do not reach this device's desktop."*,
 followed by the agent's reason, which names the key that would fix it.
 
@@ -4506,13 +4551,14 @@ before, so there is no capability for it.
 none shows the question (`tell_nothing_showed_it`, [`signaling.rs:10165`](../agents/roomlerd/src/signaling.rs#L10165)).
 It must not speak while a surface is only slow, since the question would then come up on a screen its
 viewer was just told of. So the companion's verdict keeps "late" apart from "not up"
-(`TrayVerdict::may_yet_show`, [`companion.rs:1254`](../agents/roomlerd/src/companion.rs#L1254)):
+(`TrayVerdict::may_yet_show`, [`companion.rs:1257`](../agents/roomlerd/src/companion.rs#L1257)):
 
 | What the surfaces came to | The notice |
 |---|---|
 | no companion installed, nobody at the screen, or its start failed; and no panel and no notification | sent |
+| a Mac in the first one or two seconds after a sign-in, before launchd takes a start for that person: the start fails at once | sent, though launchd starts the app by itself a moment later and it shows the question. By the code; not read |
 | a Mac's daemon that runs as a person, with somebody else at the screen (#4054), and no panel | sent, though that person's app could show the question in a second session of theirs, such as Screen Sharing |
-| the companion's start ran out of its 2.5 s wait, or ended with no answer: it goes on, and the app may come up | none, and none from the verdict kept of it for 2 s |
+| the companion's start ran out of its 2.5 s wait, or ended with no answer: it goes on, and the app may come up; or another program had the app's file open (`EnsureOutcome::InUse`) | none, and none from the verdict kept of it for 2 s |
 | the companion is up, and a Mac's road to it is closed: a worker or a per-user half that starts opens it | none |
 | the question was answered or withdrawn, or its socket closed, meanwhile | none |
 | a panel, the companion or a notification shows it; or nobody is asked (an auto-grant) | none |
@@ -4794,14 +4840,14 @@ panel connects to its display for a question, never at the daemon's start, and c
    (Timeout)", whether anything showed it or not.
 
    **Which sentence (#4140).** The companion's verdict keeps why it did not count the app
-   (`TrayVerdict`, [`companion.rs:1201`](../agents/roomlerd/src/companion.rs#L1201)): the tray was
+   (`TrayVerdict`, [`companion.rs:1204`](../agents/roomlerd/src/companion.rs#L1204)): the tray was
    not up, or it was up and a Mac's road from the question to it was closed. That is a one-row
    Mac's screen worker that does not relay (#3864), or a two-row Mac's per-user half that announced
    nothing or did not answer (#3967; `docs/desktop-companion.md` §10.8). An exec question reads it
-   from `ensure_running_verdict` ([`:1191`](../agents/roomlerd/src/companion.rs#L1191)), an SSH
-   question from `Companion::verdict` ([`:1472`](../agents/roomlerd/src/companion.rs#L1472)), in
+   from `ensure_running_verdict` ([`:1194`](../agents/roomlerd/src/companion.rs#L1194)), an SSH
+   question from `Companion::verdict` ([`:1475`](../agents/roomlerd/src/companion.rs#L1475)), in
    `ask_here` ([`ssh.rs:3311`](../agents/roomlerd/src/ssh.rs#L3311)). `TrayVerdict::why_not_shown`
-   ([`companion.rs:1237`](../agents/roomlerd/src/companion.rs#L1237)) picks the closed road's
+   ([`companion.rs:1240`](../agents/roomlerd/src/companion.rs#L1240)) picks the closed road's
    sentence only where the tray was up with the question's marker to read, and FR-27's sentence
    otherwise. Until #4140 both causes were one `false` (`tray_up() && reaches_the_tray()`), so on a
    Mac whose road was closed the caller read that the desktop app was not running, while it ran,
@@ -4885,7 +4931,7 @@ it: there is no hub timer for SSH, and the Windows worker relay waits the window
 | `only_a_question_decided_while_its_surfaces_go_up_logs_that_they_were` ([`:12723`](../agents/roomlerd/src/signaling.rs#L12723)) | #4016: the line, once, for a question decided while its surfaces go up; none, and the verdict kept, when the verdict came first |
 | `a_question_that_ended_before_its_surfaces_says_so_in_their_line` ([`:12797`](../agents/roomlerd/src/signaling.rs#L12797)) | #4016: a verdict that comes after its question was answered says the question had ended; one that comes while it stands logs the plain line |
 | `a_question_nothing_showed_is_said_at_once_and_keeps_its_window` ([`signaling.rs:12619`](../agents/roomlerd/src/signaling.rs#L12619)) | #3962: the notice leaves at once; an answer 200 s on counts, and with none the question ends as `no_prompt_surface` at its window's end, not before |
-| `a_question_nothing_can_show_is_said_at_once` ([`companion.rs:3576`](../agents/roomlerd/src/companion.rs#L3576)), `a_tray_that_is_late_is_not_said_to_show_nothing` ([`:3604`](../agents/roomlerd/src/companion.rs#L3604)), `a_tray_that_is_up_is_not_said_to_show_nothing_whatever_its_road` ([`:3626`](../agents/roomlerd/src/companion.rs#L3626)) | #3962: the table of what the surfaces came to, above |
+| `a_question_nothing_can_show_is_said_at_once` ([`companion.rs:3579`](../agents/roomlerd/src/companion.rs#L3579)), `a_tray_that_is_late_is_not_said_to_show_nothing` ([`:3607`](../agents/roomlerd/src/companion.rs#L3607)), `a_tray_that_is_up_is_not_said_to_show_nothing_whatever_its_road` ([`:3629`](../agents/roomlerd/src/companion.rs#L3629)) | #3962: the table of what the surfaces came to, above |
 | `a_marker_is_rewritten_only_while_its_question_stands` ([`consent.rs:1253`](../agents/roomlerd/src/consent.rs#L1253)) | the notification's marker rewrite writes nothing for a question that ended |
 
 ⚠️ **A click on a notification's body is not an answer** (FR-93 P6f). GNOME 50
@@ -5056,7 +5102,7 @@ account owns is refused (`:605`). An answer from the tray, from `roomlerd consen
 or from a native panel reaches the broker in process (`record_decision`, `:925`),
 which writes it there. `roomlerd consent` writes the file itself only when it
 cannot reach the device service, and then only a console-run agent in the same
-profile sees it (`consent_cmd`, [`app.rs:2641`](../agents/roomlerd/src/app.rs#L2641)).
+profile sees it (`consent_cmd`, [`app.rs:2903`](../agents/roomlerd/src/app.rs#L2903)).
 
 | The daemon's own folder | the file channel | questions and answers | the log, once at start |
 |---|---|---|---|
@@ -5395,7 +5441,7 @@ before FR-100 P3; the record is what the fleet's audit week is counted over.
   with its protections: public keys only, 16 per user (the oldest goes first), 256 users. They are why a later
   `enforce` can ask only about a browser the device has never met.
 - **A config does not move by itself** (#3387). A SystemContext worker runs the machine's own enrollment and
-  nothing else ([`pick_config_path`, `app.rs:1173`](../agents/roomlerd/src/app.rs#L1166)), so no daemon copies a
+  nothing else ([`pick_config_path`, `app.rs:1173`](../agents/roomlerd/src/app.rs#L1171)), so no daemon copies a
   person's config, or its `peer-auth/`, to the machine-global path any more: the copy after a healthy run and the
   key adoption #3096 added to it are gone. A key is read from its file or made there
   ([`load_or_make`, `peer_auth.rs:740`](../agents/roomlerd/src/peer_auth.rs#L740)). An administrator who moves an
@@ -5941,7 +5987,7 @@ read nearly always answers. It can still meet the agent's own work, which once o
 | the carrier record (`observe`): the first nomination (`session_carrier.rs:999`) and the settle read (`:1009`) | once a session, on a task of its own | 250 ms at most |
 | the moved line (`follow`, `session_carrier.rs:1091`) | every second, under `rc_carrier_rank = route` only, on a task of its own | 250 ms at most |
 | FR-148's deadline lane (`Lane::read`, `agents/roomlerd/src/media_deadline.rs:1214-1219`) | on the pump's own path, at its start and at each 5 s transport re-check, under the lane's `shadow` and `on` only; under `off`, the fleet's value, nothing is read | none: `unknown` if it would wait |
-| the path memory's open (`model_open`, `agents/roomlerd/src/media_pair_memory.rs:578`) | on the pump's own path, once at its open, on a constrained session the memory samples | none: `unknown` if it would wait |
+| the path memory's open (`model_open`, `agents/roomlerd/src/media_pair_memory.rs:601`) | on the pump's own path, once at its open, on a constrained session the memory samples | none: `unknown` if it would wait |
 
 A read that does not finish within its budget, or finds no ICE agent, holds nothing. The remote then
 reads `unknown`, never `none`: `none` says that no relay candidate the far end signalled is at the
@@ -5962,7 +6008,7 @@ FR-148's readers follow the label, since they read the pair through the carrier 
 (`agents/roomlerd/src/media_deadline.rs:389`) gives such a pair `unknown`: a `turn` pair whose own
 relay transport is `none` (`media_deadline.rs:412`), as a signalled relay remote gives. The video
 channel's end is the same for `unknown` as for `direct`. The path memory keys such a pair by its
-carrier's word (`selected_pair`, `agents/roomlerd/src/media_pair_memory.rs:189`, reads the pair as
+carrier's word (`selected_pair`, `agents/roomlerd/src/media_pair_memory.rs:212`, reads the pair as
 the carrier line does), on the sessions it opens a key for, and takes the relay's address for a
 relay's, never for the viewer's network (`PairView::far_end_kind`, `session_carrier.rs:256`).
 
@@ -7724,7 +7770,7 @@ session not yet live, and an external one, end as before FR-138.
 | a token refused at the next dial | every peer closes, kept ones included | `a_refused_token_closes_every_peer_kept_ones_included` (`agents/roomlerd/src/session_table.rs:2977`); `a_device_removed_during_the_gap_is_refused_at_its_redial_and_its_session_ends` (`crates/tests/src/rc_resume_claim_tests.rs:1180`) |
 | each row above | each arm is the loop's one call into the table, and nothing else closes the connection's peers | `every_arm_of_the_connection_ends_through_the_table` (`agents/roomlerd/src/session_table.rs:2474`) |
 | a session not yet live: a consent prompt or an offer in flight | ends at the socket loss, as before (#2416): the server ends it, and the device withdraws its prompt | `an_announced_drop_detaches_the_live_session_and_ends_the_rest` (`crates/modules/fleet/src/hub/resume.rs:1049`); `a_prompt_whose_socket_closes_is_withdrawn` (`agents/roomlerd/src/signaling.rs:12383`) |
-| an external session (FR-52, D3) | built with no link, so it closes at every exit. The server ends it at the drop and refuses a claim of it | `an_external_session_is_built_without_a_link` (`agents/roomlerd/src/session_table.rs:3428`); `a_delegated_or_external_session_closes_at_a_transient_exit` (`:2590`); `an_announced_drop_detaches_the_live_session_and_ends_the_rest` (`crates/modules/fleet/src/hub/resume.rs:1049`); `a_claim_of_an_external_session_is_refused` (`crates/tests/src/rc_resume_pd_tests.rs:379`) |
+| an external session (FR-52, D3) | built with no link, so it closes at every exit. The server ends it at the drop and refuses a claim of it | `an_external_session_is_built_without_a_link` (`agents/roomlerd/src/session_table.rs:3428`); `a_delegated_or_external_session_closes_at_a_transient_exit` (`:2590`); `an_announced_drop_detaches_the_live_session_and_ends_the_rest` (`crates/modules/fleet/src/hub/resume.rs:1049`); `a_claim_of_an_external_session_is_refused` (`crates/tests/src/rc_resume_pd_tests.rs:380`) |
 
 ⚠️ **The rollback floor.** Production has written `session_detached` and `session_resumed` since P3 turned the window
 on, on 2026-11-10, so no server rollback goes to an image built before `79cf1019b` (P1a, #3607). `AuditKind` gained its
@@ -7975,7 +8021,7 @@ The counts ride the `path delivery` line ([rate-control.md](rate-control.md#the-
   in-flight budget where it acts (`ROOMLERD_INFLIGHT_BUDGET=on`), whose `out` is the association's.
   A `video-deadline` that closes is noticed by the lane, at the next discardable frame.
 - A shared pipeline's followers keep their own `frame_seq` and `video-bytes`
-  (`agents/roomlerd/src/media_share.rs:2154`): only the owner's send task has a lane.
+  (`agents/roomlerd/src/media_share.rs:2459`): only the owner's send task has a lane.
 - The RTP pump has no data channel, and no lane.
 
 **The cells** (`agents/roomlerd/src/media_deadline.rs`, natively on Windows):
@@ -8874,7 +8920,7 @@ flowchart TD
 | errors slower than that | never make it wait, however many come with no datagram between them |
 | a datagram queued behind N errors | is read at most N × 100 µs + 20 ms after the first of them is, plus how late the last wait ends (one tick of a timer that keeps time), while each wait ends within 20 ms of its time; each wait that ends later adds what is past 20 ms, plus the reads' own time. After 40 ms with no error, the first 400 go at once |
 
-The wait ends 20 ms ahead rather than at none, so a timer that fires late (Windows' default tick is 15.6 ms; `roomlerd` asks for 1 ms, `agents/roomlerd/src/app.rs:1637`) costs none of the rate. 10,000 a second is twice the packets a second of the agent's fastest video (50 Mbit/s, `MAX_HIGH_BPS` at `agents/roomlerd/src/peer.rs:176`, in 1,200-byte packets is about 5,200), more than its own sends can draw back. Windows makes the port-unreachables of its own ports at about 250 a second, and when 2,000 sends drew them at once it queued 100 on a default socket and 191 on one with a 1 MiB buffer (measured on Windows 11, on loopback): 400 at once is more than it queues. A count of the errors since the last datagram cannot tell a flood from errors spread out. One that waited 10 ms before each read past the 64th made 100 port-unreachables 1 ms apart wait 460 ms, read at most 100 a second, fewer than Windows makes, and kept a datagram behind a flood for seconds (the cells below).
+The wait ends 20 ms ahead rather than at none, so a timer that fires late (Windows' default tick is 15.6 ms; `roomlerd` asks for 1 ms, `agents/roomlerd/src/app.rs:1896`) costs none of the rate. 10,000 a second is twice the packets a second of the agent's fastest video (50 Mbit/s, `MAX_HIGH_BPS` at `agents/roomlerd/src/peer.rs:176`, in 1,200-byte packets is about 5,200), more than its own sends can draw back. Windows makes the port-unreachables of its own ports at about 250 a second, and when 2,000 sends drew them at once it queued 100 on a default socket and 191 on one with a 1 MiB buffer (measured on Windows 11, on loopback): 400 at once is more than it queues. A count of the errors since the last datagram cannot tell a flood from errors spread out. One that waited 10 ms before each read past the 64th made 100 port-unreachables 1 ms apart wait 460 ms, read at most 100 a second, fewer than Windows makes, and kept a datagram behind a flood for seconds (the cells below).
 
 **Why a rule in the reader, not `SIO_UDP_CONNRESET` off.** The ioctl would be set at every bind, and the sockets reach the agent as webrtc-util's type-erased `Arc<dyn Conn>`, so each bind would need a downcast, `windows-sys` and `unsafe`. It would not cover 10040, nor 10052 short of a second ioctl (`SIO_UDP_NETRESET`), and a reader that ended for any other reason would still say nothing. One rule in the one reader covers every local candidate, whatever bound its socket, and its cells reach it on every platform.
 
@@ -10607,7 +10653,8 @@ to-activate, so the browser never sees a bait-and-switch.
   id-correlated like `rc:logs-fetch`, handled off-thread in
   `apps::handle_control_message`. Gated by `AgentCaps.apps` — `list · focus ·
   launch` when the agent could manage a desktop at hello time, `status` when
-  it has a backend and will say honestly why not. The reply carries the
+  it has a backend and will say honestly why not. `status` alone also stands for
+  "not asked" (#5360). The reply carries the
   honesty: `coverage` (`sources`, `unlisted`, `missing_tools`) on a host where
   the feature works, `unavailable: {code, reason}` where it does not.
 
@@ -11170,7 +11217,7 @@ another.
 
   | Look | What the hello says | Who reads it |
   |---|---|---|
-  | the displays | the stub every device without a list sends, one display of 1920×1080 | nothing: the server stores the list, and no route, page or viewer reads it |
+  | the displays | the stub every device without a list sends, one display of 1920×1080. Also on a Wayland desktop where no Xwayland runs: the look asks X, and would start one ([`linux-capture.md`](linux-capture.md) §1.4) | nothing: the server stores the list, and no route, page or viewer reads it |
   | the local subnets (`advertise_local_subnets`) | no `advertised_routes` at all, never an empty or a shorter list; the server then leaves the list of the hello before (`AgentDao::update_hello`) | an admin, as suggestions for the device's routes. What was approved is a list of its own (`Agent.routes`) and does not change |
 
 - The late answer goes with the next hello. The overlay's own routes are
@@ -11833,22 +11880,22 @@ Each one now marks its run clean before it ends, through
 
 - `run_cmd` opens the run's book once the start's mark is saved, or kept for
   the start's settle while another run holds the one-row lock (FR-155 P3b)
-  ([`app.rs:4664-4675`](../agents/roomlerd/src/app.rs#L4664-L4675)), and never on the
+  ([`app.rs:4927-4938`](../agents/roomlerd/src/app.rs#L4927-L4938)), and never on the
   read-only view an unenrolled GUI worker runs on (FR-43 P3a). It shares the
   P6 write lock with the book
-  ([`app.rs:5173`](../agents/roomlerd/src/app.rs#L5173)).
+  ([`app.rs:5435`](../agents/roomlerd/src/app.rs#L5435)).
 - The mark takes that lock, reads the file again, calls
   `mark_clean_shutdown` and saves, on a thread of its own. The end waits for
   it at most `MARK_BUDGET` (2 s) and then exits anyway. A mark that comes too
   late leaves the run counted, as before #4292, and never holds the exit.
 - On a Mac, root's daemon takes the one-row lock before that write lock,
   within the same budget (FR-155 P3b): the book holds the run's one-row gate
-  ([`app.rs:5175`](../agents/roomlerd/src/app.rs#L5175)), and the mark's
+  ([`app.rs:5437`](../agents/roomlerd/src/app.rs#L5437)), and the mark's
   thread tries the lock every 100 ms for 1.8 s at most, so it answers inside
   the budget
   ([`run_end.rs:252-282`](../agents/roomlerd/src/run_end.rs#L252-L282)). The
   stop's own mark takes it the same way
-  ([`app.rs:6288-6302`](../agents/roomlerd/src/app.rs#L6288-L6302)). A mark
+  ([`app.rs:6501-6515`](../agents/roomlerd/src/app.rs#L6501-L6515)). A mark
   that cannot have it in time is not written: the next start reads the run as
   ended by its host while the lock is still held, and counts it once the lock
   is free.
@@ -11874,7 +11921,7 @@ which has no API (`boot_id.rs`). Measured on a Win11 guest: the registry's
 copy and KUSER both read 7 before three restarts and 10 after.
 
 ⚠️ **The bookkeeping runs after preflight**
-([`agents/roomlerd/src/app.rs:4666`](../agents/roomlerd/src/app.rs#L4666),
+([`agents/roomlerd/src/app.rs:4929`](../agents/roomlerd/src/app.rs#L4929),
 a 15 s budget). A daemon that dies before it is not counted, and marks
 nothing. This is the one crash loop the ladder cannot see.
 
@@ -12143,10 +12190,20 @@ Crate: `windows-service = "0.7"` for the SCM lifecycle.
     None for the 0xFFFFFFFF "no active session" sentinel.
   - `query_user_token(session_id)` wraps `WTSQueryUserToken`; tolerates
     ERROR_NO_TOKEN and returns None for the M3 SYSTEM-context case.
-  - `unsafe spawn_in_session(token, exe, args)` calls
+  - `unsafe spawn_in_session(token, exe, args, until)` calls
     `CreateEnvironmentBlock` + `CreateProcessAsUserW` with
-    CREATE_UNICODE_ENVIRONMENT + CREATE_NEW_CONSOLE; attaches to
+    CREATE_UNICODE_ENVIRONMENT + CREATE_NO_WINDOW; attaches to
     `winsta0\default` desktop. Returns `OwnedProcess`.
+  - Our program never waits for another program that has a file open. The host
+    opens the EXE first and keeps it open across `CreateProcess*`
+    (`no_wait::keep`, `crates/no-wait/src/lib.rs`). A start that it
+    refused for that is tried again every 2 s and is no failure of the worker
+    (`note_failed_start`), and neither is a worker that left because its config
+    was in use (`CONFIG_IN_USE_EXIT_CODE`).
+  - The host has `roomlerd.exe` and the package's libraries beside it open for
+    as long as it runs (`supervisor/our_program.rs`, over `no_wait::keep_open`),
+    and opens them again before each start. The opens share everything, so an
+    update, a repair and an uninstall can move, replace and delete the files.
   - `OwnedHandle` / `OwnedProcess` / `EnvBlock` RAII wrappers — no
     handle leaks even on `?` early returns.
   - `decide_spawn(active, current_worker_session) →
@@ -12208,9 +12265,10 @@ The fix is a per-worker **named stop event**
   dropped; 250 ms of latency is nothing against the 8 s budget.
 - On SCM Stop / Preshutdown the supervisor **signals the event, waits a bounded
   `WORKER_GRACEFUL_STOP_BUDGET` (8 s), then falls back to `TerminateProcess`**.
-  The service accepts `SERVICE_CONTROL_PRESHUTDOWN` (180 s budget), so 8 s is
-  comfortably inside the window while never letting a wedged worker hold up an OS
-  shutdown; the reaper stays the backstop.
+  A shutdown of Windows reaches the service as `SERVICE_CONTROL_PRESHUTDOWN`, and
+  Windows waits 10 s for it by default (180 s before Windows 10 1703). So 8 s is
+  inside the window while never letting a wedged worker hold up an OS shutdown; the
+  reaper stays the backstop.
 - **An update's own service stop never unenrolls.** The MSI stops the service
   while it replaces the binary; by then the worker that spawned `msiexec` has
   exited 0 and the host has respawned a fresh one (`decide_exit_reaction(0)` →
@@ -12259,7 +12317,7 @@ sequenceDiagram
     participant W as worker
     PS->>SCM: ControlService(STOP)
     SCM->>H: Stop
-    H->>SCM: STOP_PENDING (wait hint 20 s)
+    H->>SCM: STOP_PENDING (wait hint 28 s)
     H->>W: signal the stop event
     Note over PS: 2 s slice ends: STOP_PENDING,<br/>so keep waiting
     W-->>H: exits (graceful, bounded at 8 s)
@@ -12279,7 +12337,8 @@ sequenceDiagram
   recorder test pins the order.
 - The wait hint is `supervisor::SHUTDOWN_BOUND` plus 10 s. The bound is one poll
   interval, plus the graceful budget, plus the terminate wait, so raising any of
-  those raises the hint with it.
+  those raises the hint with it. What a pass asks for files that another program
+  has open (`PASS_ASKS`, 3.5 s) is in it too.
 - ⚠️ Field case, CORPLAP-3 on 0.4.126: a stop took 2.31 s, and the SYSTEM task
   running `Restart-Service Roomler -Force` exited 1 that same second. The device
   was offline for 10 min 24 s. The same restart earlier that day took 1.74 s and

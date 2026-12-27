@@ -8603,6 +8603,7 @@ dependencies = [
  "roomler-ai-remote-control",
  "roomler-localapi",
  "roomler-log-capture",
+ "roomler-no-wait",
  "rustls",
  "serde",
  "serde_json",
@@ -8772,6 +8773,17 @@ version = "0.4.262"
 dependencies = [
  "embed-resource",
  "roomler-boot-ops",
+ "roomler-no-wait",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "roomler-no-wait"
+version = "0.4.262"
+dependencies = [
+ "anyhow",
+ "tempfile",
+ "tracing",
  "windows-sys 0.59.0",
 ]
 
@@ -8790,6 +8802,7 @@ dependencies = [
  "roomler-ai-tunnel-core",
  "roomler-localapi",
  "roomler-log-capture",
+ "roomler-no-wait",
  "serde",
  "serde_ignored",
  "serde_json",
@@ -8958,6 +8971,7 @@ name = "roomlerdw"
 version = "0.4.262"
 dependencies = [
  "embed-resource",
+ "roomler-no-wait",
  "windows-sys 0.59.0",
 ]
 

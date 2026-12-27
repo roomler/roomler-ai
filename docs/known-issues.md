@@ -20,12 +20,6 @@ Fixed-and-shipped issues live in `git log` and the docs.
   cannot show (started before login, or after a log-out) goes to the app. On Wayland the
   native panel is X11 through Xwayland, with no stacking guarantee (#2286). Invariants:
   `.claude/rules/remote-desktop.md`.
-- **[LOW]** [2026-12-26, #4054] **A Mac with two people signed in: a consent question can
-  be on no screen.** The daemon asks whether the desktop app runs for any account, not for
-  the person at the console, so the app in the background session counts as theirs and none
-  is started for them. Read on 0.4.260 with `ROOMLERD_SESSION_PANEL=0`. By the code the same
-  holds with the session panel on, for a question that goes to the app instead (the panel
-  busy or without an answer in time). `docs/desktop-companion.md` §10.8.3.
 - **[LOW]** [2026-08-03] Overlay ACL is not field-proven under `enforce`. Flip a
   tenant to `warn` and read `rx_denied` first.
 - **[LOW]** [2026-04-20] NVENC `ActivateObject` fails with 0x8000FFFF on RTX 5090

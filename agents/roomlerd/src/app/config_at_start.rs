@@ -66,7 +66,9 @@ pub(super) fn decide(
         return AtStart::NoConfig;
     }
     match copy() {
-        PreviousCopy::Enrolled => AtStart::Restore,
+        // One in use may hold an enrollment: the load says that it is in use, and the
+        // run is started again.
+        PreviousCopy::Enrolled | PreviousCopy::InUse => AtStart::Restore,
         // A copy with no enrollment holds nothing an enrolled run could run on:
         // the device is in `NoConfig`'s state, and a restore would write a file
         // and start a daemon with no server.
@@ -126,16 +128,31 @@ pub(super) fn load(
 ) -> anyhow::Result<config::AgentConfig> {
     use anyhow::Context as _;
     let path = path.to_path_buf();
+    // Another program can have the file open for a moment, to back it up or to look for
+    // a virus. A start has nothing else to do before it has its config, so it asks for
+    // longer than a read does. Past that it ends ([`in_use`]) and is made again.
+    #[cfg(windows)]
+    let path = {
+        use roomler_node_core::no_wait;
+        let until = no_wait::Deadline::after(roomlerd::post_install::HELD_WAIT);
+        let held = |read: &std::io::Result<_>| read.as_ref().is_err_and(no_wait::is_held);
+        let one = || no_wait::open_to_read(&path, no_wait::Deadline::one_ask());
+        drop(no_wait::again(until, held, one));
+        path
+    };
     if restores_a_config_that_does_not_load(unenrolled, supervision) {
         // FR-155 P3b (W1) — a file that loads is read as it is. Only its
         // restore writes, and that takes the one-row lock first: while another
         // run holds it, this start runs on the copy's values and writes
         // nothing.
-        if let Ok(cfg) = config::load_without_restore(&path) {
-            return Ok(cfg);
+        // A file in use is whole for all this start knows: no copy is read for it.
+        match config::load_without_restore(&path) {
+            Ok(cfg) => return Ok(cfg),
+            Err(e) if config::is_in_use(&e) => return Err(in_use(&path, &e)),
+            Err(_) => {}
         }
         let taken = gate.try_take();
-        return match taken {
+        let loaded = match taken {
             Ok(_permit) => config::load(&path).context("loading config"),
             Err(_) => {
                 tracing::warn!(
@@ -148,9 +165,23 @@ pub(super) fn load(
                 config::load_without_writing(&path).context("loading config")
             }
         };
+        return loaded.map_err(|e| match config::is_in_use(&e) {
+            true => in_use(&path, &e),
+            false => e,
+        });
     }
-    config::load_without_restore(&path)
-        .map_err(|e| anyhow::Error::new(ConfigDoesNotLoad::at(&path, &e)))
+    config::load_without_restore(&path).map_err(|e| match config::is_in_use(&e) {
+        true => in_use(&path, &e),
+        false => anyhow::Error::new(ConfigDoesNotLoad::at(&path, &e)),
+    })
+}
+
+/// What a start ends with whose config, or the copy that would replace a damaged one,
+/// is open in another program: nothing was written or counted, and whoever started it
+/// starts it again.
+fn in_use(path: &Path, e: &anyhow::Error) -> anyhow::Error {
+    let (path, why) = (path.to_path_buf(), format!("{e:#}"));
+    roomlerd::daemon_error::ConfigInUse { path, why }.into()
 }
 
 #[cfg(test)]
@@ -205,6 +236,11 @@ mod tests {
         assert_eq!(
             decided(false, false, true, PreviousCopy::Enrolled),
             (AtStart::Restore, true)
+        );
+        assert_eq!(
+            decided(false, false, true, PreviousCopy::InUse),
+            (AtStart::Restore, true),
+            "it is asked again, not given up"
         );
     }
 
@@ -322,6 +358,49 @@ mod tests {
                 "{supervision:?}"
             );
         }
+    }
+
+    /// The config is in use at the start, and its copy is an older enrollment. The start
+    /// ends as one whose config is in use, whether or not it may restore and whoever has
+    /// the one-row lock: the copy is not run, and no file is written. Once the config is
+    /// free the next start runs it. The enrollment of a damaged one still comes back.
+    #[cfg(windows)]
+    #[test]
+    fn a_start_whose_config_is_in_use_never_runs_its_copy() {
+        use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+        let row = |token: &str| {
+            format!(
+                "server_url = \"https://r\"\nws_url = \"wss://r/ws\"\nagent_token = \"{token}\"\n\
+                 agent_id = \"a\"\ntenant_id = \"t\"\nmachine_id = \"m\"\nmachine_name = \"h\"\n"
+            )
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let prev = config::prev_path(&path);
+        std::fs::write(&path, row("new")).unwrap();
+        std::fs::write(&prev, row("old")).unwrap();
+        let start = |supervision| {
+            let of = path.clone();
+            let gate = roomlerd::one_row::write::Gate::off();
+            let start = move || load(&of, false, supervision, &gate);
+            within(std::time::Duration::from_secs(30), start).expect("it waits for the holder")
+        };
+        let holder = Holder::of(&path, Kind::Batch);
+        for supervision in [Supervision::WindowsScm, Supervision::MacosSupervisor] {
+            let e = start(supervision).expect_err("the copy runs");
+            let code = roomlerd::daemon_error::exit_code(&e);
+            let in_use = Some(roomlerd::daemon_error::CONFIG_IN_USE_EXIT_CODE);
+            assert_eq!(code, in_use, "{supervision:?}: {e:#}");
+        }
+        drop(holder);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), row("new"));
+        assert_eq!(std::fs::read_to_string(&prev).unwrap(), row("old"));
+        let run = start(Supervision::WindowsScm).expect("it is free");
+        assert_eq!(run.agent_token, "new");
+
+        std::fs::write(&path, "not toml [").unwrap();
+        let run = start(Supervision::WindowsScm).expect("its copy");
+        assert_eq!(run.agent_token, "old", "a damaged one comes back");
     }
 
     /// [`of`] on real files: a missing config beside an enrolled copy is
@@ -551,6 +630,57 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// The machine config is there and another program has it open: the host,
+    /// the worker's ladder and its start all stay with it, and none goes on to
+    /// the SYSTEM profile's or to the copy. The check says that it was not
+    /// judged, for which `Run` loads nothing.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_machine_config_in_use_is_the_config_to_go_by() {
+        use roomler_node_core::machine_tree::{MachineTree, Refusal, Switches};
+        use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+        use roomlerd::win_service::supervisor::{config_opens_in, rung, rung_opens};
+        // What this account may read is taken, so no administrator is needed.
+        let by_its_open = Switches {
+            repair: false,
+            check: false,
+            held: true,
+        };
+        let root = tempfile::tempdir().expect("tempdir");
+        let tree = MachineTree::under(root.path());
+        std::fs::create_dir_all(tree.folder()).expect("the folder");
+        std::fs::write(tree.config(), "agent_token = \"t\"\n").expect("the config");
+        let system_profile = root.path().join("systemprofile");
+        let profile = system_profile.join("AppData/Roaming/roomler/config.toml");
+        std::fs::create_dir_all(profile.parent().expect("its folder")).expect("the folder");
+        std::fs::write(&profile, "agent_token = \"profile\"\n").expect("the config");
+
+        let holder = Holder::of(&tree.config(), Kind::Batch);
+        let of = tree.clone();
+        let (host, ladder, checked, exists) =
+            within(std::time::Duration::from_secs(8), move || {
+                let ladder = super::super::pick_config_path(
+                    None,
+                    true,
+                    Some(of.config().as_path()),
+                    &profile,
+                    &system_profile,
+                    |p| rung_opens(&of, by_its_open, p),
+                );
+                (
+                    config_opens_in(&of, by_its_open, None),
+                    ladder,
+                    rung(&of, by_its_open, &of.config()),
+                    of.config().exists(),
+                )
+            })
+            .expect("it waits for the other program");
+        drop(holder);
+        assert!(host && exists);
+        assert_eq!(ladder, tree.config());
+        assert!(matches!(checked, Err(Refusal::Held(_))), "{checked:?}");
     }
 
     /// While the machine config is there, the service host

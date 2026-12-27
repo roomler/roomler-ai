@@ -43,6 +43,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::updater::parse_version;
+use roomler_node_core::machine_tree::NotRead;
 
 /// How many counted failures hold a release back.
 pub const TRIES: u32 = 2;
@@ -427,11 +428,10 @@ fn with_pauses<T, E>(mut act: impl FnMut() -> Result<T, E>) -> Result<T, E> {
 }
 
 /// Whether a read failed because another program has the file open and does not share it.
-/// Each reader here ends its words with the system's own, code and all: Windows'
-/// ERROR_SHARING_VIOLATION, or ERROR_LOCK_VIOLATION for a locked range. Elsewhere an open
-/// file refuses nobody.
-fn in_use(why: &str) -> bool {
-    cfg!(windows) && (why.ends_with("(os error 32)") || why.ends_with("(os error 33)"))
+/// Windows says so of a file that program shares with nobody, one that it was asked to let
+/// go of and has not, and a range it has locked. Elsewhere an open file refuses nobody.
+fn in_use(not: &NotRead) -> bool {
+    not.held
 }
 
 /// How long a failed install or a rollback goes on trying while the record is in use: both
@@ -440,14 +440,14 @@ fn in_use(why: &str) -> bool {
 const PATIENCE: Duration = Duration::from_millis(2500);
 
 /// Do `act` again while it is `refused` for a moment, and until `until` has passed.
-fn go_on<T, E: std::fmt::Display>(
+fn go_on<T, E>(
     until: Instant,
-    refused: fn(&str) -> bool,
+    refused: fn(&E) -> bool,
     mut act: impl FnMut() -> Result<T, E>,
 ) -> Result<T, E> {
     loop {
         match act() {
-            Err(e) if refused(&e.to_string()) && Instant::now() < until => {
+            Err(e) if refused(&e) && Instant::now() < until => {
                 std::thread::sleep(Duration::from_millis(100));
             }
             done => return done,
@@ -457,8 +457,8 @@ fn go_on<T, E: std::fmt::Display>(
 
 /// [`in_use`] for a write: Windows answers ERROR_ACCESS_DENIED to a rename over a file that
 /// somebody has open.
-fn in_use_for_a_write(why: &str) -> bool {
-    in_use(why) || (cfg!(windows) && why.ends_with("(os error 5)"))
+fn in_use_for_a_write(e: &std::io::Error) -> bool {
+    in_use(&NotRead::of("", e)) || (cfg!(windows) && e.to_string().ends_with("(os error 5)"))
 }
 
 /// The record's folder in the machine folder. Nothing else is kept in it.
@@ -484,7 +484,7 @@ enum Place {
 impl Place {
     /// The records here. `Err`: whether there are any cannot be said, because the file is
     /// not for this process to read, or not one it may believe.
-    fn read(&self) -> Result<Vec<Record>, String> {
+    fn read(&self) -> Result<Vec<Record>, NotRead> {
         let Some(bytes) = with_pauses(|| self.read_file(FILE))? else {
             return Ok(Vec::new());
         };
@@ -512,7 +512,7 @@ impl Place {
     }
 
     /// The whole of the file `name`; `Ok(None)` where it is not there.
-    fn read_file(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+    fn read_file(&self, name: &str) -> Result<Option<Vec<u8>>, NotRead> {
         match self {
             Self::Own(folder) => read_plain(&folder.join(name)),
             #[cfg(windows)]
@@ -544,7 +544,7 @@ impl Place {
                 HeldPath::machine_owned(program_data, above, Seal::Readable)
                     .and_then(|above| above.sealed_dir(MACHINE_FOLDER, Seal::Private))
                     .and_then(|held| with_pauses(|| held.write_file(name, bytes, Seal::Private)))
-                    .map_err(|e| std::io::Error::other(e.to_string()))
+                    .map_err(std::io::Error::from)
             }
             #[cfg(unix)]
             Self::Root { folder, .. } => {
@@ -579,7 +579,7 @@ impl Place {
                     .and_then(|held| {
                         held.map_or(Ok(false), |held| with_pauses(|| held.remove_file(name)))
                     })
-                    .map_err(|e| std::io::Error::other(e.to_string()))
+                    .map_err(std::io::Error::from)
             }
             #[cfg(unix)]
             Self::Root { folder, .. } => by_path(folder.join(name)),
@@ -588,7 +588,7 @@ impl Place {
 }
 
 /// No records, where they could not be read.
-fn not_read(why: String) -> Vec<Record> {
+fn not_read(why: NotRead) -> Vec<Record> {
     say_once(&format!(
         "held release: a record is not read, so it holds nothing back: {why}"
     ));
@@ -607,10 +607,18 @@ fn say_once(what: &str) {
 }
 
 /// The whole of a plain file, where it is short enough to be ours.
-fn read_plain(path: &Path) -> Result<Option<Vec<u8>>, String> {
+fn read_plain(path: &Path) -> Result<Option<Vec<u8>>, NotRead> {
     use std::io::Read as _;
-    let refused = |e: std::io::Error| format!("{}: {e}", path.display());
-    let file = match std::fs::File::open(path) {
+    let refused = |e: std::io::Error| NotRead::of(path.display(), &e);
+    // Asked for once: this can be a runtime's thread, and who has time asks again.
+    #[cfg(windows)]
+    let opened = {
+        use roomler_node_core::no_wait::{Deadline, open_to_read};
+        open_to_read(path, Deadline::one_ask())
+    };
+    #[cfg(not(windows))]
+    let opened = std::fs::File::open(path);
+    let file = match opened {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(refused(e)),
@@ -620,7 +628,7 @@ fn read_plain(path: &Path) -> Result<Option<Vec<u8>>, String> {
         .read_to_end(&mut bytes)
         .map_err(refused)?;
     if bytes.len() as u64 > MAX_BYTES {
-        return Err(format!("{} is too long to be a record", path.display()));
+        return Err(format!("{} is too long to be a record", path.display()).into());
     }
     Ok(Some(bytes))
 }
@@ -666,12 +674,14 @@ fn read_machines(
     program_data: &Path,
     folder: &Path,
     name: &str,
-) -> Result<Option<Vec<u8>>, String> {
-    use roomler_node_core::machine_tree::PrivateFolder;
+) -> Result<Option<Vec<u8>>, NotRead> {
+    use roomler_node_core::{machine_tree::PrivateFolder, no_wait::Deadline};
     let Some(there) = PrivateFolder::open_under(program_data, folder)? else {
         return Ok(None);
     };
-    let file = there.read(name, "the held release's record", MAX_BYTES)?;
+    // Asked for once, as in `read_plain`.
+    let once = Deadline::one_ask();
+    let file = there.read_until(name, "the held release's record", MAX_BYTES, once)?;
     Ok(file.map(|f| f.text.into_bytes()))
 }
 
@@ -679,7 +689,7 @@ fn read_machines(
 /// the same kind. Only root can swap a name in there, so a look by name holds for the
 /// read that follows.
 #[cfg(unix)]
-fn read_roots(folder: &Path, name: &str, uid: u32) -> Result<Option<Vec<u8>>, String> {
+fn read_roots(folder: &Path, name: &str, uid: u32) -> Result<Option<Vec<u8>>, NotRead> {
     use std::os::unix::fs::MetadataExt;
     let its = |m: &std::fs::Metadata| m.uid() == uid && m.mode() & 0o022 == 0;
     let look = |path: &Path| match std::fs::symlink_metadata(path) {
@@ -694,7 +704,7 @@ fn read_roots(folder: &Path, name: &str, uid: u32) -> Result<Option<Vec<u8>>, St
     if there.is_dir() && its(&there) && file.is_file() && its(&file) {
         read_plain(&path)
     } else {
-        Err(format!("{} is not root's alone to change", path.display()))
+        Err(format!("{} is not root's alone to change", path.display()).into())
     }
 }
 

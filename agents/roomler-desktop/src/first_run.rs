@@ -332,6 +332,16 @@ pub fn open_window(decision: SecondLaunch, route: impl FnOnce(&str), show: impl 
     }
 }
 
+/// #5339 — whether this start is for a question or a banner, and for nothing
+/// else: the daemon's (`--for-prompt`), or on a Mac a start with no argument
+/// that found something to show (`main` sets `for_prompt` from
+/// [`daemon_has_something_to_show`]). A `--view=` beside it shows the window,
+/// so that start is not. Asked of the app's own start alone: a launch forwarded
+/// to a running app changes nothing about how that one was started.
+pub fn for_a_prompt(args: &LaunchArgs, action: &StartupAction) -> bool {
+    args.for_prompt && *action == StartupAction::Tray
+}
+
 /// The first port in `start..start+span` that is not in `exclude` and that
 /// `can_bind` accepts. Userspace mode's SOCKS front needs a loopback port
 /// that is free NOW and not claimed by a declared route that is merely down

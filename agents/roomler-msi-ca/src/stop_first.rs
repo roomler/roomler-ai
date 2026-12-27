@@ -59,7 +59,7 @@ pub const LET_GO_BOUND: Duration = Duration::from_secs(5);
 pub const AGAIN_BOUND: Duration = Duration::from_secs(25);
 /// From the stop to the end of the service's host: what the step that stops the
 /// service gives it (`STOP_WAIT_BOUND`, `win_service/lifecycle.rs`).
-pub const STOP_BOUND: Duration = Duration::from_secs(35);
+pub const STOP_BOUND: Duration = Duration::from_secs(42);
 /// The same as [`LET_GO_BOUND`] once the service is down, so it is shorter.
 pub const CAME_BOUND: Duration = Duration::from_secs(2);
 /// How soon the app's next run has to be due to be waited for once the service is down:
@@ -1212,7 +1212,7 @@ mod tests {
             ..Script::default()
         };
         stop_first(&m);
-        assert!(m.said().contains("did not stop within 35 s"));
+        assert!(m.said().contains("did not stop within 42 s"));
         assert!(m.remembered.get(), "it still stops, and has to come back");
         // The install ends there: the start waits for the stop to be over.
         start_again(&m);

@@ -602,6 +602,26 @@
             Impersonate='yes'
             Return='ignore' />
 
+        <!--
+          #5330: what a package up to 0.4.261 left in a folder chosen by hand. No
+          component of this package has a file for its key path (ICE38), so Windows
+          Installer has no record of that folder: the old product's removal deletes
+          in the default one, finds nothing there and exits 0. The step learns the
+          folder from the entry the old package wrote into the person's PATH, and
+          deletes our own files there once they prove to be ours (old_folder.rs).
+          Execute="commit", because a deferred action would have deleted the old
+          version by the time a later step fails, and nothing would bring it back.
+          Our program never waits long for another program that has a file open:
+          the step has 60 s, and roomlerdw answers 0 after 90 s (ends.rs).
+        -->
+        <CustomAction
+            Id='CleanOldFolder'
+            FileKey='roomlerdw_exe'
+            ExeCommand='clean-old-folder'
+            Execute='commit'
+            Impersonate='yes'
+            Return='ignore' />
+
         <InstallExecuteSequence>
             <!--
               #3292: ahead of RemoveExistingProducts, because a rollback plays the
@@ -636,6 +656,15 @@
               file the rollback removed.
             -->
             <Custom Action='RegisterAutostart' Before='InstallFinalize'>
+                NOT (REMOVE="ALL")
+            </Custom>
+            <!--
+              #5330: on every install, not only over an older product: a remainder
+              can be there from an earlier update, or from an uninstall. Where it
+              is in the sequence says nothing of when it runs, as a commit action
+              runs after everything else.
+            -->
+            <Custom Action='CleanOldFolder' After='CleanupLegacyPerMachine'>
                 NOT (REMOVE="ALL")
             </Custom>
             <!--

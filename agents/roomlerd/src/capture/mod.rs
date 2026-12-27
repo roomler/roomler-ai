@@ -5910,39 +5910,12 @@ mod xwayland_probe_tests {
     /// fallback can see this one.
     #[test]
     fn an_old_xwayland_is_known_by_its_monitors() {
-        use x11rb::connection::Connection as _;
-        use x11rb::protocol::randr::{ConnectionExt as _, MonitorInfo};
-        use x11rb::protocol::xproto::ConnectionExt as _;
-        use x11rb::wrapper::ConnectionExt as _;
         let Some(display) = xvfb_display() else {
             return;
         };
-        let (conn, screen) = x11rb::connect(Some(&display)).expect("the Xvfb");
-        let root = conn.setup().roots[screen].root;
-        conn.randr_query_version(1, 5).unwrap().reply().unwrap();
-        let name = conn
-            .intern_atom(false, b"XWAYLAND0")
-            .unwrap()
-            .reply()
-            .unwrap()
-            .atom;
-        let monitor = MonitorInfo {
-            name,
-            primary: false,
-            automatic: false,
-            x: 0,
-            y: 0,
-            width: 64,
-            height: 64,
-            width_in_millimeters: 10,
-            height_in_millimeters: 10,
-            outputs: Vec::new(),
-        };
-        conn.randr_set_monitor(root, monitor).unwrap();
-        conn.sync().unwrap();
-        let seen = x_server_is_xwayland(&display);
-        conn.randr_delete_monitor(root, name).unwrap();
-        conn.sync().unwrap();
+        let seen = crate::xwayland::stand_in::as_an_old_xwayland(&display, || {
+            x_server_is_xwayland(&display)
+        });
         assert!(seen, "an XWAYLAND0 monitor did not read as Xwayland");
         assert!(
             !x_server_is_xwayland(&display),

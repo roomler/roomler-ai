@@ -71,9 +71,14 @@ pub const PROGRAM_FILES: [&str; 7] = [
     "vcruntime140_1.dll",
 ];
 
+/// The libraries among them that Windows loads as `roomlerd.exe` starts: what
+/// its import table names besides Windows' own (#4302).
+pub const LOADED_AT_ITS_START: [&str; 3] =
+    ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
+
 /// How long the installer's stop waits for our files to be let go. The service is
 /// down meanwhile, and the file can still go in later, so it covers a scan and no
-/// more. With the stop before it (35 s) it stays far inside the 10 min after which
+/// more. With the stop before it (42 s) it stays far inside the 10 min after which
 /// the watcher of an update ends `msiexec`.
 pub const LET_GO_BOUND: Duration = Duration::from_secs(30);
 
@@ -578,7 +583,7 @@ fn unmark_try(marker: &Path) {
 /// set back since, and says nothing about how long ago that was: no try.
 #[cfg(any(target_os = "windows", test))]
 fn tried_lately(marker: &Path, release: &str, now: DateTime<Utc>) -> bool {
-    let Ok(text) = std::fs::read_to_string(marker) else {
+    let Ok(text) = crate::logging::read_text(marker) else {
         return false;
     };
     let Some((tried, at)) = text.trim().split_once(' ') else {
@@ -995,6 +1000,26 @@ mod tests {
         // No such file, and an error with no code.
         assert_eq!(hold_from(Err(Some(2))), Hold::Free);
         assert_eq!(hold_from(Err(None)), Hold::Free);
+    }
+
+    /// A marker that another program has open tells of no try, as one that does
+    /// not read, and is not waited for: a try begins only where it can be marked.
+    #[cfg(windows)]
+    #[test]
+    fn a_marker_in_use_is_not_waited_for() {
+        use roomler_node_core::no_wait::test_support::{Holder, Kind, done_beside};
+        for kind in Kind::STOP_A_READ {
+            let dir = tempfile::tempdir().expect("a folder");
+            let marker = dir.path().join("finish-attempt");
+            let now = Utc::now();
+            assert!(mark_try(&marker, "agent-v0.4.255", now));
+            let holder = Holder::of(&marker, kind);
+            let later = std::time::Duration::from_secs(3);
+            let said = done_beside(Some(&holder), later, move || {
+                tried_lately(&marker, "agent-v0.4.255", now)
+            });
+            assert_eq!(said, Some(false), "{kind:?}");
+        }
     }
 
     /// The day counts for one release, by a clock that was right, and only where

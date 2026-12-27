@@ -404,6 +404,8 @@ fn proof_of(ran: &Result<child::Run, String>) -> Proof {
             if *gone { "" } else { ", and it would not die" }
         )),
         Ending::Stopped { .. } => Proof::Failed(format!("stopped{at}")),
+        // No child ran, so nothing is proven or refuted: the next session asks.
+        Ending::Held => Proof::NotAsked,
     }
 }
 
@@ -1223,5 +1225,12 @@ mod tests {
             proof,
             "final for the process"
         );
+    }
+
+    /// A child that was not started proves nothing and refutes nothing: the
+    /// next session asks again.
+    #[test]
+    fn a_child_that_was_not_started_leaves_the_question_open() {
+        assert_eq!(proof_of(&ran(Ending::Held, "", false)), Proof::NotAsked);
     }
 }

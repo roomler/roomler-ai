@@ -64,6 +64,8 @@ CLIENT_PATHS=(
   crates/log-capture
   # #5133 — the MSI's custom actions and the daemon.
   crates/boot-ops
+  # What the daemon, the launcher and the MSI's custom actions open files with.
+  crates/no-wait
 )
 
 # CLIENT files inside a SERVER path: a single FILE compiled into both the web
@@ -119,6 +121,7 @@ CLIENT_CRATES=(
   tcp-turn-conn
   roomler-log-capture
   roomler-boot-ops
+  roomler-no-wait
 )
 
 # Binaries we actually ship to end users. The licensing workflow asserts that no
