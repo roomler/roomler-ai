@@ -754,10 +754,10 @@ async fn handle_overlay_join(
     // list captured before the block it caused.
     let join_blocks = state.overlay_networks.block_list(&network).await;
 
-    // Full netmap → joiner.
-    send_to_node(
-        state,
-        &self_node,
+    // Full netmap → joiner. Its verdicts are stamped at the push (#5321): the
+    // reads above came after the rows were shaped, and a pin that changed in
+    // between has told the joiner already.
+    push_stamped(state, &self_node, &all, peers, false, |peers| {
         ServerMsg::OverlayNetmap {
             self_ip: self_node.overlay_ip.clone(),
             network: OverlayNetworkInfo {
@@ -792,8 +792,8 @@ async fn handle_overlay_join(
             },
             peers,
             epoch,
-        },
-    )
+        }
+    })
     .await;
 
     // Upsert delta → every peer, shaped PER RECIPIENT. The joiner is live by
@@ -1862,14 +1862,21 @@ pub(crate) async fn resume_pins(
     }
 }
 
-/// #5321 — the verdict that brought a pin back goes when the pin does: at `until` both ends
-/// get the verdict of their own tier, unless a pin stands then. Without this they would wait
-/// for the next push that either row has a reason for. One sleeping task a pin that came
-/// back, for half an hour at most. An end that is not here then has it from its next join.
+/// #5321 — how long the verdict of a pin that came back outlasts the pin. An end counts its
+/// copy from when that reached it, so the copy runs out one network trip behind the server's
+/// pin. A verdict of the end's own tier that came first would find the copy standing, and the
+/// end would act on it only at its next walk, up to 30 s later.
+const PIN_COPY_LAG: Duration = Duration::from_secs(2);
+
+/// #5321 — the verdict that brought a pin back goes when the pin does: once `until` is past,
+/// at both ends' copies too ([`PIN_COPY_LAG`]), both ends get the verdict of their own tier,
+/// unless a pin stands then. Without this they would wait for the next push that either row
+/// has a reason for. One sleeping task a pin that came back, for half an hour at most. An end
+/// that is not here then has it from its next join.
 fn restamp_when_over(state: &NetworkState, node: OverlayNode, peer: ObjectId, until: Instant) {
     let state = state.clone();
     tokio::spawn(async move {
-        tokio::time::sleep_until(until.into()).await;
+        tokio::time::sleep_until((until + PIN_COPY_LAG).into()).await;
         let Some(ends) = live_pair(&state, &node, peer).await else {
             return;
         };
@@ -2347,23 +2354,20 @@ async fn fan_upsert_shaped(state: &NetworkState, node: &OverlayNode, epoch: u64,
             .await,
         );
         // D0 — the mirror row for the changed node: recipient=node,
-        // shaped=peer, verdict for the `node → peer` edge. Same shaping
-        // rules as any row toward `node` (ACL from its source; the peer's
-        // real presence, not the changed node's).
+        // shaped=peer. Same shaping rules as any row toward `node` (ACL from
+        // its source; the peer's real presence, not the changed node's). The
+        // verdict for the `node → peer` edge comes with the push: the reads for
+        // the peers behind this one are still to come (#5321).
         if let Some(rsrc) = node_recip_src.as_ref() {
-            let rev_verdict = server_relay_verdict(state, node, peer);
             let peer_src_arg = if acl.enforcing() { Some(&src) } else { None };
-            if let Some(mut r) = shape_peer(
+            reverse_rows.extend(shape_peer(
                 &acl,
                 rsrc,
                 peer,
                 peer_src_arg,
                 is_reachable(&peer_reach, peer),
                 &live,
-            ) {
-                r.relay_strategy = rev_verdict;
-                reverse_rows.push(r);
-            }
+            ));
         }
     }
     // #4402 — the D0 push's rows and what became of it ride the pass's line.
@@ -2377,16 +2381,13 @@ async fn fan_upsert_shaped(state: &NetworkState, node: &OverlayNode, epoch: u64,
             "overlay: reverse verdict delta — re-stamping the changed node's outgoing edges (D0)"
         );
         reverse = Some(
-            push_to_node(
-                state,
-                &node.node_ref,
+            push_stamped(state, node, &peers, reverse_rows, true, |upserts| {
                 ServerMsg::OverlayNetmapDelta {
                     epoch,
-                    upserts: reverse_rows,
+                    upserts,
                     removes: vec![],
-                },
-                true,
-            )
+                }
+            })
             .await,
         );
     }
@@ -2406,6 +2407,29 @@ async fn fan_upsert_shaped(state: &NetworkState, node: &OverlayNode, epoch: u64,
             "overlay: delta fanned out"
         );
     }
+}
+
+/// #5321 — push `rows`, about nodes that are all in `nodes`, to `to`, each with the relay
+/// verdict that its pair has at the push. Putting a list of rows together takes reads. A pin
+/// that comes back or ends meanwhile has told `to` before the list goes out, and an older
+/// verdict behind that word would stand until the next change of either row. So the stamp and
+/// the push are one step, and a caller has no place for a read between them. Of a pair's two
+/// rows the verdict takes what the caller read, as the rest of the list does.
+async fn push_stamped(
+    state: &NetworkState,
+    to: &OverlayNode,
+    nodes: &[OverlayNode],
+    mut rows: Vec<NetmapPeer>,
+    in_fan: bool,
+    msg: impl FnOnce(Vec<NetmapPeer>) -> ServerMsg,
+) -> Delivery {
+    let nodes: HashMap<_, _> = nodes.iter().filter_map(|n| Some((n.id?, n))).collect();
+    for row in &mut rows {
+        row.relay_strategy = nodes
+            .get(&row.node_id)
+            .and_then(|peer| server_relay_verdict(state, to, peer));
+    }
+    push_to_node(state, &to.node_ref, msg(rows), in_fan).await
 }
 
 /// #5309 — which of the nodes that the pair's rows mark an address for are in
@@ -3468,7 +3492,8 @@ pub struct ShapedNetmap {
 
 /// The full netmap ONE node receives: every live peer in `all` (self
 /// excluded), shaped for that node under the tenant's ACL posture, with the
-/// presence verdict from `reach` and the server's relay-tier verdict per edge.
+/// presence verdict from `reach`. The relay-tier verdict per edge is not in it:
+/// the join path sends with [`push_stamped`], which adds that last (#5321).
 ///
 /// This is the join path's shaping, verbatim (`handle_overlay_join` calls it),
 /// extracted in FR-84 D5a because the device's own listing
@@ -3503,18 +3528,14 @@ pub async fn shape_full_netmap(
         } else {
             None
         };
-        if let Some(mut p) = shape_peer(
+        peers.extend(shape_peer(
             &acl,
             &self_src,
             n,
             peer_src.as_ref(),
             is_reachable(reach, n),
             &live,
-        ) {
-            // U2 — the recipient's full-netmap edge is `self_node → n`.
-            p.relay_strategy = server_relay_verdict(state, self_node, n);
-            peers.push(p);
-        }
+        ));
     }
     ShapedNetmap {
         acl,

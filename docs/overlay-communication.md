@@ -175,7 +175,7 @@ together:
   node, and before it builds the netmap or fans the node, a join reads its
   owner's row (the agent's or the tunnel client's) and its org again, on the
   primary, and applies its start's two gates once more
-  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3837`,
+  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3858`,
   called at `:654`). A removed or missing owner row, one that cannot be read,
   or an archived org releases the node through the one writer above, and the
   join sends nothing else. An org that cannot be read admits, as at the start.
@@ -186,7 +186,7 @@ together:
   then releases the device's live node on that machine again, through the same
   writer (`crates/modules/network/src/hooks.rs:85`). It reads the node on the
   primary (`release_overlay_node_for`,
-  `crates/modules/network/src/overlay.rs:2059`) and normally finds none. A
+  `crates/modules/network/src/overlay.rs:2066`) and normally finds none. A
   failure there is logged at `warn` and the removal goes on; its answer stays
   the first release's lease. A tunnel client's removal tombstones its row
   before it releases (`end_tunnel_client`), and an archive sets the org's flag
@@ -1226,8 +1226,9 @@ flowchart TD
     either end's report stands, and not while the pair has an org relay session, whose link
     only a push would take down.
   - **How:** by the DERP verdict. An agent moves a live relay link by that only once the
-    peer answers over `/derp`. When the half hour is over, both ends get the verdict of
-    their own tier (`restamp_when_over`).
+    peer answers over `/derp`. Two seconds after the half hour, both ends get the verdict of
+    their own tier (`restamp_when_over`): an end counts its copy from when that arrived, so
+    the copy runs out one network trip behind the server's pin.
   - **To an end too old for a verdict:** by the pin itself, to both ends. It names the
     relay that it was for, which a verdict does not.
   - **At a join** of either end meanwhile, nothing is pushed: that end may have kept a live
@@ -1235,6 +1236,14 @@ flowchart TD
     again, as every ordinary one is.
   - **A relay request that crosses it** has its grant if it came first, with the verdict
     behind it, and the rest of the pin if it came second.
+- **The last word on a pair is the verdict that stands** (#5321, `push_stamped`,
+  `overlay.rs`). A node's netmap at its join, and the rows that it gets back after a change
+  of its own, take database reads to put together. A pin that comes back or ends meanwhile
+  tells the node before they go out. So the verdicts of such a list are read as it is sent,
+  with no read behind them. A verdict also takes in what the two rows say (addresses,
+  capability), and that is as old as the rest of the list: a peer whose own row changes
+  meanwhile can be in it as it was before, until the next change of either row, 20 minutes
+  at most.
 - **What that leaves.** A pin is the memory of one pod since its start: one that has
   restarted can neither end a pin nor bring it back, and a `/derp` that registers on the
   other pod brings back none. Nor does the end of an org relay session: only the next
@@ -1378,7 +1387,7 @@ them when the rule is compiled
 ([permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used)).
 Each compile (a node's netmap, a delta fan, the DERP allow table, an org-relay
 decision) reads the org's role ids once and reuses them for every node it resolves
-(`CompileRoles`, `crates/modules/network/src/overlay.rs:2886`), so a role the org
+(`CompileRoles`, `crates/modules/network/src/overlay.rs:2910`), so a role the org
 has deleted, or one of another org, never matches.
 
 When someone is given a role or loses one, or a role is deleted, the org's nodes are
