@@ -49,6 +49,11 @@ impl Machine for Device {
         !self.unsigned.iter().any(|f| f == file)
             && std::fs::read(file).is_ok_and(|bytes| bytes.starts_with(b"MZ ours"))
     }
+    /// What stands behind that is the version, and a program can have none.
+    fn version_of(&self, program: &Path) -> Option<String> {
+        let text = std::fs::read_to_string(program).ok()?;
+        Some(text.strip_prefix("MZ ours ")?.to_string())
+    }
     fn task_runs(&self) -> Result<Vec<String>, String> {
         self.task.clone()
     }
@@ -76,14 +81,15 @@ fn temp() -> (tempfile::TempDir, PathBuf) {
     (root, long)
 }
 
-/// The package's files in `folder`.
-fn install(folder: &Path) {
+/// The files of the package of `version` in `folder`.
+fn install(folder: &Path, version: &str) {
     std::fs::create_dir_all(folder).unwrap();
     for name in PACKAGE {
-        let body: &[u8] = match name.rsplit_once('.').unwrap().1 {
-            "exe" => b"MZ ours",
-            "dll" => b"MZ theirs",
-            _ => b"Roomler is distributed under a split licence.",
+        let body = match name {
+            "LICENSE.txt" => "Roomler is distributed under a split licence.".into(),
+            "README.txt" => "Roomler\n\nThis installer placed the daemon `roomlerd.exe` at:".into(),
+            _ if name.ends_with(".exe") => format!("MZ ours {version}"),
+            _ => "MZ theirs".into(),
         };
         std::fs::write(folder.join(name), body).unwrap();
     }
@@ -121,8 +127,8 @@ fn case() -> Case {
         root.join(r"Programs\Roomler"),
         root.join(r"chosen\Стара Roomler"),
     );
-    install(&own);
-    install(&old);
+    install(&own, "0.4.263");
+    install(&old, "0.4.261");
     let device = Device {
         path: path(&format!(
             r"%USERPROFILE%\bin;{};C:\Tools\;{}",
@@ -205,7 +211,7 @@ fn the_older_package_and_its_entry_go() {
 fn two_older_folders_go_in_one_update_and_a_type_stays() {
     let mut case = case();
     let second = case.root.join("second");
-    install(&second);
+    install(&second, "0.3.0-rc.453");
     case.device.path = UserPath {
         kind: SZ,
         ..path(&format!(
@@ -242,11 +248,17 @@ fn what_the_package_did_not_put_there_stays() {
 #[test]
 fn a_file_with_one_of_our_names_that_is_not_ours_stays() {
     let mut case = case();
-    std::fs::write(case.old.join("README.txt"), "how my tools work").unwrap();
-    std::fs::write(case.old.join("roomlerdw.exe"), "MZ somebody else's").unwrap();
+    let mine = [
+        ("README.txt", "How my tools work, and Roomler with them."),
+        ("LICENSE.txt", "My own licence. Not Roomler's."),
+        ("roomlerdw.exe", "MZ somebody else's"),
+    ];
+    for (name, text) in mine {
+        std::fs::write(case.old.join(name), text).unwrap();
+    }
     let line = case.run();
     let mut want: Vec<&str> = LIBRARIES.to_vec();
-    want.extend(["README.txt", "roomlerdw.exe"]);
+    want.extend(mine.map(|(name, _)| name));
     want.sort_unstable();
     assert_eq!(case.left(), want, "{line}");
 }
@@ -264,7 +276,7 @@ fn a_name_that_says_nothing_counts_as_somebody_elses_program() {
         modified_unix: 0,
     };
     for name in ["a.txt", "b.PDF", "x.exe.log", "roomler-desktop.exe.version"] {
-        assert!(!needs_the_libraries(&entry(name)), "{name}");
+        assert!(!can_be_a_program(&entry(name)), "{name}");
         // A link can be to anything, and one elsewhere is not looked into.
         let link = HeldEntry {
             is_link: true,
@@ -274,7 +286,7 @@ fn a_name_that_says_nothing_counts_as_somebody_elses_program() {
             is_here: false,
             ..entry(name)
         };
-        assert!(needs_the_libraries(&link) && needs_the_libraries(&elsewhere));
+        assert!(can_be_a_program(&link) && can_be_a_program(&elsewhere));
     }
     for name in [
         "tool.exe",
@@ -283,6 +295,7 @@ fn a_name_that_says_nothing_counts_as_somebody_elses_program() {
         "a.com",
         "a.pyd",
         "a.ocx",
+        "a.lnk",
         "a.txt.exe",
         "a.txt ",
         "txt",
@@ -292,25 +305,36 @@ fn a_name_that_says_nothing_counts_as_somebody_elses_program() {
         "tool.exe.old",
         "a.version",
     ] {
-        assert!(needs_the_libraries(&entry(name)), "{name:?}");
+        assert!(can_be_a_program(&entry(name)), "{name:?}");
     }
     let folder = HeldEntry {
         is_dir: true,
         ..entry("tools.exe")
     };
-    assert!(!needs_the_libraries(&folder));
+    assert!(!can_be_a_program(&folder));
 }
 
-/// A program of somebody else's in the folder can be what loads the libraries.
+/// A program of somebody else's in the folder can be what loads the libraries, and
+/// the folder's entry in PATH is what the person starts it by. Both stay, the entry
+/// as the last one, now and at every later update.
 #[test]
-fn the_libraries_stay_beside_somebody_elses_program() {
+fn somebody_elses_program_keeps_the_libraries_and_the_entry() {
     let mut case = case();
     std::fs::write(case.old.join("tool.exe"), "MZ somebody else's").unwrap();
-    let line = case.run();
     let mut want: Vec<&str> = LIBRARIES.to_vec();
     want.push("tool.exe");
     want.sort_unstable();
+    let (own, old) = (entry(&case.own), entry(&case.old));
+    let line = case.run();
     assert_eq!(case.left(), want, "{line}");
+    case.path_is(&[r"%USERPROFILE%\bin", r"C:\Tools\", &own, &old], &line);
+    assert!(line.contains("deleted LICENSE.txt"), "{line}");
+    assert!(
+        line.ends_with("its entry is behind the new one in PATH"),
+        "{line}"
+    );
+    assert_eq!((case.run().as_str(), case.writes()), ("", 1));
+    assert_eq!(case.left(), want);
 }
 
 #[test]
@@ -320,6 +344,35 @@ fn a_folder_that_does_not_prove_itself_is_left_whole() {
         case.device.unsigned.push(case.old.join(name));
         case.untouched("do not carry our signature");
     }
+}
+
+/// The packages from 0.4.262 on take no folder, so a `roomlerd.exe` of theirs in one
+/// is a copy that somebody made. One that does not say what it is can be the same.
+#[test]
+fn a_copy_of_a_later_release_is_left_whole() {
+    let copy = "of a release whose package takes no folder";
+    for (program, why) in [
+        ("MZ ours 0.4.262", copy),
+        ("MZ ours 0.4.263", copy),
+        ("MZ ours 1.0.0", copy),
+        (
+            "MZ ours",
+            "the version of its roomlerd.exe could not be read",
+        ),
+        (
+            "MZ ours next",
+            "the version of its roomlerd.exe could not be read",
+        ),
+    ] {
+        let mut case = case();
+        std::fs::write(case.old.join(DAEMON), program).unwrap();
+        case.untouched(why);
+    }
+    // The oldest release whose programs are signed.
+    let mut case = case();
+    std::fs::write(case.old.join(DAEMON), "MZ ours 0.3.0-rc.453").unwrap();
+    let line = case.run();
+    assert!(!case.old.exists(), "{line}");
 }
 
 /// `roomler.exe` deleted by hand is the first thing a person tries.
@@ -379,8 +432,9 @@ fn a_folder_another_account_may_use_keeps_its_files() {
     case.device.others = Ok(Some(Other::Account));
     let line = case.run();
     assert_eq!(case.left().len(), PACKAGE.len(), "{line}");
-    let own = entry(&case.own);
-    case.path_is(&[r"%USERPROFILE%\bin", r"C:\Tools\", &own], &line);
+    assert!(line.contains("as another account may use them"), "{line}");
+    let (own, old) = (entry(&case.own), entry(&case.old));
+    case.path_is(&[r"%USERPROFILE%\bin", r"C:\Tools\", &own, &old], &line);
 }
 
 /// A file that is open keeps the whole folder, behind the new one, and the next
@@ -413,11 +467,68 @@ fn an_open_file_keeps_the_folder_for_the_next_update() {
 
 #[test]
 fn a_path_that_cannot_be_written_is_said() {
-    let mut case = case();
-    case.device.path_closed = Some("Access is denied".into());
-    let line = case.run();
+    let mut whole = case();
+    whole.device.path_closed = Some("Access is denied".into());
+    let line = whole.run();
     assert!(line.contains("PATH keeps"), "{line}");
     assert!(line.contains("Access is denied"), "{line}");
+    // The same where the entry was to stay, but behind the new one.
+    let mut shared = case();
+    shared.device.path_closed = Some("Access is denied".into());
+    shared.device.others = Ok(Some(Other::Account));
+    let line = shared.run();
+    let stays = "its entry stays where it is in PATH: Access is denied";
+    assert!(line.ends_with(stays), "{line}");
+}
+
+fn junction(link: &Path, to: &Path) {
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([link, to])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+}
+
+/// The new package's own folder can lie behind a link, as in a profile that was
+/// moved to another disk, and PATH can name it by both names. By neither is it an
+/// older one, whatever version its programs state.
+#[test]
+fn the_new_package_behind_a_link_is_whole() {
+    let mut case = case();
+    let link = case.root.join("link");
+    junction(&link, case.own.parent().unwrap());
+    let real = case.own.clone();
+    install(&real, "0.4.261");
+    case.own = link.join(real.file_name().unwrap());
+    let launcher = case.own.join("roomlerdw.exe");
+    case.device.task = Ok(vec![launcher.display().to_string()]);
+    let both = format!("{};{}", entry(&real), entry(&case.own));
+    case.device.path = path(&both);
+    let line = case.run();
+    case.own_is_whole();
+    assert_eq!((line.as_str(), case.writes()), ("", 0));
+    // The real name alone is this package's too, and the old folder goes.
+    case.device.path = path(&format!("{};{}", entry(&case.old), entry(&real)));
+    let line = case.run();
+    case.own_is_whole();
+    assert!(!case.old.exists(), "{line}");
+    case.path_is(&[&entry(&real)], &line);
+}
+
+/// A drive that is not there is no fixed disk, nor is any that is not this
+/// computer's own.
+#[test]
+fn only_a_fixed_disk_has_a_candidate() {
+    let (_guard, here) = temp();
+    assert!(on_a_fixed_disk(&here));
+    let nowhere = ('A'..='Z')
+        .rev()
+        .map(|letter| PathBuf::from(format!(r"{letter}:\Tools\")))
+        .find(|folder| !folder.ancestors().last().unwrap().exists());
+    assert!(!on_a_fixed_disk(
+        &nowhere.expect("a letter without a drive")
+    ));
 }
 
 /// Through a junction the folder is somebody else's to choose, and can be on
@@ -426,13 +537,7 @@ fn a_path_that_cannot_be_written_is_said() {
 fn a_folder_behind_a_link_is_no_candidate() {
     let mut case = case();
     let link = case.root.join("link");
-    let made = std::process::Command::new("cmd")
-        .args(["/C", "mklink", "/J"])
-        .arg(&link)
-        .arg(case.old.parent().unwrap())
-        .output()
-        .unwrap();
-    assert!(made.status.success(), "{made:?}");
+    junction(&link, case.old.parent().unwrap());
     let through = link.join(case.old.file_name().unwrap());
     case.device.path = path(&format!("{};{}", entry(&through), entry(&case.own)));
     let before = case.device.path.clone();
@@ -441,15 +546,13 @@ fn a_folder_behind_a_link_is_no_candidate() {
     assert_eq!(case.device.path, before);
 }
 
-/// A reader of a file that shares everything and has an oplock on it which it
-/// never gives up: whoever opens the file waits, until the drop.
-struct Oplock {
+/// Another program that has a file open, until the drop.
+struct Busy {
     reader: Option<std::fs::File>,
     asked: Box<Asked>,
 }
 
-/// What `FSCTL_REQUEST_OPLOCK` reads, and what Windows writes until the
-/// reader's handle is closed.
+/// What the call reads, and what Windows writes until the handle is closed.
 #[repr(C)]
 struct Asked {
     question: [u32; 3],
@@ -457,11 +560,10 @@ struct Asked {
     overlapped: windows_sys::Win32::System::IO::OVERLAPPED,
 }
 
-impl Oplock {
-    /// Nobody opens the file before the holder has answered.
-    const EXCLUSIVE: u32 = 7;
-    /// Others may open it, to write too. Nobody deletes it before the answer.
-    const SHARED: u32 = 3;
+impl Busy {
+    /// The step comes no further when it reads the file, or when it deletes it.
+    const READ: u32 = 7;
+    const DELETED: u32 = 3;
 
     fn on(file: &Path, level: u32) -> Self {
         use std::os::windows::fs::OpenOptionsExt as _;
@@ -511,10 +613,10 @@ impl Oplock {
     }
 }
 
-impl Drop for Oplock {
+impl Drop for Busy {
     fn drop(&mut self) {
         drop(self.reader.take());
-        // The handle's end answers the request; its memory goes after that.
+        // Windows writes a last time then; the memory goes after that.
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
@@ -529,8 +631,8 @@ fn run_within(mut case: Case) -> Option<(Case, String)> {
     answer.recv_timeout(std::time::Duration::from_secs(10)).ok()
 }
 
-/// The step cut short after two seconds, with `level` held on `name`: how long it
-/// took, its line, what is left in the folder, and the texts written to PATH.
+/// The step with a bound of two seconds, and `name` open in another program: how
+/// long it took, its line, what is left in the folder, and the texts written to PATH.
 fn cut_short(name: &str, level: u32) -> (Duration, String, Vec<String>, Vec<String>) {
     let Case {
         _root,
@@ -539,7 +641,7 @@ fn cut_short(name: &str, level: u32) -> (Duration, String, Vec<String>, Vec<Stri
         mut device,
         ..
     } = case();
-    let _held = Oplock::on(&old.join(name), level);
+    let _open = Busy::on(&old.join(name), level);
     let written = device.written.clone();
     let started = Instant::now();
     let line = within(Duration::from_secs(2), move |say| {
@@ -550,15 +652,16 @@ fn cut_short(name: &str, level: u32) -> (Duration, String, Vec<String>, Vec<Stri
     (took, line.join("; "), names_in(&old), written)
 }
 
-/// A file whose holder never answers holds nothing up but the step, and that for
-/// its bound. Read for its signature, the folder has not proved itself: nothing
-/// goes. Held against its deletion, the entry is behind the new one already, and
-/// `roomlerd.exe` is there to prove the folder to the next update.
+/// Our program never waits long for another program that has a file open: the step
+/// ends at its bound, with its line. Where its programs could not be read, the folder
+/// has not proved itself and nothing goes. Where the step was at the files already,
+/// the entry is behind the new one, and `roomlerd.exe` is there to prove the folder
+/// to the next update.
 #[test]
-fn a_holder_that_never_answers_costs_the_bound_and_no_more() {
+fn a_file_open_elsewhere_costs_the_bound_and_no_more() {
     let short = "not done within 2 s";
     let again = "the next update looks again";
-    let (took, line, left, written) = cut_short("roomlerd.exe", Oplock::EXCLUSIVE);
+    let (took, line, left, written) = cut_short("roomlerd.exe", Busy::READ);
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert!(line.contains(short) && line.ends_with(again), "{line}");
     assert!(line.contains("Стара Roomler"), "{line}");
@@ -568,7 +671,7 @@ fn a_holder_that_never_answers_costs_the_bound_and_no_more() {
     );
     assert_eq!((left.len(), written.len()), (PACKAGE.len(), 0), "{line}");
 
-    let (took, line, left, written) = cut_short("msvcp140.dll", Oplock::SHARED);
+    let (took, line, left, written) = cut_short("msvcp140.dll", Busy::DELETED);
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert!(line.contains(short) && line.ends_with(again), "{line}");
     assert!(
@@ -580,8 +683,8 @@ fn a_holder_that_never_answers_costs_the_bound_and_no_more() {
     assert_eq!(written.len(), 1, "{written:?}");
     assert!(written[0].ends_with("Стара Roomler\\"), "{written:?}");
 
-    // The look before the first deletion waits for nobody.
-    let (took, line, left, written) = cut_short("wintun.dll", Oplock::EXCLUSIVE);
+    // The look before the first deletion never waits.
+    let (took, line, left, written) = cut_short("wintun.dll", Busy::READ);
     assert!(took < Duration::from_secs(2), "{took:?}");
     assert!(
         line.contains("wintun.dll in it cannot be deleted now"),
@@ -608,8 +711,8 @@ fn a_step_that_ends_is_not_waited_for() {
     assert!(started.elapsed() < Duration::from_secs(60));
 }
 
-/// Windows Installer waits for the launcher, so the launcher's bound is the
-/// longer one: the step's, and half a minute for its start and its end.
+/// The launcher's bound is the longer one: the step's, and half a minute for its
+/// start and its end.
 #[test]
 fn the_launcher_waits_a_little_longer_than_the_step() {
     let launcher = include_str!("../../roomlerdw/src/ends.rs");
@@ -622,29 +725,28 @@ fn the_launcher_waits_a_little_longer_than_the_step() {
     }
 }
 
-/// What the person put there is judged by its name. It is not opened: that
-/// would wait for whoever holds it, and fetch it from a cloud.
+/// What the person put there is judged by its name. It is not opened: that would
+/// fetch it from a cloud.
 #[test]
 fn the_persons_own_files_are_never_opened() {
     let case = case();
     let mine = ["notes.txt", "photo.JPG", "tool.exe", "data.bin", "Makefile"];
-    let held: Vec<Oplock> = mine
+    let open: Vec<Busy> = mine
         .iter()
         .map(|name| {
             let file = case.old.join(name);
             std::fs::write(&file, "MZ mine").unwrap();
-            Oplock::on(&file, Oplock::EXCLUSIVE)
+            Busy::on(&file, Busy::READ)
         })
         .collect();
     let ended = run_within(case);
     let opened: Vec<&str> = mine
         .into_iter()
-        .zip(&held)
-        .filter_map(|(name, held)| held.was_opened().then_some(name))
+        .zip(&open)
+        .filter_map(|(name, open)| open.was_opened().then_some(name))
         .collect();
-    // Let go before anything can end the test: the folder's own removal would
-    // wait for them.
-    drop(held);
+    // Closed before anything can end the test, and with it the folder.
+    drop(open);
     assert_eq!(opened, [""; 0]);
     let (case, line) = ended.expect("the step ends");
     let mut want: Vec<&str> = LIBRARIES.into_iter().chain(mine).collect();
@@ -742,16 +844,20 @@ fn the_files_are_those_of_the_per_user_package() {
             rest.split_once('\'').unwrap().0
         })
         .collect();
-    let mut known: Vec<&str> = PROGRAMS.into_iter().chain(LIBRARIES).chain(TEXTS).collect();
+    let texts = TEXTS.map(|(name, _)| name);
+    let mut known: Vec<&str> = PROGRAMS.into_iter().chain(LIBRARIES).chain(texts).collect();
     shipped.sort_unstable();
     known.sort_unstable();
     assert_eq!(known, shipped);
-    for text in [
+    let sources = [
         include_str!("../../../LICENSE"),
         include_str!("../packaging/windows/README.txt"),
-    ] {
-        assert!(text.contains("Roomler"));
+    ];
+    for ((name, words), text) in TEXTS.into_iter().zip(sources) {
+        assert!(text.contains(words), "{name}");
     }
+    // What proves the folder to the next update is the last to go.
+    assert_eq!(PROGRAMS.last(), Some(&DAEMON));
 }
 
 /// The step is the MSI's last word: after the commit, as the person, and its

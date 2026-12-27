@@ -918,7 +918,7 @@ fn known_beside(dir: &std::path::Path, own: &str, versions: &'static ExeVersions
 /// `version.dll` to what the SYSTEM service loads. `None` when it states
 /// none or cannot be read.
 #[cfg(target_os = "windows")]
-fn exe_version(exe: &std::path::Path) -> Option<String> {
+pub(crate) fn exe_version(exe: &std::path::Path) -> Option<String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
     use windows_sys::Win32::System::LibraryLoader::{

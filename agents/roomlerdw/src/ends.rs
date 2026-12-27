@@ -110,13 +110,13 @@ pub fn supervise_wanted(value: Option<&OsStr>) -> bool {
 /// equality like the daemon's run.
 pub const OLD_FOLDER_STEP: &str = "clean-old-folder";
 
-/// How long the launcher waits for [`OLD_FOLDER_STEP`], the one verb it does not
-/// wait for without end. Windows Installer waits for the launcher, and every other
-/// installation for Windows Installer, while the step opens files that another
-/// program can hold for as long as it likes. The step ends itself after 60 s
-/// (`old_folder::BOUND` in `roomlerd`), but Windows cannot always end a process
-/// that is waiting for a file. The 30 s on top are for its start, when a scanner
-/// reads the freshly written `roomlerd.exe` first, and for its end.
+/// How long the launcher waits for [`OLD_FOLDER_STEP`], the one verb with a bound.
+/// Our program never waits long for another program that has a file open: the step
+/// has 60 s (`old_folder::BOUND` in `roomlerd`).
+///
+/// The 30 s on top are for what the step's own clock does not see: the start of a
+/// freshly written `roomlerd.exe`, which a scanner reads first, and its end. A test
+/// there holds the two numbers together.
 pub const OLD_FOLDER_BOUND: Duration = Duration::from_secs(90);
 
 /// Is this [`OLD_FOLDER_STEP`], and nothing else?

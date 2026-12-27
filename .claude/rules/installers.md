@@ -230,8 +230,9 @@ paths:
 
 ⚠️ **`CleanOldFolder` stays a commit action, and deletes only what proves to be ours** (#5330).
 - Deferred, it would delete the old version that a rollback needs.
-- No per-user component has a file for its key path, so Windows Installer has no record of a folder chosen by hand (up to 0.4.261). The old package's own `PATH` entry names it, and our signature proves it.
-- Windows Installer waits for it, and an open can wait for a file's holder without end: every call of the step stays inside its bound, and the launcher's (60 s, 90 s).
+- No per-user component has a file for its key path, so Windows Installer has no record of a folder chosen by hand (up to 0.4.261). The old package's own `PATH` entry names it, and our signature on a `roomlerd.exe` older than 0.4.262 proves it.
+- What could not be read counts as somebody else's: it is left alone. The next release cannot take back what this step deleted.
+- Every call of the step stays inside its bound, and the launcher's (60 s, 90 s).
 
 ⚠️ **Nothing a custom action starts proves a policy allows a file.**
 - The installer's token is `SANDBOX_INERT`, which AppLocker does not check: the blocked launcher ran every action, with MSI exit 0, and the task it registered could not start (`0x800704EC`).

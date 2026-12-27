@@ -36,7 +36,8 @@ function Save-Published([string]$version, [string]$sha256) {
   $path
 }
 
-# This branch's per-user MSI as a later release, with $more changed in it.
+# This branch's per-user MSI as a later release, with $more changed in it. Its programs
+# are the same files, which state this build's own version.
 function New-Build([string]$version, [string]$name, [string[]]$more) {
   $path = Join-Path $share $name
   Copy-Item -LiteralPath $script:branch -Destination $path -Force
@@ -68,6 +69,19 @@ function Get-UserPath($who) {
   if (-not $key) { throw 'an account''s PATH cannot be read: its hive is not loaded' }
   try { "$($key.GetValue('Path', '', 'DoNotExpandEnvironmentNames'))" } finally { $key.Close() }
 }
+# This account's PATH in the registry's own form: [Environment] would write it as plain
+# text, in which Windows fills no variable in.
+function Set-UserPath([string[]]$entries) {
+  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+  try { $key.SetValue('Path', ($entries -join ';'), 'ExpandString') } finally { $key.Close() }
+}
+# What an update may not change of it: the value's type, and every entry that is not of a
+# folder called Roomler, as it is written and in its order.
+function Get-RestOfPath {
+  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+  try { $kind = $key.GetValueKind('Path') } finally { $key.Close() }
+  "${kind}: $(@((Get-UserPath) -split ';' | Where-Object { $_ -and $_ -notlike '*Roomler*' }) -join ';')"
+}
 function Get-OurEntries { @((Get-UserPath) -split ';' | Where-Object { $_ -like '*Roomler*' }) }
 function Get-Files([string]$folder) {
   @(Get-ChildItem -LiteralPath $folder -Recurse -Force -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName.Substring($folder.Length + 1) } | Sort-Object)
@@ -79,14 +93,20 @@ function Get-Sums([string]$folder) {
 # the daemon fetches beside itself.
 function Get-Others([string]$folder) { @(Get-Files $folder | Where-Object { $package -notcontains $_ }) }
 function Get-OthersSums([string]$folder) { (Get-Others $folder | ForEach-Object { "$_ $((Get-FileHash -LiteralPath (Join-Path $folder $_)).Hash)" }) -join "`n" }
-# What `roomler` is in a window opened now, and what it says of its version.
-function Get-InNewWindow {
+# $what with the PATH of a window opened now.
+function Use-NewWindow([scriptblock]$what) {
   $was = $env:PATH
   try {
     $env:PATH = [Environment]::ExpandEnvironmentVariables("$([Environment]::GetEnvironmentVariable('PATH', 'Machine'));$(Get-UserPath)")
+    & $what
+  } finally { $env:PATH = $was }
+}
+# What `roomler` is there, and what it says of its version.
+function Get-InNewWindow {
+  Use-NewWindow {
     $first = @(cmd /d /c where roomler 2>$null)[0]
     if ($first) { "$first $(& $first --version 2>$null | Select-Object -First 1)" } else { 'nothing' }
-  } finally { $env:PATH = $was }
+  }
 }
 
 function Test-New([string]$label) {
@@ -128,8 +148,11 @@ function Write-StepLine([string]$label) {
   $script:stepMs = if ("$new" -match 'elapsed_ms=(\d+)') { [int]$Matches[1] } else { $null }
 }
 function Update([string]$label, [string]$msi) {
+  $rest = Get-RestOfPath
   Invoke-Msi '/i' $msi (Join-Path $logDir "$label.log") ''
   Write-StepLine $label
+  $now = Get-RestOfPath
+  if ($now -cne $rest) { Add-Wrong "${label}: the rest of PATH was '$rest', and is '$now'" }
 }
 # The end of a cell. What it left is said, and then taken away: the next one starts clean.
 function Uninstall([string]$label, [string]$msi) {
@@ -139,8 +162,7 @@ function Uninstall([string]$label, [string]$msi) {
 }
 function Clear-Cell {
   Remove-Item -LiteralPath $f -Recurse -Force -ErrorAction SilentlyContinue
-  $others = @((Get-UserPath) -split ';' | Where-Object { $_ -notlike '*Roomler*' })
-  [Environment]::SetEnvironmentVariable('PATH', ($others -join ';'), 'User')
+  Set-UserPath @((Get-UserPath) -split ';' | Where-Object { $_ -notlike '*Roomler*' })
 }
 function Get-Daemon([string]$folder) {
   @(Get-CimInstance Win32_Process -Filter "Name='roomlerd.exe' OR Name='roomlerdw.exe'" -OperationTimeoutSec 60 | Where-Object { $_.ExecutablePath -like "$folder\*" })
@@ -153,6 +175,8 @@ if ($branch.Count -ne 1) { throw 'want the per-user MSI of the FR-133 step' }
 $branch = $branch[0].FullName
 if (Test-Path -LiteralPath $own) { throw "$own is there before the first run" }
 if (@(Get-OurEntries)) { throw "PATH names Roomler before the first run: $(Get-OurEntries)" }
+# An entry with a variable in it, whatever the runner's PATH has.
+Set-UserPath (@('%USERPROFILE%\smoke-5330') + ((Get-UserPath) -split ';'))
 $p260 = Save-Published '0.4.260' '14803259e9de7b6ee19c5a74510e341b38f1f5b8cb8ff5e1aaa32acc0232b1f7'
 $p261 = Save-Published '0.4.261' 'fa3466107632027da1b4b9c7c280b446a06a96e7292322876ae92f56b39fd19f'
 $p262 = Save-Published '0.4.262' '8ca0683a657baac21f8b47c99c4bb57239bac009e82580430ecff13ef01113f3'
@@ -178,6 +202,11 @@ $tooEarly = New-Build '0.4.9401' 'too-early.msi' @(
   "INSERT INTO ``CustomAction`` (``Action``, ``Type``, ``Source``, ``Target``) VALUES ('FailHere', $fail, 'roomlerdw_exe', 'no-such-verb')",
   "INSERT INTO ``InstallExecuteSequence`` (``Action``, ``Condition``, ``Sequence``) VALUES ('FailHere', 'NOT (REMOVE=`"ALL`")', $last)"
 )
+# The step ahead of the task's registration.
+$aheadOfTheTask = New-Build '0.4.9401' 'ahead-of-the-task.msi' @(
+  "UPDATE ``CustomAction`` SET ``Type``=$($type -band -bnot 512) WHERE ``Action``='CleanOldFolder'",
+  "UPDATE ``InstallExecuteSequence`` SET ``Sequence``=$($last - 1) WHERE ``Action``='CleanOldFolder'"
+)
 # This build without the step.
 $without = New-Build '0.4.9401' 'without.msi' @("DELETE FROM ``InstallExecuteSequence`` WHERE ``Action``='CleanOldFolder'")
 
@@ -198,6 +227,10 @@ Write-Host "old-1: this build says '$says'"
 #    0.4.260 in the folder and 0.4.262 over it, the control, and then the update from 0.4.262.
 Update 'old-2-a-remainder' $next
 Test-Clean 'old-2-a-remainder' $f @()
+# Kept for the cells below: this build's programs, which nobody has signed.
+$copies = "$base\copies"
+New-Item -ItemType Directory -Path $copies | Out-Null
+Copy-Item -LiteralPath $own -Destination "$copies\unsigned" -Recurse
 Uninstall 'old-2-uninstall' $next
 $f = "$base\2\Roomler"
 Install-Old 'old-2-published' $p260 $f
@@ -207,9 +240,71 @@ $left = Get-Files $f
 Write-Host "old-2: over the published 0.4.262, $f holds $($left.Count) files, PATH, ours: $((Get-OurEntries) -join ';'), and a new window starts '$window'"
 if ($left.Count -ne $package.Count) { throw "CONTROL FAILED: the published update left $($left -join ', ')" }
 if ($window -notlike "$f\roomler.exe *0.4.260*") { throw "CONTROL FAILED: the published update leaves a new window with '$window'" }
+# Beside it, four folders in PATH, in the form the package writes, with a roomlerd.exe that
+# does not prove them: this build's own; the old one with a byte changed, so that its
+# signature is broken; a program of another publisher's by that name; and ours of 0.4.262,
+# whose package takes no folder, so somebody copied it. No roomler.exe is in them, which a
+# new window would find.
+Copy-Item -LiteralPath $f -Destination "$copies\changed" -Recurse
+$file = [IO.File]::Open("$copies\changed\roomlerd.exe", 'Open', 'ReadWrite')
+try { $file.Position = 0x4E; $byte = $file.ReadByte(); $file.Position = 0x4E; $file.WriteByte($byte -bxor 0x20) } finally { $file.Close() }
+Copy-Item -LiteralPath $f -Destination "$copies\theirs" -Recurse
+Copy-Item -LiteralPath (Get-Process -Id $PID).Path -Destination "$copies\theirs\roomlerd.exe" -Force
+Copy-Item -LiteralPath $own -Destination "$copies\later" -Recurse
+$whyNot = [ordered]@{
+  unsigned = 'its programs do not carry our signature'
+  changed  = 'its programs do not carry our signature'
+  theirs   = 'its programs do not carry our signature'
+  later    = 'its roomlerd.exe is of a release whose package takes no folder'
+}
+$are = foreach ($name in $whyNot.Keys) {
+  Remove-Item -LiteralPath "$copies\$name\roomler.exe"
+  $program = "$copies\$name\roomlerd.exe"; $signed = Get-AuthenticodeSignature -LiteralPath $program
+  "${name}: $($signed.Status)$(if ($signed.Status -eq 'Valid') { if ($signed.SignerCertificate.Subject -like '*CN=G ROX LTD*') { ', ours' } else { ', another''s' } }), $((Get-Item -LiteralPath $program).VersionInfo.ProductVersion)"
+}
+Write-Host "old-2: the roomlerd.exe of four more folders in PATH: $($are -join ' | ')"
+if ($are[0] -notlike 'unsigned: NotSigned, *' -or $are[1] -notlike 'changed: HashMismatch, 0.4.260*' -or
+  $are[2] -notlike "theirs: Valid, another's, *" -or $are[3] -notlike 'later: Valid, ours, 0.4.262*') { throw "old-2: these programs are not what the cell wants them to be: $($are -join ' | ')" }
+$sums = @{}; foreach ($name in $whyNot.Keys) { $sums[$name] = Get-Sums "$copies\$name" }
+$path = (Get-UserPath) -split ';'
+Set-UserPath (@($whyNot.Keys | ForEach-Object { "$copies\$_\" }) + $path)
 Update 'old-2-published-remainder' $new
 Test-Clean 'old-2-published-remainder' $f @()
+foreach ($name in $whyNot.Keys) {
+  $folder = "$copies\$name"
+  if ((Get-Sums $folder) -ne $sums[$name]) { Add-Wrong "old-2: $folder is not whole: $(Get-Files $folder)" }
+  if ((Get-UserPath) -split ';' -notcontains "$folder\") { Add-Wrong "old-2: PATH has lost $folder\" }
+  if ($script:said -notlike "*$folder\ is left as it is: $($whyNot[$name])*") { Add-Wrong "old-2: the log does not say of $folder that $($whyNot[$name])" }
+}
+Write-Host "old-2: the four folders hold $(($whyNot.Keys | ForEach-Object { (Get-Files "$copies\$_").Count }) -join ', ') files"
+Set-UserPath ((Get-UserPath) -split ';' | Where-Object { $_ -notlike "$copies\*" })
+Remove-Item -LiteralPath $copies -Recurse -Force -ErrorAction SilentlyContinue
 Uninstall 'old-2-published-uninstall' $new
+
+# Where the task still starts Roomler from the old folder, the folder is left alone. The
+# task is registered again by every update, so here the step comes right before that.
+$f = "$base\2-task\Roomler"
+Install-Old 'old-2-task' $p261 $f
+$before = Get-Sums $f
+Update 'old-2-task-update' $aheadOfTheTask
+$entries = (Get-OurEntries) -join ';'
+Write-Host "old-2-task-update: PATH, ours: $entries; $f holds $((Get-Files $f).Count) files"
+if ((Get-Sums $f) -ne $before) { Add-Wrong "old-2-task-update: the task starts Roomler from $f, and it is not whole: $(Get-Files $f)" }
+if ($entries -ne "$f\;$own\") { Add-Wrong "old-2-task-update: PATH has '$entries', want '$f\;$own\'" }
+if ($script:said -notlike "*$f\ is left as it is: the account's task still starts Roomler from it*") { Add-Wrong 'old-2-task-update: the log does not say that the task still starts Roomler from the folder' }
+# The update after it, with a program of the person's own in the folder by now. That stays,
+# with the libraries it may need, and a new window still finds it.
+Set-Content -LiteralPath "$f\tool.cmd" -Value '@echo mine' -Encoding ascii
+Update 'old-2-tool' $next
+$entries = (Get-OurEntries) -join ';'; $left = (Get-Files $f) -join ', '
+$tool = "$(Use-NewWindow { cmd /d /c tool 2>$null })".Trim()
+Write-Host "old-2-tool: PATH, ours: $entries; $f holds $left; its tool in a new window says '$tool'"
+if ($left -ne ((@('tool.cmd') + ($package -like '*.dll') | Sort-Object) -join ', ')) { Add-Wrong "old-2-tool: $f holds '$left', want the person's program and the four libraries" }
+if ($entries -ne "$own\;$f\") { Add-Wrong "old-2-tool: PATH has '$entries', want the new folder and then $f\" }
+if ($tool -ne 'mine') { Add-Wrong "old-2-tool: the person's program in $f says '$tool' in a new window, want 'mine'" }
+Test-New 'old-2-tool'
+Set-UserPath ((Get-UserPath) -split ';' | Where-Object { $_ -ne "$f\" })
+Uninstall 'old-2-tool-uninstall' $next
 
 # 3. A failed update leaves the old version whole: every byte, PATH, and what a new window
 #    starts. The control: with the step before the commit, the same failure costs the old
@@ -327,7 +422,7 @@ Remove-Item -LiteralPath $config -Recurse -Force
 
 # 4. Something still uses the old folder: all of it stays, behind the new one, and the next
 #    update looks again. First its daemon, up and hung, so that the update cannot stop it.
-#    Then one file, open. Then one that whoever opens it has to wait for. Then nothing.
+#    Then one file, open in another program, in one way and in two others. Then nothing.
 #    A folder that could not be looked into (-Unread) has not proved to be ours. Its entry is
 #    not moved, and a new window goes on starting the old version: the one case in which it does.
 function Test-Kept([string]$label, [string]$before, [switch]$Unread) {
@@ -358,16 +453,13 @@ foreach ($p in $hung) { $p.Kill(); $null = $p.WaitForExit(10000) }
 $open = [IO.File]::Open("$f\wintun.dll", 'Open', 'Read', 'Read')
 try { Update 'old-4-open' $next; Test-Kept 'old-4-open' $before } finally { $open.Close() }
 
-# An exclusive oplock (level 7): whoever opens the file waits until its holder lets go of it, and this
-# holder never does. A cloud client or a server for shared folders holds files like that.
-# The installation may not wait for it, so the step has a bound (60 s). The launcher that
-# Windows Installer waits for has its own (90 s), for a step that cannot even end: here it
-# is suspended while it waits. After 150 s the cell lets go of everything, which is a
-# failure.
+# Our program never waits long for another program that has a file open: the step has 60 s,
+# and its launcher answers after 90 s, for which the step is suspended here. After 150 s
+# the cell closes the file itself, which is a failure.
 Add-Type -TypeDefinition @'
 using System; using System.ComponentModel; using System.Runtime.InteropServices; using System.Threading;
 namespace Smoke {
-  public sealed class Oplock : IDisposable {
+  public sealed class Busy : IDisposable {
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint how, uint flags, IntPtr template);
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -378,9 +470,9 @@ namespace Smoke {
     readonly DateTime since = DateTime.UtcNow;
     readonly Timer timer;
     IntPtr file;
-    public bool LetGoLate { get; private set; }
+    public bool Late { get; private set; }
     public string Asked { get; private set; }
-    public Oplock(string path, int seconds, int level) {
+    public Busy(string path, int seconds, int level) {
       for (int i = 0; i < 256; i++) Marshal.WriteByte(memory, i, 0);
       file = CreateFileW(path, 0x80000000, 7, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
       if (file == new IntPtr(-1)) throw new Win32Exception();
@@ -388,15 +480,14 @@ namespace Smoke {
       Marshal.WriteIntPtr(memory, 128 + 24, answered.SafeWaitHandle.DangerousGetHandle());
       bool done = DeviceIoControl(file, 0x90240, memory, 12, memory + 64, 24, IntPtr.Zero, memory + 128);
       int error = Marshal.GetLastWin32Error();
-      if (done || error != 997) throw new Win32Exception(error, "the oplock was not granted: " + error);
+      if (done || error != 997) throw new Win32Exception(error, "the file is not as the cell wants it: " + error);
       ThreadPool.RegisterWaitForSingleObject(answered, (s, late) => Note(), null, -1, true);
-      timer = new Timer(s => { LetGoLate = file != IntPtr.Zero; Dispose(); }, null, seconds * 1000, -1);
+      timer = new Timer(s => { Late = file != IntPtr.Zero; Dispose(); }, null, seconds * 1000, -1);
     }
     void Note() {
       lock (gate) {
         if (file == IntPtr.Zero || Asked != null) return;
-        Asked = String.Format("after {0:n0} s somebody opened it, which leaves its holder the level {1} and needs its answer: {2}",
-          (DateTime.UtcNow - since).TotalSeconds, Marshal.ReadInt32(memory, 64 + 8), (Marshal.ReadInt32(memory, 64 + 12) & 1) != 0);
+        Asked = String.Format("the step came to it after {0:n0} s", (DateTime.UtcNow - since).TotalSeconds);
       }
     }
     readonly object gate = new object();
@@ -410,8 +501,8 @@ namespace Smoke {
   }
 }
 '@
-function Update-Held([string]$label, [string]$msi, [string]$file, [int]$most, [int]$Level = 7, [switch]$Suspended) {
-  $held = [Smoke.Oplock]::new("$f\$file", 150, $Level)
+function Update-Busy([string]$label, [string]$msi, [string]$file, [int]$most, [int]$Level = 7, [switch]$Suspended) {
+  $busy = [Smoke.Busy]::new("$f\$file", 150, $Level)
   $watch = if ($Suspended) {
     Start-ThreadJob {
       $end = [DateTime]::UtcNow.AddSeconds(150)
@@ -427,11 +518,11 @@ function Update-Held([string]$label, [string]$msi, [string]$file, [int]$most, [i
     }
   }
   $clock = [Diagnostics.Stopwatch]::StartNew()
-  try { Update $label $msi } finally { $took = [int]$clock.Elapsed.TotalSeconds; $held.Dispose() }
-  Write-Host "${label}: $took s with an oplock on ${file}: $(if ($held.Asked) { $held.Asked } else { 'nobody opened it' })"
-  if (-not $held.Asked) { throw "${label}: nobody opened $file, so this cell proves nothing" }
-  if ($held.LetGoLate) { Add-Wrong "${label}: the update did not end while $file was held, for 150 s" }
-  elseif ($took -gt $most) { Add-Wrong "${label}: the update took $took s while $file was held, want at most $most s" }
+  try { Update $label $msi } finally { $took = [int]$clock.Elapsed.TotalSeconds; $busy.Dispose() }
+  Write-Host "${label}: $took s with $file open in another program: $(if ($busy.Asked) { $busy.Asked } else { 'the step never came to it' })"
+  if (-not $busy.Asked) { throw "${label}: the step never came to $file, so this cell proves nothing" }
+  if ($busy.Late) { Add-Wrong "${label}: the update did not end within 150 s" }
+  elseif ($took -gt $most) { Add-Wrong "${label}: the update took $took s, want at most $most s" }
   if ($watch) {
     $end = Receive-Job $watch -Wait -AutoRemoveJob
     Write-Host "${label}: the suspended step: $end"
@@ -440,17 +531,17 @@ function Update-Held([string]$label, [string]$msi, [string]$file, [int]$most, [i
   $answer = @(Select-String -LiteralPath (Join-Path $logDir "$label.log") -SimpleMatch 'CustomAction CleanOldFolder returned')
   if ($answer) { Add-Wrong "${label}: the step did not answer 0: $($answer[0].Line)" }
 }
-# To read it, for its signature. Then the same, and the step cannot end. Then to delete it.
-Update-Held 'old-4-read' $kept[0] 'roomlerd.exe' 80
+# Where the step reads it, for its signature. Then the same, with the step suspended. Then
+# where it looks whether the files are in use.
+Update-Busy 'old-4-read' $kept[0] 'roomlerd.exe' 80
 Test-Kept 'old-4-read' $before -Unread
 if ($script:said -notlike "*$f\: not done within 60 s*its entry in PATH was not moved, so a new window can still start the old version*") { Add-Wrong 'old-4-read: the line in the log does not say that the entry was left' }
-Update-Held 'old-4-stuck' $kept[1] 'roomlerd.exe' 110 -Suspended
+Update-Busy 'old-4-stuck' $kept[1] 'roomlerd.exe' 110 -Suspended
 Test-Kept 'old-4-stuck' $before -Unread
-Update-Held 'old-4-delete' $kept[2] 'wintun.dll' 80
+Update-Busy 'old-4-delete' $kept[2] 'wintun.dll' 80
 Test-Kept 'old-4-delete' $before
-# A shared one (level 3) lets everybody open the file, and nobody delete it: the step finds
-# that out half way. A new window starts the new version all the same.
-Update-Held 'old-4-half' $kept[3] 'msvcp140.dll' 80 -Level 3
+# Where it deletes, half way through. A new window starts the new version all the same.
+Update-Busy 'old-4-half' $kept[3] 'msvcp140.dll' 80 -Level 3
 $left = Get-Files $f
 Write-Host "old-4-half: PATH, ours: $((Get-OurEntries) -join ';'); $f holds $($left -join ', ')"
 if ($left -notcontains 'roomlerd.exe' -or $left -contains 'wintun.dll') { Add-Wrong "old-4-half: want the folder half empty, and roomlerd.exe there to prove it: $($left -join ', ')" }
@@ -458,15 +549,14 @@ if (((Get-OurEntries) -join ';') -ne "$own\;$f\") { Add-Wrong "old-4-half: PATH 
 Test-New 'old-4-half'
 if ($script:said -notlike '*its entry is behind the new one in PATH*') { Add-Wrong 'old-4-half: the line in the log does not say where the entry is' }
 
-# Nobody holds anything any more: the next update takes the files. PATH also names a link
+# Nothing is in use any more: the next update takes the files. PATH also names a link
 # to a shared folder that does not answer (an address of RFC 5737's, which is nobody's), in
 # the form the package writes. It is not followed: asking the network takes some 20 s.
 $link = "$base\link"
 cmd /d /c mklink /D $link '\\192.0.2.1\share' | Out-Null
-$path = Get-UserPath
-[Environment]::SetEnvironmentVariable('PATH', "$link\;$path", 'User')
+Set-UserPath (@("$link\") + ((Get-UserPath) -split ';'))
 Update 'old-4-later' $later
-[Environment]::SetEnvironmentVariable('PATH', ((Get-UserPath) -split ';' | Where-Object { $_ -ne "$link\" }) -join ';', 'User')
+Set-UserPath ((Get-UserPath) -split ';' | Where-Object { $_ -ne "$link\" })
 cmd /d /c rmdir $link | Out-Null
 Write-Host "old-4-later: with a link to a shared folder in PATH the step took $script:stepMs ms"
 if ($null -eq $script:stepMs -or $script:stepMs -gt 10000) { Add-Wrong "old-4-later: the step took '$script:stepMs' ms, so it followed the link" }
@@ -512,8 +602,9 @@ try {
   $null = Start-Theirs 'old-5-uninstall' '/x' $new ''
 
   # 6. One folder for two accounts, where each may change what the other wrote. The update
-  #    of one takes its entry and leaves the files: the other's Roomler can be the one
-  #    there. The other's own update then finds nobody else's, and takes them.
+  #    of one leaves the files, as the other's Roomler can be the one there, and its own
+  #    entry behind the new one. The other's own update then finds nobody else's, and takes
+  #    the files. The first account keeps an entry for a folder that is gone.
   $f = "$base\6\Roomler"
   New-Item -ItemType Directory -Path "$base\6" | Out-Null
   icacls "$base\6" /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
@@ -522,7 +613,9 @@ try {
   $before = Get-Sums $f
   Update 'old-6-update' $new
   if ((Get-Sums $f) -ne $before) { Add-Wrong "old-6-update: $f can be another account's, and it is not whole: '$(Get-Files $f)'" }
-  if (((Get-OurEntries) -join ';') -ne "$own\") { Add-Wrong "old-6-update: PATH has '$(Get-OurEntries)', want one entry of ours" }
+  Write-Host "old-6-update: PATH, ours: $((Get-OurEntries) -join ';')"
+  if (((Get-OurEntries) -join ';') -ne "$own\;$f\") { Add-Wrong "old-6-update: PATH has '$(Get-OurEntries)', want the new folder and then $f\" }
+  if ($script:said -notlike '*its files stay, as another account may use them; its entry is behind the new one in PATH*') { Add-Wrong 'old-6-update: the log does not say that the files and the entry stay' }
   Test-New 'old-6-update'
   $r = Start-Theirs 'old-6-still-theirs' '' '' ''
   Test-Theirs 'old-6-still-theirs' $r "$f\" "$f\roomler.exe roomler 0.4.261"
@@ -530,6 +623,7 @@ try {
   Test-Theirs 'old-6-theirs-update' $r "$own2\" "$own2\roomler.exe $says"
   if (Test-Path -LiteralPath $f) { Add-Wrong "old-6-theirs-update: $f is still there, with '$(Get-Files $f)'" }
   Test-New 'old-6-theirs-update'
+  Set-UserPath ((Get-UserPath) -split ';' | Where-Object { $_ -ne "$f\" })
   $null = Start-Theirs 'old-6-theirs-uninstall' '/x' $new ''
   Uninstall 'old-6-uninstall' $new
 } finally {

@@ -1582,56 +1582,66 @@ window started the old version. That the removal runs late (#3292, above) has no
 
 The new package puts it right after its commit (`CleanOldFolder` in `agents/roomlerd/wix/main.wxs`,
 `roomlerd clean-old-folder`, `agents/roomlerd/src/old_folder.rs`). It runs on every per-user install and
-update, so it also takes what an earlier update left. An update that fails never gets to it.
+update, so it also takes what an earlier update left. An update that fails never gets to it. Where Windows is set
+to install without rollback, it runs no such step, and the old folder stays.
 **It counts from the first update TO a release that has it**, from 0.4.262 as from an older one, because the new
 package carries it and not the one being replaced.
 
 ```mermaid
 flowchart TD
-    P["the account's own PATH: an entry in the form<br/>Windows Installer writes, X:\\…\\"] --> F{"a roomlerd.exe there,<br/>signed by our publisher?"}
-    F -->|no| L["nothing is touched"]
+    P["the account's own PATH: an entry in the form<br/>Windows Installer writes, X:\\…\\"] --> F{"a roomlerd.exe there, signed by<br/>our publisher, older than 0.4.262?"}
+    F -->|"no, or it cannot be read"| L["nothing is touched"]
     F -->|yes| T{"does the account's task still start Roomler<br/>from it, or is the per-machine package in it?"}
     T -->|"yes, or it cannot be read"| L
     T -->|no| O{"can another account's<br/>Roomler be in it?"}
-    O -->|yes| E["the entry goes, the files stay"]
+    O -->|yes| E["the files stay, and the entry<br/>goes behind the new one"]
+    O -->|"it cannot be read"| L
     O -->|no| M["the entry goes behind the new one"]
     M --> H{"is one of our files in use?"}
     H -->|yes| B["the files stay;<br/>the next update looks again"]
-    H -->|no| D["our files go, then the folder<br/>if it is empty, then the entry"]
+    H -->|no| D["our files go, then the folder if it is empty,<br/>then the entry, unless a program of<br/>somebody else's is still there"]
 ```
 
 - **Where the folder is learnt from.** From the entry the old package wrote into this account's `PATH`
   (`HKCU\Environment`): a full path with a `\` at its end. It is the one record of the folder that outlives
   the update. An entry a person typed, without the `\` or with a variable in it, is not looked at.
 - **What proves the folder.** Its `roomlerd.exe`, and its `roomler.exe` if it has one, carry our publisher's
-  signature, checked as the updater checks a download. It lies on a fixed disk, and no link or junction is on
-  the way: each folder is opened by handle from the drive down. An entry that is a link, or lies behind one, is
-  passed over without a look at what it points to, which can be a shared folder on another computer.
+  signature, checked as the updater checks a download, and that `roomlerd.exe` is older than 0.4.262. A later
+  package takes no folder, so a later program there is a copy that somebody made, and stays. The folder lies on a
+  fixed disk, and no link or junction is on the way: each folder is opened by handle from the drive down. An entry
+  that is a link, or lies behind one, is passed over without a look at what it points to, which can be a shared folder
+  on another computer.
 - **What goes.** The nine files of the package by name, and each only with its own proof: a program with our
-  signature, `LICENSE.txt` and `README.txt` if they name Roomler, the four libraries if nothing in the folder can
-  be a program of somebody else's that needs them. A file the package did not put there stays, and the folder with
-  it. That goes for
-  the desktop app too (`roomler-desktop.exe` and its `.version`), which the daemon fetches beside itself: a folder
-  that a daemon has run from keeps those two files. The new daemon fetches its own. Nothing starts the old one any
-  more: the entry that opens the app at sign-in, the shortcut in the Start menu and the task name the new folder, and
-  the daemon looks for the app only beside itself. An old app that is open during the update stays open until it is
-  closed or the person signs out.
-- **The person's own files are not opened.** Whether one can be a program is read from its name. Documents,
-  pictures and the like (`NO_PROGRAM` in `old_folder.rs`) are none. Every other name counts as one, and so does a
-  link and a file whose content is not on this disk (a cloud client's). The look errs towards leaving the four
-  libraries, which nothing starts.
-- **How long it may take: 60 s**, and `roomlerdw`, which Windows Installer waits for, waits 90 s for it and then
-  answers 0. The step takes a quarter of a second. But whoever opens a file can be made to wait for the program that
-  holds it (an oplock, as cloud clients and file servers use them), and a disk can stop answering. The next update
-  then does what is left. **One case leaves the old version in use until then:** while another program keeps
-  `roomlerd.exe` in the folder from being read, the folder has not proved to be ours, so its entry is not moved, and
-  a new window still starts the old version. The line in the log says so.
-- **What it runs as.** The person, with the person's own rights and no elevation. A folder those rights do not
-  reach stays, and so do its files.
+  signature, `LICENSE.txt` and `README.txt` if they have the package's own words in them, the four libraries if
+  nothing in the folder can be a program of somebody else's that needs them. A file the package did not put there
+  stays, and the folder with it. That goes for the desktop app too (`roomler-desktop.exe` and its `.version`), which
+  the daemon fetches beside itself: a folder that a daemon has run from keeps those two files. The new daemon fetches
+  its own. Nothing starts the old one any more: the entry that opens the app at sign-in, the shortcut in the Start
+  menu and the task name the new folder, and the daemon looks for the app only beside itself. An old app that is open
+  during the update stays open until it is closed or the person signs out.
+- **When the entry stays.** While something in the folder can be a program of somebody else's, or another account's
+  Roomler can be there, the entry stays as the last one in `PATH`: that program is still found by its name, and
+  `roomler` starts the new version.
+- **The person's own files are not opened**, but for one by a name of the package's own. Whether a file can be a
+  program is read from its name. Documents, pictures and the like (`NO_PROGRAM` in `old_folder.rs`) are none. Every
+  other name counts as one, and so does a link and a file whose content is not on this disk (a cloud client's). The
+  look errs towards leaving things: the four libraries, which nothing starts, and the entry.
+- **How long it may take: 60 s**, and `roomlerdw` waits 90 s for it and then answers 0. The step takes a quarter of a
+  second. Our program never waits long for another program that has a file open. The next update then does what is
+  left. **One case leaves the old version in use until then:** where `roomlerd.exe` in the folder could not be read,
+  the folder has not proved to be ours, so its entry is not moved, and a new window still starts the old version. The
+  line in the log says so.
+- **What it runs as.** The account that runs the installation, with the rights that run has: an administrator's, when
+  it was started from an administrator's prompt. A folder those rights do not reach stays, and so do its files.
 - **The old daemon.** On a self-update it has left before the installer starts. On an update by hand
   `StopOldDaemon` ends it, whatever folder it runs from, and the step comes after that. What still runs from the
   folder then, a daemon that hangs or a `roomler` in an open terminal, keeps all nine files until the next update,
   and a new window starts the new version already.
+- **What it does not look at.** It asks the account's own start of Roomler, not a service or a task that somebody
+  registered from the old folder by hand: one that runs keeps its files, and one that is stopped finds them gone. The
+  same goes for a script that names the old folder. A desktop app still open from there finds no `roomlerd.exe` beside
+  it any more, so its update and service buttons answer an error until it is closed. A folder that is shared with
+  another computer, by a cloud client or on an external disk, is cleaned up there too.
 - **Its trace.** One line in the person's log, from `clean-old-folder: ` on, with the folder and what became of it.
   A step that `roomlerdw` had to leave behind has only its start there.
 
@@ -1643,9 +1653,11 @@ package and uninstalling it again clears it. By hand: delete the nine files (`ro
 The same helps after an update whose line in the log says `its entry in PATH was not moved`: until the next update a
 new window still starts the old version there.
 
-What it does not do: it does not find a folder that `PATH` does not name any more, and it leaves a
-`LICENSE.txt` from the five days of releases before 2026-08-28, whose text does not name Roomler.
-`installer-smoke` holds all of this on published packages ([testing.md](testing.md)).
+What it does not do: it does not find a folder that `PATH` does not name any more, it leaves the programs of a
+release before 0.3.0-rc.453, which carry no signature, and it leaves the `LICENSE.txt` of a release before 0.4.18,
+whose text does not name Roomler.
+`installer-smoke` holds this on published packages, and unit tests hold what a runner cannot make
+([testing.md](testing.md)).
 
 ### Two accounts on one machine: a task each (#3801)
 

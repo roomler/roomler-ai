@@ -38,8 +38,8 @@
 //!   task) and the daemon's run with `ROOMLERDW_SUPERVISE=0` are waited for
 //!   once, as before P2.
 //! * #5330: the per-user MSI's last step, `clean-old-folder`, is waited for no
-//!   longer than [`ends::OLD_FOLDER_BOUND`]: it opens files that another program
-//!   can hold for good, and Windows Installer waits for this process.
+//!   longer than [`ends::OLD_FOLDER_BOUND`]: our program never waits long for
+//!   another program that has a file open.
 //! * It stays while the daemon runs and leaves with the daemon's code, because
 //!   Task Scheduler watches THIS process: its `Running` state, `IgnoreNew` and
 //!   `LastTaskResult` must keep meaning what they meant for the daemon.
@@ -170,7 +170,7 @@ impl ends::Seam for Launcher {
         if ended == WAIT_OBJECT_0 {
             return Some(self.wait(daemon));
         }
-        // Asked to end and not waited for: a call it is in can keep it.
+        // Told to end, and not waited for.
         let _ = daemon.kill();
         None
     }
@@ -572,7 +572,7 @@ mod tests {
             assert_eq!(ends::launch(args, None, &mut host), 1, "{args:?}");
             assert_eq!(host.ran(), 1, "{args:?}");
             assert!(host.slept.is_empty(), "{args:?}");
-            assert!(host.bounds.is_empty(), "{args:?}: waited for without end");
+            assert!(host.bounds.is_empty(), "{args:?} has no bound");
         }
 
         // A verb whose start fails leaves at once with the launcher's code.

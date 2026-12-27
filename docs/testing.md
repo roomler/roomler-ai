@@ -852,14 +852,19 @@ because the step asks for our publisher's signature and a CI build has none. The
 the step, and the published 0.4.262 over 0.4.260: nine files stay and a new window starts the old version. The cells after it: a remainder of an earlier
 update, an update made to fail just before its commit, a folder with files of the person's own and the old
 daemon running out of it, an open file and the update after it, an account that is no administrator, and one
-folder for two accounts. Each reads the files, the `PATH` and what `roomler` starts in a new window. The unit
-tests of `agents/roomlerd/src/old_folder.rs` hold the cases a runner cannot make.
+folder for two accounts. Each reads the files, the `PATH` and what `roomler` starts in a new window, and every
+update has to leave the rest of `PATH` and the value's type as they were. The unit tests of
+`agents/roomlerd/src/old_folder.rs` hold the cases a runner cannot make.
 
-Four more cells hold a file of the old folder under an oplock that its holder never gives up, so whoever opens
-the file waits: to be read, to be deleted, to be deleted half way through, and to be read with the step suspended
-besides. The first and the third end at the step's bound of 60 s, the second at once, the last at the launcher's
-90 s, and every installation answers 0. The cell lets go after 150 s, which is a failure. Where the file cannot be
-read, the folder has not proved to be ours: its entry stays first in `PATH`, a new window starts the old version, and
+Four more folders stand in `PATH` during one of these updates, and all have to stay whole: with this build's own
+`roomlerd.exe`, which has no signature, with the old one after a byte of it was changed, with another publisher's
+program by that name, and with ours of 0.4.262. One more update has the step ahead of the task's registration, and
+leaves the folder alone, because the task still starts Roomler from it. The next one takes the package out from beside
+a `tool.cmd` of the person's, which a new window still finds.
+
+Our program never waits long for another program that has a file open: the step has 60 s. Four cells have a file of the
+old folder open in another program, at four points of the step, and every installation has to answer 0 within its bound.
+Where the folder could not prove to be ours, its entry stays first in `PATH`, a new window starts the old version, and
 the line in the log says so. The update after them has a link to a shared folder in `PATH` that does not answer, and
 takes no longer for it.
 

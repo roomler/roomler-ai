@@ -517,8 +517,8 @@
           deletes our own files there once they prove to be ours (old_folder.rs).
           Execute="commit", because a deferred action would have deleted the old
           version by the time a later step fails, and nothing would bring it back.
-          It opens files that another program can hold for good, so it ends after
-          60 s, and roomlerdw leaves it after 90 s and answers 0 (ends.rs).
+          Our program never waits long for another program that has a file open:
+          the step has 60 s, and roomlerdw answers 0 after 90 s (ends.rs).
         -->
         <CustomAction
             Id='CleanOldFolder'

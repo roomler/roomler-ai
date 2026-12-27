@@ -19,20 +19,25 @@
 //! ([`written_by_the_installer`]). It is the one record of the folder that is
 //! still there after the update that left it, so an update puts right what an
 //! earlier one left too. An entry alone proves nothing, so the folder has to
-//! show itself: its `roomlerd.exe` carries our publisher's signature, and so
-//! does its `roomler.exe`, when it has one.
+//! show itself: its `roomlerd.exe` carries our publisher's signature and is of a
+//! release that took a folder, and its `roomler.exe`, when it has one, is signed
+//! by us too.
 //!
 //! ## What is deleted
 //!
 //! The package's own nine files, and the folder when nothing else is in it
 //! ([`PROGRAMS`], [`LIBRARIES`], [`TEXTS`]). A program goes only with our
-//! signature on it, a text only when it names Roomler, and a library only when
-//! nothing in the folder can be a program of somebody else's that needs it
-//! ([`needs_the_libraries`]). Each is deleted through a handle of the folder,
+//! signature on it, a text only with the package's own words in it, and a library
+//! only when nothing in the folder can be a program of somebody else's that needs
+//! it ([`can_be_a_program`]). Each is deleted through a handle of the folder,
 //! held from the drive down without following a link (`HeldPath`). Everything
 //! else stays, and so does the desktop app: the daemon fetched it (`companion`),
 //! not the package, and it can be running. It holds none of the nine, since it is
 //! linked without the runtime libraries.
+//!
+//! The entry in `PATH` goes last. Where something that can be a program of
+//! somebody else's stays in the folder, the entry stays too, behind the new one:
+//! it is what the person starts that program by.
 //!
 //! No file but the package's own and the desktop app is ever opened. The person's
 //! are judged by their names.
@@ -44,13 +49,15 @@
 //! - the account's task still runs a program from the old folder: its
 //!   registration was refused, and the old daemon is the one the device has;
 //! - the per-machine package is in the folder;
+//! - its `roomlerd.exe` is of a release whose package takes no folder: then
+//!   somebody copied it there;
 //! - the folder is a link, lies behind one, or is not on a fixed disk: that is
 //!   decided without following anything, and such an entry is no candidate;
 //! - any of the above could not be read.
 //!
 //! Another account can have its own per-user Roomler in the same folder, and
-//! Windows Installer does not say where. Then the entry goes and the files stay
-//! (`install_detect::others_in_folder`).
+//! Windows Installer does not say where. Then the files stay, and the entry goes
+//! behind the new one (`install_detect::others_in_folder`).
 //!
 //! A file that something has open keeps all of them: a half-empty folder would
 //! be no proof of itself the next time. The entry is at the end of `PATH` by then,
@@ -62,11 +69,9 @@
 //! After the commit (`CleanOldFolder` in `wix/main.wxs`, `Execute='commit'`). A
 //! failed update never reaches it, so it leaves the old version whole (#3292).
 //!
-//! Windows Installer waits for it, and every other installation on the computer
-//! waits for Windows Installer. But a file can be held so that whoever opens it
-//! waits for the holder (an oplock), and a disk can stop answering. So the step
-//! has [`BOUND`], and the launcher that Windows Installer waits for has its own,
-//! for a process that cannot even end (`ends::OLD_FOLDER_BOUND` in `roomlerdw`).
+//! Our program never waits long for another program that has a file open: the
+//! step has [`BOUND`], and its launcher a bound of its own that is a little longer
+//! (`ends::OLD_FOLDER_BOUND` in `roomlerdw`).
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -74,12 +79,14 @@ use std::time::{Duration, Instant};
 
 use roomler_node_core::machine_tree::{HeldEntry, HeldPath};
 
-use crate::install_detect::Other;
+use crate::install_detect::{Other, took_a_folder};
 
-/// How long the whole step may take. It takes a quarter of a second, and took six
-/// with a hung daemon in the folder (both on CI's Windows). Ten times that is for
-/// a slow disk and a scanner that reads the three programs with it. A step that is
-/// cut short costs nothing: the next update does what is left.
+/// How long the whole step may take. It takes a quarter of a second, and once took
+/// six (both on CI's Windows). Ten times that is for a slow disk and a scanner that
+/// reads the three programs with it. A step that is cut short leaves the rest to the
+/// next update. Cut between the last file and the entry, it leaves an entry for a
+/// folder without our programs, which no update looks at again and which starts
+/// nothing.
 pub const BOUND: Duration = Duration::from_secs(60);
 
 /// The package's programs, `roomlerd.exe` last: it is what proves the folder.
@@ -92,15 +99,29 @@ const LIBRARIES: [&str; 4] = [
     "vcruntime140.dll",
     "vcruntime140_1.dll",
 ];
-const TEXTS: [&str; 2] = ["LICENSE.txt", "README.txt"];
+/// Its texts, each with words of its own. The person can have a file by either
+/// name, and it can speak of Roomler. The README has had these words for as long as
+/// a package has had a `roomlerd.exe` with our signature (0.3.0-rc.453), the licence
+/// since 0.4.18. An older one does not name Roomler, and stays.
+const TEXTS: [(&str, &str); 2] = [
+    (
+        "LICENSE.txt",
+        "Roomler is distributed under a split licence",
+    ),
+    (
+        "README.txt",
+        "This installer placed the daemon `roomlerd.exe`",
+    ),
+];
 /// The desktop app, which the daemon fetches beside itself, and the note of its
 /// version.
 const DESKTOP_APP: &str = "roomler-desktop.exe";
 const DESKTOP_APP_VERSION: &str = "roomler-desktop.exe.version";
-/// The endings of files that Windows starts no program from.
-const NO_PROGRAM: [&str; 24] = [
-    "bmp", "cfg", "conf", "csv", "doc", "docx", "gif", "ini", "jpeg", "jpg", "json", "lnk", "log",
-    "md", "pdf", "png", "rtf", "toml", "txt", "url", "xls", "xlsx", "xml", "zip",
+/// The endings of files that Windows starts no program from. A shortcut (`lnk`) is
+/// none of them: in a folder of `PATH` it is started by its name.
+const NO_PROGRAM: [&str; 23] = [
+    "bmp", "cfg", "conf", "csv", "doc", "docx", "gif", "ini", "jpeg", "jpg", "json", "log", "md",
+    "pdf", "png", "rtf", "toml", "txt", "url", "xls", "xlsx", "xml", "zip",
 ];
 
 /// An account's `PATH` as its registry value has it: the type, and the text in
@@ -117,6 +138,8 @@ pub(crate) trait Machine {
     fn write_user_path(&mut self, path: &UserPath) -> Result<(), String>;
     /// Does the file carry our publisher's signature?
     fn signed_by_us(&self, file: &Path) -> bool;
+    /// The version a program states of itself.
+    fn version_of(&self, program: &Path) -> Option<String>;
     /// The programs the account's autostart task runs.
     fn task_runs(&self) -> Result<Vec<String>, String>;
     /// `install_detect::others_in_folder`.
@@ -170,10 +193,17 @@ fn same_text(a: &Path, b: &Path) -> bool {
 enum Look {
     /// Nothing of it is touched, and why.
     Leave(String),
-    /// Its entry goes, and its files stay: another account may use them.
+    /// Its files stay, as another account may use them. Its entry goes behind the
+    /// new one.
     EntryOnly,
-    /// These files of the package are in it.
-    Clean(Vec<&'static str>),
+    /// What is in it.
+    Clean {
+        /// The files of the package.
+        files: Vec<&'static str>,
+        /// Can something else in it be a program? Then the entry stays, behind the
+        /// new one: the person starts it from there.
+        others: bool,
+    },
 }
 
 /// Is `folder` on a fixed disk of this computer? One on the network can take
@@ -219,8 +249,9 @@ fn older_folders(path: &UserPath, own: &Path) -> Option<Vec<PathBuf>> {
         let Some(this) = number(&folder) else {
             continue;
         };
-        // The same folder by another name, a short one (`PROGRA~1`).
-        if own_number == Some(this) {
+        // This package's own by another name: its folder, or one above it, is a link.
+        // (A short name, `PROGRA~1`, does not get here: `hold` refuses it.)
+        if own_number == Some(this) || crate::install_cleanup::same_dir(&folder, own) {
             own_is_named = true;
         } else if std::fs::symlink_metadata(folder.join(DAEMON)).is_ok_and(|file| file.is_file()) {
             older.push(folder);
@@ -230,14 +261,15 @@ fn older_folders(path: &UserPath, own: &Path) -> Option<Vec<PathBuf>> {
 }
 
 /// Can this file be a program of somebody else's, which finds the package's
-/// libraries beside itself? By the name alone: the person's files are not opened.
+/// libraries beside itself, and which the person starts by the folder's entry in
+/// `PATH`? By the name alone: the person's files are not opened.
 ///
 /// It errs towards yes. A name whose ending is not on the list counts, and so does
 /// a link and a file whose content is not on this disk: then the libraries stay,
-/// four files that nothing starts. A program under a document's name counts as no:
-/// Windows starts none from there, and another program that did would find these
-/// four missing.
-fn needs_the_libraries(entry: &HeldEntry) -> bool {
+/// four files that nothing starts, and the entry, behind the new one. A program
+/// under a document's name counts as no: Windows starts none from there, and
+/// another program that did would find these four missing.
+fn can_be_a_program(entry: &HeldEntry) -> bool {
     let ending = entry.name.rsplit_once('.').map(|(_, ending)| ending);
     let harmless = ending.is_some_and(|ending| {
         NO_PROGRAM.iter().any(|e| e.eq_ignore_ascii_case(ending))
@@ -268,6 +300,16 @@ fn look(machine: &impl Machine, held: &HeldPath) -> Look {
     if !ours.contains(&DAEMON) || (cli_is_there && !ours.contains(&"roomler.exe")) {
         return Look::Leave("its programs do not carry our signature".into());
     }
+    let version = machine.version_of(&folder.join(DAEMON));
+    match version.as_deref().and_then(took_a_folder) {
+        Some(true) => {}
+        Some(false) => {
+            let why = "its roomlerd.exe is of a release whose package takes no folder, so \
+                       somebody copied it there";
+            return Look::Leave(why.into());
+        }
+        None => return Look::Leave("the version of its roomlerd.exe could not be read".into()),
+    }
     match machine.task_runs() {
         Err(why) => return Look::Leave(format!("the account's task could not be read: {why}")),
         Ok(runs) => {
@@ -287,25 +329,28 @@ fn look(machine: &impl Machine, held: &HeldPath) -> Look {
         Ok(Some(Other::Account)) => return Look::EntryOnly,
         Ok(None) => {}
     }
-    let somebody_elses = listed.iter().any(|e| {
-        !is_one_of(&e.name, &LIBRARIES) && !is_one_of(&e.name, &ours) && needs_the_libraries(e)
+    let others = listed.iter().any(|e| {
+        !is_one_of(&e.name, &LIBRARIES) && !is_one_of(&e.name, &ours) && can_be_a_program(e)
     });
-    let names_us = |name: &str| {
+    let says = |name: &str, words: &str| {
         let text = held.read_file(name, 1 << 20);
-        matches!(text, Ok(Some(text)) if text.windows(7).any(|w| w == b"Roomler"))
+        matches!(text, Ok(Some(text)) if text.windows(words.len()).any(|w| w == words.as_bytes()))
     };
-    let texts = TEXTS.into_iter().filter(|name| has(name) && names_us(name));
-    let libraries = LIBRARIES
+    let texts = TEXTS
         .into_iter()
-        .filter(|name| has(name) && !somebody_elses);
+        .filter_map(|(name, words)| (has(name) && says(name, words)).then_some(name));
+    let libraries = LIBRARIES.into_iter().filter(|name| has(name) && !others);
     let programs = PROGRAMS.into_iter().filter(|name| ours.contains(name));
-    Look::Clean(texts.chain(libraries).chain(programs).collect())
+    Look::Clean {
+        files: texts.chain(libraries).chain(programs).collect(),
+        others,
+    }
 }
 
 /// Has something the file open, or is it a running program? Then a write to it is
 /// refused (`ERROR_SHARING_VIOLATION`), as it is on one this account may not
-/// change. First the look that waits for nobody (#5132), for a file whose holder is
-/// asked before anybody else may open it; it says nothing of a running program.
+/// change. First the look that never waits (#5132), which says nothing of a running
+/// program.
 fn held_by_something(file: &Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt as _;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
@@ -345,22 +390,22 @@ fn clean(machine: &mut impl Machine, folder: &Path, say: &mut dyn FnMut(Said)) -
         Ok(None) => return (left(&"it is not there"), false),
         Err(refused) => return (left(&refused), false),
     };
-    let files = match look(machine, &held) {
-        Look::Leave(why) => return (left(&why), false),
-        Look::EntryOnly => {
-            let why = "is out of PATH; its files stay, as another account may use them";
-            return (format!("{shown} {why}"), true);
-        }
-        Look::Clean(files) => files,
-    };
+    let found = look(machine, &held);
+    if let Look::Leave(why) = found {
+        return (left(&why), false);
+    }
     // Before the first file goes: the step can be cut short from here on, and a new
     // window may not start what is left of the old version.
     let entry = match put_entry(machine, folder, true) {
         Ok(()) => {
             say(Said::Behind);
-            String::new()
+            "; its entry is behind the new one in PATH".to_string()
         }
         Err(why) => format!("; its entry stays where it is in PATH: {why}"),
+    };
+    let Look::Clean { files, others } = found else {
+        let why = "its files stay, as another account may use them";
+        return (format!("{shown}: {why}{entry}"), false);
     };
     if let Some(open) = files.iter().find(|f| held_by_something(&folder.join(f))) {
         let why = format!("{open} in it cannot be deleted now; the next update looks again");
@@ -384,6 +429,9 @@ fn clean(machine: &mut impl Machine, folder: &Path, say: &mut dyn FnMut(Said)) -
     };
     let sep = if rest.starts_with(';') { "" } else { " " };
     let what = format!("{shown}: deleted {}{sep}{rest}", files.join(", "));
+    if others {
+        return (what + &entry, false);
+    }
     (what, true)
 }
 
@@ -422,8 +470,7 @@ fn clean_older_folders(machine: &mut impl Machine, own: &Path, say: &mut dyn FnM
 }
 
 /// The lines of `work`, for at most `bound`. It runs on a thread of its own, which
-/// is left behind when the time is up: the process ends then, and Windows ends the
-/// call that the thread is in.
+/// is left behind when the time is up and ends with the process.
 fn within(
     bound: Duration,
     work: impl FnOnce(&mut dyn FnMut(Said)) + Send + 'static,
@@ -446,10 +493,10 @@ fn within(
             Ok(Said::Behind) => entry = "; its entry is behind the new one in PATH",
             Ok(Said::Line(line)) => lines.push(line),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let why = "a program that holds a file, or the disk, gives no answer";
+                let why = "another program has a file open, or the disk is slow";
                 let secs = bound.as_secs();
                 lines.push(format!(
-                    "{at}: not done within {secs} s, as {why}{entry}; the next update looks again"
+                    "{at}: not done within {secs} s: {why}{entry}; the next update looks again"
                 ));
                 return lines;
             }
@@ -591,6 +638,10 @@ mod live {
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(file)
                 .is_ok_and(|open| verify_open_publisher(&open, file, EXPECTED_PUBLISHER).is_ok())
+        }
+
+        fn version_of(&self, program: &Path) -> Option<String> {
+            crate::companion::exe_version(program)
         }
 
         fn task_runs(&self) -> Result<Vec<String>, String> {
