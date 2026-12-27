@@ -3482,10 +3482,13 @@ mod last_install_tests {
 /// when none did (field, 2026-10-17).
 fn exit_node_state(ex: &tunnel_core::localapi::ExitNodeStatus) -> String {
     if !ex.active {
-        return format!(
-            "withheld — {}",
-            ex.withheld_reason.as_deref().unwrap_or("not ready")
-        );
+        let why = ex.withheld_reason.as_deref().unwrap_or("not ready");
+        let dns = if ex.dns_steer_stays {
+            "; DNS still goes to the exit (retrying)"
+        } else {
+            ""
+        };
+        return format!("withheld — {why}{dns}");
     }
     if let Some(port) = ex.socks5_port {
         return format!(
@@ -4361,9 +4364,20 @@ mod tests {
             v6_active: true,
             v6_withheld_reason: None,
             dns_steered: false,
+            dns_steer_stays: false,
             socks5_port: None,
         };
         assert_eq!(exit_node_state(&os_tun), "active, v6 on, DNS NOT steered");
+        let left = tunnel_core::localapi::ExitNodeStatus {
+            active: false,
+            withheld_reason: Some("exit node has no live carrier yet".into()),
+            dns_steer_stays: true,
+            ..os_tun.clone()
+        };
+        assert_eq!(
+            exit_node_state(&left),
+            "withheld — exit node has no live carrier yet; DNS still goes to the exit (retrying)"
+        );
         let netstack = tunnel_core::localapi::ExitNodeStatus {
             socks5_port: Some(1080),
             ..os_tun.clone()
@@ -4397,6 +4411,7 @@ mod tests {
             v6_active: false,
             v6_withheld_reason: Some("the exit serves IPv4 only".into()),
             dns_steered: false,
+            dns_steer_stays: false,
             socks5_port: None,
         };
         assert_eq!(

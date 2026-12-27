@@ -732,17 +732,22 @@ mod windows {
     use super::user_task;
     use super::*;
     use std::path::PathBuf;
-    use std::process::Command;
+    use std::process::{Command, Output};
 
-    /// Every `schtasks` spawn, without a console window: FR-84 D6's wizard
+    /// Every run of `schtasks`, without a console window: FR-84 D6's wizard
     /// calls [`start`] in-process, and a GUI process has no console for a
     /// child to share — each spawn would flash one.
-    fn schtasks() -> Command {
+    ///
+    /// One that another program has open is not run, and that is an error, as
+    /// any other start that fails: each caller has its own answer to a question
+    /// that could not be asked, and none is "no such task".
+    fn schtasks(args: &[&str]) -> std::io::Result<Output> {
+        use roomler_node_core::no_wait::{self, Deadline};
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut cmd = Command::new(crate::appdirs::system32_tool("schtasks.exe"));
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd
+        let mut cmd = Command::new(no_wait::windows_tool("schtasks.exe"));
+        cmd.args(args).creation_flags(CREATE_NO_WINDOW);
+        no_wait::output_kept(&mut cmd, Deadline::for_a_start())
     }
 
     /// #3801 — the SID of the account this process runs as, from its token:
@@ -766,10 +771,7 @@ mod windows {
         /// one. A query this process is refused, a document that does not
         /// parse and a name the system cannot resolve are `None`: not its own.
         fn principal(&self, name: &str) -> Option<String> {
-            let out = schtasks()
-                .args(["/Query", "/TN", name, "/XML"])
-                .output()
-                .ok()?;
+            let out = schtasks(&["/Query", "/TN", name, "/XML"]).ok()?;
             if !out.status.success() {
                 return None;
             }
@@ -961,17 +963,15 @@ mod windows {
     fn create_task(name: &str, xml: &str) -> Result<()> {
         let xml_path = write_temp_xml(xml).context("writing temp XML")?;
 
-        let result = schtasks()
-            .args([
-                "/Create",
-                "/TN",
-                name,
-                "/XML",
-                xml_path.to_string_lossy().as_ref(),
-                "/F",
-            ])
-            .output()
-            .context("running schtasks /Create /XML")?;
+        let result = schtasks(&[
+            "/Create",
+            "/TN",
+            name,
+            "/XML",
+            xml_path.to_string_lossy().as_ref(),
+            "/F",
+        ])
+        .context("running schtasks /Create /XML")?;
 
         if !result.status.success() {
             let stderr = String::from_utf8_lossy(&result.stderr);
@@ -1007,10 +1007,7 @@ mod windows {
                  or start the service from an elevated prompt)"
             );
         };
-        let output = schtasks()
-            .args(["/Run", "/TN", name.as_str()])
-            .output()
-            .context("running schtasks /Run")?;
+        let output = schtasks(&["/Run", "/TN", name.as_str()]).context("running schtasks /Run")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             bail!(
@@ -1142,10 +1139,7 @@ mod windows {
     /// (`agents/roomlerdw`). The hard stop's, and the per-user clean-up's
     /// before it deletes the task (#3885).
     fn end_named(name: &str) -> Result<()> {
-        let output = schtasks()
-            .args(["/End", "/TN", name])
-            .output()
-            .context("running schtasks /End")?;
+        let output = schtasks(&["/End", "/TN", name]).context("running schtasks /End")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             bail!(
@@ -1158,10 +1152,8 @@ mod windows {
     }
 
     fn delete_task(name: &str) -> Result<()> {
-        let output = schtasks()
-            .args(["/Delete", "/TN", name, "/F"])
-            .output()
-            .context("running schtasks /Delete")?;
+        let output =
+            schtasks(&["/Delete", "/TN", name, "/F"]).context("running schtasks /Delete")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             // Task not found → idempotent uninstall, treat as success.
@@ -1208,9 +1200,7 @@ mod windows {
     /// `Roomler-<SID>`, is about 55: a search of the table for the whole name
     /// misses a task that is there.
     fn query_one(name: &str) -> std::io::Result<std::process::Output> {
-        schtasks()
-            .args(["/Query", "/TN", name, "/FO", "CSV", "/NH"])
-            .output()
+        schtasks(&["/Query", "/TN", name, "/FO", "CSV", "/NH"])
     }
 
     /// Does `query_one`'s answer name the task `name`, whole?
@@ -1239,10 +1229,7 @@ mod windows {
     /// name (#3801), so a text search for it proves nothing. `None` when the
     /// listing fails.
     fn listed_tasks() -> Option<Vec<String>> {
-        let out = schtasks()
-            .args(["/Query", "/FO", "CSV", "/NH"])
-            .output()
-            .ok()?;
+        let out = schtasks(&["/Query", "/FO", "CSV", "/NH"]).ok()?;
         out.status
             .success()
             .then(|| user_task::listed_names(&user_task::console_text(&out.stdout)))
@@ -1374,7 +1361,7 @@ mod windows {
             return false;
         };
         let ok = |args: &[&str]| {
-            let out = schtasks().args(args).output().ok();
+            let out = schtasks(args).ok();
             out.filter(|o| o.status.success())
         };
         let created = ok(&[

@@ -171,11 +171,19 @@ read the watcher's verdict at its start and settled nothing at its clean-run mar
 Our program never waits for another program that has a file open. The updater and the watcher open a file
 they copy or start with a call that answers at once, ask again for at most 5 s (`HELD_WAIT`,
 `agents/roomlerd/src/post_install.rs`), and keep it open across the copy or the start (`no_wait::keep`,
-`crates/agent-core/src/no_wait.rs`).
+`crates/no-wait/src/lib.rs`).
 
 - The watcher's copy is made before the `update-attempt` marker is written and before the installer starts.
-- An update begins with that copy, or not at all, and the next check tries again (`spawn_update_with_watch`,
-  `agents/roomlerd/src/updater.rs`). The crash-loop rollback goes on (`spawn_installer_with_watch`).
+  `msiexec` itself is opened before the marker too, and stays open until it has started (`keep_what_installs`).
+- A check opens the files that an install starts with before it downloads anything (`unless_in_use`,
+  `agents/roomlerd/src/updater.rs`), and the install opens them again before it begins (`spawn_update_with_watch`).
+  An update begins with all of them, or not at all (`CheckOutcome::PutOff`): no attempt is recorded then, and the
+  loop looks again by itself (`PutOffs`). It installed nothing, so the count of defers stays what it was
+  (`act_and_look_again`). A push stays `waiting` meanwhile, and the attention file tells the person
+  when it goes on. The crash-loop rollback goes on (`spawn_installer_with_watch`).
+- The record `last-install.json` is read the same way (`logging::read_text`): `status` answers what it said before,
+  a settle looks again until the record is settled (`until_settled`), beside the clean run's marks in the config
+  and not after them (`once_clean`), and a daemon that has just started checks after its cooldown.
 - The new binary has 60 s to answer `--version` (`VERSION_BUDGET`), and the service check follows either way.
 - After its verdict the watcher asks for the installed binary again, within a budget of its own
   (`IN_USE_BUDGET`, `agents/roomlerd/src/post_install/missing_service.rs`).
@@ -223,7 +231,7 @@ sequenceDiagram
 | Which program registers it? | `roomlerd.exe` in the machine's own `Program Files\Roomler`, as Windows names that folder. Never the path the watcher was handed, its staged copy, or a name found on `PATH` |
 | Is the service that is there now the watcher's own? | When a try says that it created it, also one that then ended in an error or at its budget: the answer of `service install` tells that apart from an entry it found (`Registered::answer`, `agents/roomlerd/src/win_service/lifecycle.rs`). A try that says neither counts by its exit code. A service somebody else registered, before a try or during one, is settled and nothing more, and the record says that its `Environment` and its SystemContext mode were left as they are |
 | What comes back? | The whole `Environment`, an operator's kill switches with it, then SystemContext through the MSI's own verb. That also sets the product's record of the last switch right: one tried on a service that was gone reads as off, and the next hand-run MSI would have followed it |
-| How long can it take? | About 24 min at the very most (`longest_after_the_verdict`). Each `service install` has 120 s, with the 45 s it waits for a 1072 inside, and there are 10 s between two; `enable-system-context` has 270 s, and each settle 2 min. The waits for Windows Installer have 3 min in all, and those for the installed binary 5. A child past its time is ended, and the record says so. The verdict itself is on disk before any of it |
+| How long can it take? | About 24 min at the very most (`longest_after_the_verdict`). Each `service install` has 134 s, with the 52 s it waits for a 1072 inside, and there are 10 s between two; `enable-system-context` has 270 s, and each settle 2 min. The waits for Windows Installer have 3 min in all, and those for the installed binary 5. A child past its time is ended, and the record says so. The verdict itself is on disk before any of it |
 | Who can do it? | A watcher that may create a service. A SystemContext host's runs as LocalSystem. An attended worker's has that worker's rights: a signed-in administrator's may (the worker is elevated by default), a standard user's may not, and writes so, with the command to run |
 
 **From a release that has #5110 the service is never deleted** in an update

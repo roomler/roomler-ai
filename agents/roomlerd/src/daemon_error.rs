@@ -313,10 +313,11 @@ fn leave_through(
     res
 }
 
-/// The machine config that a SYSTEM worker is to run is open in another program,
-/// so it was not judged, and it is not run before it is. A state of the moment and
-/// no fault: the worker leaves before it counts its run, and the service host starts
-/// it again and counts nothing ([`CONFIG_IN_USE_EXIT_CODE`]).
+/// The config that a start is to run is open in another program, so it was not read (a
+/// SYSTEM worker's not judged), and it is not run before it is. Nor is its last good
+/// copy, which can be an older enrollment. A state of the moment and no fault: the
+/// daemon leaves before it counts its run, and the service host starts its worker
+/// again and counts nothing ([`CONFIG_IN_USE_EXIT_CODE`]).
 #[derive(Debug)]
 pub struct ConfigInUse {
     pub path: PathBuf,
@@ -327,7 +328,7 @@ impl std::fmt::Display for ConfigInUse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the machine config at {} is not run before it can be read: {}",
+            "the config at {} is not run before it can be read: {}",
             self.path.display(),
             self.why
         )
@@ -336,8 +337,8 @@ impl std::fmt::Display for ConfigInUse {
 
 impl std::error::Error for ConfigInUse {}
 
-/// The code a SYSTEM worker exits with for [`ConfigInUse`], which the Windows
-/// service host reads: no crash, and no step on its ladder.
+/// The code a daemon exits with for [`ConfigInUse`], which the Windows service host
+/// reads: no crash, and no step on its ladder.
 ///
 /// Why 74. No other code in the tree is 74, and Windows cannot mistake it, both as
 /// for [`NO_ENROLLMENT_EXIT_CODE`]. It is BSD `sysexits.h`'s `EX_IOERR`, a mnemonic

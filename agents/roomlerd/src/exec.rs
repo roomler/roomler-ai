@@ -56,6 +56,8 @@ use tokio::sync::{Mutex, Semaphore, oneshot};
 use tracing::{info, warn};
 
 use roomler_ai_remote_control::models::exec_limits;
+#[cfg(windows)]
+use roomler_node_core::no_wait::{self, Deadline};
 
 /// Bytes for a command's stdin, in order; dropping the sender is end-of-input.
 /// Roomler SSH feeds a client's stdin through this. Fleet RPC passes none, so
@@ -593,11 +595,19 @@ const CMD_UTF8_PREFIX: &str = "chcp 65001>nul&";
 /// so the injection story is unchanged.
 #[cfg(windows)]
 fn utf8_wrapped(shell_program: &str, command: &str) -> String {
-    if shell_program.eq_ignore_ascii_case("cmd.exe") {
+    if is_cmd(shell_program) {
         format!("{CMD_UTF8_PREFIX}{command}")
     } else {
         format!("{PS_UTF8_PREFIX}{command}")
     }
+}
+
+/// Whether `program`, a name or a path, is `cmd.exe`.
+#[cfg(windows)]
+fn is_cmd(program: &str) -> bool {
+    std::path::Path::new(program)
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("cmd.exe"))
 }
 
 /// `command` as the ONE argument `program` reads after its `-Command` or
@@ -609,7 +619,7 @@ fn shell_argument(program: &str, command: &str) -> String {
     // `cmd /C` has no escape for a quote. The line holds `&` and `>` (the
     // UTF-8 prefix), and then it drops the first quote and the last one and
     // runs the text between them as it stands.
-    if program.eq_ignore_ascii_case("cmd.exe") {
+    if is_cmd(program) {
         return format!("\"{command}\"");
     }
     // PowerShell takes an argv: a quote is `\"`, and the backslashes before a
@@ -669,6 +679,35 @@ fn resolve_shell(requested: &str) -> Result<(&'static str, Vec<&'static str>), S
             )),
         }
     }
+}
+
+/// The file of `program`, a shell that [`resolve_shell`] gave: what a start
+/// names, so that it can be kept open across it. `None`: PowerShell 7, and no
+/// folder of this process's `PATH` has it.
+#[cfg(windows)]
+fn shell_file(program: &str) -> Option<String> {
+    let file = match program {
+        "pwsh.exe" => no_wait::on_the_path(program)?,
+        ours => no_wait::windows_tool(ours),
+    };
+    Some(file.display().to_string())
+}
+
+/// `cmd` started. On Windows its program is named by a full path, and its file
+/// is kept open for the start ([`no_wait::keep_program`]): an error that
+/// [`no_wait::is_held`] says that another program has it, and nothing was
+/// started.
+pub(crate) fn start_kept(
+    cmd: &mut tokio::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    #[cfg(windows)]
+    let _kept = no_wait::keep_program(cmd.as_std().get_program(), Deadline::for_a_start())?;
+    cmd.spawn()
+}
+
+/// The answer to a command whose shell this device does not have.
+fn not_installed(program: &str) -> ExecOutcome {
+    ExecOutcome::failed(format!("shell {program:?} is not installed on this device"))
 }
 
 /// Literal secrets every exec's output is swept for. Process-wide because a
@@ -2472,6 +2511,13 @@ impl ExecEngine {
             return ExecOutcome::failed("the command holds a NUL character");
         }
 
+        #[cfg(windows)]
+        let Some(file) = shell_file(program) else {
+            return not_installed(program);
+        };
+        #[cfg(not(windows))]
+        let file = program;
+
         // Console-user sessions cannot go through `tokio::process`: on Windows
         // the identity is chosen at `CreateProcessAsUserW` time, so the token
         // has to be supplied at spawn. Everything around this — the permit,
@@ -2488,7 +2534,7 @@ impl ExecEngine {
                 win_console::StartIn::Dir(req.cwd.clone())
             };
             return win_console::run(
-                program,
+                &file,
                 args,
                 &command,
                 start_in,
@@ -2501,7 +2547,7 @@ impl ExecEngine {
             .await;
         }
 
-        let mut cmd = tokio::process::Command::new(program);
+        let mut cmd = tokio::process::Command::new(file);
         cmd.args(args);
         // The caller's command is ONE argument. Nothing in it can escape into
         // our own argv.
@@ -2567,13 +2613,9 @@ impl ExecEngine {
         #[cfg(unix)]
         tunnel_core::child::inherit_only_stdio_async(&mut cmd);
 
-        let mut child = match cmd.spawn() {
+        let mut child = match start_kept(&mut cmd) {
             Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return ExecOutcome::failed(format!(
-                    "shell {program:?} is not installed on this device"
-                ));
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return not_installed(program),
             Err(e) => return ExecOutcome::failed(format!("failed to start {program:?}: {e}")),
         };
         let pid = child.id();
@@ -2934,14 +2976,21 @@ async fn kill_tree_pid(pid: u32) {
     // No console of its own: started from a process without one, it would open a
     // window (#5098).
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = tokio::process::Command::new("taskkill.exe")
-        .args(["/T", "/F", "/PID", &pid.to_string()])
+    let mut cmd = tokio::process::Command::new(no_wait::windows_tool("taskkill.exe"));
+    cmd.args(["/T", "/F", "/PID", &pid.to_string()])
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
+        .stderr(Stdio::null());
+    match start_kept(&mut cmd) {
+        Ok(mut child) => {
+            let _ = child.wait().await;
+        }
+        // The caller ends the program it started by itself.
+        Err(e) => {
+            warn!(pid, error = %e, "taskkill did not start; what the command started may run on")
+        }
+    }
 }
 
 async fn kill_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
@@ -4625,9 +4674,10 @@ mod win_console {
         async fn on_both_roads(shell: &str, command: &str) -> [(&'static str, String, String); 2] {
             use std::os::windows::process::CommandExt;
             let (program, args) = crate::exec::resolve_shell(shell).unwrap();
-            let line = build_cmdline(program, &args, &crate::exec::utf8_wrapped(program, command));
-            let rest = line.strip_prefix(&format!("\"{program}\" ")).unwrap();
-            let person = std::process::Command::new(program)
+            let file = crate::exec::shell_file(program).unwrap();
+            let line = build_cmdline(&file, &args, &crate::exec::utf8_wrapped(program, command));
+            let rest = line.strip_prefix(&format!("\"{file}\" ")).unwrap();
+            let person = std::process::Command::new(&file)
                 .raw_arg(rest)
                 .stdin(std::process::Stdio::null())
                 .output()
@@ -7888,5 +7938,52 @@ mod mac_console_lookup_tests {
             me,
             "console_user ran as the person at the screen"
         );
+    }
+}
+
+/// How the programs that are not ours are started.
+#[cfg(all(test, windows))]
+mod start_tests {
+    use super::*;
+    use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+
+    /// Nothing is started of a program that another one has open, and nothing
+    /// waits for that one.
+    #[tokio::test]
+    async fn a_program_in_use_is_not_waited_for() {
+        for kind in Kind::STOP_A_READ {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let program = dir.path().join("shell.exe");
+            std::fs::copy(no_wait::windows_tool("where.exe"), &program).expect("copy a program");
+            let _holder = Holder::of(&program, kind);
+            let runtime = tokio::runtime::Handle::current();
+            let started = within(std::time::Duration::from_secs(5), move || {
+                let _in_it = runtime.enter();
+                let mut cmd = tokio::process::Command::new(program);
+                cmd.arg("/?").stdout(Stdio::null()).stderr(Stdio::null());
+                start_kept(&mut cmd).map(drop)
+            });
+            let e = started
+                .unwrap_or_else(|| panic!("{kind:?}: waited for the other program"))
+                .expect_err("it is in use");
+            assert!(no_wait::is_held(&e), "{kind:?}: {e}");
+        }
+    }
+
+    /// Each shell is named by the full path of its file, on the line that the
+    /// console user's is started with too.
+    #[test]
+    fn a_shell_is_named_by_its_full_path() {
+        for shell in ["", "powershell", "cmd"] {
+            let (program, args) = resolve_shell(shell).expect("a shell of Windows");
+            let file = shell_file(program).expect("Windows has it");
+            let path = std::path::Path::new(&file);
+            assert!(path.is_absolute() && path.is_file(), "{file}");
+            assert_eq!(is_cmd(&file), shell == "cmd", "{file}");
+            assert_eq!(is_cmd(program), shell == "cmd", "{program}");
+            let line = win_console::build_cmdline(&file, &args, "x");
+            assert!(line.starts_with(&format!("\"{file}\" ")), "{line}");
+        }
+        assert!(!is_cmd(r"C:\cmd.exe\pwsh.exe"));
     }
 }

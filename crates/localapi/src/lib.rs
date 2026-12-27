@@ -110,6 +110,11 @@ pub struct ExitNodeStatus {
     /// with a daemon/CLI that predates DNS steering.
     #[serde(default)]
     pub dns_steered: bool,
+    /// While not `active`: that steer is still in Windows' store, because what takes
+    /// it out was not started yet, so names still go to the exit's resolver. It is
+    /// tried again. From an older daemon: false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dns_steer_stays: bool,
     /// FR-97 P0c-3 — `Some(port)` when this node runs the userspace netstack.
     /// It installs no OS routes, so the exit carries only what its SOCKS5
     /// front on `127.0.0.1:<port>` dials: IPv4 destinations, including names
@@ -907,6 +912,10 @@ pub struct DnsStatus {
     /// was added; reverted on daemon exit). Not evidence that it is in
     /// effect: a policy-managed NRPT discards a written rule (#1363).
     pub os_steer_active: bool,
+    /// The steer is still to be written: an earlier DNS change is at work, or its
+    /// program was not started. The daemon tries it again, so this is no failure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub os_steer_due: bool,
     /// Upstream resolver non-overlay queries forward to.
     pub upstream: String,
     /// AAAA (derived overlay IPv6) answers are enabled.
@@ -7588,10 +7597,12 @@ mod tests {
             v6_active: true,
             v6_withheld_reason: None,
             dns_steered: true,
+            dns_steer_stays: false,
             socks5_port: None,
         };
         let json = serde_json::to_string(&os_tun).unwrap();
         assert!(!json.contains("socks5_port"), "{json}");
+        assert!(!json.contains("dns_steer_stays"), "{json}");
         assert!(!json.contains("v6_withheld_reason"), "{json}");
         let older: ExitNodeStatus = serde_json::from_str(
             r#"{"selector":"exit","active":true,"v6_active":true,"dns_steered":true}"#,

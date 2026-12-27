@@ -324,10 +324,15 @@ pub fn run_sweep(dry_run: bool, flavour_override: Option<Flavour>) -> Result<Swe
 #[cfg(target_os = "windows")]
 fn uninstall_product(product_code: &str) -> Result<()> {
     use anyhow::{Context, bail};
-    let status = std::process::Command::new("msiexec")
-        .args(["/x", product_code, "/qn", "/norestart"])
-        .status()
-        .context("spawning msiexec /x")?;
+    use roomler_node_core::no_wait::{self, Deadline};
+    let mut msiexec = std::process::Command::new(no_wait::windows_tool("msiexec.exe"));
+    msiexec.args(["/x", product_code, "/qn", "/norestart"]);
+    let status = no_wait::spawn_kept(
+        &mut msiexec,
+        Deadline::after(crate::post_install::HELD_WAIT),
+    )
+    .and_then(|mut child| child.wait())
+    .context("spawning msiexec /x")?;
     match status.code() {
         // 0 = success; 3010 = success, reboot required; 1605 = this
         // product is not installed (already removed — idempotent OK).

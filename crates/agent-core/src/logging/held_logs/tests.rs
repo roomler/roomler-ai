@@ -10,13 +10,14 @@
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::test_fixture::{CHECKED, Case, child, parent, run_in_child, swap_for_junction};
-use super::{HeldRollingWriter, held_dir, open_writer, switch_note, take_early_lines};
+use super::{HeldLogDir, HeldRollingWriter, held_dir, open_writer, switch_note, take_early_lines};
 use crate::logging::{ServiceLogRole, set_service_logging};
-use crate::machine_tree::Seal;
 use crate::machine_tree::test_support::{aces, icacls, junction, me, protected, sddl};
+use crate::machine_tree::{HeldPath, Seal};
 
 const DAY: u64 = 86_400;
 /// 2026-11-27, 00:00 UTC.
@@ -383,6 +384,64 @@ fn a_reader_that_does_not_share_deletion_reads_the_days_log() {
     drop(with_delete);
     assert_eq!(read().unwrap(), "a line\n", "with the writer's handle open");
     println!("{CHECKED}");
+}
+
+/// The day's log stays its writer's while another program has the file open,
+/// to read it or for its attributes alone: what is logged and flushed goes
+/// through, on the day after too. A day's handles go with it, both of them.
+#[test]
+fn nobody_takes_the_days_log_from_its_writer() {
+    use crate::no_wait::test_support::{Holder, Kind, between_the_opens, within};
+    const ACCESSES: [u32; 2] = [0x80, 0x8000_0000];
+    let root = tempfile::tempdir().unwrap();
+    // This account may append to each day's file, as the daemon may, whom its
+    // seal names.
+    let (folder, mine) = (root.path().to_path_buf(), format!("*{}:F", me()));
+    between_the_opens(move || {
+        for file in std::fs::read_dir(&folder).unwrap().flatten() {
+            assert!(icacls(&file.path(), &["/grant", &mine]));
+        }
+    });
+    let held = HeldPath::base(root.path()).unwrap();
+    let logs: &'static HeldLogDir = Box::leak(Box::new(HeldLogDir {
+        dir: root.path().to_path_buf(),
+        held: Mutex::new(Arc::new(held)),
+    }));
+    NOW.store(DAY_1, Ordering::SeqCst);
+    let mut log = HeldRollingWriter::open(logs, "roomlerd.log", now).unwrap();
+    let mut lines = 0;
+    for n in [1, 2] {
+        NOW.store(DAY_1 + (n - 1) * DAY, Ordering::SeqCst);
+        log.write_all(b"a line\n").unwrap();
+        lines = 1;
+        for kind in Kind::EVERY {
+            for access in ACCESSES {
+                let holder = Holder::with(&root.path().join(day(n)), kind, access, 7);
+                let written = within(Duration::from_secs(8), move || {
+                    let done = log.write_all(b"a line\n").and_then(|()| log.flush());
+                    (log, done)
+                });
+                let (back, done) =
+                    written.unwrap_or_else(|| panic!("{kind:?} with {access:#x}: it waits"));
+                log = back;
+                done.unwrap();
+                lines += 1;
+                drop(holder);
+            }
+        }
+    }
+    // A reader that shares no deletion is let in beside the writer.
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let mut reads = std::fs::OpenOptions::new();
+    let reads = reads.read(true).share_mode(3);
+    assert!(reads.open(root.path().join(day(2))).is_ok());
+    // The first day's file is nobody's now: this kind is refused while anybody
+    // else has the file open.
+    assert!(Holder::try_of(&root.path().join(day(1)), Kind::Batch).is_ok());
+    for n in [1, 2] {
+        let text = std::fs::read_to_string(root.path().join(day(n))).unwrap();
+        assert_eq!(text, "a line\n".repeat(lines), "day {n}");
+    }
 }
 
 /// The leaf policy's one WARN reaches the log: a start holds `service-logs`

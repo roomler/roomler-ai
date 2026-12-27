@@ -37,7 +37,7 @@
 //! worker, and no record there can say that an installer failed.
 
 use super::{
-    InstallOutcome, InstallStatus, WATCHER_LIFETIME, newest_record_path, outcome_paths,
+    InstallOutcome, InstallStatus, WATCHER_LIFETIME, is_in_use, newest_record_path, outcome_paths,
     read_outcome_at, unix_now,
 };
 use anyhow::{Context, Result};
@@ -68,15 +68,21 @@ fn first_check_held_by(
     }
     let path = newest_record_path(records)?;
     let held = last_written(&path)
-        .and_then(|written| Ok(holds(&read_outcome_at(&path)?, written, now_unix, cooldown)))
-        .unwrap_or_else(|e| {
+        .and_then(|written| Ok(holds(&read_outcome_at(&path)?, written, now_unix, cooldown)));
+    match held {
+        Ok(true) => Some("the last install, which failed moments ago or is still at work"),
+        Ok(false) => None,
+        Err(e) if is_in_use(&e) => {
+            Some("the last install's record, which another program has open")
+        }
+        Err(e) => {
             tracing::warn!(
                 error = %format!("{e:#}"),
                 "auto-updater: could not read the last install's record; checking as if it had none"
             );
-            false
-        });
-    held.then_some("the last install, which failed moments ago or is still at work")
+            None
+        }
+    }
 }
 
 /// Whether a record last written at `written_unix` keeps a worker that starts now
