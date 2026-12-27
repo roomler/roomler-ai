@@ -31,6 +31,13 @@ old names are explained. Its rows are pinned by `records` in
 | `roomler-installer`, `roomler-tunnel-installer` (the wizards) | `roomler-setup` | two installers, one per role, retired for the unified wizard |
 <!-- RETIRED-NAME-RECORD-END -->
 
+<!-- RETIRED-NAME-ANCHOR(2): these two directories were DELETED under their
+     retired names. FR-21 D6. -->
+The legacy wizards `agents/roomler-installer` (rc.28) and
+`agents/roomler-tunnel-installer` (rc.59) were retired in P4c-2. A path sweep once rewrote one of
+the two names into `agents/roomler-cli-installer`, a folder that never was: a line about history
+names what existed.
+
 ## The classifier
 
 `scripts/name-audit.sh` (`:142` lists the spellings it hunts, including the

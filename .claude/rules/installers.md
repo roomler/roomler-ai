@@ -25,11 +25,8 @@ paths:
 
 # Installation and packaging
 
-<!-- Moved from CLAUDE.md on 2026-10-28 (verbatim then; re-worded on 2026-12-12 into one rule a bullet, no rule changed), when that file had grown to 58 KB and was
-     loaded on every prompt and into every subagent. CLAUDE.md keeps the UAC naming rule, which binds any new crate. This file loads only when Claude reads
-     or edits a file matching `paths:` (Claude Code path-scoped rules). Keep it under 40,000
-     characters: from Claude Code 2.1.309 an on-demand file is cut there. Block HTML comments like
-     this one are stripped before the model sees the file. -->
+<!-- Keep it under 40,000 characters, this comment too: from Claude Code 2.1.309 an on-demand
+     file is cut there. CLAUDE.md keeps the UAC naming rule, which binds any new crate. -->
 
 ### Installation and packaging
 
@@ -97,13 +94,8 @@ paths:
 ⚠️ **WebView2's browser process runs as the session's user, not as the wizard.**
 - Under over-the-shoulder credentials an elevated wizard is the administrator and its browser the standard user, so the data folder must be one that user can open (`launch::elevated_webview_folder`).
 - Otherwise the window stays white and goes away after about a minute (`docs/fr/FR-129-guided-cross-platform-installer.md`, C3).
-<!-- RETIRED-NAME-ANCHOR(2): these two directories were DELETED under their
-     retired names. A history line has to name what actually existed; an
-     earlier path sweep rewrote one of them into agents/roomler-cli-installer,
-     a directory git has never heard of. FR-21 D6. -->
-⚠️ The legacy wizards `agents/roomler-installer` (rc.28) and
-`agents/roomler-tunnel-installer` (rc.59) were retired in P4c-2.
-- **The tunnel CLI's `self-update` is kept.** It is the sole updater for tunnel-only hosts ("one updater" is per-role; daemon hosts get `roomler.exe` refreshed by the MSI).
+
+⚠️ **The tunnel CLI's `self-update` is kept.** It is the sole updater for tunnel-only hosts ("one updater" is per-role; daemon hosts get `roomler.exe` refreshed by the MSI).
 
 ⚠️ **The per-user task, BOTH MSIs' custom actions and the Start menu entry run `roomlerdw.exe`, never `roomlerd.exe`** (#3292, FR-169, `docs/installation.md`).
 - Windows opens a terminal for a console program started from any of those, on the person's desktop, and closing it stopped the device.
@@ -228,6 +220,12 @@ paths:
 - A standard user's rollback cannot restore the Installer's registration (error 5 on each registry open, `Error in rollback skipped`), so the failed product stays registered with no package. Without the attribute, every later release stops at Error 1714, System Error 1612 (measured).
 - With it a self-update goes on, at the price of a stale Apps entry a person cannot remove.
 - The daemon has to be gone first, as on a self-update: by hand with it running, Error 1310, exit 1603, no harm (`docs/installation.md`, "When a per-user upgrade fails").
+
+⚠️ **`CleanOldFolder` stays a commit action, and deletes only what proves to be ours** (#5330).
+- Deferred, it would delete the old version that a rollback needs.
+- No per-user component has a file for its key path, so Windows Installer has no record of a folder chosen by hand (up to 0.4.261). The old package's own `PATH` entry names it, and our signature on a `roomlerd.exe` older than 0.4.262 proves it.
+- What could not be read counts as somebody else's: it is left alone. The next release cannot take back what this step deleted.
+- Every call of the step stays inside its bound, and the launcher's (60 s, 90 s).
 
 ⚠️ **Nothing a custom action starts proves a policy allows a file.**
 - The installer's token is `SANDBOX_INERT`, which AppLocker does not check: the blocked launcher ran every action, with MSI exit 0, and the task it registered could not start (`0x800704EC`).

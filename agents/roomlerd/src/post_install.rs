@@ -3336,8 +3336,13 @@ mod tests {
         let registers = LAUNCHER_CHECK_EVERY * LAUNCHER_CHECK_LOOKS;
         let whole = asks * 2 + (asks_longer + USER_STOP_GRACE) + (asks_longer + registers);
         assert_eq!(whole, secs(95));
-        // Failed as late as it can: `AutostartBackOnRollback` registers once more, and
-        // `DaemonBackOnRollback` starts. Windows Installer starts `roomlerd.exe` itself
+        // Where it goes through, `CleanOldFolder` comes after the commit (#5330).
+        let ends = include_str!("../../roomlerdw/src/ends.rs");
+        let goes_through = whole + asks + limit_in(ends, "OLD_FOLDER_BOUND");
+        assert_eq!(goes_through, secs(190));
+        assert!(goes_through < INSTALLER_BUDGET);
+        // Failed as late as it can, which is before the commit: `AutostartBackOnRollback`
+        // registers once more, and `DaemonBackOnRollback` starts. Windows Installer starts `roomlerd.exe` itself
         // there, so no launcher asks.
         let rolled_back = whole + registers;
         assert_eq!(rolled_back, secs(105));
