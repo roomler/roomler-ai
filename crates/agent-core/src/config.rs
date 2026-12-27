@@ -10235,16 +10235,26 @@ tenant_id = "tid2"
             assert_eq!(sddl(&tree.config()), as_set);
         }
 
-        /// A machine config that does not open is still judged: here a handle
-        /// with no read sharing holds it for the whole call. With the check on
-        /// it is refused (`NotPrivate`); with the check off it is a config that
-        /// does not load (`Unreadable`).
+        /// A machine config that another program has open for the whole call
+        /// stops the writer, with the check on or off: it may be a good one, so
+        /// nothing is judged or written, and what the folder holds stays as it
+        /// is. One whose permissions refuse this process is not "in use": it is
+        /// denied, and nobody is told to close anything.
         #[test]
-        fn a_machine_config_that_does_not_open_is_still_judged() {
+        fn a_machine_config_in_use_stops_the_writer_and_a_refused_one_is_denied() {
             use std::os::windows::fs::OpenOptionsExt as _;
-            if !elevated_or_skip("a machine config that does not open") {
+            if !elevated_or_skip("a machine config in use, and one that is refused") {
                 return;
             }
+            crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
+            let names = |tree: &MachineTree| {
+                let mut names: Vec<_> = std::fs::read_dir(tree.folder())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                names.sort();
+                names
+            };
             let mut wrong = Vec::new();
             for switches in [
                 Switches::ON,
@@ -10255,6 +10265,11 @@ tenant_id = "tid2"
             ] {
                 let root = tempfile::tempdir().unwrap();
                 let tree = config_present(root.path(), ConfigPresent::Sealed);
+                let found = (
+                    names(&tree),
+                    sddl(&tree.config()),
+                    std::fs::read(tree.config()).unwrap(),
+                );
                 let held = std::fs::OpenOptions::new()
                     .read(true)
                     .share_mode(0)
@@ -10262,13 +10277,26 @@ tenant_id = "tid2"
                     .unwrap();
                 let got = machine_merge_base(&tree.config(), &tree, switches);
                 drop(held);
-                let as_wanted = if switches.check {
-                    matches!(got, MergeBase::NotPrivate { .. })
-                } else {
-                    matches!(got, MergeBase::Unreadable { .. })
-                };
-                if !as_wanted {
-                    wrong.push(format!("{switches:?}: {got:?}"));
+                let stopped = matches!(&got, MergeBase::Stopped { reason }
+                    if reason.contains("config.toml") && reason.contains("Close what has it open"));
+                if !stopped {
+                    wrong.push(format!("in use, {switches:?}: {got:?}"));
+                }
+                let left = (
+                    names(&tree),
+                    sddl(&tree.config()),
+                    std::fs::read(tree.config()).unwrap(),
+                );
+                if left != found {
+                    wrong.push(format!("in use, {switches:?}: {left:?}, was {found:?}"));
+                }
+
+                set_dacl(&tree.config(), "D:P(A;;FA;;;SY)");
+                let got = machine_merge_base(&tree.config(), &tree, switches);
+                let denied = matches!(&got, MergeBase::Denied { reason }
+                    if !reason.contains("Close what has it open"));
+                if !denied {
+                    wrong.push(format!("refused, {switches:?}: {got:?}"));
                 }
             }
             assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
