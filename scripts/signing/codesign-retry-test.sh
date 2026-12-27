@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests for codesign-retry.sh, against a stand-in for `codesign` that this file
 # writes itself: no signer, no key and no network. ci.yml's codesign-retry job
-# runs it under bash 5 and under bash 3.2, the version a Mac has.
+# runs it on Linux and on the Mac image that signs a release.
 #
 #   bash scripts/signing/codesign-retry-test.sh
 #
@@ -38,6 +38,8 @@ PATH="$work/bin:$PATH"
 export PATH
 # A test never reaches a real signer: the stand-in is the only `codesign` it can call.
 [ "$(command -v codesign)" = "$work/bin/codesign" ] || { echo "the stand-in is not the first codesign on PATH"; exit 1; }
+
+echo "bash $BASH_VERSION"
 
 none='The timestamp service is not available.'
 OK='0|'
@@ -116,7 +118,7 @@ want 3 2
 
 # The helper's own lines name neither what it was asked to sign with nor a path.
 run 'its own lines' 2 0 60 "1|$none"
-if grep '^::' "$work/out" | grep -q 'Identity\|dylib'; then wrong "its own lines repeat an argument"; fi
+if grep '^::' "$work/out" | grep -Eq 'Identity|dylib'; then wrong "its own lines repeat an argument"; fi
 grep -q '^::' "$work/out" || wrong 'it has no line of its own'
 
 # --- The form the release steps use: a loop, under -e and pipefail ----------

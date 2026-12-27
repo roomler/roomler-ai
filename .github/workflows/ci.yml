@@ -3933,13 +3933,22 @@ jobs:
     # #5340 — the Mac packages are signed through scripts/signing/
     # codesign-retry.sh, which asks again when Apple's timestamp service does
     # not answer. Its cases run against a stand-in for codesign, and the last
-    # one fails when a workflow calls a timestamped codesign by itself. Under
-    # bash 5 and under bash 3.2, the version a Mac has. A release is the only
-    # other place that runs the script, so it runs on every pull request.
+    # one fails when a workflow calls a timestamped codesign by itself. A
+    # release is the only other place that runs the script.
+    #
+    # On the image that signs the .pkg too: macOS's own bash 3.2 decides whether
+    # a loop's failure ends a step, and GNU's bash 3.2 decides it differently
+    # (in the bash:3.2 container the step goes on).
     #
     # Appended after the last job, so no line a doc anchors moved.
-    name: A Mac signature is tried again when the timestamp service is silent (#5340)
-    runs-on: ubuntu-latest
+    name: A Mac signature is tried again when the timestamp service is silent (${{ matrix.os }})
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -3947,9 +3956,3 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run every case
         run: bash scripts/signing/codesign-retry-test.sh
-      - name: Run every case under bash 3.2, the version macOS ships
-        if: ${{ !cancelled() }}
-        run: |
-          bash scripts/three-tries.sh docker pull -q bash:3.2
-          docker run --rm --network none -v "$PWD:/checkout:ro" -w /checkout bash:3.2 \
-            bash scripts/signing/codesign-retry-test.sh
