@@ -118,8 +118,11 @@ Treat the file as a secret if you copy it anywhere.
 
 The daemon updates itself: it polls for a new release on a timer, verifies the
 signature and the publisher, checks that the artifact's own embedded version
-matches what the release claimed, and only then hands off to the MSI. A build
-that crash-loops is rolled back to the last known-good version automatically.
+matches what the release claimed, and only then hands off to the MSI. If the new
+version crashes three times within 10 minutes, the device stays on it, the
+Devices list shows `crash loop` with the version, and the next release installs
+as usual. The installer refuses an older version over a newer one, so a Windows
+device does not go back by itself.
 
 Admins can also push a specific version to one device or the whole fleet from
 the dashboard.

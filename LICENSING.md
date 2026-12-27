@@ -103,6 +103,7 @@ The authoritative statement for any given file is its own
 | LocalAPI protocol | `crates/localapi` | `MPL-2.0` |
 | TURNS-over-TCP adapter | `crates/tcp-turn-conn` | `MPL-2.0` |
 | Windows' boot-time file operations | `crates/boot-ops` | `MPL-2.0` |
+| Opens of a file that never wait (Windows) | `crates/no-wait` | `MPL-2.0` |
 | Documentation | `docs/` | `CC-BY-4.0` |
 | Vendored upstream forks | `crates/vendored/*` | upstream terms, unchanged |
 

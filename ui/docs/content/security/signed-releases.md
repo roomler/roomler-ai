@@ -25,7 +25,7 @@ accordingly.
 1. **The signature is valid** — Authenticode on Windows; GPG against a key **pinned inside the binary** on Linux and macOS.
 2. **The publisher is us** — the signer must name **G ROX LTD**.
 3. **The artifact's own version matches what the release claimed.**
-4. Only then does it install — and it **rolls back** if the new version crash-loops.
+4. Only then does it install. If the new version crash-loops, a Linux or macOS device goes back to the last version that ran well there; a Windows device stays on it until the next release.
 :::
 
 Each of those exists because of a specific attack, and each is worth
@@ -98,10 +98,13 @@ move it answers `HTTP 404`, and this one verifies it.
 
 ## Where downloads come from
 
-Installers and updates are served through **your server's own origin** rather
-than from GitHub. That is not vanity: it means a corporate allow-list only has
-to trust one hostname, which is the difference between a daemon that can update
-itself on a managed network and one that cannot.
+The Windows installer and the tunnel CLI are served through **your server's own
+origin** rather than from GitHub, so for those a corporate allow-list only has to
+trust one hostname. The other packages and every automatic update come from
+GitHub's release downloads, and the daemon finds its updates on `roomler.ai`,
+whichever server the device is enrolled with. A managed network that blocks one
+of them has a daemon that cannot update itself: see [the hosts an allow-list
+needs](/docs/reference/ports-and-firewall/#allow-listing-by-hostname).
 
 ## No key material in CI
 

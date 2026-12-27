@@ -44,6 +44,8 @@ struct Seen {
     /// How many events had been stepped as each plan was produced (with only
     /// `Window` events, `refined` is read once per publish).
     stepped_at_publish: Mutex<Vec<usize>>,
+    /// The same count as each tick's hook ran.
+    stepped_at_tick: Mutex<Vec<usize>>,
 }
 
 struct Fake {
@@ -98,6 +100,8 @@ impl ShellHooks for Fake {
             std::thread::sleep(slow);
         }
         self.seen.ticks.lock().unwrap().push(Instant::now());
+        let stepped = self.seen.heartbeats.load(Ordering::Relaxed);
+        self.seen.stepped_at_tick.lock().unwrap().push(stepped);
     }
     fn heartbeat(&mut self, _: &StageWindow, st: &mut ShellState) {
         if self.panic_at_heartbeat {
@@ -386,22 +390,27 @@ async fn a_full_channel_and_a_steady_stream_never_starve_the_tick() {
 /// `EVENT_BATCH`) — a stage that keeps the channel full, so `try_recv` never
 /// comes back empty (each event the shell steps is replaced at once), still
 /// gets the plan published at least every `EVENT_BATCH` events and the tick
-/// run while it sends; every event is stepped, and the session ends at the
-/// stage's own end. The tick competes with the next batch in `select!`
-/// (tokio polls the ready branches in a random order), so the stream runs for
-/// 25 batches, each long enough (30 µs an event) for the tick to be due at
-/// its end, and the test asks for 3 ticks.
+/// run at least as often; every event is stepped, and the session ends at the
+/// stage's own end. A full batch takes longer than `SHELL_TICK` by the clock
+/// (`COST` an event), so the tick is due at the end of each of the 8, on a
+/// loaded host too, and #5377 gives it its turn there: the bound is one batch,
+/// and no draw and no timer's thread decides it.
 ///
 /// Red: the cap removed (the batch back to `while let Ok(ev) =
 /// events.try_recv()`): one batch takes every event, so nothing is published
-/// and no tick runs until the stage's end.
+/// and no tick runs until the stage's end. And #5377: the batch's end not
+/// asking whether the tick is due (the arm ends in `false`): the tick is left
+/// to `select!`'s draw, which gave it one due turn in three.
 ///
 /// Seen red: CI run 49608585367, job 152771709236 (mutation vehicle #5016, its
 /// second push): "51200 events stepped with no publish between them (cap 2048,
-/// 1 publishes)".
+/// 1 publishes)". #5377's: 40 of 40 runs on the loop before it, with 4096 to
+/// 16384 events between two ticks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_channel_kept_full_still_gets_a_publish_every_batch_and_the_tick() {
-    const REFILLS: usize = 24 * EVENT_BATCH;
+    const REFILLS: usize = 7 * EVENT_BATCH;
+    const COST: Duration = Duration::from_micros(30);
+    const _: () = assert!(EVENT_BATCH as u128 * COST.as_micros() > SHELL_TICK.as_micros());
     let _serial = crate::media_share::test_serial();
     let r = rig("M6-BATCH").await;
     let pc = r.pc.clone();
@@ -412,25 +421,33 @@ async fn a_channel_kept_full_still_gets_a_publish_every_batch_and_the_tick() {
     }
     let mut hooks = Fake::new(&seen);
     hooks.refill = Some((tx, REFILLS));
-    hooks.cost_per_event = Some(Duration::from_micros(30));
+    hooks.cost_per_event = Some(COST);
     let back = ended(tokio::spawn(run(r.st, hooks, rx))).await;
     assert!(matches!(back, ExitWhy::Stopped), "{back:?}");
 
     let stepped = seen.heartbeats.load(Ordering::Relaxed);
     assert_eq!(stepped, EVENT_DEPTH + REFILLS, "every event was stepped");
-    let mut marks = seen.stepped_at_publish.lock().unwrap().clone();
-    marks.push(stepped);
-    let longest = marks.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+    // The most events stepped between two of `marks`, the stream's two ends in.
+    let longest = |marks: &[usize]| {
+        let from = std::iter::once(0).chain(marks.iter().copied());
+        let to = marks.iter().copied().chain(std::iter::once(stepped));
+        from.zip(to).map(|(a, b)| b - a).max().unwrap_or(0)
+    };
+    let publishes = seen.stepped_at_publish.lock().unwrap().clone();
     assert!(
-        longest <= EVENT_BATCH,
-        "{longest} events stepped with no publish between them: the batch has no bound \
+        longest(&publishes) <= EVENT_BATCH,
+        "{} events stepped with no publish between them: the batch has no bound \
          (cap {EVENT_BATCH}, {} publishes)",
-        marks.len() - 1
+        longest(&publishes),
+        publishes.len()
     );
-    let ticks = seen.ticks.lock().unwrap().len();
+    let ticks = seen.stepped_at_tick.lock().unwrap().clone();
     assert!(
-        ticks >= 3,
-        "{ticks} ticks in {} batches of a full channel: the stream starved the tick",
+        longest(&ticks) <= EVENT_BATCH,
+        "{} events stepped with no tick between them, and it was due at every batch's end: \
+         the stream starved the tick (cap {EVENT_BATCH}, {} ticks in {} batches)",
+        longest(&ticks),
+        ticks.len(),
         stepped / EVENT_BATCH
     );
     close(pc).await;

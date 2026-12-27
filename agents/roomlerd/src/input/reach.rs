@@ -18,7 +18,7 @@
 //! unless P1's kill switch is off on Linux, which tells nothing (P1a).
 
 #[cfg(all(target_os = "linux", feature = "enigo-input"))]
-use crate::xwayland::{cmdline_serves, display_number, xwayland_serves};
+use crate::xwayland::{cmdline_serves, display_number};
 
 /// How far a controller's input reaches on this desktop. Additive on the
 /// wire: an older viewer ignores the message.
@@ -281,15 +281,15 @@ fn told_with(aware: bool, facts: impl FnOnce() -> Facts) -> Option<InputReach> {
 /// session it is predicted: `route` is the one the planned arm would open
 /// (`capture::planned_input_route`).
 ///
-/// ⚠️ `wayland_session`: there the X server is Xwayland, and GNOME starts it
-/// **on demand** when a client connects, so a read that connects can itself be
-/// what starts one. The brief reads every minute, so on a Wayland desktop it
-/// connects only to an Xwayland already running (found in `/proc`), and with
-/// none it reads "no X server". An X11 session cannot exist without its
-/// server, so there connecting starts nothing. (The x11 consent panel keeps the
-/// same rule since #2029, at each question, `indicator/x11_ask.rs`. Until then
-/// it connected at the daemon's start, so on GNOME 50 a RESTART started an
-/// Xwayland, and a boot did not.)
+/// ⚠️ On a Wayland desktop the X server is Xwayland, and GNOME starts it **on
+/// demand** when a client connects, so a read that connects can itself be what
+/// starts one. The brief reads every minute, so it connects only where that
+/// starts none (`xwayland::connect_starts_none`), and elsewhere it reads "no X
+/// server". `kind` is the brief's own: `none` while the person's session is in
+/// the background, and until #2029 that counted as X11, so a user switch
+/// could start an Xwayland behind it. (The x11 consent panel asks its own question
+/// of a display, at each prompt, `indicator/x11_ask.rs`. Until #2029 it
+/// connected at the daemon's start, so on GNOME 50 a RESTART started one.)
 ///
 /// #2473 — `auto_system`: the plan says a root daemon's automatic system
 /// capture (FR-95, FR-113) would open (`capture::ArmFacts::auto_system`). Its
@@ -297,15 +297,8 @@ fn told_with(aware: bool, facts: impl FnOnce() -> Facts) -> Option<InputReach> {
 /// capture is live yet: the brief runs once a minute, mostly with none, and
 /// before this it predicted `none` for every such host.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn predicted(route: Option<RouteKind>, wayland_session: bool, auto_system: bool) -> InputReach {
-    let mut facts = gather_with(
-        if wayland_session {
-            x_server_if_running
-        } else {
-            x_server
-        },
-        auto_system,
-    );
+pub fn predicted(route: Option<RouteKind>, kind: &str, auto_system: bool) -> InputReach {
+    let mut facts = gather_with(|| x_server_starting_none(kind), auto_system);
     facts.route = facts.route.or(route);
     decide(&facts)
 }
@@ -327,7 +320,7 @@ fn automatic_uinput(unset: bool, live: bool, planned: bool) -> bool {
 
 /// [`gather`], with the X server read by `x`; `planned_auto` as [`predicted`]'s
 /// `auto_system`.
-fn gather_with(x: fn() -> XServer, planned_auto: bool) -> Facts {
+fn gather_with(x: impl FnOnce() -> XServer, planned_auto: bool) -> Facts {
     #[cfg(target_os = "windows")]
     let platform = Platform::Windows;
     #[cfg(target_os = "macos")]
@@ -376,20 +369,19 @@ fn gather_with(x: fn() -> XServer, planned_auto: bool) -> Facts {
     }
 }
 
-/// [`x_server`], but only when an Xwayland already serves `DISPLAY`: never the
-/// connection that starts one (see [`predicted`]).
+/// [`x_server`], but never by the connection that starts one (see
+/// [`predicted`]).
 #[cfg(all(target_os = "linux", feature = "enigo-input"))]
-fn x_server_if_running() -> XServer {
-    let running = std::env::var("DISPLAY")
-        .ok()
-        .as_deref()
-        .and_then(display_number)
-        .is_some_and(xwayland_serves);
-    if running { x_server() } else { XServer::Absent }
+fn x_server_starting_none(kind: &str) -> XServer {
+    if crate::xwayland::connect_starts_none(|| kind.to_string()) {
+        x_server()
+    } else {
+        XServer::Absent
+    }
 }
 
 #[cfg(not(all(target_os = "linux", feature = "enigo-input")))]
-fn x_server_if_running() -> XServer {
+fn x_server_starting_none(_kind: &str) -> XServer {
     XServer::Absent
 }
 

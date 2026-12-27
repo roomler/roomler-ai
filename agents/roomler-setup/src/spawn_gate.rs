@@ -60,7 +60,7 @@ const DAEMON_FILES: &[&str] = &[
 
 /// Helpers that return a full path: an argument built on a call to one (with
 /// `.join(…)`, `.display()`, …) names its program in full.
-const FULL_PATH_HELPERS: &[&str] = &["system32_tool", "windows_directory"];
+const FULL_PATH_HELPERS: &[&str] = &["system32_tool", "windows_directory", "windows_tool"];
 
 /// Spawns that compile into the Windows build and are not bare names at run
 /// time there, or are never reached there: `(file, argument as written, why)`.
@@ -410,6 +410,7 @@ fn the_gate_sees_what_it_is_for() {
         r#"fn f() { Command::new(&roomlerd::appdirs::system32_tool("icacls.exe")); }"#,
         r#"fn f() { spawn_elevated(&system32_tool("msiexec.exe").display().to_string(), a); }"#,
         r#"fn f() { Command::new(windows_directory().join("explorer.exe")); }"#,
+        r#"fn f() { Command::new(no_wait::windows_tool("msiexec.exe")); }"#,
         r#"fn f() { Command::new("/bin/sh"); }"#,
         r#"#[cfg(unix)] fn f() { Command::new("systemctl"); }"#,
         r#"#[cfg(target_os = "macos")] fn f() { Command::new("launchctl"); }"#,

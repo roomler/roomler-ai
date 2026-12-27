@@ -785,6 +785,14 @@ pub fn derp_quiet_enabled() -> bool {
     on_unless_switched_off("OVERLAY_DERP_QUIET")
 }
 
+/// #5321 — the `/derp` socket of the start reads down when it has not registered within
+/// 60 s (`ROOMLERD_OVERLAY_DERP_START_BOUND`, default ON;
+/// `DerpMux::down_unless_registered`). `=0` ⇒ it reads up until a socket it had closes,
+/// as before. It acts on this node only.
+pub fn derp_start_bound_enabled() -> bool {
+    on_unless_switched_off("OVERLAY_DERP_START_BOUND")
+}
+
 /// A default-ON node switch: only an explicit `0`/`false`/`no`/`off` turns it
 /// off.
 fn on_unless_switched_off(suffix: &str) -> bool {
@@ -1265,8 +1273,8 @@ fn stun_hostport(url: &str) -> &str {
 
 /// A STUN/TURN name through [`crate::ctl_dns`]. Two rules come with it:
 /// - FR-48: within its TTL a name is not looked up again. A settled node used to
-///   grow ~6.5 UDP sockets/hour, because each `getaddrinfo` pins its resolver
-///   socket to a blocking-pool thread for the life of the process.
+///   grow ~6.5 UDP sockets/hour, when each `getaddrinfo` pinned its resolver
+///   socket to a blocking-pool thread. Since #5364 it goes with the lookup's own.
 /// - #2187: a remembered name never waits on a resolver that has stopped
 ///   answering. These run on the overlay loop, and a dead exit DNS once held it
 ///   for 48 s on a direct-plane rebuild.

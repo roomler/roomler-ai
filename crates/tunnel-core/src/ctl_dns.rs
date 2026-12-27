@@ -20,9 +20,9 @@
 //! and only [`FIRST_LOOKUP_BOUND`].
 //!
 //! FR-48 still holds: within [`TTL`] nothing is looked up at all. Each lookup is
-//! a blocking `getaddrinfo` on tokio's pool, and glibc keeps its resolver socket
-//! in that thread's state for the life of the process; one lookup in flight per
-//! name keeps an outage from piling them up.
+//! a blocking `getaddrinfo` on a thread of its own (#5364), which no stop waits for
+//! and whose resolver socket goes with it; one lookup in flight per name keeps an
+//! outage from piling them up.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -76,7 +76,7 @@ impl CtlDns {
 
     fn system() -> Arc<Self> {
         Self::new(Arc::new(|hostport: String| {
-            Box::pin(async move { Ok(tokio::net::lookup_host(hostport).await?.collect()) })
+            Box::pin(crate::os_lookup::lookup(hostport))
         }))
     }
 

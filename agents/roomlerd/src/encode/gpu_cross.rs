@@ -797,7 +797,7 @@ pub(crate) fn path() -> Option<PathBuf> {
 /// The verdict on disk, if one can be read. Anything unreadable reads as none,
 /// and the child runs again.
 pub(crate) fn load(path: &Path) -> Option<CrossFile> {
-    let text = super::caps_cache::read_text(path).ok()?;
+    let text = crate::logging::read_text(path).ok()?;
     serde_json::from_str(&text).ok()
 }
 

@@ -71,6 +71,9 @@ Full treatment, with the reasoning behind every control: [`docs/security-baselin
   - ⚠️⚠️ `EXEC_DEVICE`/`SSH_DEVICE` are in no row below the `ADMINISTRATOR` bypass. `DEFAULT_ADMIN |= EXEC_DEVICE`, a one-token edit that reads as tidying, would open exec-as-SYSTEM deployment-wide at the next boot, with no migration to review and no admin action to audit.
   - `RECORD_REMOTE_SCREEN` is in none of them either: a recording is a copy that outlives the session (FR-85).
   - `no_managed_role_below_administrator_seeds_a_root_shell` (`crates/db/src/models/role.rs`) checks all three.
+- **A role's name is a label, never an identity.**
+  - Resolve a role by id, or the org's default one with `TenantDao::default_role` (its seeded flags). `RoleDao::update` refuses to rename a managed or default role, the owner's request included.
+  - ⚠️ The reconcile matches the name AND the seeded flags (`ManagedRole::seeded_flags_match`), in its write filter too: never the name alone. `admin` and `moderator` share their flags, so their seed order decides (`rows_out_of_seed_order`); a doubt is no grant.
 - **An ADDED `rc_media_canary` entry is `ADMINISTRATOR`'s (FR-167 D23).** It runs a media path's new code in a SYSTEM or root process before its field proof.
   - `decide` counts the add against the STORED list, as sets of whole names. A shorter list, `none` or a clear is any device admin's (`MANAGE_AGENTS`), as `rc_media_legacy` is: taking new code away is a kill, not a grant.
   - ⚠️ Never move the add to `MANAGE_AGENTS` "for symmetry" with `rc_media_legacy`, and never give it a bit of its own: a bit rides the additive reconcile above into every org.

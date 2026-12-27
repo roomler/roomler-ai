@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use roomler_boot_ops::pending_ops;
 use roomler_node_core::machine_tree::{FileId, HeldPath};
+use roomler_node_core::no_wait::Deadline;
 
 use super::{Here, LOOK_AGAIN, LOOK_EVERY, Machine};
 
@@ -70,7 +71,7 @@ pub(super) trait Folder: Machine {
     fn copies(&self) -> Vec<LeftCopy>;
     fn install_suspended(&self) -> bool;
     /// Delete this one, if it is still that file and `still` says so with it open.
-    fn remove(&self, copy: &LeftCopy, still: impl FnOnce() -> bool) -> Removed;
+    fn remove(&self, copy: &LeftCopy, still: impl FnMut() -> bool) -> Removed;
 }
 
 /// What keeps every copy where it is, whatever names it.
@@ -193,8 +194,9 @@ impl LeftCopies {
 }
 
 /// Our folder below `base`, reached by handle; `None` where it is not there.
+/// One deadline for the way there and the caller's own open in it.
 fn folder_below(base: &Path) -> Result<Option<HeldPath>, String> {
-    HeldPath::base(base)
+    HeldPath::base_until(base, Deadline::for_a_start())
         .and_then(|base| base.open_dir(crate::updater::INSTALL_FOLDER_NAME))
         .map_err(|why| why.to_string())
 }
@@ -219,7 +221,7 @@ fn copies_below(base: &Path) -> Vec<LeftCopy> {
         .collect()
 }
 
-fn remove_below(base: &Path, copy: &LeftCopy, still: impl FnOnce() -> bool) -> Removed {
+fn remove_below(base: &Path, copy: &LeftCopy, still: impl FnMut() -> bool) -> Removed {
     let removed = folder_below(base).and_then(|folder| match folder {
         Some(folder) => folder
             .remove_file_if(&copy.name, copy.id, still)
@@ -248,7 +250,7 @@ impl Folder for Here {
         may_be_suspended(&crate::appdirs::windows_directory())
     }
 
-    fn remove(&self, copy: &LeftCopy, still: impl FnOnce() -> bool) -> Removed {
+    fn remove(&self, copy: &LeftCopy, still: impl FnMut() -> bool) -> Removed {
         remove_below(&crate::appdirs::machine_program_files(), copy, still)
     }
 }
@@ -352,7 +354,7 @@ mod tests {
             self.asked.borrow_mut().push("suspended");
             self.says.borrow().suspended
         }
-        fn remove(&self, copy: &LeftCopy, still: impl FnOnce() -> bool) -> Removed {
+        fn remove(&self, copy: &LeftCopy, mut still: impl FnMut() -> bool) -> Removed {
             self.tries.set(self.tries.get() + 1);
             if self.refuses.get() {
                 return Removed::Refused("it is open in another program".to_string());

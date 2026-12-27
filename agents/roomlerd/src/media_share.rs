@@ -35,6 +35,8 @@
 //!   * The owner leaving closes the pipeline: followers detach and
 //!     re-dispatch (first one becomes the new owner, the rest re-join) —
 //!     a one-time IDR hiccup instead of fragile in-place promotion.
+//!     Which of them is first is decided in [`join_or_own`], before a pump
+//!     opens anything (#5081).
 //!   * An owner whose capture cannot produce pixels (FR-80) tells every
 //!     follower why, and every later joiner as it joins (#3260). A follower
 //!     opens no capture of its own, so this is the only way its viewer
@@ -60,6 +62,7 @@ use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 
 use crate::encode::viewer_rate::ViewerRateController;
 use crate::peer::TargetResolution;
+use crate::session_notices;
 
 /// Ceiling on encoder pipelines created BY SPILLING. Organic distinct
 /// profiles (different codecs negotiated) still each get a pump — the
@@ -161,6 +164,10 @@ struct Follower {
     /// False until the first key-flagged packet is forwarded — the joiner
     /// gate (a delta before the first IDR is undecodable for this viewer).
     synced: bool,
+    /// #5337 — how far this session's input reaches is still to be told, once
+    /// a join: with the owner, or asked for afresh
+    /// ([`PipelineInner::whom_to_ask_for`]).
+    reach_due: bool,
     viewer_rate: ViewerRateController,
     divisor: u32,
     /// Consecutive spill-qualifying windows (see [`SPILL_AFTER_WINDOWS`]).
@@ -224,6 +231,13 @@ struct PipelineInner {
     /// canvas and a stall, and blamed the network. #3423 — or what it waits
     /// for at the host (FR-93), for as long as it waits.
     notice: Option<OwnerNotice>,
+    /// #5337 — the pump's first open returned, with a capture of this arm
+    /// ([`Pipeline::opened`]).
+    opened: Option<Option<crate::capture::CaptureArm>>,
+    /// #5337 — the owner was told how far its input reaches. Not what: a grant
+    /// or a loss since then makes that untrue, so whoever joins from now on is
+    /// asked for afresh ([`Self::whom_to_ask_for`]).
+    reach_told: bool,
     /// Owner marks this when its pump exits; blocks late joins racing the
     /// registry removal. #3671 — `retire_all` marks it too, for a pipeline
     /// whose capture was opened on an X server that is gone: its owner and
@@ -274,11 +288,12 @@ struct PipelineInner {
     /// #5077 — millis ([`now_ms`]) of the owner's last [`Pipeline::fan_out`]:
     /// every frame the owner sends, and every idle keepalive (each DC pump
     /// re-sends its last frame after 60 ms without a new one, `IDLE_KEEPALIVE`
-    /// in `peer.rs`). Set at registration.
+    /// in `peer.rs`). Set at registration. #5081 — and at the frame that ends a
+    /// wait or a refusal the owner told ([`Pipeline::on_frame`]).
     last_fan_out_ms: u64,
     /// #5081 — the owner fanned out at least once. Until then it is starting,
-    /// not quiet: the FFmpeg pump registers before it detects its transport
-    /// (up to 3 s of polling), probes, and opens its capture and encoder, so a
+    /// not quiet: a session owns its pipeline before its pump detects its
+    /// transport (up to 3 s of polling), and opens its capture and encoder, so a
     /// follower's watch lets it go only at [`OWNER_STARTUP_RELEASE`], not at
     /// [`OWNER_QUIET_RELEASE`] ([`release_a_quiet_owner`]).
     fanned_out: bool,
@@ -298,11 +313,132 @@ struct PipelineInner {
     owner_peer: Option<std::sync::Weak<RTCPeerConnection>>,
 }
 
+impl PipelineInner {
+    /// #5337 — every session that sees this pipeline's picture: the one whose
+    /// pump makes it, and the ones that joined.
+    fn sessions(&self) -> Vec<bson::oid::ObjectId> {
+        let joined = self.followers.iter().map(|f| f.sink.session_id);
+        self.owner.into_iter().chain(joined).collect()
+    }
+
+    /// #5345 — the kept notice is the desktop's own dialog.
+    fn dialog_asks(&self) -> bool {
+        matches!(&self.notice, Some(OwnerNotice::Waiting { why, .. }) if is_dialog(*why))
+    }
+
+    /// #5345 — the owner's open waits for the person at the screen: it holds the
+    /// pump, which does not beat meanwhile, and it is no corpse for that. Only
+    /// until the dialog gives up by itself, counted from when the desktop was
+    /// asked (`capture::portal::pending`), and only while the owner's own viewer
+    /// may still see what it waits for ([`a_notice_keeps_the_followers`]).
+    fn waits_for_the_person(&self) -> bool {
+        let asked = matches!(&self.notice, Some(OwnerNotice::Waiting { why, until })
+            if is_dialog(*why) && std::time::Instant::now() < *until);
+        asked && a_notice_keeps_the_followers(self.owner_peer_state())
+    }
+
+    /// #5081 — the state of the owner's own peer connection. `None`: none is
+    /// watched. #5087 r1 — one that is gone (its session dropped it) is `Closed`.
+    fn owner_peer_state(&self) -> Option<RTCPeerConnectionState> {
+        self.owner_peer.as_ref().map(|peer| {
+            peer.upgrade()
+                .map_or(RTCPeerConnectionState::Closed, |pc| pc.connection_state())
+        })
+    }
+
+    /// #5345 — no session of the pipeline waits for a dialog any more.
+    fn nobody_asks(&self) {
+        for session in self.sessions() {
+            session_notices::asking(session, false);
+        }
+    }
+
+    /// #5345 — the open that asked the person at the screen is back. Nobody who
+    /// comes from now on waits for them, and a pump that hangs before its next
+    /// picture is a corpse again after [`PIPELINE_STALE`], counted from here:
+    /// its loop beats only once it runs.
+    fn the_person_answered(&mut self) {
+        if let Some(OwnerNotice::Waiting { until, .. }) = &mut self.notice {
+            *until = std::time::Instant::now();
+        }
+        self.last_beat_ms.store(now_ms(), Relaxed);
+    }
+
+    /// #5337, #5345 — `session` may be the owner's own page, loaded again while
+    /// the device still has its old session: for 25 to 30 s, until ICE has read
+    /// the old viewer gone and the watchdog ends it. It takes the pump over then,
+    /// and its own open finds out what holds. So it is left to that, as it would
+    /// be with no pump to share. A second window or device of the same person
+    /// reads the same.
+    fn may_be_its_owner_again(&self, session: bson::oid::ObjectId) -> bool {
+        self.owner
+            .is_some_and(|owner| crate::media_pair_memory::PairFacts::one_viewer(owner, session))
+    }
+
+    /// #5337 — the followers whose input the device is asked about now, each
+    /// once a join, and whether that has to wait for [`MAY_COME_BACK_FOR`].
+    /// Nobody before the owner was told: they are told with it
+    /// ([`tell_reach`]). After that, each at its first picture. The input route
+    /// can come and go with the capture (a portal's RemoteDesktop session, the
+    /// automatic `uinput`), so asked while the capture is opened again, the
+    /// device answers for a desktop that nobody sees. Where the pump has said
+    /// that there is no picture (FR-80), at once.
+    ///
+    /// ⚠️ On the capture stage and the encode stage (both off by default) the pump
+    /// sends the last picture again while the stage opens the capture again.
+    /// Before either is on by default, such a picture must not count as a joiner's
+    /// first one.
+    fn whom_to_ask_for(&mut self) -> Vec<(bson::oid::ObjectId, bool)> {
+        if !self.reach_told || !self.followers.iter().any(|f| f.reach_due) {
+            return Vec::new();
+        }
+        let no_picture = matches!(self.notice, Some(OwnerNotice::Unavailable(_)));
+        let mut due = Vec::new();
+        for f in &mut self.followers {
+            if f.reach_due && (f.synced || no_picture) {
+                f.reach_due = false;
+                due.push(f.sink.session_id);
+            }
+        }
+        due.into_iter()
+            .map(|session| (session, self.may_be_its_owner_again(session)))
+            .collect()
+    }
+
+    /// #5337 — whether `session` still shares this pipeline's picture; if so,
+    /// whether the device can be asked for it as a second window now: the owner's
+    /// own viewer is there to see the picture too, and a picture goes out, or the
+    /// pump has said that there is none (as in [`Self::whom_to_ask_for`]).
+    fn shares_with_a_viewer(&self, session: bson::oid::ObjectId) -> Option<bool> {
+        let shares = self.followers.iter().any(|f| f.sink.session_id == session);
+        let quiet_ms = now_ms().saturating_sub(self.last_fan_out_ms);
+        let shown = quiet_ms < OWNER_WATCH_EVERY.as_millis() as u64
+            || matches!(self.notice, Some(OwnerNotice::Unavailable(_)));
+        shares.then(|| shown && a_notice_keeps_the_followers(self.owner_peer_state()))
+    }
+}
+
+fn is_dialog(why: crate::capture::WaitFor) -> bool {
+    matches!(why, crate::capture::WaitFor::Dialog { .. })
+}
+
 /// Owner silence beyond this ⇒ the pipeline is a corpse a joiner may evict.
 /// The owner beats every pump-loop iteration (including backpressure skips
 /// and empty polls, ≤ ~35 ms apart in a healthy pump), so 10 s of silence
-/// only ever means a wedged task.
+/// means a wedged task, or an open that waits on its host. One that waits for
+/// the person at the screen is no corpse (#5345,
+/// [`PipelineInner::waits_for_the_person`]).
 const PIPELINE_STALE: Duration = Duration::from_secs(10);
+
+/// #5337 — how long a follower that may be the owner's own page, loaded again
+/// ([`PipelineInner::may_be_its_owner_again`]), is one before the device is
+/// asked about its input. By then ICE has read a viewer that is gone as such
+/// (5 s without an answer). If the owner's viewer is still there, these are two
+/// windows of one person. If not, or if no picture goes out, this is read again
+/// after as long.
+const MAY_COME_BACK_FOR: Duration = Duration::from_secs(if cfg!(test) { 1 } else { AS_SHIPPED });
+const AS_SHIPPED: u64 = 10;
+const _: () = assert!(AS_SHIPPED > 5, "ICE has to read the old viewer gone first");
 
 /// #5077 — an owner that fanned out nothing for this long, with no notice told,
 /// is let go by its followers (one still full is spilled first, while another
@@ -321,7 +457,7 @@ const OWNER_QUIET_RELEASE: Duration = Duration::from_secs(4);
 
 /// #5081, #5087 r1 — the quiet a follower's watch allows an owner that has
 /// not fanned out yet ([`PipelineInner::fanned_out`]): it is starting, not
-/// quiet. The FFmpeg pump registers before it detects its transport, which
+/// quiet. A pipeline is there before its pump detects its transport, which
 /// polls for up to 3 s (`detect_constrained_transport` in `peer.rs`), and
 /// then has [`OWNER_QUIET_RELEASE`]'s 4 s, as an owner that has sent does, to
 /// probe, open its capture and encoder, and send. Not [`PIPELINE_STALE`]'s
@@ -359,6 +495,12 @@ fn now_ms() -> u64 {
 
 type Registry = Mutex<HashMap<PipelineKey, Arc<Mutex<PipelineInner>>>>;
 
+/// ⚠️ Lock order: a pipeline's lock, then this one, never the other way round.
+/// The spill gate holds both ([`Pipeline::step_viewer_windows`] reads
+/// [`pipeline_count`] under its pipeline's lock), and a thread that locked a
+/// pipeline while it held this one could deadlock with it. Everyone else holds
+/// one at a time: take the `Arc` out, let go of the registry, then lock the
+/// pipeline.
 fn registry() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
@@ -389,6 +531,21 @@ impl Pipeline {
     /// already owned (two same-profile pumps raced), the returned pipeline
     /// is standalone — valid, merge helpers are no-ops, no followers.
     pub fn register(key: PipelineKey, owner_session: bson::oid::ObjectId) -> Self {
+        let pipeline = Self::take(key, owner_session);
+        if !pipeline.registered {
+            tracing::debug!(?key, %owner_session, "media_share: key already owned — running standalone pump");
+        }
+        pipeline
+    }
+
+    /// #5081 — [`Self::register`] for a session that would rather join:
+    /// `None` when another session has the key. Who gets it is decided under
+    /// the registry's lock, so of two sessions that ask at once one owns.
+    fn claim(key: PipelineKey, owner_session: bson::oid::ObjectId) -> Option<Self> {
+        Some(Self::take(key, owner_session)).filter(|p| p.registered)
+    }
+
+    fn take(key: PipelineKey, owner_session: bson::oid::ObjectId) -> Self {
         let inner = Arc::new(Mutex::new(PipelineInner {
             owner: Some(owner_session),
             last_fan_out_ms: now_ms(),
@@ -404,9 +561,6 @@ impl Pipeline {
             }
         };
         drop(reg);
-        if !registered {
-            tracing::debug!(?key, %owner_session, "media_share: key already owned — running standalone pump");
-        }
         Self {
             key,
             inner,
@@ -417,8 +571,8 @@ impl Pipeline {
 
     /// #5081 — the owner's own peer connection, the one its own viewer is on:
     /// a follower's watch reads its state where the owner told a notice
-    /// ([`a_notice_keeps_the_followers`]). Both DC pumps set it right after
-    /// [`Self::register`].
+    /// ([`a_notice_keeps_the_followers`]). Both DC pumps set it before they
+    /// open anything.
     pub fn watch_owner_peer(&self, pc: &Arc<RTCPeerConnection>) {
         self.inner.lock().unwrap().owner_peer = Some(Arc::downgrade(pc));
     }
@@ -786,7 +940,14 @@ impl Pipeline {
         // #5077 — the owner sends: its followers do not let it go.
         inner.last_fan_out_ms = now_ms();
         // #5081 — and from now on its quiet is read at the 4 s release.
-        inner.fanned_out = true;
+        if !std::mem::replace(&mut inner.fanned_out, true)
+            && matches!(inner.notice, Some(OwnerNotice::Waiting { .. }))
+        {
+            // #5345 — the first picture. A pump on the encode stage never calls
+            // [`Self::on_frame`] (#5002), and what its opening waited for is over.
+            inner.notice = None;
+            inner.nobody_asks();
+        }
         if inner.followers.is_empty() {
             return;
         }
@@ -819,6 +980,9 @@ impl Pipeline {
         if need_kf {
             inner.kf_needed = true;
         }
+        let due = inner.whom_to_ask_for();
+        drop(inner);
+        ask_for(&self.inner, due);
     }
 
     /// Publish the owner's `rc:video-info` payload: stored for joiner replay
@@ -909,6 +1073,7 @@ impl Pipeline {
         let mut inner = self.inner.lock().unwrap();
         inner.notice = Some(OwnerNotice::Unavailable(reason.clone()));
         inner.capture_not_x = false;
+        inner.nobody_asks();
         let targets: Vec<_> = inner
             .followers
             .iter()
@@ -918,6 +1083,44 @@ impl Pipeline {
         for (session, cdc) in targets {
             crate::peer::spawn_capture_unavailable_notice(session, cdc, reason.clone());
         }
+    }
+
+    /// #5337 — the pump's first open returned, with a capture of `arm` (or none
+    /// that names one). Every session on the pipeline is told what is due of it
+    /// ([`session_notices`]), and so is each that joins later. Each session that
+    /// sees the picture has its own notice on the screen. And each is told how far
+    /// its input reaches ([`PipelineInner::whom_to_ask_for`]): asked after the
+    /// open, because a portal capture registers its input route as it opens.
+    ///
+    /// #5345 — whatever the open came to, it is over: a mark that the session
+    /// brought along from the pump before it goes. Who joined during the dialog
+    /// keeps theirs until the first picture, and who comes after the answer is
+    /// not told to wait for one ([`PipelineInner::the_person_answered`]).
+    pub fn opened(&self, arm: Option<crate::capture::CaptureArm>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.opened = Some(arm);
+        // #5345 — the owner is back from an open that may have held it for
+        // minutes. Its loop beats only once it runs.
+        inner.last_beat_ms.store(now_ms(), Relaxed);
+        if !inner.dialog_asks() {
+            inner.nobody_asks();
+        } else {
+            inner.the_person_answered();
+            if let Some(owner) = inner.owner {
+                session_notices::asking(owner, false);
+            }
+        }
+        let sessions = inner.sessions();
+        drop(inner);
+        for session in sessions {
+            session_notices::sees_a_picture_of(session, arm);
+        }
+        let inner = self.inner.clone();
+        tokio::spawn(async move {
+            if let Some(reach) = how_far_input_reaches().await {
+                tell_reach(&inner, reach);
+            }
+        });
     }
 
     /// #3423 — the owner's capture waits on its host (FR-93), and `wait` is
@@ -946,11 +1149,20 @@ impl Pipeline {
     /// viewers told already clear their notices at their own first frame.
     /// #3260's reason goes too. Only `NoopCapture` has one, and it captures
     /// nothing, so a frame means a reopen found a capture after all.
+    /// #5081 — and the followers count the owner's quiet from here
+    /// ([`release_a_quiet_owner`]). Until now the notice kept them, and the
+    /// owner still has to open its encoder for this frame: counted from their
+    /// join, the whole wait would read as quiet, and they would leave for a
+    /// second capture just as the person at the screen said yes. Only where a
+    /// notice was told: an owner that captures and sends nothing is let go.
     /// Called for every captured frame, so it only takes the lock that
     /// [`Self::beat`] takes on every pass.
     pub fn on_frame(&self) {
         let mut inner = self.inner.lock().unwrap();
-        inner.notice = None;
+        if inner.notice.take().is_some() {
+            inner.last_fan_out_ms = now_ms();
+            inner.nobody_asks();
+        }
     }
 
     /// Test hook: the wait kept for the viewers that join later, and the time
@@ -977,6 +1189,42 @@ impl WaitTeller {
     /// [`Pipeline::tell_waiting`], from an open's wait hook.
     pub fn tell(&self, wait: crate::capture::OpenWait) {
         tell_waiting(&self.inner, wait, &self.runtime);
+    }
+
+    /// #5345 — this teller, for as long as one open runs: what the open's wait
+    /// hook holds, and drops as the open returns.
+    pub fn until_the_open_returns(self) -> OpenWaits {
+        OpenWaits(self)
+    }
+}
+
+/// #5345 — [`WaitTeller::until_the_open_returns`]. Its drop is the end of the
+/// open. Where the pipeline had a picture before, and its capture was opened
+/// again, a dialog of that open is over with it, answered or not: every session
+/// saw the desktop before it, so nobody is `asking` any more. Refused, no
+/// picture would come to end the marks. The first open's end is
+/// [`Pipeline::opened`]'s.
+pub struct OpenWaits(WaitTeller);
+
+impl OpenWaits {
+    /// [`WaitTeller::tell`].
+    pub fn tell(&self, wait: crate::capture::OpenWait) {
+        self.0.tell(wait);
+    }
+}
+
+impl Drop for OpenWaits {
+    fn drop(&mut self) {
+        // Used as it is when poisoned: an open that panics drops this too.
+        let mut inner = self
+            .0
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.opened.is_some() && inner.dialog_asks() {
+            inner.the_person_answered();
+            inner.nobody_asks();
+        }
     }
 }
 
@@ -1185,6 +1433,70 @@ impl CaptureOpens for PipelineOpens {
     }
 }
 
+/// How far a session's input reaches at this moment. Off this task: it probes
+/// the X server and reads `/proc`. `None` is the kill switch of FR-93 P1, which
+/// tells nothing (P1a).
+async fn how_far_input_reaches() -> Option<crate::input::reach::InputReach> {
+    #[cfg(test)]
+    if let Some(given) = notice_tests::given_answer() {
+        return given;
+    }
+    tokio::task::spawn_blocking(crate::input::reach::told)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// #5337 — the answer the owner's pump asked for right after its open: it is told
+/// to every session on the pipeline by now. One that may be the owner again is
+/// left out, and each that joins later is asked for afresh ([`ask_for`]).
+fn tell_reach(inner: &Arc<Mutex<PipelineInner>>, reach: crate::input::reach::InputReach) {
+    let (told, due) = {
+        let mut inner = inner.lock().unwrap();
+        inner.reach_told = true;
+        let mut told = inner.sessions();
+        told.retain(|session| {
+            Some(*session) == inner.owner || !inner.may_be_its_owner_again(*session)
+        });
+        for f in &mut inner.followers {
+            f.reach_due &= !told.contains(&f.sink.session_id);
+        }
+        (told, inner.whom_to_ask_for())
+    };
+    for session in told {
+        session_notices::input_reaches(session, &reach);
+    }
+    ask_for(inner, due);
+}
+
+/// #5337 — the device is asked how far the input of each of these followers
+/// reaches ([`PipelineInner::whom_to_ask_for`]), and what it answers is told
+/// where the follower still shares the picture. One that left meanwhile is told
+/// by the next pump it is on.
+fn ask_for(inner: &Arc<Mutex<PipelineInner>>, due: Vec<(bson::oid::ObjectId, bool)>) {
+    for (session, may_be_the_owner) in due {
+        let inner = inner.clone();
+        let shares = move || inner.lock().unwrap().shares_with_a_viewer(session);
+        tokio::spawn(async move {
+            if may_be_the_owner {
+                loop {
+                    tokio::time::sleep(MAY_COME_BACK_FOR).await;
+                    match shares() {
+                        Some(true) => break,
+                        Some(false) => {}
+                        None => return,
+                    }
+                }
+            }
+            if let Some(reach) = how_far_input_reaches().await
+                && shares().is_some()
+            {
+                session_notices::input_reaches(session, &reach);
+            }
+        });
+    }
+}
+
 fn tell_waiting(
     inner: &Mutex<PipelineInner>,
     wait: crate::capture::OpenWait,
@@ -1195,6 +1507,15 @@ fn tell_waiting(
         why: wait.why,
         until: std::time::Instant::now() + wait.gives_up_in,
     });
+    // #5345 — nobody on this pipeline sees anything while the dialog asks. The
+    // owner's own mark is its open's (`peer::media_waiting_hook`).
+    if is_dialog(wait.why) {
+        for f in &guard.followers {
+            session_notices::asking(f.sink.session_id, true);
+        }
+    } else {
+        guard.nobody_asks();
+    }
     let targets: Vec<_> = guard
         .followers
         .iter()
@@ -1207,6 +1528,8 @@ fn tell_waiting(
 }
 
 impl Drop for Pipeline {
+    /// #5081 — the entry goes first, then the followers are told: each asks for
+    /// the key again as it wakes, and finds it free or the next owner's.
     fn drop(&mut self) {
         if self.registered {
             // Identity-aware removal (rc.443): a stale-evicted owner's LATE
@@ -1305,11 +1628,12 @@ impl FollowerGuard {
 /// Left alone:
 /// - an owner that told its followers why it has no picture
 ///   (`rc:media-unavailable` or `rc:media-waiting`, kept until its next frame,
-///   [`Pipeline::on_frame`]): a pump of their own would open the same capture,
-///   and on a portal host ask its person a second time. A display that is off
-///   is told after 2 s of quiet (`CaptureWait::QUIET_BEFORE_TELL` in
-///   `peer.rs`), inside this release's 4 s. #5081 — only while the owner's
-///   own viewer may still see it ([`a_notice_keeps_the_followers`]);
+///   [`Pipeline::on_frame`], and its quiet is counted from that frame on): a
+///   pump of their own would open the same capture, and on a portal host ask
+///   its person a second time. A display that is off is told after 2 s of
+///   quiet (`CaptureWait::QUIET_BEFORE_TELL` in `peer.rs`), inside this
+///   release's 4 s. #5081 — only while the owner's own viewer may still see it
+///   ([`a_notice_keeps_the_followers`]);
 /// - a pipeline already closed (the owner's `Drop`, rc.443's eviction, or a
 ///   retire whose owner and followers go on).
 ///
@@ -1348,14 +1672,10 @@ fn release_a_quiet_owner(inner: &Arc<Mutex<PipelineInner>>, watcher: bson::oid::
     if guard.closed {
         return;
     }
-    // #5081 — where the owner told a notice, the state of its own peer. #5087
-    // r1 — a watched peer that is gone (its session dropped it) is `Closed`.
+    // #5081 — where the owner told a notice, the state of its own peer.
     let mut told: Option<Option<RTCPeerConnectionState>> = None;
     if guard.notice.is_some() {
-        let owner_peer = guard.owner_peer.as_ref().map(|peer| {
-            peer.upgrade()
-                .map_or(RTCPeerConnectionState::Closed, |pc| pc.connection_state())
-        });
+        let owner_peer = guard.owner_peer_state();
         if a_notice_keeps_the_followers(owner_peer) {
             return;
         }
@@ -1736,24 +2056,39 @@ pub fn try_join(
     // `PIPELINE_STALE` can only mean that wedge (a healthy loop beats every
     // few ms); evict the entry and refuse the join — the caller then runs
     // its own pump, which registers freshly as the new owner.
+    // #5081 — in the order of the owner's own end (`Drop for Pipeline`): the
+    // entry goes, and only then are the followers told. One that woke before
+    // could ask for the key `CLAIM_TRIES` times while this closed pipeline
+    // still held it, and run a pump of its own beside the next owner's. The
+    // two locks are taken one after the other, neither inside the other (their
+    // order: `registry`).
+    // #5345 — an owner that waits for the person at the screen is no corpse. Its
+    // own page, loaded again, takes the wait over as before: the old session is
+    // about to end, and an answer that went to it would be asked for again.
     let silent_ms = now_ms().saturating_sub(guard.last_beat_ms.load(Relaxed));
-    if silent_ms > PIPELINE_STALE.as_millis() as u64 {
+    let waits = guard.waits_for_the_person() && !guard.may_be_its_owner_again(sink.session_id);
+    if silent_ms > PIPELINE_STALE.as_millis() as u64 && !waits {
         guard.closed = true;
-        for f in guard.followers.drain(..) {
-            f.detach(DetachReason::PipelineClosed);
-        }
+        let left: Vec<Follower> = guard.followers.drain(..).collect();
         drop(guard);
-        let mut reg = registry().lock().unwrap();
+        // Used as it is when poisoned: the followers are told after it.
+        let mut reg = registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(cur) = reg.get(&key)
             && Arc::ptr_eq(cur, &inner)
         {
             reg.remove(&key);
         }
+        drop(reg);
         tracing::warn!(
             ?key,
             silent_ms,
             "media_share: evicted stale pipeline (owner pump silent — wedged encode?); joiner will own a fresh one"
         );
+        for f in left {
+            f.detach(DetachReason::PipelineClosed);
+        }
         return None;
     }
     // #3918 — an owner that is beating and is marked as having no picture
@@ -1832,12 +2167,22 @@ pub fn try_join(
         None => None,
     }
     .map(|tells| (tells, sink.control_dc.clone()));
+    // #5345 — under this lock: the picture that ends the dialog takes the mark
+    // with it, whichever of the two comes first. Where the pump is still opening
+    // and has told nothing, a mark this session brought along stands.
+    let dialog = matches!(&notice, Some((JoinNotice::Waiting(wait), _)) if is_dialog(wait.why));
+    if notice.is_some() || guard.opened.is_some() {
+        session_notices::asking(session_id, dialog);
+    }
+    // #5337 — and what is due at the screen. Not known yet: told with the owner.
+    let arm = guard.opened.flatten();
     guard.followers.push(Follower {
         sink,
         send_tx,
         joined_ms: now_ms(),
         full_since_ms: None,
         synced: false,
+        reach_due: true,
         viewer_rate: ViewerRateController::new(capture_fps_hint.max(1)),
         divisor: 1,
         spill_strikes: 0,
@@ -1846,12 +2191,15 @@ pub fn try_join(
     // The joiner needs an IDR before anything it receives decodes.
     guard.kf_needed = true;
     let owner = guard.owner;
+    let due = guard.whom_to_ask_for();
     drop(guard);
     tracing::info!(%session_id, ?key, "media_share: joined shared encoder pipeline as follower");
     // #5009 review m3 — the joiner's plan names what its leader runs.
     if let Some(owner) = owner {
         crate::media_plan::follow_leader(session_id, owner);
     }
+    session_notices::sees_a_picture_of(session_id, arm);
+    ask_for(&inner, due);
     match notice {
         Some((JoinNotice::Unavailable(reason), cdc)) => {
             crate::peer::spawn_capture_unavailable_notice(session_id, cdc, reason);
@@ -1868,6 +2216,80 @@ pub fn try_join(
         detach,
         video_bytes_dc,
     })
+}
+
+/// #5081 — what a session runs on ([`join_or_own`]).
+pub enum Entered {
+    /// Another session's pipeline. It opens no capture and no encoder.
+    Follower(FollowerGuard),
+    /// A pipeline of its own, for its own pump. It is there before the pump
+    /// opens anything, so a session of the same profile that comes meanwhile
+    /// joins it. The pump holds it for as long as it runs: however the pump
+    /// ends (a return, its session's end during an open, a panic), its `Drop`
+    /// lets who joined go at once.
+    Owner(Pipeline),
+}
+
+/// #5081 — how often a session that found no pipeline to join, and lost the
+/// key to another session right after, asks again. Once is enough where the
+/// other one's pipeline takes joiners. The bound is for one that does not (it
+/// is closed, and its entry goes a moment later): then the session runs a
+/// standalone pump, as every such session did before.
+const CLAIM_TRIES: usize = 3;
+
+/// #5081 — how both DC session dispatchers in `peer.rs` enter `key`: `session`
+/// joins the pipeline that is there ([`try_join`], with every check a join
+/// makes), or owns a new one from here on. Before, a session whose join found
+/// nothing started its pump, and the pump registered the pipeline: libvpx's
+/// only once its capture was open and its transport detected, up to 3 s later.
+/// Two followers let go together (3 of 3 in the field), or two viewers who
+/// connected within that time, each found nothing and ran a capture and an
+/// encoder of its own until its session ended.
+///
+/// With sharing off nobody joins, and each session runs its own pump.
+pub fn join_or_own(
+    key: PipelineKey,
+    session: bson::oid::ObjectId,
+    sink: impl Fn() -> FollowerSink,
+    capture_fps_hint: u32,
+) -> Entered {
+    join_or_own_with(
+        sharing_enabled(),
+        key,
+        session,
+        sink,
+        capture_fps_hint,
+        || {},
+    )
+}
+
+/// [`join_or_own`], with the switch given, and `refused` called between a
+/// refused join and the claim.
+fn join_or_own_with(
+    sharing: bool,
+    key: PipelineKey,
+    session: bson::oid::ObjectId,
+    sink: impl Fn() -> FollowerSink,
+    capture_fps_hint: u32,
+    mut refused: impl FnMut(),
+) -> Entered {
+    if sharing {
+        for _ in 0..CLAIM_TRIES {
+            if let Some(guard) = try_join(key, sink(), capture_fps_hint) {
+                return Entered::Follower(guard);
+            }
+            refused();
+            if let Some(pipeline) = Pipeline::claim(key, session) {
+                return Entered::Owner(pipeline);
+            }
+            tracing::debug!(
+                ?key,
+                %session,
+                "media_share: another session took the key first - asking to join it (#5081)"
+            );
+        }
+    }
+    Entered::Owner(Pipeline::register(key, session))
 }
 
 /// #3671 — the X server that every registered pipeline's capture was opened
@@ -2139,6 +2561,32 @@ pub(crate) fn test_serial() -> std::sync::MutexGuard<'static, ()> {
     static SERIAL: Mutex<()> = Mutex::new(());
     SERIAL.lock().unwrap_or_else(|p| p.into_inner())
 }
+
+/// #5081 — who owns `key`'s pipeline and who follows it, for a test of the
+/// dispatchers in `peer.rs`; `None`: nobody has the key.
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "vp9-444",
+    not(feature = "scrap-capture")
+))]
+pub(crate) fn who_shares(
+    key: PipelineKey,
+) -> Option<(Option<bson::oid::ObjectId>, Vec<bson::oid::ObjectId>)> {
+    let inner = registry().lock().unwrap().get(&key).cloned()?;
+    let guard = inner.lock().unwrap();
+    let followers = guard.followers.iter().map(|f| f.sink.session_id).collect();
+    Some((guard.owner, followers))
+}
+
+/// #5081 — the peers of these tests, for the ones in `peer/one_pump_tests.rs`.
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "vp9-444",
+    not(feature = "scrap-capture")
+))]
+pub(crate) use tests::{lone_peer, viewer_channel};
 
 /// #3671, #3918 — whether a new viewer joins `key`'s pipeline now, for a
 /// test of the desktop's hooks outside this module: [`try_join`] itself, for
@@ -2783,7 +3231,7 @@ mod tests {
     }
 
     /// A peer connection of its own, never negotiated (`New`).
-    async fn lone_peer() -> Arc<RTCPeerConnection> {
+    pub(crate) async fn lone_peer() -> Arc<RTCPeerConnection> {
         use webrtc::peer_connection::configuration::RTCConfiguration;
         Arc::new(
             crate::test_net::api()
@@ -3009,7 +3457,7 @@ mod tests {
 
     /// #5087 r1 — both DC session dispatchers in `peer.rs` await the guard's
     /// wait on their own peer (`detached_for(&pc)`), never the bare
-    /// `detached()`: where `try_join` hands them a guard, and before their
+    /// `detached()`: where `join_or_own` hands them a guard, and before their
     /// pump. Each ends there, with no pump, where the wait says its session
     /// ends (`None`). Read from `peer.rs` as compiled, so this cell runs in
     /// every lane while the dispatchers build only with their features. The
@@ -3032,14 +3480,14 @@ mod tests {
                 body.find(text)
                     .unwrap_or_else(|| panic!("{name}: no {text}"))
             };
-            let joined = at("ifletSome(guard)=crate::media_share::try_join(");
+            let joined = at("crate::media_share::Entered::Follower(guard)=>{");
             let waits = at("matchguard.detached_for(&pc).await{");
             let ends = at("None=>return,");
             let pumps = at(pump);
             assert!(
                 joined < waits && waits < ends && ends < pumps,
-                "{name}: the wait on its peer sits where try_join hands the guard, and the session \
-                 ends there before its pump"
+                "{name}: the wait on its peer sits where it follows, and the session ends there \
+                 before its pump"
             );
             assert_eq!(body.matches(".detached_for(").count(), 1, "{name}");
             assert!(
@@ -3166,6 +3614,641 @@ mod tests {
         drop((follower, owner));
     }
 
+    /// #5081 — a wait on the host ends at the owner's next frame, and from there its
+    /// followers count its quiet anew. The owner sent nothing while it waited, and
+    /// after that frame it still opens its encoder (2.9 s at the most measured), with
+    /// no notice left to keep them. Counted from their join, the whole wait read as
+    /// quiet: the person at the screen said yes after 30 s, and the next watch closed
+    /// the pipeline and opened a second capture, which on a portal host without a
+    /// restore token asked the person again. An owner that sends nothing after that
+    /// frame is let go as any other: at 7 s where it never sent, at 4 s where it did.
+    #[tokio::test]
+    async fn a_followers_quiet_is_counted_from_the_end_of_its_owners_wait() {
+        let _s = serial();
+        let longest_open = Duration::from_millis(2_900);
+        let asks: fn(&Pipeline) = |owner| owner.tell_waiting(dialog(Duration::from_secs(120)));
+        let locked: fn(&Pipeline) = |owner| {
+            owner.tell_waiting(crate::capture::OpenWait {
+                gives_up_in: Duration::from_secs(120),
+                why: crate::capture::WaitFor::Unlock,
+            });
+        };
+        let refused: fn(&Pipeline) = |owner| owner.tell_unavailable(&no_display());
+        for (what, label, sent, tells, limit) in [
+            (
+                "the portal's question at its first open",
+                "TEST-5081-WAIT-DIALOG",
+                false,
+                asks,
+                OWNER_STARTUP_RELEASE,
+            ),
+            (
+                "a locked screen in a running session",
+                "TEST-5081-WAIT-UNLOCK",
+                true,
+                locked,
+                OWNER_QUIET_RELEASE,
+            ),
+            (
+                "a capture that had no picture and then has one",
+                "TEST-5081-WAIT-REFUSED",
+                false,
+                refused,
+                OWNER_STARTUP_RELEASE,
+            ),
+        ] {
+            let key = PipelineKey::FfmpegDc(label);
+            let owner = Pipeline::register(key, ObjectId::new());
+            let id = ObjectId::new();
+            let follower = try_join(key, sink(id), 60).expect("join");
+            if sent {
+                owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
+            }
+            tells(&owner);
+            owner.age_quiet(Duration::from_secs(30));
+            release_a_quiet_owner(&owner.inner, id);
+            assert_eq!(
+                owner.follower_sessions(),
+                vec![id],
+                "{what}: the notice keeps the follower through 30 s of it"
+            );
+            owner.on_frame();
+            release_a_quiet_owner(&owner.inner, id);
+            assert_eq!(
+                owner.follower_sessions(),
+                vec![id],
+                "{what}: it ended at this frame, and the owner's encoder is about to open"
+            );
+            owner.age_quiet(longest_open);
+            release_a_quiet_owner(&owner.inner, id);
+            assert_eq!(
+                owner.follower_sessions(),
+                vec![id],
+                "{what}: the owner's encoder may still be opening"
+            );
+            owner.age_quiet(limit + Duration::from_millis(500));
+            release_a_quiet_owner(&owner.inner, id);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_millis(100), follower.detached())
+                    .await
+                    .ok(),
+                Some(DetachReason::PipelineClosed),
+                "{what}: an owner that sends nothing after it is let go"
+            );
+            drop((follower, owner));
+        }
+    }
+
+    /// #5081 — a frame that ends no wait leaves the owner's quiet as it was: an
+    /// owner that captures and sends nothing is let go at 4 s, however many frames
+    /// it captures meanwhile.
+    #[tokio::test]
+    async fn an_owner_that_captures_and_sends_nothing_is_still_let_go() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5081-CAPTURES");
+        let owner = Pipeline::register(key, ObjectId::new());
+        let id = ObjectId::new();
+        let follower = try_join(key, sink(id), 60).expect("join");
+        owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
+        owner.force_quiet();
+        for _ in 0..3 {
+            owner.on_frame();
+        }
+        release_a_quiet_owner(&owner.inner, id);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(100), follower.detached())
+                .await
+                .ok(),
+            Some(DetachReason::PipelineClosed),
+            "an owner that told nothing and sent nothing for 5 s"
+        );
+        drop((follower, owner));
+    }
+
+    /// #5081 — what a session is after it entered a key, in words.
+    fn entered(e: &Entered) -> &'static str {
+        match e {
+            Entered::Follower(_) => "follows",
+            Entered::Owner(p) if p.registered => "owns",
+            Entered::Owner(_) => "runs alone",
+        }
+    }
+
+    /// #5081, field 2026-12-26 (3 of 3) — two followers let go together both
+    /// find no pipeline. The one that loses the key to the other joins it. It
+    /// ran a pump of its own beside it, a second capture and encoder, until its
+    /// session ended.
+    #[tokio::test]
+    async fn a_session_that_loses_the_key_joins_the_one_that_took_it() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5081-RACE");
+        let (first, second) = (ObjectId::new(), ObjectId::new());
+        let mut other = None;
+        // The first one takes the key after the second one's join was refused.
+        let got = join_or_own_with(
+            true,
+            key,
+            second,
+            || sink(second),
+            60,
+            || other = Some(join_or_own(key, first, || sink(first), 60)),
+        );
+        let other = other.expect("the second one's join was refused");
+        assert_eq!(entered(&other), "owns");
+        assert_eq!(entered(&got), "follows", "the session that came second");
+        let Entered::Owner(owner) = &other else {
+            unreachable!()
+        };
+        assert_eq!(owner.follower_sessions(), vec![second]);
+        drop((got, other));
+        assert!(registry().lock().unwrap().get(&key).is_none());
+    }
+
+    /// #5081 — the same with nothing arranged: two sessions of one profile
+    /// enter at the same moment, on two threads, many times over. One owns and
+    /// one follows, every time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_sessions_that_enter_together_share_one_pipeline() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5081-TOGETHER");
+        let runtime = tokio::runtime::Handle::current();
+        for round in 0..500 {
+            let gate = std::sync::Barrier::new(2);
+            let mut both = std::thread::scope(|s| {
+                let enter = || {
+                    let _on = runtime.enter();
+                    let id = ObjectId::new();
+                    gate.wait();
+                    join_or_own(key, id, || sink(id), 60)
+                };
+                let (a, b) = (s.spawn(enter), s.spawn(enter));
+                [a.join().unwrap(), b.join().unwrap()]
+            });
+            both.sort_by_key(entered);
+            assert_eq!(
+                both.each_ref().map(entered),
+                ["follows", "owns"],
+                "round {round}"
+            );
+        }
+    }
+
+    /// #5081 — a key that stays taken by a pipeline nobody can join (closed,
+    /// its entry still there) is asked for three times, and then the session
+    /// runs alone, as every session that lost the key did before.
+    #[tokio::test]
+    async fn a_key_nobody_can_join_is_asked_for_three_times() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5081-CLOSED");
+        let closing = Pipeline::register(key, ObjectId::new());
+        closing.inner.lock().unwrap().closed = true;
+        let id = ObjectId::new();
+        let mut refused = 0;
+        let got = join_or_own_with(true, key, id, || sink(id), 60, || refused += 1);
+        assert_eq!((entered(&got), refused), ("runs alone", 3));
+        drop((got, closing));
+    }
+
+    /// What the registry holds for `key` at the moment a follower is woken: a
+    /// waker runs where the follower is let go, before anything after it.
+    struct AtTheWake {
+        key: PipelineKey,
+        saw: Mutex<Vec<&'static str>>,
+    }
+
+    impl std::task::Wake for AtTheWake {
+        fn wake(self: Arc<Self>) {
+            // `try_lock`: a wake from under the registry's lock would wait here
+            // for itself.
+            let saw = match registry().try_lock() {
+                Ok(reg) if reg.contains_key(&self.key) => "the entry is there",
+                Ok(_) => "the entry is gone",
+                Err(_) => "the registry's lock is held",
+            };
+            self.saw.lock().unwrap().push(saw);
+        }
+    }
+
+    /// #5081 — whichever way a pipeline ends, its entry leaves the registry before
+    /// a follower is woken. One that wakes earlier asks for a key that a closed
+    /// pipeline still holds: it can use up its [`CLAIM_TRIES`] in that moment, and
+    /// then runs a capture and an encoder of its own beside the next owner's, until
+    /// its session ends.
+    #[tokio::test]
+    async fn a_pipelines_entry_is_gone_before_its_followers_are_let_go() {
+        let _s = serial();
+        for (way, label) in [
+            ("its owner's pump ends", "TEST-5081-ENTRY-ENDS"),
+            (
+                "a joiner evicts its silent owner",
+                "TEST-5081-ENTRY-EVICTED",
+            ),
+            ("its quiet owner is let go", "TEST-5081-ENTRY-QUIET"),
+        ] {
+            let key = PipelineKey::FfmpegDc(label);
+            let owner = Pipeline::register(key, ObjectId::new());
+            let id = ObjectId::new();
+            let follower = try_join(key, sink(id), 60).expect("join");
+            let at = Arc::new(AtTheWake {
+                key,
+                saw: Mutex::new(Vec::new()),
+            });
+            let waker = std::task::Waker::from(at.clone());
+            let mut cx = std::task::Context::from_waker(&waker);
+            let mut waits = Box::pin(follower.detached());
+            assert!(waits.as_mut().poll(&mut cx).is_pending(), "{way}");
+            // Nothing is awaited from here on, so only the detach wakes it.
+            let still_there = match way {
+                "its owner's pump ends" => {
+                    drop(owner);
+                    None
+                }
+                "a joiner evicts its silent owner" => {
+                    owner.force_stale();
+                    assert!(try_join(key, sink(ObjectId::new()), 60).is_none());
+                    Some(owner)
+                }
+                _ => {
+                    owner.age_quiet(OWNER_STARTUP_RELEASE + Duration::from_secs(1));
+                    release_a_quiet_owner(&owner.inner, id);
+                    Some(owner)
+                }
+            };
+            assert_eq!(
+                *at.saw.lock().unwrap(),
+                ["the entry is gone"],
+                "{way}: what a follower finds as it is woken"
+            );
+            assert_eq!(
+                waits.as_mut().poll(&mut cx),
+                std::task::Poll::Ready(DetachReason::PipelineClosed),
+                "{way}"
+            );
+            drop((waits, still_there));
+        }
+    }
+
+    /// #5081 — with sharing switched off (`shared_encoder`) no session asks to
+    /// join, and each one runs its own pump: the second one of a profile
+    /// alone, as before.
+    #[tokio::test]
+    async fn with_sharing_off_every_session_runs_its_own_pump() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5081-OFF");
+        let enter = || {
+            let asked = || -> FollowerSink { panic!("asked to join with sharing off") };
+            join_or_own_with(false, key, ObjectId::new(), asked, 60, || {})
+        };
+        let (first, second) = (enter(), enter());
+        assert_eq!((entered(&first), entered(&second)), ("owns", "runs alone"));
+        drop((first, second));
+        assert!(registry().lock().unwrap().get(&key).is_none());
+    }
+
+    /// #5081 — a pipeline is there before its pump opened anything, so a pump
+    /// can end with viewers waiting that never saw a frame. However it ends,
+    /// they go on at once, not at the 7 s their own watch allows a starting
+    /// owner, and one of them owns the key.
+    #[tokio::test]
+    async fn a_pump_that_ends_before_its_first_frame_lets_who_joined_go_at_once() {
+        let _s = serial();
+        for (way, label) in [
+            ("its pump returns", "TEST-5081-RETURNS"),
+            ("its session ends during an open", "TEST-5081-ENDS"),
+            ("its pump panics", "TEST-5081-PANICS"),
+        ] {
+            let key = PipelineKey::FfmpegDc(label);
+            let first = ObjectId::new();
+            let Entered::Owner(pipeline) = join_or_own(key, first, || sink(first), 60) else {
+                panic!("the first session owns the key");
+            };
+            let go = Arc::new(tokio::sync::Notify::new());
+            let opened = go.clone();
+            let pump = tokio::spawn(async move {
+                let _pipeline = pipeline;
+                opened.notified().await;
+                assert_ne!(way, "its pump panics", "the panic this case is about");
+            });
+            let id = ObjectId::new();
+            let Entered::Follower(follower) = join_or_own(key, id, || sink(id), 60) else {
+                panic!("{way}: a session that comes during the open joins");
+            };
+            // The follower waits, as its session does, before the end comes.
+            let waits = tokio::spawn(async move { follower.detached().await });
+            tokio::task::yield_now().await;
+            match way {
+                "its session ends during an open" => pump.abort(),
+                _ => go.notify_one(),
+            }
+            // Under the follower's own watch (500 ms): its owner told it.
+            let left = tokio::time::timeout(Duration::from_millis(300), waits).await;
+            assert_eq!(
+                left.ok().map(|l| l.expect("the follower's wait")),
+                Some(DetachReason::PipelineClosed),
+                "{way}"
+            );
+            let _ = pump.await;
+            let next = join_or_own(key, id, || sink(id), 60);
+            assert_eq!(entered(&next), "owns", "{way}");
+        }
+    }
+
+    /// #5081 — a session that goes on under another profile (its viewer came
+    /// back with another codec) leaves the old key to who followed it, and
+    /// owns the new one: neither holds the other's.
+    #[tokio::test]
+    async fn a_session_that_changes_its_profile_leaves_the_old_key_to_its_followers() {
+        let _s = serial();
+        let hevc = PipelineKey::FfmpegDc("TEST-5081-HEVC-444");
+        let vp9 = PipelineKey::FfmpegDc("TEST-5081-VP9");
+        let (first, second) = (ObjectId::new(), ObjectId::new());
+        let owner = join_or_own(hevc, first, || sink(first), 60);
+        let Entered::Follower(follower) = join_or_own(hevc, second, || sink(second), 60) else {
+            panic!("the second session follows");
+        };
+        drop(owner);
+        let moved = join_or_own(vp9, first, || sink(first), 60);
+        assert_eq!(follower.detached().await, DetachReason::PipelineClosed);
+        drop(follower);
+        let stayed = join_or_own(hevc, second, || sink(second), 60);
+        assert_eq!((entered(&moved), entered(&stayed)), ("owns", "owns"));
+        let owner_of = |key| {
+            let inner = registry().lock().unwrap().get(&key).cloned();
+            inner.and_then(|i| i.lock().unwrap().owner)
+        };
+        assert_eq!((owner_of(hevc), owner_of(vp9)), (Some(second), Some(first)));
+        drop((moved, stayed));
+    }
+
+    /// #5081 — an owner whose capture was refused stays, and who joined stays
+    /// with it: each has heard why (#3260). When that owner leaves, exactly one
+    /// of them opens the capture again, and the others join it: on a portal host
+    /// the person who said no is asked once more, not once for every viewer. One
+    /// who joins after the refusal is let go with them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn when_a_refused_owner_leaves_one_of_its_joiners_opens_again() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5081-REFUSED");
+        for round in 0..50 {
+            let first = ObjectId::new();
+            let Entered::Owner(owner) = join_or_own(key, first, || sink(first), 60) else {
+                panic!("the first session owns the key");
+            };
+            let joins = || {
+                let id = ObjectId::new();
+                let Entered::Follower(follower) = join_or_own(key, id, || sink(id), 60) else {
+                    panic!("a session that comes while the owner is there joins");
+                };
+                tokio::spawn(async move {
+                    let left = follower.detached().await;
+                    drop(follower);
+                    (left, join_or_own(key, id, || sink(id), 60))
+                })
+            };
+            let mut waits = vec![joins(), joins()];
+            owner.tell_unavailable(&no_display());
+            waits.push(joins());
+            tokio::task::yield_now().await;
+            drop(owner);
+            let mut now = Vec::new();
+            for w in waits {
+                let (left, next) = w.await.expect("a joiner's session");
+                assert_eq!(left, DetachReason::PipelineClosed);
+                now.push(next);
+            }
+            now.sort_by_key(entered);
+            let now: Vec<_> = now.iter().map(entered).collect();
+            assert_eq!(now, ["follows", "follows", "owns"], "round {round}");
+        }
+    }
+
+    /// #5081 — a pipeline's key never changes under who joined it. A session
+    /// falls back to another codec, or to libvpx, before it enters: in
+    /// `media_pump`'s arms, or in `dc_on`'s pre-open. Inside the FFmpeg pump
+    /// the codec is the one it was handed, never assigned again, and every
+    /// encoder it opens is that codec's. (4:4:4 that falls back to 4:2:0 keeps
+    /// the key, which is the profile that was asked for.) A fall-back inside
+    /// the pump would send its joiners a codec their decoders were not built
+    /// for: it has to leave the pipeline and enter the other key instead.
+    #[test]
+    fn a_pump_never_changes_the_codec_its_joiners_joined() {
+        let squeezed = |head: &str| -> String { peer_fn(head).split_whitespace().collect() };
+        let pump = squeezed("async fn media_pump_ffmpeg_dc(");
+        assert!(pump.starts_with("asyncfnmedia_pump_ffmpeg_dc(codec:FfmpegDcCodec,"));
+        for other in [
+            "letcodec=",
+            "letcodec:",
+            "mutcodec:",
+            "mutcodec=",
+            ";codec=",
+            "{codec=",
+            "}codec=",
+        ] {
+            assert!(
+                !pump.contains(other),
+                "the pump takes another codec: {other}"
+            );
+        }
+        assert!(
+            pump.contains("codec.open("),
+            "the pump's encoder is its codec's"
+        );
+        // The fall-backs that change it come before the session enters.
+        let before = squeezed("async fn media_pump(");
+        let probe = before
+            .find("FfmpegEncoder::new_vp9(480,270)")
+            .expect("the vp9_qsv probe");
+        let hardware = before[probe..]
+            .find("returnrun_ffmpeg_dc_session(")
+            .expect("its session");
+        assert!(before[probe + hardware..].contains("returnrun_vp9_444_dc_session("));
+        let on = include_str!("peer/dc_on.rs").replace("\r\n", "\n");
+        let on: String = on.split_whitespace().collect();
+        let pre = on
+            .find("spawn_blocking(move||pre_open(first))")
+            .expect("the pre-open");
+        let enters = on
+            .find("returnsuper::run_ffmpeg_dc_session(")
+            .expect("the dispatch");
+        assert!(pre < enters);
+    }
+
+    /// #5081 — a portal host asks the person at the screen once. The first
+    /// viewer's open waits for the answer. A second viewer of the same profile
+    /// joins, opens nothing, and is told that it waits. The first one leaves
+    /// while the dialog stands: the second one's own open takes over that
+    /// request, and the person's answer goes to it. No second dialog, and no
+    /// answer to a session that is gone.
+    #[cfg(all(target_os = "linux", feature = "portal-capture"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_viewer_who_waits_for_anothers_dialog_gets_its_answer_when_the_other_leaves() {
+        use crate::capture::portal::pending::Broker;
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5081-DIALOG");
+        let broker: Arc<Broker<&'static str>> = Arc::new(Broker::new());
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (answer, answers) = std::sync::mpsc::channel::<&'static str>();
+        let answers = Arc::new(Mutex::new(answers));
+        // A pump's open: it waits for the person, and tells the pipeline so. (Its
+        // own viewer is told by the pump's hook, which is not under test here.)
+        let waits = Arc::new(tokio::sync::Notify::new());
+        let open = |tell: WaitTeller| {
+            let (broker, asked, answers) = (broker.clone(), asked.clone(), answers.clone());
+            let waits = waits.clone();
+            tokio::task::spawn_blocking(move || {
+                broker.open(
+                    Duration::from_secs(20),
+                    Duration::from_millis(50),
+                    move || {
+                        asked.fetch_add(1, Relaxed);
+                        let got = answers.lock().unwrap().recv();
+                        got.map_err(|e| e.to_string())
+                    },
+                    move |_| {
+                        tell.tell(dialog(Duration::from_secs(120)));
+                        waits.notify_one();
+                    },
+                )
+            })
+        };
+        let first = ObjectId::new();
+        let Entered::Owner(pipeline) = join_or_own(key, first, || sink(first), 60) else {
+            panic!("the first session owns the key");
+        };
+        let opens = open(pipeline.wait_teller());
+        let pump = tokio::spawn(async move {
+            let _pipeline = pipeline;
+            let _ = opens.await;
+        });
+        let (pcs, dc, mut heard) = viewer_channel().await;
+        let second = ObjectId::new();
+        let s = sink(second);
+        *s.control_dc.lock().await = Some(dc);
+        let handles = || FollowerSink {
+            control_dc: s.control_dc.clone(),
+            ..sink(second)
+        };
+        let Entered::Follower(follower) = join_or_own(key, second, handles, 60) else {
+            panic!("the second viewer joins while the first one's dialog stands");
+        };
+        told_to_wait(&mut heard).await;
+        waits.notified().await;
+        assert_eq!(asked.load(Relaxed), 1, "one dialog");
+
+        pump.abort();
+        let left = tokio::time::timeout(Duration::from_millis(300), follower.detached()).await;
+        assert_eq!(left.ok(), Some(DetachReason::PipelineClosed));
+        drop(follower);
+        let Entered::Owner(pipeline) = join_or_own(key, second, handles, 60) else {
+            panic!("the second viewer owns the key once the first is gone");
+        };
+        let opens = open(pipeline.wait_teller());
+        let waiting = tokio::time::timeout(Duration::from_secs(10), waits.notified()).await;
+        waiting.expect("the second open never waited for the person");
+        answer
+            .send("the person's screen")
+            .expect("the dialog stands");
+        assert_eq!(opens.await.expect("the open"), Ok("the person's screen"));
+        assert_eq!(asked.load(Relaxed), 1, "the same dialog, not a second one");
+        drop(pipeline);
+        for pc in pcs {
+            let _ = pc.close().await;
+        }
+    }
+
+    /// #5081 — both DC session dispatchers in `peer.rs` enter through
+    /// [`join_or_own`] and hand the pipeline they get to their pump, with
+    /// nothing awaited in between, and no pump registers one. A spilled
+    /// follower asks for no join: it registers, and runs beside the pipeline
+    /// that evicted it. Read from `peer.rs` as compiled, so this cell runs in
+    /// every lane while the dispatchers build only with their features.
+    #[test]
+    fn both_dc_dispatchers_own_their_pipeline_before_their_pump() {
+        for (name, pump) in [
+            ("run_ffmpeg_dc_session", "media_pump_ffmpeg_dc"),
+            ("run_vp9_444_dc_session", "media_pump_vp9_444_dc"),
+        ] {
+            let squeezed =
+                |head: &str| -> String { peer_fn(head).split_whitespace().collect::<String>() };
+            let body = squeezed(&format!("async fn {name}("));
+            let at = |text: &str| {
+                assert_eq!(body.matches(text).count(), 1, "{name}: one {text}");
+                body.find(text).unwrap()
+            };
+            // #5337 — what it was told outlives each pipeline it is on.
+            let notices = at(
+                "let_notices=crate::session_notices::SessionNotices::start(session_id,&control_dc,&rc_sessions);",
+            );
+            assert!(notices < at("loop{"), "{name}: its notices, once");
+            let enters =
+                at("letpipeline=matchcrate::media_share::join_or_own(key,session_id,sink,");
+            let spilled = at("crate::media_share::Pipeline::register(key,session_id)}");
+            let owns = at("crate::media_share::Entered::Owner(pipeline)=>pipeline,};");
+            let runs = at(&format!("return{pump}("));
+            assert!(enters < spilled && spilled < owns && owns < runs, "{name}");
+            assert!(
+                !body[owns..runs].contains(".await"),
+                "{name}: a wait before its pump"
+            );
+            assert!(
+                body[runs..].contains(",pipeline,).await;"),
+                "{name}: the pump holds it"
+            );
+            assert!(!body.contains("try_join("), "{name} joins past join_or_own");
+            let closed = &body[body
+                .find("DetachReason::PipelineClosed)=>{")
+                .expect("closed")..];
+            assert!(
+                closed[..closed.find('}').unwrap()].ends_with("continue;"),
+                "{name}"
+            );
+            let pump = squeezed(&format!("async fn {pump}("));
+            assert!(
+                pump.contains("pipeline:crate::media_share::Pipeline,){"),
+                "{name}"
+            );
+            assert!(
+                !pump.contains("Pipeline::register("),
+                "{name}: its pump registers"
+            );
+            // #5337 — the pipeline tells every session on it, and the pump
+            // tells its own nothing beside that.
+            let opened = pump.matches("pipeline.opened(capturer.arm());").count();
+            assert_eq!(opened, 1, "{name}: after the pump's first open");
+            for own in ["tell_the_screen(", "spawn_input_reach_notice("] {
+                assert!(!pump.contains(own), "{name}: its pump calls {own}");
+            }
+        }
+    }
+
+    /// #5081 — the VP9-444 pump's opening on a pipeline that has joiners
+    /// already: its own peer is watched before the open, and why there is no
+    /// picture is told to them where the pump's own viewer is told, right after
+    /// the open. At its old place, after the transport's detection, they heard
+    /// it up to 3 s later. For a viewer alone the order is the one it was: the
+    /// open, the reason, the screen, the input's reach, then the detection.
+    #[test]
+    fn the_vp9_pump_tells_its_joiners_where_it_tells_its_own_viewer() {
+        let pump: String = peer_fn("async fn media_pump_vp9_444_dc(")
+            .split_whitespace()
+            .collect();
+        let mut from = 0;
+        for next in [
+            "pipeline.watch_owner_peer(&pc);",
+            "letmutcapturer=capture::open_async(",
+            "ifletSome(reason)=capturer.unavailable(){",
+            "spawn_capture_unavailable_notice(session_id,control_dc.clone(),reason.clone());",
+            "pipeline.tell_unavailable(reason);}",
+            "pipeline.opened(capturer.arm());",
+            "detect_constrained_transport(&pc,session_id,&viewer_report).await;",
+        ] {
+            let at = pump[from..]
+                .find(next)
+                .unwrap_or_else(|| panic!("not in its place: {next}"));
+            from += at + next.len();
+        }
+    }
+
     #[tokio::test]
     async fn duplicate_owner_registration_runs_standalone() {
         let _s = serial();
@@ -3195,7 +4278,7 @@ mod tests {
 
     /// A control channel between two in-process peers: the device's end, and
     /// every text message the viewer's end receives.
-    async fn viewer_channel() -> (
+    pub(crate) async fn viewer_channel() -> (
         [Arc<RTCPeerConnection>; 2],
         Arc<RTCDataChannel>,
         tokio::sync::mpsc::UnboundedReceiver<String>,
@@ -4566,62 +5649,43 @@ mod tests {
     /// `media_waiting_hook` would let a marked owner's pipeline take a joiner
     /// on the arm of the capturer it replaced. Read from the source as
     /// compiled, in both DC pumps by name, through whichever capture open
-    /// function a call names; a pump, a register or an open
-    /// this cannot find fails, and so does a `Pipeline::register(` outside
-    /// the two pumps, which a third pump would escape the reads with. One
-    /// exception, named: the VP9-444 pump's first open runs before it
-    /// registers its pipeline, so nothing is published there to clear and no
-    /// viewer can join yet.
+    /// function a call names; a pump or an open this cannot find
+    /// fails, and so does a `Pipeline::register(` outside the two dispatchers,
+    /// which a third pump would escape the reads with. #5081 — without an
+    /// exception: both pumps own their pipeline before their first open, and
+    /// viewers can join it from then on.
     #[test]
     fn every_open_of_a_registered_pipelines_capturer_clears_its_published_capture() {
         const REGISTER: &str = "Pipeline::register(";
+        const ENTER: &str = "media_share::join_or_own(";
         const CLEARING: &str = "shared_media_waiting_hook(";
-        const PLAIN: &str = "media_waiting_hook(";
-        // The FFmpeg pump registers before its first open: every open clears.
-        let ffmpeg = peer_fn("async fn media_pump_ffmpeg_dc(");
-        let registered = ffmpeg.find(REGISTER).expect("the FFmpeg pump's register");
-        let opens = capture_opens(&ffmpeg);
-        assert!(!opens.is_empty(), "the FFmpeg pump opens no capturer");
-        for (at, open) in &opens {
-            assert!(
-                registered < *at,
-                "an FFmpeg open before its register: {open}"
-            );
-            assert!(
-                open.contains(CLEARING),
-                "an FFmpeg open that clears nothing: {open}"
+        for (pump, least) in [("media_pump_ffmpeg_dc", 3), ("media_pump_vp9_444_dc", 2)] {
+            let body = peer_fn(&format!("async fn {pump}("));
+            let opens = capture_opens(&body);
+            assert!(opens.len() >= least, "{pump} opens {} times", opens.len());
+            for (_, open) in &opens {
+                assert!(
+                    open.contains(CLEARING),
+                    "{pump}: an open that clears nothing: {open}"
+                );
+            }
+        }
+        // Pipelines are made for these two pumps only, in their dispatchers.
+        for text in [REGISTER, ENTER] {
+            let dispatchers: usize = ["run_ffmpeg_dc_session", "run_vp9_444_dc_session"]
+                .iter()
+                .map(|name| {
+                    let here = peer_fn(&format!("async fn {name}(")).matches(text).count();
+                    assert_eq!(here, 1, "one `{text}` in {name}");
+                    here
+                })
+                .sum();
+            assert_eq!(
+                peer_outside_tests().matches(text).count(),
+                dispatchers,
+                "a `{text}` in peer.rs outside the two dispatchers: name its pump in this test"
             );
         }
-        // The VP9-444 pump: its first open, before the register, is the one
-        // with the plain builder; every open after the register clears.
-        let vp9 = peer_fn("async fn media_pump_vp9_444_dc(");
-        let registered = vp9.find(REGISTER).expect("the VP9-444 pump's register");
-        let (first, reopens): (Vec<_>, Vec<_>) = capture_opens(&vp9)
-            .into_iter()
-            .partition(|(at, _)| *at < registered);
-        assert_eq!(
-            first.len(),
-            1,
-            "VP9-444 opens before its register: {first:?}"
-        );
-        assert!(
-            first[0].1.contains(PLAIN) && !first[0].1.contains(CLEARING),
-            "the VP9-444 first open: {}",
-            first[0].1
-        );
-        assert!(!reopens.is_empty(), "the VP9-444 pump reopens no capturer");
-        for (_, open) in &reopens {
-            assert!(
-                open.contains(CLEARING),
-                "a VP9-444 reopen that clears nothing: {open}"
-            );
-        }
-        // Pipelines are registered in these two pumps only.
-        assert_eq!(
-            peer_outside_tests().matches(REGISTER).count(),
-            ffmpeg.matches(REGISTER).count() + vp9.matches(REGISTER).count(),
-            "a `{REGISTER}` in peer.rs outside the two pumps read here: name its pump in this test"
-        );
     }
 
     /// #3918 — the field [`names_a_capture_off_x`] reads is
@@ -4894,6 +5958,9 @@ mod tests {
         drop((joined, after, before));
     }
 }
+
+#[cfg(test)]
+mod notice_tests;
 
 /// FR-167 R8 part 1 (#5008, M6) — the kept FR-80 notice, for the encode
 /// stage's shell tests.

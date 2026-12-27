@@ -70,7 +70,11 @@ impl NetstackPinger for OsPinger {
                 .map_err(|e| e.to_string())?;
         }
         let target = dst.to_string();
-        let mut cmd = tokio::process::Command::new("ping");
+        #[cfg(windows)]
+        let ping = roomler_node_core::no_wait::windows_tool("ping.exe");
+        #[cfg(not(windows))]
+        let ping = "ping";
+        let mut cmd = tokio::process::Command::new(ping);
         #[cfg(windows)]
         {
             let ms = timeout.as_millis().max(100).to_string();
@@ -89,8 +93,12 @@ impl NetstackPinger for OsPinger {
             let ms = timeout.as_millis().max(1000).to_string();
             cmd.args(["-c", "1", "-W", &ms, &target]);
         }
-        cmd.stdin(std::process::Stdio::null());
-        let out = tokio::time::timeout(timeout + Duration::from_secs(2), cmd.output())
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = crate::exec::start_kept(&mut cmd).map_err(|e| e.to_string())?;
+        let answer = child.wait_with_output();
+        let out = tokio::time::timeout(timeout + Duration::from_secs(2), answer)
             .await
             .map_err(|_| "ping subprocess timed out".to_string())?
             .map_err(|e| e.to_string())?;

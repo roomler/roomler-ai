@@ -78,6 +78,11 @@ struct Host {
     registers: Vec<Try>,
     /// How long one takes.
     register_takes: Duration,
+    /// Another program has the installed binary open, from one instant to the
+    /// next.
+    in_use: Vec<(Duration, Duration)>,
+    /// When a verb was asked for and not started, in seconds.
+    asked_at: Vec<u64>,
     environment: Vec<(String, String)>,
     restore: Result<(), String>,
     enable: Result<(), String>,
@@ -100,6 +105,8 @@ impl Host {
             exe_gone_at: None,
             registers: Vec::new(),
             register_takes: secs(1),
+            in_use: Vec::new(),
+            asked_at: Vec::new(),
             environment: Vec::new(),
             restore: Ok(()),
             enable: Ok(()),
@@ -126,7 +133,33 @@ impl Host {
     fn take(&mut self, d: Duration) {
         self.clock.set(self.clock.get() + d);
     }
+
+    /// A start of the installed binary: what it answers while another program
+    /// has that open, asked for as long as the real one asks.
+    fn starts(&mut self) -> Result<(), NotDone> {
+        let now = self.clock.get();
+        let at_work = self
+            .in_use
+            .iter()
+            .find(|(from, to)| (*from..*to).contains(&now));
+        let Some((_, until)) = at_work.copied() else {
+            return Ok(());
+        };
+        self.take((until - now).min(ASKS));
+        if until - now <= ASKS {
+            return Ok(());
+        }
+        self.asked_at.push(now.as_secs());
+        Err(NotDone {
+            in_use: true,
+            why: IN_USE.to_string(),
+        })
+    }
 }
+
+/// How long one start asks for a binary in use, and what it says then.
+const ASKS: Duration = Duration::from_secs(5);
+const IN_USE: &str = "roomlerd.exe was not started: another program has it open";
 
 impl ServiceHandle for Host {
     fn look(&mut self) -> ServiceLook {
@@ -171,6 +204,12 @@ impl RegisterHandle for Host {
     }
 
     fn register(&mut self, exe: &Path) -> Tried {
+        if let Err(not) = self.starts() {
+            return Tried {
+                answer: Err(not),
+                created: None,
+            };
+        }
         self.did(format!("register {}", exe.display()));
         self.take(self.register_takes);
         let what = if self.registers.is_empty() {
@@ -183,7 +222,7 @@ impl RegisterHandle for Host {
             self.later.clear();
         }
         Tried {
-            answer: what.answer,
+            answer: what.answer.map_err(NotDone::from),
             created: what.created,
         }
     }
@@ -196,12 +235,14 @@ impl RegisterHandle for Host {
         self.restore.clone()
     }
 
-    fn enable_system_context(&mut self, exe: &Path) -> Result<(), String> {
+    fn enable_system_context(&mut self, exe: &Path) -> Result<(), NotDone> {
+        self.starts()?;
         self.did(format!("enable {}", exe.display()));
+        self.take(secs(1));
         if self.enable.is_ok() {
             self.entry = ServiceLook::Running;
         }
-        self.enable.clone()
+        self.enable.clone().map_err(NotDone::from)
     }
 }
 
@@ -210,6 +251,8 @@ struct Ended {
     settle: ServiceSettle,
     missing: Option<MissingService>,
     kept: Vec<MissingService>,
+    /// When each was, in seconds.
+    kept_at: Vec<u64>,
 }
 
 impl Ended {
@@ -224,7 +267,7 @@ impl Ended {
 fn run_with(host: &mut Host, before: Option<&ServiceBefore>, wanted: bool) -> Ended {
     let clock = host.clock.clone();
     let tick = host.clock.clone();
-    let mut kept = Vec::new();
+    let (mut kept, mut kept_at) = (Vec::new(), Vec::new());
     let (settle, missing) = settle_or_register(
         "Roomler",
         host,
@@ -232,12 +275,16 @@ fn run_with(host: &mut Host, before: Option<&ServiceBefore>, wanted: bool) -> En
         wanted,
         || clock.get(),
         |d| tick.set(tick.get() + d),
-        |m| kept.push(m.clone()),
+        |m| {
+            kept.push(m.clone());
+            kept_at.push(clock.get().as_secs());
+        },
     );
     Ended {
         settle,
         missing,
         kept,
+        kept_at,
     }
 }
 
@@ -688,6 +735,124 @@ fn the_msis_own_registration_is_waited_for() {
     );
     // The record a watcher ended in the settle leaves says it too.
     assert_eq!(ended.kept.last(), Some(&missing));
+}
+
+/// A binary in use has been asked for nothing yet: it is asked again, and all of
+/// the [`MAX_REGISTERS`] tries are still there when it is free. The record has
+/// the first of these answers, and is written again right before each ask, for
+/// the worker that comes of it goes by when that was.
+#[test]
+fn a_binary_in_use_uses_up_none_of_the_tries() {
+    let mut host = Host::without_service();
+    host.in_use = vec![(secs(0), secs(200))];
+    host.registers = vec![Try::refused("exit 1: access is denied"); 2];
+    let ended = run(&mut host, &registered_before());
+
+    assert_eq!(ended.settle.verdict, ServiceVerdict::Running);
+    assert!(ended.missing.as_ref().unwrap().registered);
+    assert_eq!(host.tried_at().len(), MAX_REGISTERS as usize);
+    assert!(host.tried_at()[0] >= 200, "{:?}", host.tried_at());
+    assert!(host.asked_at.len() > 10, "{:?}", host.asked_at);
+    for asked in &host.asked_at[1..] {
+        assert!(
+            ended.kept_at.contains(asked),
+            "{asked}: {:?}",
+            ended.kept_at
+        );
+    }
+    let steps = ended.steps();
+    assert_eq!(steps.matches(IN_USE).count(), 1, "{steps}");
+    assert!(steps.starts_with("service install --as-service"), "{steps}");
+}
+
+/// One that stays in use is asked for within the budget, and the record says how
+/// long that was.
+#[test]
+fn a_binary_that_stays_in_use_is_asked_for_within_its_budget() {
+    let mut host = Host::without_service();
+    host.in_use = vec![(secs(0), secs(100_000))];
+    let ended = run(&mut host, &registered_before());
+    assert!(host.acts().is_empty(), "{:?}", host.acts());
+    assert_eq!(ended.settle.verdict, ServiceVerdict::NotInstalled);
+    assert!(!ended.missing.as_ref().unwrap().registered);
+    let asked = host.clock.get();
+    let most = IN_USE_BUDGET + REGISTER_PAUSE + ASKS * 2;
+    assert!(asked >= IN_USE_BUDGET && asked <= most, "{asked:?}");
+    let steps = ended.steps();
+    assert!(steps.contains("not asked for any longer"), "{steps}");
+    assert_eq!(ended.missing.unwrap().steps.len(), 2, "{steps}");
+}
+
+/// The service is looked at before each ask: one that somebody else registered
+/// meanwhile is theirs, and a product that is gone is left.
+#[test]
+fn what_happens_while_the_binary_is_in_use_counts() {
+    let mut host = Host::without_service();
+    host.in_use = vec![(secs(0), secs(100_000))];
+    host.later = vec![(secs(60), ServiceLook::Stopped)];
+    let ended = run(&mut host, &registered_before());
+    assert_eq!(host.acts(), ["start"]);
+    assert_eq!(ended.settle.verdict, ServiceVerdict::Running);
+    assert!(ended.steps().contains("somebody else"), "{}", ended.steps());
+
+    let mut host = Host::without_service();
+    host.in_use = vec![(secs(0), secs(100_000))];
+    host.exe_gone_at = Some(secs(60));
+    let ended = run(&mut host, &registered_before());
+    assert!(host.acts().is_empty() && host.clock.get() < secs(80));
+    assert!(ended.steps().contains("is not there"), "{}", ended.steps());
+}
+
+/// SystemContext goes on once the binary is free, and the record was written right
+/// before the verb, however long that took.
+#[test]
+fn system_context_is_turned_on_once_the_binary_is_free() {
+    let mut host = Host::without_service();
+    host.in_use = vec![(secs(1), secs(250))];
+    let ended = run(&mut host, &registered_before());
+    let enable = format!("enable {EXE}");
+    assert_eq!(
+        host.acts(),
+        [format!("register {EXE}"), "restore".into(), enable]
+    );
+    let steps = ended.steps();
+    assert_eq!(steps.matches(IN_USE).count(), 1, "{steps}");
+    assert!(steps.ends_with("enable-system-context: done"), "{steps}");
+
+    let up = host.did.borrow().last().unwrap().0;
+    let written = ended.kept_at.iter().rfind(|at| **at <= up).unwrap();
+    assert!(up - written <= ASKS.as_secs(), "{written}, then {up}");
+}
+
+/// All the steps share one budget. What is left of the service's settings then
+/// is in the record, and the service is started.
+#[test]
+fn the_steps_share_one_budget_for_a_binary_in_use() {
+    let mut host = Host::without_service();
+    host.in_use = vec![(secs(0), secs(200)), (secs(201), secs(100_000))];
+    let ended = run(&mut host, &registered_before());
+    assert_eq!(
+        host.acts(),
+        [format!("register {EXE}"), "restore".into(), "start".into()]
+    );
+    assert_eq!(ended.settle.verdict, ServiceVerdict::Running);
+    let last = *host.asked_at.last().unwrap();
+    assert!((280..=330).contains(&last), "{:?}", host.asked_at);
+    let steps = ended.steps();
+    assert!(steps.contains("not asked for any longer"), "{steps}");
+}
+
+/// A record that another program has open is not one that is missing.
+#[cfg(target_os = "windows")]
+#[test]
+fn a_record_in_use_is_not_a_missing_one() {
+    use super::super::rolled_back_mode::Recorded;
+    use roomler_node_core::no_wait::Held;
+    let in_use = on_windows::recorded(Err(Held.into()));
+    assert_eq!(in_use, Recorded::InUse);
+    let no_access = std::io::Error::from_raw_os_error(5);
+    assert_eq!(on_windows::recorded(Err(no_access)), Recorded::Is(None));
+    assert_eq!(on_windows::recorded(Ok(None)), Recorded::Is(None));
 }
 
 /// An uninstall at work: it has removed the service and not yet the files. The
