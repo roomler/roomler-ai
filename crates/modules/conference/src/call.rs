@@ -97,7 +97,7 @@ pub async fn call_start(
     // (#5041). A start of a call already in progress, which a page rejoining
     // after its socket came back sends, and so does every person's own Join,
     // still claims or routes the media room above, which a roll needs: the
-    // room is pod-local, and a new pod's boot ends every call. But it is no
+    // room is pod-local, and goes with its pod. But it is no
     // call starting, and it must not give every member's page a "Call
     // started" snackbar, a bell row, and the offline ones a web push.
     let member_ids = if began.is_some() {
@@ -607,7 +607,7 @@ pub const ORPHANED_AFTER: std::time::Duration = std::time::Duration::from_secs(6
 pub const ORPHANED: &str = "orphaned";
 
 /// [`ORPHANED_AFTER`] ago.
-fn empty_since_now() -> bson::DateTime {
+pub(crate) fn empty_since_now() -> bson::DateTime {
     let window = i64::try_from(ORPHANED_AFTER.as_millis()).unwrap_or(i64::MAX);
     let now = bson::DateTime::now().timestamp_millis();
     bson::DateTime::from_millis(now.saturating_sub(window))

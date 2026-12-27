@@ -233,6 +233,27 @@ async fn ask(core: &Core, epoch: &str, last_seen: &DateTime) {
     }
 }
 
+/// When the oldest of the other processes that run, or may, began (#5328): a
+/// socket opened before that is on none of them.
+pub async fn others_began(core: &Core) -> Result<Option<DateTime>, mongodb::error::Error> {
+    let not_stopped: Vec<Document> = records(core)
+        .find(doc! { "_id": { "$ne": &core.pod.epoch }, "stopped_at": Bson::Null })
+        .projection(doc! { "started_at": 1 })
+        .await?
+        .try_collect()
+        .await?;
+    let began: HashMap<&str, DateTime> = not_stopped
+        .iter()
+        .filter_map(|r| Some((r.get_str("_id").ok()?, *r.get_datetime("started_at").ok()?)))
+        .collect();
+    let lives = lives(core, began.keys().map(|epoch| epoch.to_string()).collect()).await?;
+    Ok(began
+        .into_iter()
+        .filter(|(epoch, _)| !matches!(lives.get(*epoch), Some(Life::Gone { .. })))
+        .map(|(_, began)| began)
+        .min())
+}
+
 /// What is known of the process now on `pod`: the running one on record, else
 /// what Redis says. A server from before this record keeps only Redis's.
 pub async fn on_pod(core: &Core, pod: &str) -> Result<OnPod, mongodb::error::Error> {

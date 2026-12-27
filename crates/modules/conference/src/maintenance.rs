@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-//! Call-state maintenance: the startup stale-call reset and the orphaned
-//! call-session closer.
+//! Call-state maintenance: the calls a starting pod ends, the sessions of pods
+//! that are gone, and the orphaned call-session closer.
 //!
 //! FR-69 P4 — the reset ran inline in the host's `main.rs` under the startup
 //! lease; it is now the module's leader-gated startup job. The closer lived in
@@ -9,43 +9,77 @@
 //! conference's rows (`call_sessions`, member call sessions), and the host's
 //! rollup loop still calls it every cycle through the composition.
 
+use std::collections::HashSet;
+
 use bson::{Bson, DateTime, Document, doc, oid::ObjectId};
 use futures::TryStreamExt;
 use roomler_core::cluster::{
+    directory::{OwnerRecord, media_key},
     identity::epoch_of,
-    process::{Life, lives},
+    process::{Life, lives, others_began},
 };
 use tracing::{debug, info, warn};
 
 use crate::ConferenceState;
 
-/// No call can be active at server startup: end every `in_progress` room
-/// (stamping `actual_end_time` and clearing the call-instance pointer — a
-/// duration derived from a crashed room's doc was wrong otherwise), then
-/// close the matching call sessions and dangling member sessions.
+/// #5328 — a pod that starts ends the calls that nobody carries and that no
+/// sweep would end. It used to end every call in progress, as if none could
+/// outlive a server's start: with two pods, the calls of the living one too.
+///
+/// A call whose open sessions name their process is not its business:
+/// [`end_call_sessions_of_gone_pods`] ends each of them once its process is
+/// gone, at every start and every minute, and the call with the last one.
+/// That leaves two kinds, each begun over [`crate::call::ORPHANED_AFTER`] ago
+/// ([`calls_without_a_process`]): a call held only by sessions that name no
+/// process on record, and a call that was started and nobody joined. The
+/// start ends one of these when no process that may run holds its media claim
+/// ([`carried_by_their_media`]).
+///
+/// What it cannot know it does not end: a directory that does not answer
+/// leaves every such call to the next start, or to the next `call/start` in
+/// its room. Each end compares the call and the count it read, so a person who
+/// is new in the call by then keeps it.
 pub async fn stale_call_reset(state: &ConferenceState) -> anyhow::Result<()> {
-    let rooms_coll = state.db.collection::<Document>("rooms");
-    let result = rooms_coll
-        .update_many(
-            doc! { "conference_status": "in_progress" },
-            doc! {
-                "$set": {
-                    "conference_status": "ended",
-                    "participant_count": 0_i32,
-                    "actual_end_time": DateTime::now(),
+    let calls = calls_without_a_process(state).await?;
+    let carried = match carried_by_their_media(state, &calls).await {
+        Ok(carried) => carried,
+        Err(e) => {
+            warn!(
+                calls = calls.len(), %e,
+                "startup: who serves the calls no process answers for is not known; none is ended"
+            );
+            calls.iter().map(|call| call.room_id).collect()
+        }
+    };
+    let mut ended = 0;
+    for call in calls {
+        if carried.contains(&call.room_id) {
+            continue;
+        }
+        ended += state
+            .db
+            .collection::<Document>("rooms")
+            .update_one(
+                doc! {
+                    "_id": call.room_id,
+                    "conference_status": "in_progress",
+                    "current_call_id": call.call_id,
+                    "participant_count": call.count,
                 },
-                "$unset": { "current_call_id": "" },
-            },
-        )
-        .await
-        .ok();
-    if let Some(res) = result
-        && res.modified_count > 0
-    {
-        info!(
-            "Cleaned up {} stale calls (all in_progress reset to ended)",
-            res.modified_count
-        );
+                doc! {
+                    "$set": {
+                        "conference_status": "ended",
+                        "participant_count": 0_i32,
+                        "actual_end_time": DateTime::now(),
+                    },
+                    "$unset": { "current_call_id": "" },
+                },
+            )
+            .await?
+            .modified_count;
+    }
+    if ended > 0 {
+        info!(ended, "startup: calls nobody carries: ended");
     }
     // Close the matching call_sessions docs + dangling member sessions
     // (same closer the rollup task runs every cycle).
@@ -59,10 +93,135 @@ pub async fn stale_call_reset(state: &ConferenceState) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A call in progress that no sweep would end: its room, and what the start
+/// compares when it ends it.
+struct LeftCall {
+    room_id: ObjectId,
+    call_id: Bson,
+    count: Bson,
+}
+
+/// The calls in progress, begun over [`crate::call::ORPHANED_AFTER`] ago, of
+/// which no open session names a process on record. A session that names none
+/// (an older client's join carries no connection id) still holds its call
+/// while a process runs that was there before it: the person's socket may be
+/// on that one.
+async fn calls_without_a_process(state: &ConferenceState) -> anyhow::Result<Vec<LeftCall>> {
+    let rooms: Vec<Document> = state
+        .db
+        .collection::<Document>("rooms")
+        .find(doc! {
+            "conference_status": "in_progress",
+            "actual_start_time": { "$not": { "$gt": crate::call::empty_since_now() } },
+        })
+        .projection(doc! { "current_call_id": 1, "participant_count": 1 })
+        .await?
+        .try_collect()
+        .await?;
+    if rooms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<ObjectId> = rooms
+        .iter()
+        .filter_map(|room| room.get_object_id("_id").ok())
+        .collect();
+    let sessions: Vec<Document> = state
+        .db
+        .collection::<Document>("room_members")
+        .aggregate(vec![
+            doc! { "$match": { "room_id": { "$in": ids }, "sessions.left_at": Bson::Null } },
+            doc! { "$unwind": "$sessions" },
+            doc! { "$match": { "sessions.left_at": Bson::Null } },
+            doc! { "$project": {
+                "room_id": 1,
+                "connection_id": "$sessions.connection_id",
+                "joined_at": "$sessions.joined_at",
+            } },
+        ])
+        .await?
+        .try_collect()
+        .await?;
+    let process_of = |s: &Document| {
+        s.get_str("connection_id")
+            .ok()
+            .and_then(epoch_of)
+            .map(str::to_string)
+    };
+    let mut epochs: Vec<String> = sessions.iter().filter_map(process_of).collect();
+    epochs.sort_unstable();
+    epochs.dedup();
+    let on_record = lives(state, epochs).await?;
+    let others_began = others_began(state).await?;
+    let held: HashSet<ObjectId> = sessions
+        .iter()
+        .filter(|s| {
+            process_of(s).is_some_and(|epoch| on_record.contains_key(&epoch))
+                || others_began.is_some_and(|began| {
+                    s.get_datetime("joined_at")
+                        .map_or(true, |joined| *joined >= began)
+                })
+        })
+        .filter_map(|s| s.get_object_id("room_id").ok())
+        .collect();
+    Ok(rooms
+        .into_iter()
+        .filter_map(|room| {
+            let room_id = room.get_object_id("_id").ok()?;
+            (!held.contains(&room_id)).then(|| LeftCall {
+                room_id,
+                call_id: room.get("current_call_id").cloned().unwrap_or(Bson::Null),
+                count: room.get("participant_count").cloned().unwrap_or(Bson::Null),
+            })
+        })
+        .collect())
+}
+
+/// Which of `calls` have their media served by a process that runs, or may.
+/// The claim of the process that ran on this very pod before is a dead one's,
+/// and so is a claim of a process that is gone. An error is no answer. A
+/// server without a directory is alone, and has just started.
+async fn carried_by_their_media(
+    state: &ConferenceState,
+    calls: &[LeftCall],
+) -> anyhow::Result<HashSet<ObjectId>> {
+    let Some(directory) = &state.cluster_directory else {
+        return Ok(HashSet::new());
+    };
+    let keys: Vec<String> = calls
+        .iter()
+        .map(|call| media_key(&call.room_id.to_hex()))
+        .collect();
+    if keys.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let claims: Vec<(ObjectId, Option<OwnerRecord>)> = directory
+        .get_many(&keys)
+        .await?
+        .into_iter()
+        .zip(calls)
+        .filter_map(|(claim, call)| Some((call.room_id, OwnerRecord::parse(&claim?))))
+        .collect();
+    let holders = claims
+        .iter()
+        .filter_map(|(_, owner)| Some(owner.as_ref()?.epoch.clone()))
+        .collect();
+    let lives = lives(state, holders).await?;
+    Ok(claims
+        .into_iter()
+        .filter(|(_, owner)| {
+            owner.as_ref().is_none_or(|owner| {
+                let before_us = owner.pod_id == state.pod.pod_id && owner.epoch != state.pod.epoch;
+                !before_us && !matches!(lives.get(&owner.epoch), Some(Life::Gone { .. }))
+            })
+        })
+        .map(|(room_id, _)| room_id)
+        .collect())
+}
+
 /// Stats PR-2 — close orphaned call state: `call_sessions` still open
 /// whose room is no longer `in_progress`, and member sessions still open
-/// in such rooms (a pod crash has no leave moment; the startup stale-reset
-/// only runs on boot, this runs every rollup cycle). Durations are stamped
+/// in such rooms (a pod crash has no leave moment; the start's own end of
+/// calls only runs on boot, this runs every rollup cycle). Durations are stamped
 /// with the close time — bounded error ≤ one cycle. Returns
 /// `(calls_closed, member_docs_touched)`.
 pub async fn close_orphaned_call_state(state: &ConferenceState) -> (u64, u64) {
@@ -134,8 +293,8 @@ struct OpenSession {
 }
 
 /// The sessions open in the calls in progress. One with no connection id (an
-/// older client's join) names no socket, so nothing says its pod is gone: the
-/// boot's reset is what ends it.
+/// older client's join) names no socket, so nothing says its pod is gone: a
+/// pod's start is what ends it ([`stale_call_reset`]).
 async fn open_sessions(state: &ConferenceState) -> Result<Vec<OpenSession>, mongodb::error::Error> {
     let in_progress: Vec<Bson> = state
         .db

@@ -291,8 +291,8 @@ impl Module for ConferenceState {
         revoke::hooks(self)
     }
 
-    /// The stale-call reset: no call can be active at server startup, so
-    /// every `in_progress` room is ended and its orphaned sessions closed.
+    /// The stale-call reset: a pod that starts ends the calls that nobody
+    /// carries and no sweep would end (#5328), and closes their sessions.
     /// Leader-gated — the host runs it under its startup lease, exactly where
     /// it ran inline before P4.
     ///

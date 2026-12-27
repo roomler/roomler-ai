@@ -230,12 +230,12 @@ async fn main() -> anyhow::Result<()> {
     // module contributes nothing here either.
     roomler_ai_db::indexes::apply_index_sets(&db, &app_state.modules.index_sets()).await?;
 
-    // S6 — leader-gate the startup maintenance below. With two pods, a
-    // restarting pod must NOT reset `in_progress` calls that are live on
-    // the OTHER pod's mediasoup. A short Mongo lease elects exactly one
-    // maintenance runner per window: the filtered upsert succeeds for one
-    // pod (fresh insert, or expired-lease takeover) and fails with a
-    // duplicate-key / zero-match for everyone else. A skipped reset is
+    // S6 — leader-gate the startup maintenance below: one pod runs it, not two
+    // at once. Who is alive the lease does not say: that a start leaves the
+    // calls of a living pod is the job's own rule (#5328). A short Mongo lease
+    // elects exactly one maintenance runner per window: the filtered upsert
+    // succeeds for one pod (fresh insert, or expired-lease takeover) and fails
+    // with a duplicate-key / zero-match for everyone else. A skipped reset is
     // healed by the media:join get-or-create belt in ws/handler.rs.
     let startup_leader = {
         let locks = db.collection::<bson::Document>("locks");
@@ -262,7 +262,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // FR-69 P4 — the modules' startup jobs under the same lease: the
-    // stale-call reset (no call can be active at server startup) is
+    // stale-call reset (the calls nobody carries) is
     // conference's leader-gated job now. A failing job is logged, not fatal —
     // exactly what the inline block did with its `.ok()`.
     app_state.modules.run_startup_jobs(startup_leader).await;

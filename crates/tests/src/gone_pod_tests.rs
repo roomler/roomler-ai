@@ -1024,6 +1024,9 @@ async fn a_session_without_a_connection_holds_its_call_while_an_older_pod_runs()
     call(&alive, tid, rid, admin, "join", None).await;
     call_began(&alive, rid, HOUR).await;
     nobody_serves(&alive, rid).await;
+    // The pod the person was on, for one: it was there before them, and is gone.
+    let (began, last_seen) = (ago(5 * HOUR), ago(10 * MINUTE));
+    process(&alive, &a_pod("pod-dead"), GONE, began, last_seen).await;
 
     process_began(&alive, 5 * HOUR).await;
     starting.state.modules.run_startup_jobs(true).await;

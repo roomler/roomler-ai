@@ -38,7 +38,7 @@ pub struct Job {
     /// `true` = only the pod holding the startup lease runs it. Anything that
     /// writes shared state at boot must be gated; a per-pod cache warm need not.
     /// Nor need a write that stays right on BOTH counts: beside a live pod's
-    /// own writes (the stale-call reset is not: it ends calls live there) and
+    /// own writes (a write to every call in progress is not) and
     /// beside a second run of the job, e.g. each write a compare on the value
     /// it read. Chat's `room-member-count` is one, and it runs on every pod.
     /// The host runs no leader-gated periodic job: it holds no lease past
