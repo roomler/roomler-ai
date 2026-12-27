@@ -1863,7 +1863,7 @@ jobs:
       # and this build's rule is the Mac's (`Platform::HERE`, the stat of a real file and of a folder closed to the runner). The companion's other tests run on Linux and Windows (rust-unit, and the Windows job's #3940 step); only these and the next step's run here.
       - name: cargo test the companion's enrollment status on a real Mac (#4020)
         if: matrix.part == 3
-        run: cargo test -p roomler-desktop --bins -- commands::tests::enrollment::
+        run: "cargo test -p roomler-desktop --bins -- commands::tests::enrollment::"
       # #5339 — the app itself, opened as the root daemon opens it for a question and then as a person does: what macOS holds of it for the next log-in, and that it is in the Dock.
       - name: "The companion on a real Mac: what macOS holds of an app opened for a question (#5339)"
         if: matrix.part == 3
