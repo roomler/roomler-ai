@@ -3836,6 +3836,8 @@ fn vp9_chroma_is_444(chroma_pref: Option<&str>) -> bool {
 /// (the first re-dispatcher becomes the new owner, the rest re-join); a
 /// SPILLED follower runs its own pump, never re-joining the pipeline that
 /// evicted it. Each reads its peer first (#5081, #5087: `detached_for`).
+/// The owner's pipeline is there before its pump starts
+/// (`media_share::join_or_own`, #5081), and the pump holds it.
 #[cfg(feature = "ffmpeg-encoder")]
 #[allow(clippy::too_many_arguments)]
 async fn run_ffmpeg_dc_session(
@@ -3878,10 +3880,11 @@ async fn run_ffmpeg_dc_session(
     // P7 — chroma-discriminated hard-profile label (HEVC only; every other
     // codec ignores the flag).
     let profile_label: &'static str = codec.pipeline_label(chroma444);
+    let key = crate::media_share::PipelineKey::FfmpegDc(profile_label);
     // FR-148 P0 step 4b-7 — how the session reaches its next join or pump.
     let mut entry = crate::media_probe::EntryKind::Open;
     loop {
-        let sink = crate::media_share::FollowerSink {
+        let sink = || crate::media_share::FollowerSink {
             session_id,
             video_bytes_dc: video_bytes_dc.clone(),
             control_dc: control_dc.clone(),
@@ -3894,31 +3897,37 @@ async fn run_ffmpeg_dc_session(
             encoded_dims: encoded_dims.clone(),
             chunk_framing,
         };
-        if let Some(guard) = crate::media_share::try_join(
-            crate::media_share::PipelineKey::FfmpegDc(profile_label),
+        let pipeline = match crate::media_share::join_or_own(
+            key,
+            session_id,
             sink,
             ffmpeg_target_fps(false),
         ) {
-            // FR-148 P0 step 4b-7 — a follower runs no train.
-            crate::media_probe::skip(
-                session_id,
-                crate::media_delivery::Pump::FfmpegDc,
-                entry,
-                crate::media_probe::Why::Follower,
-            );
-            match guard.detached_for(&pc).await {
-                Some(crate::media_share::DetachReason::PipelineClosed) => {
-                    info!(%session_id, codec = codec.label(), "P5: shared pipeline closed — re-dispatching");
-                    entry = crate::media_probe::EntryKind::Redispatch;
-                    continue;
+            crate::media_share::Entered::Follower(guard) => {
+                // FR-148 P0 step 4b-7 — a follower runs no train.
+                crate::media_probe::skip(
+                    session_id,
+                    crate::media_delivery::Pump::FfmpegDc,
+                    entry,
+                    crate::media_probe::Why::Follower,
+                );
+                match guard.detached_for(&pc).await {
+                    Some(crate::media_share::DetachReason::PipelineClosed) => {
+                        info!(%session_id, codec = codec.label(), "P5: shared pipeline closed — re-dispatching");
+                        entry = crate::media_probe::EntryKind::Redispatch;
+                        continue;
+                    }
+                    Some(crate::media_share::DetachReason::Spilled) => {
+                        info!(%session_id, codec = codec.label(), "P5: spilled from shared pipeline — starting own pump");
+                        entry = crate::media_probe::EntryKind::Spilled;
+                    }
+                    None => return,
                 }
-                Some(crate::media_share::DetachReason::Spilled) => {
-                    info!(%session_id, codec = codec.label(), "P5: spilled from shared pipeline — starting own pump");
-                    entry = crate::media_probe::EntryKind::Spilled;
-                }
-                None => return,
+                // Spilled: it runs alone while the pipeline that evicted it is there.
+                crate::media_share::Pipeline::register(key, session_id)
             }
-        }
+            crate::media_share::Entered::Owner(pipeline) => pipeline,
+        };
         // FR-148 P0 step 4b-8 — the leader's entry: the session's end, how it came, its stats path.
         let leader = crate::media_probe::Entry {
             session_end,
@@ -3946,6 +3955,7 @@ async fn run_ffmpeg_dc_session(
             stats_now,
             media_paths,
             leader,
+            pipeline,
         )
         .await;
     }
@@ -3983,6 +3993,11 @@ async fn run_vp9_444_dc_session(
     // FR-135 §7.1 — see `media_pump`.
     media_paths: crate::media_paths::MediaPaths,
 ) {
+    // The hard key includes chroma: 444 vs 420 are different VP9 profiles, so
+    // their viewers can't share a stream.
+    let key = crate::media_share::PipelineKey::Vp9Dc {
+        chroma_444: vp9_chroma_is_444(chroma_pref.as_deref()),
+    };
     // FR-148 P0 step 4b-7 — a VP9 4:4:4 session runs no train, whichever
     // join or pump it enters (D36): its one line, at its open.
     crate::media_probe::skip(
@@ -3992,7 +4007,7 @@ async fn run_vp9_444_dc_session(
         crate::media_probe::Why::Vp9444,
     );
     loop {
-        let sink = crate::media_share::FollowerSink {
+        let sink = || crate::media_share::FollowerSink {
             session_id,
             video_bytes_dc: video_bytes_dc.clone(),
             control_dc: control_dc.clone(),
@@ -4005,24 +4020,28 @@ async fn run_vp9_444_dc_session(
             encoded_dims: encoded_dims.clone(),
             chunk_framing,
         };
-        if let Some(guard) = crate::media_share::try_join(
-            crate::media_share::PipelineKey::Vp9Dc {
-                chroma_444: vp9_chroma_is_444(chroma_pref.as_deref()),
-            },
+        let pipeline = match crate::media_share::join_or_own(
+            key,
+            session_id,
             sink,
             vp9_444_target_fps_from_env(),
         ) {
-            match guard.detached_for(&pc).await {
-                Some(crate::media_share::DetachReason::PipelineClosed) => {
-                    info!(%session_id, "P5: shared VP9 pipeline closed — re-dispatching");
-                    continue;
+            crate::media_share::Entered::Follower(guard) => {
+                match guard.detached_for(&pc).await {
+                    Some(crate::media_share::DetachReason::PipelineClosed) => {
+                        info!(%session_id, "P5: shared VP9 pipeline closed — re-dispatching");
+                        continue;
+                    }
+                    Some(crate::media_share::DetachReason::Spilled) => {
+                        info!(%session_id, "P5: spilled from shared VP9 pipeline — starting own pump");
+                    }
+                    None => return,
                 }
-                Some(crate::media_share::DetachReason::Spilled) => {
-                    info!(%session_id, "P5: spilled from shared VP9 pipeline — starting own pump");
-                }
-                None => return,
+                // Spilled: it runs alone while the pipeline that evicted it is there.
+                crate::media_share::Pipeline::register(key, session_id)
             }
-        }
+            crate::media_share::Entered::Owner(pipeline) => pipeline,
+        };
         return media_pump_vp9_444_dc(
             session_id,
             video_bytes_dc,
@@ -4041,6 +4060,7 @@ async fn run_vp9_444_dc_session(
             rc_sessions,
             stats_now,
             media_paths,
+            pipeline,
         )
         .await;
     }
@@ -4101,7 +4121,12 @@ async fn media_pump_vp9_444_dc(
     stats_now: mpsc::Sender<bson::oid::ObjectId>,
     // FR-135 §7.1 — see `media_pump`.
     media_paths: crate::media_paths::MediaPaths,
+    // P5 — the shared-floor pipeline this pump owns (see the FFmpeg pump).
+    // #5081 — from before this pump opens anything.
+    pipeline: crate::media_share::Pipeline,
 ) {
+    // #5081 — a follower's watch reads this session's peer where a notice holds it.
+    pipeline.watch_owner_peer(&pc);
     // See `media_pump`: the monitor's last reading, so each transition
     // requests a keyframe.
     let mut last_seen = *lock_state_rx.borrow();
@@ -4167,7 +4192,7 @@ async fn media_pump_vp9_444_dc(
         target_fps,
         downscale,
         opens.first,
-        media_waiting_hook(session_id, control_dc.clone()),
+        shared_media_waiting_hook(session_id, control_dc.clone(), &pipeline),
     )
     .await;
     // FR-80 — a capturer that cannot capture says so, and the controller is
@@ -4175,6 +4200,9 @@ async fn media_pump_vp9_444_dc(
     // backend answers `None`, so a healthy session sends nothing.
     if let Some(reason) = capturer.unavailable() {
         spawn_capture_unavailable_notice(session_id, control_dc.clone(), reason.clone());
+        // #3260 — and so is every viewer sharing this pipeline: the ones
+        // that joined while the capture opened, and the ones that join later.
+        pipeline.tell_unavailable(reason);
     }
     // FR-93 P6g — and an arm the compositor shows nothing for still says, at
     // the screen, who is viewing it.
@@ -4250,21 +4278,6 @@ async fn media_pump_vp9_444_dc(
     let mut video_info_sent = false;
     let mut last_video_info_attempt: Option<std::time::Instant> = None;
     let mut chroma_wire: &'static str = "yuv444";
-    // P5 — shared-floor pipeline (twin of the FFmpeg pump's registration).
-    // The hard key includes chroma: 444 vs 420 are different VP9 profiles,
-    // so their viewers can't share a stream.
-    let pipeline_key = crate::media_share::PipelineKey::Vp9Dc {
-        chroma_444: vp9_chroma_is_444(chroma_pref.as_deref()),
-    };
-    let pipeline = crate::media_share::Pipeline::register(pipeline_key, session_id);
-    // #5081 — a follower's watch reads this session's peer where a notice holds it.
-    pipeline.watch_owner_peer(&pc);
-    // #3260 — and a capturer that cannot capture tells every viewer of this
-    // pipeline, the ones that join later included. Here rather than beside
-    // this session's own notice above: the pipeline exists only from here.
-    if let Some(reason) = capturer.unavailable() {
-        pipeline.tell_unavailable(reason);
-    }
     // FR-135 R8 part 2 (#5004) — on `encode_stage` the session runs on the
     // encode stage (`vp9_stage::run`) and this pump returns when it ends. Off,
     // the default, or refused (`vp9_stage::capture_stage`), all below as before.
@@ -6461,9 +6474,9 @@ fn media_waiting_hook(
 
 /// #3423 — [`media_waiting_hook`] for an open whose pump already owns a shared
 /// pipeline (`media_share`): the viewers following it are told what the owner's
-/// own viewer is, and so are the ones that join while the open waits. The
-/// FFmpeg pump registers its pipeline before its first open, and both DC pumps
-/// reopen inside their loops.
+/// own viewer is, and so are the ones that join while the open waits. Every
+/// open of both DC pumps is one: they own their pipeline from before their
+/// first (#5081).
 #[cfg_attr(
     not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
     allow(dead_code)
@@ -6913,6 +6926,22 @@ async fn media_pump_ffmpeg_dc(
     // FR-135 §7.1 — see `media_pump`.
     media_paths: crate::media_paths::MediaPaths,
     entry: crate::media_probe::Entry,
+    // P5 — the shared-floor pipeline: this pump is the OWNER for its hard
+    // profile (transport codec). Same-profile sessions join as followers
+    // through `run_ffmpeg_dc_session`; their inputs merge into this loop as
+    // a floor (any-viewer keyframe, max frame-skip divisor, min dials,
+    // production gated on the slowest queue) and every encoded packet fans
+    // out to them. Standalone (never followed) when it was spilled, or when
+    // sharing is off and another pump has the key. Dropping it — including
+    // task abort at session teardown — detaches all followers, which then
+    // re-dispatch.
+    // P7 — its key is chroma-discriminated for HEVC ("HEVC-444" vs "HEVC"):
+    // a Rext stream and a Main-profile stream configure different viewer
+    // decoders and must never share. Keyed on the REQUEST (not the open-time
+    // fallback): followers joined the same requested profile, and a
+    // Rext-configured viewer decoder accepts a Main-profile bitstream if the
+    // open fell back.
+    pipeline: crate::media_share::Pipeline,
 ) {
     use crate::encode::VideoEncoder;
     use crate::media_window::{Unencoded, dropped, unencoded};
@@ -6939,22 +6968,6 @@ async fn media_pump_ffmpeg_dc(
     // downgraded by the open-time fallback; drives the maxrate chroma
     // factor + the video-info chroma string.
     let mut cell_444 = chroma444 && !matches!(codec, FfmpegDcCodec::Av1);
-    // P5 — shared-floor pipeline: this pump is the OWNER for its hard
-    // profile (transport codec). Same-profile sessions join as followers
-    // through `run_ffmpeg_dc_session`; their inputs merge into this loop as
-    // a floor (any-viewer keyframe, max frame-skip divisor, min dials,
-    // production gated on the slowest queue) and every encoded packet fans
-    // out to them. Standalone (never followed) when the key was already
-    // owned by another pump. Dropping it — including task abort at session
-    // teardown — detaches all followers, which then re-dispatch.
-    // P7 — the key is chroma-discriminated for HEVC ("HEVC-444" vs "HEVC",
-    // mirroring run_ffmpeg_dc_session): a Rext stream and a Main-profile
-    // stream configure different viewer decoders and must never share.
-    // Keyed on the REQUEST (not the open-time fallback): followers joined
-    // the same requested profile, and a Rext-configured viewer decoder
-    // accepts a Main-profile bitstream if the open fell back.
-    let pipeline_key = crate::media_share::PipelineKey::FfmpegDc(codec.pipeline_label(cell_444));
-    let pipeline = crate::media_share::Pipeline::register(pipeline_key, session_id);
     // #5081 — a follower's watch reads this session's peer where a notice holds it.
     pipeline.watch_owner_peer(&pc);
     let mut last_viewers: usize = 0;
@@ -16384,6 +16397,16 @@ mod control_open_tests;
 // peer-reflexive, through real peers.
 #[cfg(all(test, any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
 mod prflx_relay_tests;
+
+// #5081 — two sessions of one profile through the real VP9-444 dispatcher and
+// its pump, on a build with no screen to capture.
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "vp9-444",
+    not(feature = "scrap-capture")
+))]
+mod one_pump_tests;
 
 #[cfg(test)]
 mod tests {

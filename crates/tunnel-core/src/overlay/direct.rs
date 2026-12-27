@@ -759,6 +759,14 @@ pub fn follow_mbb_enabled() -> bool {
     on_unless_switched_off("OVERLAY_FOLLOW_MBB")
 }
 
+/// #5312 — a relay link is tried beside a `/derp` link that carries, and takes its place
+/// when the peer answers on it (`ROOMLERD_OVERLAY_RELAY_MBB`, default ON;
+/// `runtime/relay_try.rs`). `=0` ⇒ it takes the place at once, when it is ready at this
+/// end, as before. It acts on this node only.
+pub fn relay_mbb_enabled() -> bool {
+    on_unless_switched_off("OVERLAY_RELAY_MBB")
+}
+
 /// #3618 — an address of a peer's whose path passes handshakes and loses data is passed
 /// by (`ROOMLERD_OVERLAY_DATA_PROOF`, default ON; `follow::only_handshakes_pass`,
 /// `PathMonitor::held_until`), and a Major net change voids what was asked before it. `=0` ⇒
@@ -775,6 +783,14 @@ pub fn data_proof_enabled() -> bool {
 /// peer on the other end is the one this protects, whatever its release.
 pub fn derp_quiet_enabled() -> bool {
     on_unless_switched_off("OVERLAY_DERP_QUIET")
+}
+
+/// #5321 — the `/derp` socket of the start reads down when it has not registered within
+/// 60 s (`ROOMLERD_OVERLAY_DERP_START_BOUND`, default ON;
+/// `DerpMux::down_unless_registered`). `=0` ⇒ it reads up until a socket it had closes,
+/// as before. It acts on this node only.
+pub fn derp_start_bound_enabled() -> bool {
+    on_unless_switched_off("OVERLAY_DERP_START_BOUND")
 }
 
 /// A default-ON node switch: only an explicit `0`/`false`/`no`/`off` turns it

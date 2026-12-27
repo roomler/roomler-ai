@@ -208,7 +208,7 @@ async fn one_slow_answer_under_the_bound_changes_nothing() {
     ps.kv_set_ex(&key, "v", 60).await.expect("SET");
 
     let slow = Duration::from_millis(1500);
-    fwd.delay_next_reply(slow);
+    fwd.delay_reply_to(&key, slow);
     let started = Instant::now();
     let got = ps
         .kv_get(&key)
@@ -234,6 +234,50 @@ async fn one_slow_answer_under_the_bound_changes_nothing() {
     assert_eq!(conn.replacements(), 0, "and replaces nothing");
     assert_eq!(fwd.accepted(), 1);
     ps.kv_del(&key).await.expect("DEL");
+}
+
+/// A server has several connections to Redis, and some of them ask by
+/// themselves. An answer on another one that comes first does not take the
+/// delay a test means for one certain read.
+#[tokio::test]
+async fn a_delay_waits_for_the_read_it_is_meant_for() {
+    let fwd = RedisBlackout::start(&test_redis_url()).await;
+    let (ours, other) = (through(&fwd).await, through(&fwd).await);
+    let key = unique("roomler:test:w14:");
+    ours.kv_set_ex(&key, "v", 60).await.expect("SET");
+
+    let slow = Duration::from_millis(1500);
+    fwd.delay_reply_to(&key, slow);
+    let started = Instant::now();
+    let elsewhere = unique("roomler:test:w14:");
+    assert_eq!(other.kv_get(&elsewhere).await.expect("GET"), None);
+    let others_took = started.elapsed();
+    let started = Instant::now();
+    let got = ours.kv_get(&key).await.expect("GET");
+    let took = started.elapsed();
+    eprintln!("the other read took {others_took:?}, the one that is meant {took:?}");
+    assert_eq!(got.as_deref(), Some("v"));
+    assert!(
+        took >= slow - Duration::from_millis(100),
+        "the read that is meant came back after {took:?}; the other after {others_took:?}"
+    );
+    assert!(others_took < slow, "the other read took {others_took:?}");
+    assert_eq!(fwd.delayed(), 1);
+
+    // Why the helper that names nothing is not for this: the first answer
+    // takes its delay, whoever asked.
+    fwd.delay_next_reply(slow);
+    let started = Instant::now();
+    assert_eq!(other.kv_get(&elsewhere).await.expect("GET"), None);
+    let others_took = started.elapsed();
+    let started = Instant::now();
+    ours.kv_get(&key).await.expect("GET");
+    let took = started.elapsed();
+    assert!(
+        others_took >= slow - Duration::from_millis(100) && took < slow,
+        "the other read took {others_took:?}, and this one {took:?}"
+    );
+    ours.kv_del(&key).await.expect("DEL");
 }
 
 /// After a blackout the old connection stays dead (the forwarder never

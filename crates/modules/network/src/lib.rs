@@ -67,6 +67,7 @@ pub mod membership;
 pub mod org_relay;
 pub mod overlay;
 pub mod relay_allowance;
+mod relay_marks;
 mod socket_wait;
 pub mod ssh_grant_acks;
 pub mod tunnel;
@@ -137,12 +138,15 @@ pub struct NetworkState {
     /// a size-capped retain sweep — see [`overlay::PairChurn`].
     pub relay_pair_churn: Arc<DashMap<String, overlay::PairChurn>>,
     /// #2992 — nodes whose last relay request reported `derp_mux_failed`
-    /// (they cannot hold `/derp`), with when they said so. FR-115 P4c-1 does
-    /// not keep such a node's pairs on DERP: the server remembers the report
-    /// per node, because the wire carries it only on a relay request. Cleared
-    /// by the node's next request that reports `/derp` up; read with a TTL
+    /// (they cannot hold `/derp`), with when they said so. Neither FR-115
+    /// P4c-1 nor a P7 pin (#5321) keeps such a node's pairs on DERP: the
+    /// server remembers the report per node, because the wire carries it only
+    /// on a relay request. Two things clear it: the node's `/derp` registers
+    /// (#5321), or its next request reports `/derp` up, which a dialler never
+    /// sends while its `/derp` works. Read with a TTL
     /// (`overlay::DERP_REPORT_MEMORY`). Pod-local for the same reason
-    /// `relay_pair_churn` is.
+    /// `relay_pair_churn` is: a registration on the other pod clears nothing
+    /// here.
     pub derp_unservable: Arc<DashMap<ObjectId, std::time::Instant>>,
     /// FR-19 — the org-relay mint's pod-local state: minted sessions (keyed
     /// by pair), per-relay VNI cursors, the server-wide generation clock,

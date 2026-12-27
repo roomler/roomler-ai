@@ -161,10 +161,14 @@ pub(super) struct Follow {
     was: DirectTier,
     /// What the `/derp` probe is built from.
     cfg: PeerConfig,
-    /// An answer on the carrier means that the peer stayed. Not on a relay one,
-    /// and not on a direct one that answered within [`FOLLOW_STAY_MEMORY`].
+    /// The carrier is asked: a direct one, and (#5312) a relay one that took a `/derp`
+    /// link's place a moment ago ([`Installed::fresh_from_derp`]). The peer goes over a
+    /// moment later than this end, or went back, and its answer tells the two apart.
+    asks: bool,
+    /// An answer on the carrier means that the peer stayed. Not on a relay one that is
+    /// not asked, and not on one that answered within [`FOLLOW_STAY_MEMORY`].
     believed: bool,
-    /// When the carrier was first asked, and last. A relay one never is.
+    /// When the carrier was first asked, and last. A relay one mostly never is.
     asked: Option<(Instant, Instant)>,
     /// The `/derp` probe exists.
     built: bool,
@@ -175,10 +179,10 @@ pub(super) struct Follow {
 struct FollowLook {
     /// Since the follow began.
     since: Duration,
-    /// The carrier is direct. A relay carrier is not asked anything: a
+    /// The carrier is asked ([`Follow::asks`]). A relay carrier mostly is not: a
     /// relay-to-relay move splits no pair and books no strike, so a latch is
     /// proof enough.
-    direct: bool,
+    asks: bool,
     /// An answer means that the peer stayed ([`Follow::believed`]).
     believed: bool,
     /// Since the carrier was first asked, and since it was last.
@@ -218,7 +222,7 @@ enum FollowVerdict {
 
 /// Is the carrier due the question, for the first time or once more? Pure.
 fn ask_now(l: &FollowLook) -> bool {
-    l.direct
+    l.asks
         && !l.answered
         && match l.asked {
             None => l.believed || l.since >= FOLLOW_ASK_LATE,
@@ -228,12 +232,12 @@ fn ask_now(l: &FollowLook) -> bool {
 
 /// The verdict, first match wins. Pure.
 fn follow_tick(l: &FollowLook) -> FollowVerdict {
-    // A latch alone is no proof while a direct carrier answers, or has not had
+    // A latch alone is no proof while a carrier that is asked answers, or has not had
     // its time to: two ends that never moved can latch each other's probes.
     let silent = !l.answered
         && l.asked
             .is_some_and(|(first, _)| first > MAJOR_POKE_DEADLINE);
-    let latch_is_proof = !l.direct || silent;
+    let latch_is_proof = !l.asks || silent;
     if l.believed && (l.answered || l.inited) {
         FollowVerdict::Stay
     } else if l.payload || (l.latched && latch_is_proof) {
@@ -307,10 +311,11 @@ impl OverlayRuntime {
     }
 
     /// Start a follow for a peer held on an established carrier: ask a direct
-    /// carrier whether the peer is still there, or go straight to the `/derp`
-    /// probe for a relay one. The caller has run the follow's gates. Returns
-    /// whether a pair moved, as [`drive_follows`](Self::drive_follows) does:
-    /// this one cannot have yet, another one in flight can.
+    /// carrier whether the peer is still there (and a relay one that took a `/derp`
+    /// link's place a moment ago), or go straight to the `/derp` probe for a relay
+    /// one. The caller has run the follow's gates. Returns whether a pair moved, as
+    /// [`drive_follows`](Self::drive_follows) does: this one cannot have yet, another
+    /// one in flight can.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn begin_follow(
         &self,
@@ -327,7 +332,9 @@ impl OverlayRuntime {
         let Some(e) = by_node.get_mut(&nid) else {
             return false;
         };
-        let believed = e.is_direct
+        // One that waited behind a direct probe came while the carrier was to be asked.
+        let asks = e.is_direct || e.fresh_from_derp() || e.follow_owed;
+        let believed = asks
             && e.follow_stayed
                 .is_none_or(|t| t.elapsed() >= FOLLOW_STAY_MEMORY);
         debug!(
@@ -349,10 +356,12 @@ impl OverlayRuntime {
                 since: now,
                 initiated: true,
                 local: None,
+                beside: None,
                 follow: Some(Follow {
                     incumbent: e.since,
                     was: e.tier,
                     cfg,
+                    asks,
                     believed,
                     asked: None,
                     built: false,
@@ -386,16 +395,13 @@ impl OverlayRuntime {
         relay_bq: &mut RelayBuildQueue,
         cooldown: &mut HashMap<ObjectId, Instant>,
     ) -> bool {
-        let owed: Vec<[u8; 32]> = by_node
-            .iter_mut()
+        let owed: Vec<(ObjectId, [u8; 32])> = by_node
+            .iter()
             .filter(|(nid, e)| e.follow_owed && !upgrade_probes.contains_key(nid))
-            .map(|(_, e)| {
-                e.follow_owed = false;
-                e.pubkey
-            })
+            .map(|(nid, e)| (*nid, e.pubkey))
             .collect();
         let mut moved = false;
-        for pk in owed {
+        for (nid, pk) in owed {
             moved |= self
                 .demote_follow(
                     pk,
@@ -409,6 +415,9 @@ impl OverlayRuntime {
                     cooldown,
                 )
                 .await;
+            if let Some(e) = by_node.get_mut(&nid) {
+                e.follow_owed = false;
+            }
         }
         moved
     }
@@ -445,13 +454,14 @@ impl OverlayRuntime {
             // death path took it) a latch is enough, as over a relay carrier:
             // there is nothing left to protect, and that path booked its own
             // evidence.
-            let (direct, silent) = match by_node.get(&nid) {
+            let (asks, direct, silent) = match by_node.get(&nid) {
                 // One that answered within [`FOLLOW_STAY_MEMORY`] was not silent.
                 Some(e) if e.since == f.incumbent => (
+                    f.asks,
                     e.is_direct,
                     f.believed && carrier_was_silent(wg, e, p.since),
                 ),
-                None => (false, false),
+                None => (false, false, false),
                 Some(_) => {
                     debug!(peer = %nid, "overlay relay: follow ended — the carrier it asked about was replaced");
                     if f.built {
@@ -464,13 +474,13 @@ impl OverlayRuntime {
             let ago = |t: Instant| now.saturating_duration_since(t);
             let look = FollowLook {
                 since: ago(p.since),
-                direct,
-                believed: direct && f.believed,
+                asks,
+                believed: asks && f.believed,
                 asked: f.asked.map(|(first, last)| (ago(first), ago(last))),
-                answered: direct
+                answered: asks
                     && f.asked
                         .is_some_and(|(first, _)| wg.peer_initiator_hs_answered(&pk, first)),
-                inited: direct && wg.peer_init_answered(&pk, p.since),
+                inited: asks && wg.peer_init_answered(&pk, p.since),
                 built: f.built,
                 latched: f.built && wg.probe_handshake_done(&pk) == Some(true),
                 payload: f.built && wg.probe_saw_payload(&pk),
@@ -1119,6 +1129,7 @@ mod tests {
                     &mut self.relay,
                     &self.tun,
                     &mut HashMap::new(),
+                    &mut test_relay_bq(),
                     &self.peers,
                     force,
                 )
@@ -1202,6 +1213,7 @@ mod tests {
                     &mut self.far.relay,
                     &tun,
                     &mut HashMap::new(),
+                    &mut test_relay_bq(),
                     &self.far.peers,
                     ForcedPoke::No,
                 )
@@ -1363,6 +1375,7 @@ mod tests {
                 initiated: !self.theirs,
                 local: None,
                 follow: None,
+                beside: None,
             };
             self.probes.insert(self.nid, probe);
             let t0 = Instant::now();
@@ -3296,6 +3309,7 @@ mod tests {
                 initiated: true,
                 local: None,
                 follow: None,
+                beside: None,
             },
         );
         p.stray_frame().await;
@@ -3399,7 +3413,7 @@ mod tests {
         let since = Duration::from_millis(since_ms);
         FollowLook {
             since,
-            direct: true,
+            asks: true,
             believed: true,
             asked: Some((since, Duration::from_millis(since_ms % 500))),
             answered: false,
@@ -3541,7 +3555,7 @@ mod tests {
                 ..again(500, 500)
             },
             FollowLook {
-                direct: false,
+                asks: false,
                 ..again(500, 500)
             },
         ] {
@@ -3555,7 +3569,7 @@ mod tests {
     fn a_relay_carrier_is_left_on_the_latch() {
         use FollowVerdict::*;
         let relay = |ms, built, latched| FollowLook {
-            direct: false,
+            asks: false,
             believed: false,
             asked: None,
             built,

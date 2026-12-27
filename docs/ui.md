@@ -612,7 +612,7 @@ elements are muted.
 - **Dev proxy**: Vite proxies `/api` + `/ws` to `http://localhost:5001`.
 - ⚠️ **The ws store holds ONE handler per frame type** (`onMediaMessage` is a `Map.set`,
   `stores/ws.ts:989`): a second registration of a type takes the first's frames away. Conference
-  registers its `media:*` types through it (`stores/conference.ts:216-221`).
+  registers its `media:*` types through it (`stores/conference.ts:218-223`).
 
 ## Conventions
 

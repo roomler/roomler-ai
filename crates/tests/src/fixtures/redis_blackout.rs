@@ -12,8 +12,12 @@
 //!   again: a live TCP connection loses no byte, so one that did stands for a
 //!   node that is gone. A connection accepted while swallowing is swallowed the
 //!   same way, from its first byte.
-//! - **one delayed reply**: the next chunk Redis sends on any connection is
-//!   held for the given time, a slow answer that still arrives.
+//! - **one delayed reply**: the answer to one certain request, named by bytes
+//!   of it (a key, a channel), is held for the given time, a slow answer that
+//!   still arrives.
+//! - **any delayed reply**: the same for the next chunk Redis sends on any
+//!   connection. A server's own heartbeats ask too, so it is for a test that
+//!   means no certain answer.
 //! - **refuse**, then **listen again**: a Redis process that went away and
 //!   came back. Every connection is closed, and every new one refused on the
 //!   same port, until it listens again.
@@ -38,10 +42,27 @@ struct Shared {
     swallow: AtomicBool,
     stop_reading: AtomicBool,
     delay_next_reply_ms: AtomicU64,
+    wanted: Mutex<Option<Wanted>>,
+    delayed: AtomicU64,
     accepted: AtomicU64,
     /// #3952 — accepted client connections the client has not closed yet.
     live: AtomicU64,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+/// The request whose answer is to wait: the first one with these bytes in it.
+struct Wanted {
+    bytes: Vec<u8>,
+    delay: Duration,
+}
+
+/// What the two directions of one connection share.
+#[derive(Default)]
+struct Conn {
+    /// A byte was dropped: it never forwards again.
+    lost: AtomicBool,
+    /// The wanted request went out on it: its next reply waits this long.
+    delay_reply_ms: AtomicU64,
 }
 
 /// One accepted client connection that its client has not closed. It is held
@@ -66,6 +87,25 @@ impl Shared {
     fn keep(&self, task: JoinHandle<()>) {
         // A std mutex, held for the push only, never across an await.
         self.tasks.lock().expect("forwarder task list").push(task);
+    }
+
+    /// Does the wanted request end in `chunk`, the next bytes of one client?
+    /// `before` holds what of it the client's chunks before this one may have
+    /// begun. The first connection to complete it takes it.
+    fn asked_for(&self, before: &mut Vec<u8>, chunk: &[u8]) -> Option<Duration> {
+        let mut wanted = self.wanted.lock().expect("the wanted request");
+        let Some(want) = wanted.as_ref() else {
+            before.clear();
+            return None;
+        };
+        before.extend_from_slice(chunk);
+        if before.windows(want.bytes.len()).any(|w| w == want.bytes) {
+            before.clear();
+            return wanted.take().map(|want| want.delay);
+        }
+        let begun = before.len().min(want.bytes.len() - 1);
+        before.drain(..before.len() - begun);
+        None
     }
 }
 
@@ -148,11 +188,31 @@ impl RedisBlackout {
         self.shared.swallow.store(false, Ordering::SeqCst);
     }
 
-    /// Hold the next chunk Redis sends for `delay`, then deliver it.
+    /// Hold the next chunk Redis sends on any connection for `delay`, then
+    /// deliver it. For a test that means no certain answer: one that does uses
+    /// [`RedisBlackout::delay_reply_to`].
     pub fn delay_next_reply(&self, delay: Duration) {
         self.shared
             .delay_next_reply_ms
             .store(delay.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// Hold the answer to the next request that has `what` in it, a key or a
+    /// channel, for `delay`, then deliver it. The other connections go on. On the
+    /// same connection every answer behind it waits too, as Redis answers in
+    /// order; and where a request before it is still open, that one's answer is
+    /// what waits first, and this one's behind it, for no less than `delay`.
+    pub fn delay_reply_to(&self, what: impl AsRef<[u8]>, delay: Duration) {
+        let bytes = what.as_ref().to_vec();
+        assert!(!bytes.is_empty(), "name the request");
+        *self.shared.wanted.lock().expect("the wanted request") = Some(Wanted { bytes, delay });
+    }
+
+    /// How many answers [`RedisBlackout::delay_reply_to`] has held and then
+    /// delivered. A test asks, because a name that no request has any more
+    /// would leave it without the wait it was written for.
+    pub fn delayed(&self) -> u64 {
+        self.shared.delayed.load(Ordering::SeqCst)
     }
 
     /// How many client connections the forwarder has accepted.
@@ -244,18 +304,18 @@ fn accept_loop(listener: TcpListener, upstream: String, shared: Arc<Shared>) -> 
             };
             let _ = client.set_nodelay(true);
             let _ = server.set_nodelay(true);
-            let lost = Arc::new(AtomicBool::new(false));
+            let conn = Arc::new(Conn::default());
             let (client_rx, client_tx) = client.into_split();
             let (server_rx, server_tx) = server.into_split();
             let live = LiveConn::new(shared.clone());
             let up = tokio::spawn({
-                let (shared, lost) = (shared.clone(), lost.clone());
+                let (shared, conn) = (shared.clone(), conn.clone());
                 async move {
                     let _live = live;
-                    pump(client_rx, server_tx, shared, lost, false).await;
+                    pump(client_rx, server_tx, shared, conn, false).await;
                 }
             });
-            let down = tokio::spawn(pump(server_rx, client_tx, shared.clone(), lost, true));
+            let down = tokio::spawn(pump(server_rx, client_tx, shared.clone(), conn, true));
             shared.keep(up);
             shared.keep(down);
         }
@@ -268,10 +328,11 @@ async fn pump(
     mut from: OwnedReadHalf,
     mut to: OwnedWriteHalf,
     shared: Arc<Shared>,
-    lost: Arc<AtomicBool>,
+    conn: Arc<Conn>,
     reply: bool,
 ) {
     let mut buf = vec![0u8; 16 * 1024];
+    let mut before = Vec::new();
     loop {
         while !reply && shared.stop_reading.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -280,7 +341,7 @@ async fn pump(
             Ok(0) | Err(_) => {
                 // The peer closed: pass the close on, unless this connection
                 // stands for a node that is gone (a gone node says nothing).
-                if !lost.load(Ordering::SeqCst) {
+                if !conn.lost.load(Ordering::SeqCst) {
                     let _ = to.shutdown().await;
                 }
                 return;
@@ -288,13 +349,21 @@ async fn pump(
             Ok(n) => n,
         };
         if reply {
-            let delay = shared.delay_next_reply_ms.swap(0, Ordering::SeqCst);
-            if delay > 0 {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
+            let any = shared.delay_next_reply_ms.swap(0, Ordering::SeqCst);
+            let this = conn.delay_reply_ms.swap(0, Ordering::SeqCst);
+            if any.max(this) > 0 {
+                tokio::time::sleep(Duration::from_millis(any.max(this))).await;
             }
+            if this > 0 {
+                shared.delayed.fetch_add(1, Ordering::SeqCst);
+            }
+        } else if let Some(delay) = shared.asked_for(&mut before, &buf[..n]) {
+            // Before the bytes go on, or the answer could be here first.
+            conn.delay_reply_ms
+                .store(delay.as_millis() as u64, Ordering::SeqCst);
         }
-        if shared.swallow.load(Ordering::SeqCst) || lost.load(Ordering::SeqCst) {
-            lost.store(true, Ordering::SeqCst);
+        if shared.swallow.load(Ordering::SeqCst) || conn.lost.load(Ordering::SeqCst) {
+            conn.lost.store(true, Ordering::SeqCst);
             continue;
         }
         if to.write_all(&buf[..n]).await.is_err() {
@@ -305,7 +374,71 @@ async fn pump(
 
 #[cfg(test)]
 mod tests {
-    use super::host_port;
+    use super::{RedisBlackout, host_port, test_redis_url};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const HELD: Duration = Duration::from_millis(700);
+
+    /// A GET of `key` as it goes over the wire.
+    fn get(key: &str) -> String {
+        format!("*2\r\n$3\r\nGET\r\n${}\r\n{key}\r\n", key.len())
+    }
+
+    /// Send `parts` one after another, and wait for `answers` keys that are not
+    /// there. How long that took from the last part on.
+    async fn ask(fwd: &RedisBlackout, parts: &[&str], answers: usize) -> Duration {
+        let mut conn = tokio::net::TcpStream::connect(fwd.addr).await.unwrap();
+        conn.set_nodelay(true).unwrap();
+        let mut sent = Instant::now();
+        for (n, part) in parts.iter().enumerate() {
+            if n > 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            sent = Instant::now();
+            conn.write_all(part.as_bytes()).await.unwrap();
+        }
+        let mut got = vec![0u8; answers * "$-1\r\n".len()];
+        conn.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, "$-1\r\n".repeat(answers).as_bytes());
+        sent.elapsed()
+    }
+
+    /// The request is found where one read of it ends inside the key, where
+    /// several go out at once, and where it is not the first with a part of
+    /// the key. One without the key is not held, and neither is a second one
+    /// with it.
+    #[tokio::test]
+    async fn the_named_request_is_found_however_it_is_sent() {
+        let fwd = RedisBlackout::start(&test_redis_url()).await;
+        let key = format!("roomler:test:named:{}", uuid::Uuid::new_v4().simple());
+        let (whole, other) = (get(&key), get("roomler:test:named:another"));
+        let middle = whole.len() - 12;
+        let last = whole.len() - "\r\n".len();
+        let both = format!("{other}{whole}{other}");
+        for (parts, answers) in [
+            (vec![whole.as_str()], 1),
+            (vec![&whole[..middle], &whole[middle..]], 1),
+            (vec![&whole[..last], &whole[last..]], 1),
+            (
+                vec![&whole[..middle], &whole[middle..last], &whole[last..]],
+                1,
+            ),
+            (vec![both.as_str()], 3),
+            (vec![other.as_str(), whole.as_str()], 2),
+        ] {
+            let before = fwd.delayed();
+            fwd.delay_reply_to(&key, HELD);
+            let took = ask(&fwd, &[&other], 1).await;
+            assert!(took < HELD, "another key took {took:?}");
+            assert_eq!(fwd.delayed(), before);
+            let took = ask(&fwd, &parts, answers).await;
+            assert!(took >= HELD, "{parts:?} took {took:?}");
+            assert_eq!(fwd.delayed(), before + 1, "{parts:?}");
+            let took = ask(&fwd, &[&whole], 1).await;
+            assert!(took < HELD, "the next one took {took:?}");
+        }
+    }
 
     #[test]
     fn host_port_reads_every_url_shape_the_lane_uses() {
