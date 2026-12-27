@@ -472,36 +472,68 @@ cascade's guarantees while replacing its reactive counters:
   with the pair dark for 23.1 to 48.5 s.
 
   Linux compares the snapshots instead. Each one holds the addresses *worth* a
-  direct socket (`NetSnapshot::lan`, `lan_follow::addresses`), and the plane
-  binds its sockets anew when the last bind did not read one of them
-  (`CarrierPlane::follow_change`). The question is asked after every change,
-  so it needs no class, and the answer is nearly always no.
+  direct socket (`NetSnapshot::lan`, `lan_follow::addresses`), and after every
+  change the plane asks one question (`CarrierPlane::follow_change`,
+  `lan_follow::Left`): **is one of them left that has its socket?** Only when
+  none is, it binds the sockets anew. A rebuild cuts every direct carrier of
+  every organisation, and asked this way it cuts none on a LAN address that is
+  still there.
 
   ```mermaid
   flowchart TD
-      D[any netstate delta] --> W{an address worth a socket<br/>that the last bind did not read?}
-      W -- no --> N[nothing]
-      W -- yes --> P{is the pace free?}
+      D[any netstate delta] --> W{is an address worth a socket<br/>left that has one?}
+      W -- "yes, or there is none at all" --> N[the sockets stay]
+      W -- no --> G{did all of them stand there<br/>before, beside one that had?}
+      G -- no --> P{is the pace free?}
+      G -- yes --> T[wait 10 s: the lost one<br/>may come back]
       P -- yes --> R[bind the direct sockets anew,<br/>once for all organisations]
       P -- no --> L[look again when it is, with<br/>the addresses as they are then]
+      T --> L
       L --> W
   ```
 
-  | An address | Followed | Why |
+  | What happens on the host | The sockets |
+  |---|---|
+  | its address changes, the old one gone first or with it | move at once |
+  | the new one comes first, and the old one goes later | move 10 s after the old one went |
+  | it has an address and no socket at all: a start without a network, a wake from sleep | are bound at once |
+  | its address goes, and the same one comes back | stay: Linux compares a bound address by its value, so the socket works again |
+  | it only gains one: a cable beside the Wi-Fi, a card for a cluster's pods, a failover address | stay. The new one gets its socket with the next control connection (`CarrierPlane::follow_lan`), as before |
+  | containers, services, VPN clients and IPv6 addresses come and go | stay |
+
+  What is worth a socket cuts both ways. An inside address that counted would be
+  "one left" and keep a host whose own address changed off its LAN, so each kind
+  has its cell in that direction too
+  (`nothing_but_a_lan_address_keeps_the_sockets_where_they_are`).
+
+  | An address | Worth a socket | Why |
   |---|---|---|
   | on a network card, or on the bridge, bond, VLAN or container link the host's traffic leaves by | yes | a LAN peer reaches the host there |
-  | of a container bridge, a veth, a pod network, a dummy with service addresses | no | nobody outside the host reaches it, and it changes with every workload |
-  | of a tunnel, by its kind and not its name: any VPN, and our own TUN | no | it is no LAN |
+  | of a container bridge, a veth, a pod network, a dummy with service addresses | no | nobody outside the host reaches it |
+  | of a tunnel, by its kind and not its name: any VPN, on a TUN or a TAP, and our own | no | it is no LAN |
+  | on a dead link: an address given by hand stays when the cable is pulled | no | nobody reaches the host there (`operstate`) |
   | link-local, or IPv6 | no | the direct LAN sockets are IPv4 |
   | a `/32` beside another address of the same interface | no | it moves between hosts (keepalived, kube-vip) |
-  | that went, and the same one that comes back | no | its socket works again as it is back: Linux compares a bound address by value |
 
-  A rebuild cuts every direct carrier of every organisation for a moment, so it
-  has a pace (`lan_follow::Pace`): at once, then not within 30 s of any other
-  rebuild, and each one right behind the last doubles that, to 5 minutes at the
-  most. An address that waits is not forgotten. The look behind a new control
-  connection asks no pace (`CarrierPlane::follow_lan`), so the slowest case is
-  what every change was before.
+  The pace (`lan_follow::Pace`) is for a host whose own address never rests: at
+  once, then not within 30 s of any other rebuild, and each one right behind the
+  last doubles that, to 5 minutes at the most. An address that waits is not
+  forgotten. The look behind a new control connection asks no pace, so the
+  slowest case is what every change was before.
+
+  Still only the control connection's look follows these, as every change before:
+  - one of two cards changes its address, and the other keeps its own;
+  - an address is gone for more than 10 s beside another one without a socket,
+    and comes back;
+  - a second LAN on a bridge, bond or VLAN the traffic does not leave by, a
+    host connected by one while a full-tunnel VPN has its default route and the
+    one to the server, and a modem that carries raw IP;
+  - a cloud machine with two `/32` on one card;
+  - a host with `overlay_shared_carrier = false`, the rollback switch.
+
+  The log says once why the sockets stay: "a LAN address has no direct socket,
+  and the sockets stay", or "no LAN address is left that is worth a direct
+  socket".
 
   ⚠️ Do not ask the monitor for its marks (`ip monitor label`). It would open
   the gate above for every line. One container that comes and goes prints
@@ -511,16 +543,19 @@ cascade's guarantees while replacing its reactive counters:
   (3.10) refuses it, and that host would have no monitor at all.
 
   CI drives the whole road on a real kernel, in a network namespace of its own
-  (`the_sockets_follow_a_real_kernels_addresses`, with two organisations on the
-  shared sockets and one on its own). One run on a PC, 2026-12-27:
+  (`the_sockets_follow_a_real_kernels_addresses`, two organisations on the
+  shared sockets). "Bound" is until each organisation has its join with the new
+  address ready to send; on a host whose address changed, the server hears it
+  when the control connection is back. One run on a PC, 2026-12-27:
 
   | Step | Measured |
   |---|---|
-  | another address: the change is seen, the sockets are bound, every server is told | 4.2 s |
-  | bridges, a veth, service addresses, a tunnel, a `/32`, IPv6, come and go for 40 s | 13 changes heard, no rebuild |
-  | the address goes for 4 s and comes back | no rebuild |
-  | the monitor's child ends just before the change | 2.8 s |
-  | a second change right behind it | 63.8 s, the pace |
+  | another address, beside an inside bridge that keeps its own | 3.0 s |
+  | bridges, a veth, service and failover addresses, a TUN, a TAP, IPv6, come and go for 40 s | 13 changes heard, no rebuild |
+  | another address comes beside it, and the first one is gone for 4 s | no rebuild |
+  | the monitor's child ends just before the change | 3.8 s |
+  | the new address first, then the old one goes, right behind a rebuild | 27.0 s, the pace |
+  | an address comes to a host that has no socket at all | 50.0 s, the pace |
 - **Demote-follow (#27) — the other end.** Fast conviction on ONE end is not
   enough, because a transition's outage is `max(both ends)`, not `min`. The end
   whose network did **not** change gets no Major, so it has no fast lane at all
