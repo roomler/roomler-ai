@@ -40,6 +40,7 @@ pub mod companion_procs;
 /// FR-84 D6 — start the companion from a user-context daemon without
 /// handing it our handles (#1035).
 pub mod companion_spawn;
+pub(crate) mod console_token;
 pub mod desktop;
 pub mod environment;
 pub mod firewall;

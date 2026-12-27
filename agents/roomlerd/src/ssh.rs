@@ -2013,13 +2013,9 @@ mod sshd {
 
         // Read under the lock, spawned without it (see `TerminalSlot`).
         let size = terminal_slot(&terminal).size;
-        // #3822 — a Unix spawn asks who `console_user` is (logind, on
-        // Linux) from this task, so it is awaited; a Windows spawn takes
-        // the person's token itself.
-        #[cfg(unix)]
+        // #3822, #3471 — awaited: who `console_user` is comes from another
+        // process (logind on Linux, the session manager on Windows).
         let spawned = crate::pty::PtyProcess::spawn(command.as_deref(), &term, size, &run_as).await;
-        #[cfg(windows)]
-        let spawned = crate::pty::PtyProcess::spawn(command.as_deref(), &term, size, &run_as);
         let mut pty = match spawned {
             Ok(p) => p,
             Err(e) => {

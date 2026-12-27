@@ -57,6 +57,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::WinSize;
+use crate::win_service::supervisor::OwnedHandle;
 
 /// An owned Win32 handle. Closing is the only thing we need from it, but we
 /// need that to be automatic — a leaked pipe end is exactly the bug that turns
@@ -181,7 +182,10 @@ fn wide(s: &str) -> Vec<u16> {
 
 impl PtyProcess {
     /// Start a shell (or `shell -c <command>`) on a fresh pseudoconsole.
-    pub fn spawn(
+    ///
+    /// #3471 — `async`: `console_user` asks for the person's token from the
+    /// caller's task (`win_service::console_token`).
+    pub async fn spawn(
         command: Option<&str>,
         _term: &str,
         size: WinSize,
@@ -195,9 +199,9 @@ impl PtyProcess {
         // user's credentials, which this daemon does not have and will not ask
         // for. Refusing is the point — quietly running as SYSTEM instead is
         // precisely the lie P5c/P5d exist to prevent.
-        let as_console_user = match run_as {
-            crate::exec::RunAs::Daemon => false,
-            crate::exec::RunAs::ConsoleUser => true,
+        let person = match run_as {
+            crate::exec::RunAs::Daemon => None,
+            crate::exec::RunAs::ConsoleUser => Some(the_person_at_the_console().await?),
             other => {
                 return Err(format!(
                     "cannot open an interactive session as {}: becoming an arbitrary local \
@@ -208,8 +212,16 @@ impl PtyProcess {
                 ));
             }
         };
+        Self::start(command, size.sane(), person)
+    }
 
-        let size = size.sane();
+    /// The shell on its pseudoconsole: as the `person` at the console, or as the
+    /// daemon.
+    fn start(
+        command: Option<&str>,
+        size: WinSize,
+        person: Option<(u32, Arc<OwnedHandle>)>,
+    ) -> Result<Self, String> {
         let (in_read, in_write) = pipe()?;
         let (out_read, out_write) = pipe()?;
 
@@ -235,10 +247,11 @@ impl PtyProcess {
             None => format!("\"{shell}\" -NoLogo"),
         };
 
-        let pi = if as_console_user {
-            spawn_attached_as_console_user(&pc, &cmdline)?
-        } else {
-            spawn_attached(&pc, &cmdline)?
+        let pi = match person {
+            Some((session, token)) => {
+                spawn_attached_as_console_user(&pc, &cmdline, session, &token)?
+            }
+            None => spawn_attached(&pc, &cmdline)?,
         };
         // Close OUR copies of the console's ends: the console host has its own
         // (`CreatePseudoConsole` duplicates them), and the shell has none.
@@ -687,6 +700,31 @@ fn spawn_attached(pc: &PseudoConsole, cmdline: &str) -> Result<PROCESS_INFORMATI
     Ok(pi)
 }
 
+/// The console session and the token of the person signed in to it, or why no
+/// shell can run as them.
+async fn the_person_at_the_console() -> Result<(u32, Arc<OwnedHandle>), String> {
+    use crate::win_service::console_token::{self, NoToken};
+    console_token::of_the_person_at_the_console()
+        .await
+        .map_err(|why| match why {
+            NoToken::NoConsole => {
+                "no user is signed in at the console, so there is no session to open a shell in. \
+                 Set this device's SSH policy to `daemon` if a SYSTEM shell is intended."
+                    .to_string()
+            }
+            NoToken::Nobody { session } => format!(
+                "console session {session} has no user token (nobody is signed in at the \
+                 console); there is no identity to open a shell as"
+            ),
+            NoToken::Refused(e) => format!(
+                "cannot obtain the console user's token ({e}): only a daemon running as SYSTEM \
+                 may, and on an attended Windows install the worker that serves SSH runs as the \
+                 signed-in user. Its `daemon` mode already opens shells as that user."
+            ),
+            NoToken::NotTold(why) => why,
+        })
+}
+
 /// `CreateProcessAsUserW` with the pseudoconsole attached — an interactive
 /// shell as the user signed in at the console, which is what a device policy
 /// of `account_mode = console_user` promises.
@@ -705,32 +743,10 @@ fn spawn_attached(pc: &PseudoConsole, cmdline: &str) -> Result<PROCESS_INFORMATI
 fn spawn_attached_as_console_user(
     pc: &PseudoConsole,
     cmdline: &str,
+    session: u32,
+    token: &OwnedHandle,
 ) -> Result<PROCESS_INFORMATION, String> {
     use crate::win_service::supervisor;
-
-    let Some(session) = supervisor::active_console_session_id() else {
-        return Err(
-            "no user is signed in at the console, so there is no session to open a shell in. \
-             Set this device's SSH policy to `daemon` if a SYSTEM shell is intended."
-                .into(),
-        );
-    };
-    let token = match supervisor::query_user_token(session) {
-        Ok(Some(t)) => t,
-        Ok(None) => {
-            return Err(format!(
-                "console session {session} has no user token (nobody is signed in at the \
-                 console); there is no identity to open a shell as"
-            ));
-        }
-        Err(e) => {
-            return Err(format!(
-                "cannot obtain the console user's token ({e}): only a daemon running as SYSTEM \
-                 may, and on an attended Windows install the worker that serves SSH runs as the \
-                 signed-in user. Its `daemon` mode already opens shells as that user."
-            ));
-        }
-    };
 
     // The user's OWN environment, exactly as the one-shot path builds it: a
     // shell started without it has no PATH and no USERPROFILE, which does not
@@ -834,10 +850,11 @@ mod tests {
     ///
     /// #3929 — the person at the client reads it, so it names the account in
     /// words, never by the logs' label, and escaped.
-    #[test]
-    fn a_named_account_is_refused_rather_than_silently_downgraded() {
+    #[tokio::test]
+    async fn a_named_account_is_refused_rather_than_silently_downgraded() {
         let who = crate::exec::RunAs::Named("some\u{1b}[2Jone".into());
         let err = PtyProcess::spawn(None, "xterm", WinSize { cols: 80, rows: 24 }, &who)
+            .await
             .expect_err("a named local account cannot be assumed on Windows");
         assert!(
             err.contains("credentials"),
@@ -866,10 +883,10 @@ mod tests {
     /// The success side of the same path is field-proven, not unit-tested:
     /// `WTSQueryUserToken` needs a real signed-in console session, which CI
     /// does not have.
-    #[test]
-    fn console_user_is_attempted_and_fails_loudly_without_system() {
+    #[tokio::test]
+    async fn console_user_is_attempted_and_fails_loudly_without_system() {
         let who = crate::exec::RunAs::ConsoleUser;
-        match PtyProcess::spawn(None, "xterm", WinSize { cols: 80, rows: 24 }, &who) {
+        match PtyProcess::spawn(None, "xterm", WinSize { cols: 80, rows: 24 }, &who).await {
             Err(e) => assert!(
                 e.contains("SYSTEM") || e.contains("signed in"),
                 "the failure must explain what console_user needs, got {e:?}"
@@ -908,6 +925,7 @@ mod tests {
             WinSize { cols: 80, rows: 24 },
             &crate::exec::RunAs::Daemon,
         )
+        .await
         .expect("a conpty session");
         let kept = pty.kept.map(|h| h as HANDLE);
         let mut sibling = unbounded_sibling();
@@ -939,6 +957,7 @@ mod tests {
             WinSize { cols: 80, rows: 24 },
             &crate::exec::RunAs::Daemon,
         )
+        .await
         .expect("a conpty session");
 
         let mut out = Vec::new();
@@ -967,6 +986,7 @@ mod tests {
             WinSize { cols: 80, rows: 24 },
             &crate::exec::RunAs::Daemon,
         )
+        .await
         .expect("a conpty session");
         pty.handle()
             .resize(WinSize {
@@ -995,14 +1015,15 @@ mod tests {
             .build()
             .unwrap();
         said(RUNTIME_BUILT);
-        let _in_the_runtime = rt.enter();
-        let pty = PtyProcess::spawn(
-            Some(&starts_a_child_then(&dir, "Start-Sleep -Seconds 300")),
-            "xterm",
-            WinSize { cols: 80, rows: 24 },
-            &crate::exec::RunAs::Daemon,
-        )
-        .expect("a conpty session");
+        let shell = starts_a_child_then(&dir, "Start-Sleep -Seconds 300");
+        let pty = rt
+            .block_on(PtyProcess::spawn(
+                Some(&shell),
+                "xterm",
+                WinSize { cols: 80, rows: 24 },
+                &crate::exec::RunAs::Daemon,
+            ))
+            .expect("a conpty session");
         said(PTY_UP);
         std::mem::forget(pty);
         exit_when_told(&dir);
