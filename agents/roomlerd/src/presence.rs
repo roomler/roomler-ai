@@ -689,6 +689,31 @@ mod tests {
         assert!(tick_delta(b, a) >= 15, "{a} → {b}");
     }
 
+    /// #2029 — the X idle clock's sampler starts no X server where the desktop is
+    /// a Wayland one, whatever the daemon's environment still says. The person
+    /// was last seen a while ago, on the clock of an X server that is gone: with
+    /// no clock since, they are not known to be away.
+    #[cfg(all(target_os = "linux", feature = "enigo-input"))]
+    #[test]
+    fn the_sampler_starts_no_x_server_and_reads_nobody_as_away() {
+        let long_ago = 2 * crate::lock_on_end::UNATTENDED_AFTER.as_millis() as u32;
+        crate::xwayland::stand_in::sessions(
+            "presence::tests::the_sampler_starts_no_x_server_and_reads_nobody_as_away",
+            || {
+                assert!(samples());
+                let seen = os_tick().wrapping_sub(long_ago);
+                TRACKER.lock().unwrap().observe(seen, &[]);
+                println!("presence: {:?}.", reading_of(sample()).presence);
+            },
+            |session| {
+                // With a `WAYLAND_DISPLAY` the sampler does not run at all.
+                let runs = session.env.iter().all(|(var, _)| *var != "WAYLAND_DISPLAY");
+                let connects = usize::from(!session.wayland());
+                runs.then_some((connects, "presence: Attended."))
+            },
+        );
+    }
+
     #[test]
     fn locked_wins_over_everything() {
         assert_eq!(decide(true, Some(0), false, WINDOW), Presence::Locked);

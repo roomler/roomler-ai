@@ -209,7 +209,7 @@ pub(crate) mod stand_in {
     pub(crate) struct Session {
         pub(crate) what: &'static str,
         /// `XDG_SESSION_TYPE` and `WAYLAND_DISPLAY` of the daemon.
-        env: &'static [(&'static str, &'static str)],
+        pub(crate) env: &'static [(&'static str, &'static str)],
         /// `Active` and `Type` of this account's session. `None`: logind does
         /// not answer.
         logind: Option<(&'static str, &'static str)>,
@@ -240,7 +240,7 @@ pub(crate) mod stand_in {
 
     /// The upper half is Wayland, where a connect starts an Xwayland unless one
     /// runs. In the lower half the display has a real X server.
-    const SESSIONS: [Session; 14] = [
+    const SESSIONS: [Session; 15] = [
         Session {
             what: "Wayland",
             env: WAYLAND,
@@ -288,6 +288,14 @@ pub(crate) mod stand_in {
             compositor: false,
             runs: None,
             connects: 0,
+        },
+        Session {
+            what: "Wayland by logind's word alone, an Xwayland runs",
+            env: SILENT,
+            logind: ON_WAYLAND,
+            compositor: false,
+            runs: Some(("Xwayland", 0)),
+            connects: 1,
         },
         Session {
             what: "Wayland, in the environment of an X11 session before it",
