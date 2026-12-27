@@ -11,6 +11,12 @@
 . $env:PM_CELLS
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+# As in the main job (#3810): Restart Manager, which the per-user package has on, shuts
+# down whoever has one of our files open, and that can be the runner's own daemon. This
+# job was lost once, some 40 installations long, in the way testing.md describes.
+$policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Installer'
+if (-not (Test-Path $policy)) { New-Item -Path $policy -Force | Out-Null }
+New-ItemProperty -Path $policy -Name 'DisableAutomaticApplicationShutdown' -PropertyType DWord -Value 1 -Force | Out-Null
 $own = "$env:LOCALAPPDATA\Programs\Roomler"
 $base = "$env:SystemDrive\smoke-5330"
 $share = "$base\share"
@@ -115,7 +121,8 @@ function Write-StepLine([string]$label) {
   $said = @($logs | ForEach-Object { Select-String -LiteralPath $_.FullName -SimpleMatch $lineOf } | ForEach-Object { $_.Line })
   $new = @($said | Select-Object -Skip $script:lines)
   $script:lines = $said.Count
-  Write-Host "${label}: the step says: $(if ($new) { $new -join ' | ' } else { 'nothing' })"
+  $script:said = $new -join ' | '
+  Write-Host "${label}: the step says: $(if ($new) { $script:said } else { 'nothing' })"
   # How long it took, by its own end line.
   $script:stepMs = if ("$new" -match 'elapsed_ms=(\d+)') { [int]$Matches[1] } else { $null }
 }
@@ -315,12 +322,18 @@ Remove-Item -LiteralPath $config -Recurse -Force
 # 4. Something still uses the old folder: all of it stays, behind the new one, and the next
 #    update looks again. First its daemon, up and hung, so that the update cannot stop it.
 #    Then one file, open. Then one that whoever opens it has to wait for. Then nothing.
-function Test-Kept([string]$label, [string]$before) {
+#    A folder that could not be looked into (-Unread) has not proved to be ours. Its entry is
+#    not moved, and a new window goes on starting the old version: the one case in which it does.
+function Test-Kept([string]$label, [string]$before, [switch]$Unread) {
   $entries = (Get-OurEntries) -join ';'
   Write-Host "${label}: PATH, ours: $entries; $f holds $((Get-Files $f).Count) files"
   if ((Get-Sums $f) -ne $before) { Add-Wrong "${label}: $f is in use, and it is not whole: $(Get-Files $f)" }
-  if ($entries -ne "$own\;$f\") { Add-Wrong "${label}: PATH has '$entries', want the new folder and then $f\" }
-  Test-New $label
+  $want = if ($Unread) { "$f\;$own\" } else { "$own\;$f\" }
+  if ($entries -ne $want) { Add-Wrong "${label}: PATH has '$entries', want '$want'" }
+  if (-not $Unread) { return Test-New $label }
+  $window = Get-InNewWindow
+  Write-Host "${label}: in a new window: $window"
+  if ($window -notlike "$f\roomler.exe *0.4.261*") { Add-Wrong "${label}: a new window starts '$window', want the old version" }
 }
 Add-Type -Namespace Smoke -Name Native -MemberDefinition '[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr process);'
 $f = "$base\4\Roomler"
@@ -423,9 +436,10 @@ function Update-Held([string]$label, [string]$msi, [string]$file, [int]$most, [i
 }
 # To read it, for its signature. Then the same, and the step cannot end. Then to delete it.
 Update-Held 'old-4-read' $kept[0] 'roomlerd.exe' 80
-Test-Kept 'old-4-read' $before
+Test-Kept 'old-4-read' $before -Unread
+if ($script:said -notlike "*$f\: not done within 60 s*its entry in PATH was not moved, so a new window can still start the old version*") { Add-Wrong 'old-4-read: the line in the log does not say that the entry was left' }
 Update-Held 'old-4-stuck' $kept[1] 'roomlerd.exe' 110 -Suspended
-Test-Kept 'old-4-stuck' $before
+Test-Kept 'old-4-stuck' $before -Unread
 Update-Held 'old-4-delete' $kept[2] 'wintun.dll' 80
 Test-Kept 'old-4-delete' $before
 # A shared one (level 3) lets everybody open the file, and nobody delete it: the step finds
@@ -436,6 +450,7 @@ Write-Host "old-4-half: PATH, ours: $((Get-OurEntries) -join ';'); $f holds $($l
 if ($left -notcontains 'roomlerd.exe' -or $left -contains 'wintun.dll') { Add-Wrong "old-4-half: want the folder half empty, and roomlerd.exe there to prove it: $($left -join ', ')" }
 if (((Get-OurEntries) -join ';') -ne "$own\;$f\") { Add-Wrong "old-4-half: PATH has '$(Get-OurEntries)', want the new folder and then $f\" }
 Test-New 'old-4-half'
+if ($script:said -notlike '*its entry is behind the new one in PATH*') { Add-Wrong 'old-4-half: the line in the log does not say where the entry is' }
 
 # Nobody holds anything any more: the next update takes the files. PATH also names a link
 # to a shared folder that does not answer (an address of RFC 5737's, which is nobody's), in

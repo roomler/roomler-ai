@@ -337,7 +337,7 @@ fn put_entry(machine: &mut impl Machine, folder: &Path, at_the_end: bool) -> Res
 }
 
 /// One folder: its line for the log, and whether its entry goes too.
-fn clean(machine: &mut impl Machine, folder: &Path) -> (String, bool) {
+fn clean(machine: &mut impl Machine, folder: &Path, say: &mut dyn FnMut(Said)) -> (String, bool) {
     let shown = folder.display();
     let left = |why: &dyn std::fmt::Display| format!("{shown} is left as it is: {why}");
     let (above, held) = match hold(folder) {
@@ -356,7 +356,10 @@ fn clean(machine: &mut impl Machine, folder: &Path) -> (String, bool) {
     // Before the first file goes: the step can be cut short from here on, and a new
     // window may not start what is left of the old version.
     let entry = match put_entry(machine, folder, true) {
-        Ok(()) => String::new(),
+        Ok(()) => {
+            say(Said::Behind);
+            String::new()
+        }
         Err(why) => format!("; its entry stays where it is in PATH: {why}"),
     };
     if let Some(open) = files.iter().find(|f| held_by_something(&folder.join(f))) {
@@ -388,6 +391,8 @@ fn clean(machine: &mut impl Machine, folder: &Path) -> (String, bool) {
 enum Said {
     /// It turns to this folder.
     At(PathBuf),
+    /// This folder's entry is behind the new one in `PATH` from here on.
+    Behind,
     /// A line for the log.
     Line(String),
 }
@@ -407,7 +412,7 @@ fn clean_older_folders(machine: &mut impl Machine, own: &Path, say: &mut dyn FnM
     };
     for folder in older {
         say(Said::At(folder.clone()));
-        let (line, entry_goes) = clean(machine, &folder);
+        let (line, entry_goes) = clean(machine, &folder, say);
         say(Said::Line(line));
         if entry_goes && let Err(why) = put_entry(machine, &folder, false) {
             let why = format!("PATH keeps {}: {why}", folder.display());
@@ -430,16 +435,21 @@ fn within(
             let _ = tell.send(said);
         });
     });
-    let (mut lines, mut at) = (Vec::new(), "PATH's folders".to_string());
+    let (mut lines, mut at, mut entry) = (Vec::new(), "PATH's folders".to_string(), "");
     loop {
         match told.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok(Said::At(folder)) => at = folder.display().to_string(),
+            Ok(Said::At(folder)) => {
+                at = folder.display().to_string();
+                entry = "; its entry in PATH was not moved, so a new window can still start \
+                         the old version";
+            }
+            Ok(Said::Behind) => entry = "; its entry is behind the new one in PATH",
             Ok(Said::Line(line)) => lines.push(line),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let why = "a program that holds a file, or the disk, gives no answer";
                 let secs = bound.as_secs();
                 lines.push(format!(
-                    "{at}: not done within {secs} s, as {why}; the next update looks again"
+                    "{at}: not done within {secs} s, as {why}{entry}; the next update looks again"
                 ));
                 return lines;
             }

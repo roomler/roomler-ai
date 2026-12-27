@@ -790,6 +790,19 @@ from before it, old-style builds and the released MSIs, so a policy
 first install on, and in the per-user half of the released-MSI step after them. One step turns it on, the one
 that tests it. The re-run stays: a runner can go away for other reasons.
 
+**The per-user package still has Restart Manager on (#5330).** The first whole run of the job
+`windows-old-folder`, some 40 installations long, ended with the marks above. Then one round of a loop, silent
+per-user upgrades and uninstalls one after another for 10 min in each job, with a recorder as above
+([run 52075102983](https://github.com/roomler/roomler-ai/actions/runs/52075102983), 2026-12-27):
+
+| Restart Manager | Jobs lost | Installations |
+|---|---|---|
+| on, as the package is | 6 of 8, after 1 to 260 of them | about 1,250 |
+| off by the same policy | 0 of 8 | 3,051, all exit 0 |
+
+In five of the six the last thing on record is event 10002, which shuts down the runner's own daemon
+(`provjobd`); the sixth went silent between two reports. So that job sets the policy too.
+
 **`install.ps1` with its output captured (#4180).** One step of the main Windows job runs
 `scripts/installer-smoke/captured-output.ps1`: the script with every stream redirected to a file inside
 Windows PowerShell 5.1 (`*>`), over the MSIs the job built and a small server of its own. A
@@ -845,8 +858,10 @@ tests of `agents/roomlerd/src/old_folder.rs` hold the cases a runner cannot make
 Four more cells hold a file of the old folder under an oplock that its holder never gives up, so whoever opens
 the file waits: to be read, to be deleted, to be deleted half way through, and to be read with the step suspended
 besides. The first and the third end at the step's bound of 60 s, the second at once, the last at the launcher's
-90 s, and every installation answers 0. The cell lets go after 150 s, which is a failure. The update after them has
-a link to a shared folder in `PATH` that does not answer, and takes no longer for it.
+90 s, and every installation answers 0. The cell lets go after 150 s, which is a failure. Where the file cannot be
+read, the folder has not proved to be ours: its entry stays first in `PATH`, a new window starts the old version, and
+the line in the log says so. The update after them has a link to a shared folder in `PATH` that does not answer, and
+takes no longer for it.
 
 ```mermaid
 sequenceDiagram

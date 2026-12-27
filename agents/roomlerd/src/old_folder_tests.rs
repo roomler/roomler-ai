@@ -562,11 +562,19 @@ fn a_holder_that_never_answers_costs_the_bound_and_no_more() {
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert!(line.contains(short) && line.ends_with(again), "{line}");
     assert!(line.contains("Стара Roomler"), "{line}");
+    assert!(
+        line.contains("its entry in PATH was not moved, so a new window can still start"),
+        "{line}"
+    );
     assert_eq!((left.len(), written.len()), (PACKAGE.len(), 0), "{line}");
 
     let (took, line, left, written) = cut_short("msvcp140.dll", Oplock::SHARED);
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert!(line.contains(short) && line.ends_with(again), "{line}");
+    assert!(
+        line.contains("its entry is behind the new one in PATH"),
+        "{line}"
+    );
     assert!(left.iter().any(|name| name == DAEMON), "{left:?}");
     assert!(!left.iter().any(|name| name == "wintun.dll"), "{left:?}");
     assert_eq!(written.len(), 1, "{written:?}");

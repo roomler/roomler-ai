@@ -1621,7 +1621,9 @@ flowchart TD
 - **How long it may take: 60 s**, and `roomlerdw`, which Windows Installer waits for, waits 90 s for it and then
   answers 0. The step takes a quarter of a second. But whoever opens a file can be made to wait for the program that
   holds it (an oplock, as cloud clients and file servers use them), and a disk can stop answering. The next update
-  then does what is left.
+  then does what is left. **One case leaves the old version in use until then:** while another program keeps
+  `roomlerd.exe` in the folder from being read, the folder has not proved to be ours, so its entry is not moved, and
+  a new window still starts the old version. The line in the log says so.
 - **What it runs as.** The person, with the person's own rights and no elevation. A folder those rights do not
   reach stays, and so do its files.
 - **The old daemon.** On a self-update it has left before the installer starts. On an update by hand
@@ -1636,6 +1638,8 @@ entry, with exit 0. The packages are out, so no release can change that. Install
 package and uninstalling it again clears it. By hand: delete the nine files (`roomlerd.exe`, `roomlerdw.exe`,
 `roomler.exe`, `wintun.dll`, `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`, `LICENSE.txt`,
 `README.txt`) from the folder, and take its entry out of *Edit environment variables for your account* → *Path*.
+The same helps after an update whose line in the log says `its entry in PATH was not moved`: until the next update a
+new window still starts the old version there.
 
 What it does not do: it does not find a folder that `PATH` does not name any more, and it leaves a
 `LICENSE.txt` from the five days of releases before 2026-08-28, whose text does not name Roomler.
