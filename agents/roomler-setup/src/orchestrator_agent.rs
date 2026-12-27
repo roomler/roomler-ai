@@ -867,6 +867,25 @@ pub(crate) fn added_org_anchor_note(role: Role, token: &str) -> Option<String> {
     })
 }
 
+/// The arguments of the elevated `roomlerd anchor create`.
+#[cfg(any(target_os = "windows", test))]
+fn anchor_args(server: &str, token: &str, agent_id: &str) -> Vec<String> {
+    [
+        "anchor",
+        "create",
+        "--server",
+        server.trim().trim_end_matches('/'),
+        "--token",
+        token,
+        "--device",
+        agent_id,
+        "--force",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
 /// How long the elevated anchor step may take, the administrator prompt
 /// included: a person has to answer it.
 #[cfg(target_os = "windows")]
@@ -915,20 +934,7 @@ async fn anchor_device(
         return skipped(format!("{} is missing", exe.display()));
     }
     emit(on_event, ProgressEvent::AnchorStarted);
-    let argv: Vec<String> = [
-        "anchor",
-        "create",
-        "--server",
-        server.trim().trim_end_matches('/'),
-        "--token",
-        token,
-        "--device",
-        agent_id,
-        "--force",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
+    let argv = anchor_args(server, token, agent_id);
     let pid = match roomlerd::updater::spawn_elevated(&exe.display().to_string(), &argv) {
         Ok(pid) => pid,
         Err(e) => return skipped(format!("{e:#}")),
@@ -2206,6 +2212,22 @@ mod tests {
         )
         .expect("parse");
         assert_eq!(v.touched_keys(), vec!["overlay_enabled".to_string()]);
+    }
+
+    /// Roomler Setup uses https for the server's address in every step.
+    #[test]
+    fn the_anchor_step_is_handed_an_https_server() {
+        for (typed, used) in crate::features::TYPED_AND_USED {
+            let argv = anchor_args(typed, "h.p.s", "aid");
+            assert_eq!(
+                argv,
+                [
+                    "anchor", "create", "--server", used, "--token", "h.p.s", "--device", "aid",
+                    "--force"
+                ],
+                "{typed}"
+            );
+        }
     }
 
     /// An install whose enrollment was added beside the machine's primary

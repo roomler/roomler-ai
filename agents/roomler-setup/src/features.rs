@@ -327,6 +327,24 @@ pub async fn fetch(server: &str) -> anyhow::Result<SetupFeatures> {
     Ok(parse(status, &body))
 }
 
+/// A server's address as typed, and as every step uses it.
+#[cfg(test)]
+pub(crate) const TYPED_AND_USED: &[(&str, &str)] = &[
+    ("http://self-hosted.example", "https://self-hosted.example"),
+    (
+        "http://self-hosted.example:8443/",
+        "https://self-hosted.example:8443",
+    ),
+    ("HTTP://self-hosted.example", "https://self-hosted.example"),
+    ("http://localhost.example", "https://localhost.example"),
+    (
+        "https://self-hosted.example/",
+        "https://self-hosted.example",
+    ),
+    ("http://localhost:5001/", "http://localhost:5001"),
+    ("http://[::1]:8080", "http://[::1]:8080"),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,6 +693,31 @@ mod tests {
             features_url("http://127.0.0.1:3000"),
             "http://127.0.0.1:3000/api/setup/features"
         );
+    }
+
+    /// The wizard and the enrollment read an address the same way, and reading
+    /// it twice changes nothing.
+    #[test]
+    fn the_origin_is_the_enrollments() {
+        for (typed, used) in TYPED_AND_USED {
+            assert_eq!(origin(typed), *used, "{typed}");
+            assert_eq!(origin(used), *used, "{used}");
+            assert_eq!(
+                roomlerd::enrollment::normalize_server_url(typed),
+                *used,
+                "{typed}"
+            );
+            assert_eq!(
+                crate::orchestrator_agent::diagnostics_server(typed),
+                *used,
+                "{typed}"
+            );
+            assert_eq!(
+                roomler_cli::config::enrollment_server_url(typed),
+                *used,
+                "{typed}"
+            );
+        }
     }
 
     /// The SPA binds camelCase.

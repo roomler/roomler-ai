@@ -319,6 +319,13 @@ mod tests {
         // A trailing slash makes no `//api`, and a blank server names the
         // wizard's default.
         assert!(stop_text(&mac(), "https://roomler.example/").contains(UNINSTALL));
+        for (typed, used) in crate::features::TYPED_AND_USED {
+            assert_eq!(terminal_server(typed), *used, "{typed}");
+            let said = stop_text(&mac(), typed);
+            let command =
+                format!("`curl -fsSL {used}/api/setup/install.sh | sh -s -- --uninstall`");
+            assert!(said.contains(&command), "{typed}: {said}");
+        }
         assert!(stop_text(&mac(), " ").contains(
             "`curl -fsSL https://roomler.ai/api/setup/install.sh | sh -s -- --uninstall`"
         ));
