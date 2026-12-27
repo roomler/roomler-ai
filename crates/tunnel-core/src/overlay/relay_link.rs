@@ -1925,6 +1925,7 @@ impl RelayCoordinator {
                     .outbound
                     .send(ClientMsg::OverlayEndpoints {
                         candidates: self.all_endpoints(),
+                        relay_for: Vec::new(),
                     })
                     .await;
             }
@@ -2014,6 +2015,7 @@ impl RelayCoordinator {
                 .outbound
                 .send(ClientMsg::OverlayEndpoints {
                     candidates: self.all_endpoints(),
+                    relay_for: Vec::new(),
                 })
                 .await;
         }
@@ -3437,7 +3439,7 @@ mod tests {
             rx.try_recv(),
             Ok(ClientMsg::OverlayRelayRequest { peer_node_id, .. }) if peer_node_id == node
         ));
-        let Ok(ClientMsg::OverlayEndpoints { candidates }) = rx.try_recv() else {
+        let Ok(ClientMsg::OverlayEndpoints { candidates, .. }) = rx.try_recv() else {
             panic!("expected the endpoints trickle carrying the warm leg");
         };
         assert!(candidates.contains(&"5.9.157.221:12795".to_string()));
