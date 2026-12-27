@@ -776,6 +776,10 @@ enum Command {
     ///
     /// perMachine uninstall needs elevation — run from an admin shell.
     /// Start with `--dry-run` to see exactly what would be removed.
+    ///
+    /// perUser: run it on the computer itself or with `roomler exec`, not over
+    /// `roomler ssh`, whose command ends with the daemon that a removal stops.
+    /// If it was cut short, run `roomlerd service install`.
     #[command(name = "sweep-old-versions")]
     SweepOldVersions {
         /// List each installed product and what WOULD happen to it; remove nothing.
@@ -2527,7 +2531,9 @@ fn sweep_old_versions_cmd(dry_run: bool, flavour: Option<&str>) -> Result<()> {
         None => None,
     };
     let report = roomlerd::version_sweep::run_sweep(dry_run, flavour_override)?;
-    println!("{}", report.text());
+    // The removal of an older per-user version stops the daemon, and with it whoever
+    // reads this under `roomler exec` (#5348).
+    roomlerd::logging::say_on_stdout(format_args!("{}", report.text()));
     if !report.errors.is_empty() {
         for e in &report.errors {
             tracing::warn!(error = %e, "sweep-old-versions: partial failure");

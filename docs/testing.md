@@ -818,10 +818,11 @@ that reason: re-run that job alone.
 **An account's uninstall takes its own per-user package whole (#5348).** The job `windows-two-accounts` runs
 after the main Windows job, on the per-user MSI that job built, and its cells are in
 `scripts/installer-smoke/two-accounts.ps1`: accounts of its own that are no administrators, the published
-packages 0.4.261 and 0.4.262, and this build at versions of the cells' own. An older version stays registered,
-and is removed later by hand and by `sweep-old-versions`; two accounts have one version, and update in both
-orders; an uninstall failed for good with 1603, and this build over it gets the person out; updates fail and
-roll back. The last cells run on the runner's own account, with a daemon that has to be another process after
+packages 0.4.261 and 0.4.262, and this build at versions of the cells' own. An older version, a published one or
+this build, stays registered, and is removed later by hand and by `sweep-old-versions`; two accounts have one
+version, and update in both orders; an uninstall failed for good with 1603, and this build over it gets the
+person out, once a daemon that still runs is stopped; updates and an uninstall fail and roll back, and the way
+out by hand is walked. The last cells run on the runner's own account, with a daemon that has to be another process after
 the update. Restart Manager is off by the policy (above). `two-accounts.ps1 -Build <msi>` takes any per-user MSI.
 
 **A standard user's per-user install (#3331).** One step of the main Windows job runs

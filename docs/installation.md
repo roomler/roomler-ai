@@ -1555,9 +1555,9 @@ What it does not do:
 
 - **It does not remove the stale entry.** The entry stays through every later release. A
   person's Uninstall of it answers 1612 and changes nothing, because its package is gone.
-  Uninstalling the current entry removes that version whole since #5348
-  ([below](#an-uninstall-takes-its-own-version-whole-5348)); up to 0.4.262 the stale product
-  kept the files, the `PATH` entry and the shortcut it shared with that version.
+  Uninstalling the current entry removes that version whole where the current one has #5348 and
+  the stale one is 0.4.262 or older ([below](#an-uninstall-takes-its-own-version-whole-5348)).
+  Any other stale product keeps the files, the `PATH` entry and the shortcut.
 - **It does not help a hand upgrade with the daemon running.** The old product did not leave
   and `StopOldDaemon` comes after `InstallFiles`, so `roomlerd.exe` is in use: Error 1310,
   exit 1603, no change, row online on the old version. `roomlerd service stop` first, and it
@@ -1577,13 +1577,14 @@ with standard accounts:
 
 | The account's uninstall | Up to 0.4.262 | Since #5348 |
 |---|---|---|
-| an older version of the same account is still registered (above) | exit 0; the nine files, the `PATH` entry and the shortcut stay, the task goes | everything goes |
+| an older version up to 0.4.262 of the same account is still registered (above) | exit 0; the nine files, the `PATH` entry and the shortcut stay, the task goes | everything goes |
 | two accounts have the same version, and this is the last of the two uninstalls | exit 1603, everything stays, and the product is no longer registered | everything goes |
 | two accounts have different versions | everything goes | everything goes |
 
 **An older version that stays registered.** Windows Installer counts, for each component, the products
 of the account that use it, and leaves a component where it is while there is another one. It goes by
-the component's Guid alone, and every release up to 0.4.262 has the same eight. So the package has two
+the component's Guid alone, and the releases up to 0.4.262 have the same ones: seven, and from 0.4.198 on
+the launcher's as the eighth. So the package has two
 components for each thing now (`agents/roomlerd/wix/main.wxs`):
 
 ```mermaid
@@ -1611,21 +1612,37 @@ and does not come back at the next sign-in, and an ephemeral device removes itse
   which starts the daemon within a minute. Where it cannot write that record, it leaves the older version
   and says so. An ephemeral device that is stopped for good within ten minutes of it is left to the
   server's cleanup.
+- **Not over `roomler ssh`:** that command ends with the daemon, and the sweep's first removal stops the
+  daemon, so nobody registers the task. Run it on the computer itself or with `roomler exec`. If it was cut
+  short, run `roomlerd service install`. The same after a sweep that another `roomlerd.exe` than the
+  installed one ran: it leaves the task alone and says so.
 - After a removal by hand (`msiexec /x`), run `roomlerd service install`.
 
 **Two accounts on one version.** `InstallExecute` is in the package only in an update.
 
 **Which package has to have it.** An uninstall runs the table of the version that is installed, and an
 update removes the old version by the OLD version's table. So the uninstall of a version with #5348 is
-whole, whatever version it came from. A version up to 0.4.262 keeps its own uninstall as it was.
+whole, whatever version it came from, unless another version with #5348 is still registered ("What stays"
+below). A version up to 0.4.262 keeps its own uninstall as it was.
 
-**The way out of the 1603.** Install a version with #5348, by hand or with `scripts/install.ps1`, and
-uninstall that one: everything goes. The same version again ends with 1603, and a newer one up to 0.4.262
-installs, but its uninstall takes nothing.
+**The way out of the 1603.** Run `roomlerd service stop` first: that uninstall leaves the daemon
+running, and with it running the next installation ends with 1603 too. Then install a version with
+#5348, by hand or with `scripts/install.ps1`, and uninstall that one: everything goes. The same version
+again ends with 1603, and a newer one up to 0.4.262 installs, but its uninstall takes nothing.
 
-**What stays:** an older version that has #5348 itself and stays registered uses the newer eight, so it
-keeps the files as before. An older version stays registered when its package is gone from
-`C:\Windows\Installer`, and when a standard user's update failed and was rolled back (the table above).
+**What stays:** an older version that has #5348 itself and stays registered uses the newer eight. Then the
+uninstall ends with 0 and takes the daemon and its task, but not the files, the `PATH` entry and the
+shortcut. That is so when a standard user's update failed and was rolled back (the table above), and when
+the older package is gone from `C:\Windows\Installer`. Right after such a failure, before a later version
+is installed, the uninstall ends with 1603 and changes nothing.
+
+- **What does not help,** each measured: installing the same version or a newer one and uninstalling that,
+  and the failed version's own package (1612 or 1603).
+- **The way out is by hand,** after the uninstall: look into `%LOCALAPPDATA%\Programs\Roomler` for files of
+  your own, then delete that folder, `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Roomler` and the
+  registry key `HKCU\Software\Roomler\Agent`, and take the folder out of the account's `PATH`. A later
+  install is whole. The older version's record stays even then, so the uninstall of that later version
+  leaves the files again, and the way out is the same.
 
 ### Two accounts on one machine: a task each (#3801)
 

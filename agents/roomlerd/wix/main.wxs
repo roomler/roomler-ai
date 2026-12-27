@@ -137,7 +137,9 @@
                              user of what an older one put here, and removing that one
                              later leaves this one's files alone. Never drop one, never
                              put a file into one, and never change a Guid of the sixteen
-                             (install_detect/upgrade_codes.rs holds them). -->
+                             (install_detect/upgrade_codes.rs holds them). Once a release
+                             has them, a plain revert of #5357 is not allowed either: the
+                             removal of that release would take the reverted one's files. -->
                         <Component Id='AgentExe' Guid='3A8C9F21-4E7D-4A8E-9F3B-8D1C2E7F5A62'>
                             <RegistryValue
                                 Root='HKCU'
@@ -156,7 +158,8 @@
                                 Value='1'
                                 KeyPath='yes' />
                             <!-- #5348: an uninstall takes the eight older values too where their
-                                 component stays behind for a version that is still registered. -->
+                                 component stays behind for a version that is still registered. The whole key
+                                 goes, at every update too, so keep nothing else in it. -->
                             <RemoveRegistryKey Root='HKCU' Key='Software\Roomler\Agent' Action='removeOnUninstall' />
                             <!-- P3d Slice B: the daemon EXE is now `roomlerd.exe`.
                                  The File Id stays `roomler_agent_exe`, for a stable

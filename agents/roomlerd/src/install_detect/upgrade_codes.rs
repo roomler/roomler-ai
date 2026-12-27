@@ -48,9 +48,9 @@ mod tests {
     }
 
     /// #5348 — each thing the per-user package puts on the computer: the component of
-    /// every release since the first, whose registry value is all it has now, and the
-    /// component that has the files. Both Guids are identity: an update knows what an
-    /// installed version has by them.
+    /// the releases up to 0.4.262 (the launcher's since 0.4.198), whose registry value is
+    /// all it has now, and the component that has the files. Both Guids are identity: an
+    /// update knows what an installed version has by them.
     const PERUSER_COMPONENTS: [(&str, &str, &str, &str); 8] = [
         (
             "AgentExe",

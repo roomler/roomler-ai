@@ -313,7 +313,8 @@ fn keeping_the_task(
             Ok(()) => {
                 report.task = Some(
                     "The older version's removal stopped the daemon and took its task along. The \
-                     task is registered again, and starts the daemon within a minute."
+                     task is registered again. On an enrolled device it starts the daemon within a \
+                     minute."
                         .to_string(),
                 );
             }
@@ -342,6 +343,12 @@ fn once_recorded(
     }
     uninstall()
 }
+
+/// What a sweep says that another `roomlerd.exe` ran, which leaves the task alone.
+#[cfg(target_os = "windows")]
+const NOT_THE_INSTALLED_ONE: &str = "This is not the installed roomlerd.exe, so the task that starts \
+     the daemon was left as the removal left it. On an enrolled device run `roomlerd service install` \
+     with the installed one.";
 
 /// Is this process the `roomlerd.exe` that the per-user package installed? Only
 /// then may its folder go into the account's task.
@@ -390,7 +397,7 @@ pub fn run_sweep(dry_run: bool, flavour_override: Option<Flavour>) -> Result<Swe
                     Ok(crate::service::AutostartStatus::Installed)
                 )
         };
-        Ok(keeping_the_task(
+        let mut report = keeping_the_task(
             task_is_there,
             || crate::service::install(&crate::config::default_config_path()?),
             || {
@@ -400,7 +407,11 @@ pub fn run_sweep(dry_run: bool, flavour_override: Option<Flavour>) -> Result<Swe
                     })
                 })
             },
-        ))
+        );
+        if !is_the_installed_one() && !report.removed.is_empty() {
+            report.task = Some(NOT_THE_INSTALLED_ONE.to_string());
+        }
+        Ok(report)
     }
 
     #[cfg(not(target_os = "windows"))]

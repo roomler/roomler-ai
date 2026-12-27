@@ -30,6 +30,11 @@ $new = New-Build '0.4.9501' 'new.msi' @()
 $later = New-Build '0.4.9502' 'later.msi' @()
 $fails = New-FailingBuild '0.4.9503' 'fails.msi'
 $last = New-Build '0.4.9504' 'last.msi' @()
+# Its uninstall fails at the last step before the commit; an update to the next one goes.
+$stays = New-Build '0.4.9501' 'stays.msi' @(
+  "INSERT INTO ``CustomAction`` (``Action``, ``Type``, ``Source``, ``Target``) VALUES ('UninstallFails', $([int](Get-MsiValue $fails "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action``='RegisterAutostart'")), '$(Get-MsiValue $fails "SELECT ``Source`` FROM ``CustomAction`` WHERE ``Action``='RegisterAutostart'")', 'no-such-verb')",
+  "INSERT INTO ``InstallExecuteSequence`` (``Action``, ``Condition``, ``Sequence``) VALUES ('UninstallFails', 'REMOVE=""ALL"" AND NOT UPGRADINGPRODUCTCODE', $([int](Get-MsiValue $fails "SELECT ``Sequence`` FROM ``InstallExecuteSequence`` WHERE ``Action``='InstallFinalize'") - 1))"
+)
 try {
   # roomlerd.exe of each package, so that a cell can tell whose files are there.
   $who = New-Person 'smoke-sums'
@@ -42,7 +47,7 @@ try {
     $wantValues[$state.Sum] = @($state.Values)
     Uninstall $who "$label-uninstall" $msi
   }
-  $sums[$later] = $sums[$last] = $sums[$new]
+  $sums[$later] = $sums[$last] = $sums[$stays] = $sums[$new]
   if (@($sums.Values | Sort-Object -Unique).Count -ne 3) { throw 'two packages have the same roomlerd.exe, so nothing here can tell them apart' }
 
   Invoke-Cell 'an older published version stays registered, and the uninstall takes everything' {
@@ -60,6 +65,17 @@ try {
     if ($state.Exit -ne 0) { throw "later-3-older-out: exited $($state.Exit): this cell proves nothing" }
     Test-Whole 'later-3-older-out' $state $sums[$new] -NoTask
     Uninstall $one 'later-4-uninstall' $new
+  }
+
+  # From the second release with the change on, this is the older version there is.
+  Invoke-Cell 'an older version of this build is removed later, and the current files stay' {
+    $one = New-One; $old = Copy-Package $new
+    Install-First $one 'both-1-older' $old $sums[$new]
+    Show-Package (Update-KeepingOlder $one 'both-2-update' $old $later $sums[$later])
+    $state = Invoke-TheirMsi $one 'both-3-older-out' '/x' $old ''
+    if ($state.Exit -ne 0) { throw "both-3-older-out: exited $($state.Exit): this cell proves nothing" }
+    Test-Whole 'both-3-older-out' $state $sums[$later] -NoTask
+    Uninstall $one 'both-4-uninstall' $later
   }
 
   Invoke-Cell 'the same by sweep-old-versions' {
@@ -113,6 +129,30 @@ try {
     Uninstall $a 'stuck-5-out' $new
   }
 
+  Invoke-Cell 'the same with that account''s daemon running, which has to be stopped first' {
+    $a, $b = New-Pair
+    Install-First $a 'runs-1-a' $p262 $sums[$p262]
+    Install-First $b 'runs-1-b' $p262 $sums[$p262]
+    $null = Invoke-Person $a 'runs-2-daemon' @'
+$c = Join-Path $env:APPDATA 'roomler\roomler\config'; New-Item -ItemType Directory -Force $c | Out-Null; $none = '0' * 24
+'server_url = "http://localhost:9"', 'agent_token = "smoke"', "agent_id = `"$none`"", "tenant_id = `"$none`"", 'machine_id = "smoke"', 'machine_name = "smoke"' | Set-Content -Encoding ascii (Join-Path $c 'config.toml')
+Start-Process "$env:LOCALAPPDATA\Programs\Roomler\roomlerdw.exe" -ArgumentList 'run', '--supervisor', 'task' -WindowStyle Hidden
+Start-Sleep 30
+'@
+    $folder = "$env:SystemDrive\Users\$($a.Name)\AppData\Local\Programs\Roomler"
+    if (@(Get-Daemon).Count -ne 1) { throw "runs-2-daemon: want one daemon, found $(@(Get-Daemon).Count): this cell proves nothing" }
+    Uninstall $b 'runs-3-b-out' $p262
+    $state = Invoke-TheirMsi $a 'runs-4-a-stuck' '/x' $p262 ''
+    if ($state.Exit -ne 1603 -or $state.Records.Versions) { throw "runs-4-a-stuck: exited $($state.Exit), registered '$($state.Records.Versions)': this cell proves nothing" }
+    # What docs/installation.md says of it, "The way out of the 1603".
+    if (@(Get-Daemon).Count -ne 1) { throw 'runs-4-a-stuck: the daemon does not run on: docs/installation.md says something else' }
+    $state = Invoke-TheirMsi $a 'runs-5-too-early' '/i' $new ''
+    if ($state.Exit -ne 1603 -or $state.Sum -ne $sums[$p262]) { throw "runs-5-too-early: exited $($state.Exit), roomlerd.exe $($state.Sum): docs/installation.md says something else" }
+    $null = Invoke-Person $a 'runs-6-stop' '& "$env:LOCALAPPDATA\Programs\Roomler\roomlerd.exe" service stop'
+    $null = Update $a 'runs-7-this-build' $new $sums[$new]
+    Uninstall $a 'runs-8-out' $new
+  }
+
   Invoke-Cell 'three releases with the oldest still registered, a repair, and one uninstall' {
     $one = New-One; $old = Copy-Package $p262
     Install-First $one 'three-1-published' $old $sums[$p262]
@@ -138,11 +178,26 @@ try {
     $state = Invoke-TheirMsi $one 'fails-4-update' '/i' $fails ''
     if ($state.Exit -ne 1603) { throw "fails-4-update: exited $($state.Exit): this cell proves nothing" }
     Test-Whole 'fails-4-update' $state $sums[$new]
-    # Read, not judged: what the next update and its uninstall make of what the failed
-    # one left registered (docs/installation.md, "When a per-user upgrade fails").
+    # The failed version stays registered and has the same components, so the uninstall of
+    # the next one leaves the files. What is here is what docs/installation.md says of it,
+    # "What stays" under #5348: the ways that do not help, and the one by hand.
     $null = Update $one 'fails-5-next' $last $sums[$last]
     $state = Invoke-TheirMsi $one 'fails-6-out' '/x' $last ''
-    Write-Host "READ after a failed update, the next one and its uninstall: exit $($state.Exit), folder $($state.Folder), PATH $(@($state.Path).Count), shortcut $($state.Shortcut), registered '$($state.Records.Versions -join ', ')'"
+    if ($state.Exit -ne 0 -or -not $state.Folder -or $state.Records.Tasks) { throw "fails-6-out: exit $($state.Exit), folder $($state.Folder), tasks $($state.Records.Tasks): docs/installation.md says something else" }
+    $null = Update $one 'fails-7-again' $last $sums[$last]
+    $state = Invoke-TheirMsi $one 'fails-8-out' '/x' $last ''
+    if ($state.Exit -ne 0 -or -not $state.Folder) { throw "fails-8-out: exit $($state.Exit), folder $($state.Folder): docs/installation.md says something else" }
+    $state = Invoke-Person $one 'fails-9-by-hand' @'
+$ErrorActionPreference = 'Stop'
+Remove-Item -Recurse -Force "$env:LOCALAPPDATA\Programs\Roomler", "$([Environment]::GetFolderPath('Programs'))\Roomler", 'HKCU:\Software\Roomler\Agent'
+$left = [Environment]::GetEnvironmentVariable('PATH', 'User') -split ';' | Where-Object { $_ -ne "$env:LOCALAPPDATA\Programs\Roomler\" }
+[Environment]::SetEnvironmentVariable('PATH', ($left -join ';'), 'User')
+'EXIT 0'
+'@
+    Test-Gone 'fails-9-by-hand' $state
+    $null = Update $one 'fails-10-later' $last $sums[$last]
+    $state = Invoke-TheirMsi $one 'fails-11-out' '/x' $last ''
+    if ($state.Exit -ne 0 -or -not $state.Folder) { throw "fails-11-out: exit $($state.Exit), folder $($state.Folder): docs/installation.md says something else" }
   }
 
   # On this script's own account.
@@ -176,6 +231,16 @@ try {
     if (Get-Daemon) { throw 'hand-4-older-out: a daemon runs, so docs/installation.md says too much' }
   }
   Remove-Daemon 'hand-5-out' $new
+  Invoke-Cell 'an uninstall that fails, over a running daemon' {
+    Install-First $me 'back-1' $stays $sums[$stays]
+    $was = Start-Daemon 'back-2'
+    $state = Invoke-TheirMsi $me 'back-3-out-fails' '/x' $stays ''
+    if ($state.Exit -ne 1603) { throw "back-3-out-fails: exited $($state.Exit): this cell proves nothing" }
+    Test-Whole 'back-3-out-fails' $state $sums[$stays]
+    Test-Daemon 'back-3-out-fails' $was
+    $null = Update $me 'back-4-update' $later $sums[$later]
+  }
+  Remove-Daemon 'back-5-out' $later
   foreach ($from in $p262, $new) {
     $to = if ($from -eq $new) { $later } else { $new }
     $name = "daemon-$([IO.Path]::GetFileNameWithoutExtension($from))"
