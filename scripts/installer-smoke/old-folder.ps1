@@ -34,9 +34,9 @@ function New-Build([string]$version, [string]$name, [string[]]$more) {
   $path = Join-Path $share $name
   Copy-Item -LiteralPath $script:branch -Destination $path -Force
   $code = '1F2D7B1C-8B2F-4D2E-B1A3-6B1E2C7E4D91'
-  $programs = foreach ($file in 'roomler_agent_exe', 'roomlerdw_exe', 'roomler_tunnel_cli_exe') {
-    if (-not (Get-MsiValue $path "SELECT ``FileName`` FROM ``File`` WHERE ``File``='$file'")) { throw "no $file in the File table" }
-    "UPDATE ``File`` SET ``Version``='$version.0' WHERE ``File``='$file'"
+  $programs = foreach ($row in "``FileName``='roomlerd.exe'", "``File``='roomlerdw_exe'", "``FileName``='roomler.exe'") {
+    if (-not (Get-MsiValue $path "SELECT ``FileName`` FROM ``File`` WHERE $row")) { throw "no $row in the File table" }
+    "UPDATE ``File`` SET ``Version``='$version.0' WHERE $row"
   }
   Edit-Msi $path (@(
       "UPDATE ``Property`` SET ``Value``='$version' WHERE ``Property``='ProductVersion'",
