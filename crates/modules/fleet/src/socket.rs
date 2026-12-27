@@ -243,6 +243,7 @@ pub async fn handle_agent_socket(
     // the registration, which holds a place for each session the hello claims
     // back only under one. With the window at 0, or no `rc-resume`, nothing
     // is read.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     let crate::resume_scope::HelloWindows {
         resume,
         tunnel_advertised,
