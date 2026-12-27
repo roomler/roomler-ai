@@ -90,21 +90,34 @@ fn has_session(
     number: u32,
     loginctl: &dyn Fn(&[&str]) -> Result<String>,
 ) -> Result<bool> {
-    let ids: Vec<String> = match whose {
-        Some(uid) => {
-            let user = loginctl(&["show-user", &uid.to_string()])?;
-            let named = show_field(&user, "Sessions").unwrap_or_default();
-            named.split_whitespace().map(str::to_owned).collect()
-        }
-        None => {
-            let list = loginctl(&["list-sessions", "--no-legend"])?;
-            session_ids(&list).into_iter().map(str::to_owned).collect()
-        }
+    let named = || -> Result<Vec<String>> {
+        Ok(match whose {
+            Some(uid) => {
+                let user = loginctl(&["show-user", &uid.to_string()])?;
+                let named = show_field(&user, "Sessions").unwrap_or_default();
+                named.split_whitespace().map(str::to_owned).collect()
+            }
+            None => {
+                let list = loginctl(&["list-sessions", "--no-legend"])?;
+                session_ids(&list).into_iter().map(str::to_owned).collect()
+            }
+        })
     };
-    // One that ended since it was named is none.
-    Ok(ids.iter().any(|id| {
-        loginctl(&["show-session", id]).is_ok_and(|session| is_on(&session, whose, number))
-    }))
+    let mut unread = false;
+    for id in named()? {
+        match loginctl(&["show-session", &id]) {
+            Ok(session) if is_on(&session, whose, number) => return Ok(true),
+            Ok(_) => {}
+            // One that ended since it was named is none.
+            Err(_) => unread = true,
+        }
+    }
+    // Where one could not be read, the list is asked for once more: without an
+    // answer it was logind that went away, and nothing is known.
+    if unread {
+        named()?;
+    }
+    Ok(false)
 }
 
 /// Whether `session`, as `loginctl show-session` prints it, is an active X11
