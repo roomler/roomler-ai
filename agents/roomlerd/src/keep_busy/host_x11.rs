@@ -563,6 +563,47 @@ mod tests {
         assert!(!is_xwayland_monitor_name(b"eDP-1"));
     }
 
+    /// #2029 — keep busy refuses an Xwayland, so on a Wayland desktop it says so
+    /// and connects to none, whether one runs or its connect would start one. A
+    /// real X server is asked as before; the table's do not answer, which reads
+    /// as a server that is not there yet.
+    #[test]
+    fn keep_busy_starts_no_x_server_and_holds_no_xwayland() {
+        crate::xwayland::stand_in::sessions(
+            "keep_busy::host_x11::tests::keep_busy_starts_no_x_server_and_holds_no_xwayland",
+            || println!("keep busy: {:?}.", X11Host::new().session()),
+            |session| {
+                Some(if session.wayland() {
+                    (0, "keep busy: Unsupported(Wayland).")
+                } else {
+                    (1, "keep busy: Absent.")
+                })
+            },
+        );
+    }
+
+    /// #2029 — an X11 session ends while keep busy is on, and a Wayland one
+    /// begins on the same display: the next try, 5 s later, asks logind again
+    /// and does not connect, though the daemon's environment still says X11.
+    #[test]
+    fn keep_busy_lets_a_wayland_session_after_an_x11_one_be() {
+        crate::xwayland::stand_in::sessions(
+            "keep_busy::host_x11::tests::keep_busy_lets_a_wayland_session_after_an_x11_one_be",
+            || {
+                let mut host = X11Host::new();
+                assert_eq!(host.session(), SessionState::Absent, "no answer yet");
+                crate::xwayland::stand_in::logind_changes("Type=x11", "Type=wayland");
+                assert!(
+                    host.next_connect.is_some(),
+                    "it waits before it tries again"
+                );
+                host.next_connect = None;
+                println!("then: {:?}.", host.session());
+            },
+            |session| (session.what == "X11").then_some((1, "then: Unsupported(Wayland).")),
+        );
+    }
+
     /// Every real-X test shares ONE display, and to keep busy another test's
     /// move IS a person — measured: run in parallel, the end-to-end test
     /// paused, correctly, 0.3 s in, for the other test's `move_mouse`. So

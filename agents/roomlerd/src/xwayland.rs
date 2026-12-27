@@ -193,8 +193,8 @@ pub(crate) mod stand_in {
     const READ: &str = "the display was read";
 
     /// One session, as a daemon finds it.
-    struct Session {
-        what: &'static str,
+    pub(crate) struct Session {
+        pub(crate) what: &'static str,
         /// `XDG_SESSION_TYPE` and `WAYLAND_DISPLAY` of the daemon.
         env: &'static [(&'static str, &'static str)],
         /// `Active` and `Type` of this account's session. `None`: logind does
@@ -207,6 +207,14 @@ pub(crate) mod stand_in {
         runs: Option<(&'static str, u32)>,
         /// How many connections one read makes.
         connects: usize,
+    }
+
+    impl Session {
+        /// The person's desktop is a Wayland one: a connect starts no X server
+        /// only where an Xwayland runs.
+        pub(crate) fn wayland(&self) -> bool {
+            self.connects == 0 || self.runs == Some(("Xwayland", 0))
+        }
     }
 
     const SILENT: &[(&str, &str)] = &[];
@@ -338,6 +346,16 @@ pub(crate) mod stand_in {
     /// connections it made there. `test` is the calling test's own name: this
     /// binary runs it again, and there it only reads.
     pub(crate) fn each_session(test: &str, read: impl FnOnce()) {
+        sessions(test, read, |session| Some((session.connects, READ)));
+    }
+
+    /// [`each_session`], for a reader that has a rule of its own: `wants` says
+    /// the connections and a word the read prints. `None` leaves a session out.
+    pub(crate) fn sessions(
+        test: &str,
+        read: impl FnOnce(),
+        wants: impl Fn(&Session) -> Option<(usize, &'static str)>,
+    ) {
         if std::env::var_os(CHILD).is_some() {
             read();
             println!("{READ}");
@@ -345,6 +363,9 @@ pub(crate) mod stand_in {
         }
         let mut wrong = Vec::new();
         for session in SESSIONS {
+            let Some((connects, word)) = wants(&session) else {
+                continue;
+            };
             let dir = tempfile::tempdir().unwrap();
             let (number, display) = display();
             let _compositor = session
@@ -354,12 +375,24 @@ pub(crate) mod stand_in {
                 .runs
                 .map(|(name, beside)| Server::start(dir.path(), name, number + beside));
             let reads = reads(test, &session, dir.path(), number);
-            let made = connections(&display, reads);
-            if made != session.connects {
-                wrong.push(format!("{}: {made} for {}", session.what, session.connects));
+            let (made, said) = connections(&display, reads);
+            if made != connects {
+                wrong.push(format!("{}: {made} for {connects}", session.what));
+            }
+            if !said.contains(word) {
+                wrong.push(format!("{}: it did not say {word}", session.what));
             }
         }
         assert!(wrong.is_empty(), "connections made: {wrong:#?}");
+    }
+
+    /// From here on logind names this account's session `to`, no longer
+    /// `from`. For a `read` that lives through a change of the session.
+    pub(crate) fn logind_changes(from: &str, to: &str) {
+        let loginctl = Path::new(&std::env::var_os("PATH").unwrap()).join("loginctl");
+        let was = std::fs::read_to_string(&loginctl).unwrap();
+        assert!(was.contains(from), "{was}");
+        std::fs::write(&loginctl, was.replace(from, to)).unwrap();
     }
 
     /// An X display that has no server: its number, and the socket.
@@ -375,9 +408,9 @@ pub(crate) mod stand_in {
             .expect("a free display number")
     }
 
-    /// How many connections `reads` makes until it ends. Each is closed with no
-    /// answer.
-    fn connections(display: &UnixListener, mut reads: Child) -> usize {
+    /// How many connections `reads` makes until it ends, and what it printed.
+    /// Each is closed with no answer.
+    fn connections(display: &UnixListener, mut reads: Child) -> (usize, String) {
         display.set_nonblocking(true).unwrap();
         let mut made = 0;
         loop {
@@ -392,13 +425,13 @@ pub(crate) mod stand_in {
             std::thread::sleep(Duration::from_millis(2));
         }
         let out = reads.wait_with_output().unwrap();
-        let said = String::from_utf8_lossy(&out.stdout);
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(
             out.status.success() && said.contains(READ),
             "it did not read: {said}{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        made
+        (made, said)
     }
 
     /// This test binary's `test`, as `session`'s daemon finds itself. `dir` is
