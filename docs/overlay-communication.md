@@ -175,7 +175,7 @@ together:
   node, and before it builds the netmap or fans the node, a join reads its
   owner's row (the agent's or the tunnel client's) and its org again, on the
   primary, and applies its start's two gates once more
-  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3738`,
+  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3837`,
   called at `:654`). A removed or missing owner row, one that cannot be read,
   or an archived org releases the node through the one writer above, and the
   join sends nothing else. An org that cannot be read admits, as at the start.
@@ -186,7 +186,7 @@ together:
   then releases the device's live node on that machine again, through the same
   writer (`crates/modules/network/src/hooks.rs:85`). It reads the node on the
   primary (`release_overlay_node_for`,
-  `crates/modules/network/src/overlay.rs:1993`) and normally finds none. A
+  `crates/modules/network/src/overlay.rs:2059`) and normally finds none. A
   failure there is logged at `warn` and the removal goes on; its answer stays
   the first release's lease. A tunnel client's removal tombstones its row
   before it releases (`end_tunnel_client`), and an archive sets the org's flag
@@ -339,7 +339,7 @@ datagrams before the daemon reads them, and TCP inside the tunnel reads every
 drop as congestion: CPU idle, throughput low. So every direct carrier socket
 asks for **7 MiB each way** as it is bound. That is `tune_carrier`
 (`crates/tunnel-core/src/overlay/sockbuf.rs:145`), called from the one seam that
-binds them all, `bind_direct_socket` (`direct.rs:1578`).
+binds them all, `bind_direct_socket` (`direct.rs:1743`).
 
 ```mermaid
 flowchart LR
@@ -833,7 +833,7 @@ relay ends a socket that has gone silent.
 
 | What | How | Where |
 |---|---|---|
-| The keepalive | a WebSocket Ping every 30 s from the socket's write task, the first at once. Unchanged since #509 | `DERP_KEEPALIVE` (`crates/modules/network/src/derp.rs:100`), the write task (`:831`) |
+| The keepalive | a WebSocket Ping every 30 s from the socket's write task, the first at once. Unchanged since #509 | `DERP_KEEPALIVE` (`crates/modules/network/src/derp.rs:100`), the write task (`:835`) |
 | The deadline | the read loop ends a socket that has delivered no frame for 3 periods, 90 s. Any frame resets it before it is matched: data, the node's own Ping, its Pong to the server's, a text frame, a Close. Its clock starts again where the read loop starts, so the server's own reads after the registration frame never count as the node's silence | `DERP_SILENT_PERIODS` (`:107`), `keepalive` (`:111`), `read_frames` (`:967`); the resets at `:843-845` and `:987-989` |
 | The registration | the registration frame is awaited under the same deadline, armed at the upgrade (`:601-602`). A frame that has arrived is read first, then the socket budget's end (FR-162 P3), and the deadline last | `registration_frame` (`:927`), called at `:639` |
 | The end | a lost link. The loop ends as it does at a failed read, and the socket's teardown runs as it always has. One INFO line says why ([real-time.md § DERP](real-time.md#derp)) | `:882`, the teardown `:893-909` |
@@ -1050,10 +1050,10 @@ receiving node's line tells `backpressure` and `unrouted`.
 |---|---|---|---|
 | sending node, `DerpConn::send_to` (`crates/tunnel-core/src/transport/derp.rs:307`) | the shared outbound queue already holds 512 frames (`OUTBOUND_QUEUE`, `:55`) | `dropped_full` (`:308`), one count for every conn of the mux | the drop line |
 | sending node, the WS writer (`agents/roomlerd/src/derp.rs:555`) | the frame waited past the age bound (above) | `dropped_stale` (`DerpMux::note_stale_drop`, `crates/tunnel-core/src/transport/derp.rs:456`) | the drop line |
-| relay, both: central `forward_frame` (`crates/modules/network/src/derp.rs:1064`), regional (`crates/derp-relay/src/main.rs:1600`) | a bulk frame of an org past its plan's monthly relay (FR-115) | `derp_allowance_shaped_total` | INFO, at most one per network and source per 30 s (central) or per network per 10 s (regional) |
-| central relay only (`crates/modules/network/src/derp.rs:1046`, `:1086`) | the overlay ACL denies the pair; a tunnel-leg frame over its rate | `derp_acl_denied_total` (#4805); `derp_tunnel_shaped_total` | INFO `derp: dropped a frame the overlay ACL denies`, and the shaper's INFO, each at most one per network and source per 30 s |
-| relay, both: central (`crates/modules/network/src/derp.rs:1106`), regional (`crates/derp-relay/src/main.rs:1611`) | no registration for (network, dst) here: the peer is offline, or registered on another pod or relay | `derp_miss_total` | INFO, at most one per network and destination per 30 s; on the central relay also its census line each minute (`crates/modules/network/src/derp.rs:327`) |
-| relay, both: central (`crates/modules/network/src/derp.rs:1130`), regional (`crates/derp-relay/src/main.rs:1634`) | the destination's send queue refused it: full (a lagging or half-open consumer), or closed by a socket on its way out | `derp_full_total` | WARN, at most one per network and destination per 30 s; the central relay's census line |
+| relay, both: central `forward_frame` (`crates/modules/network/src/derp.rs:1068`), regional (`crates/derp-relay/src/main.rs:1600`) | a bulk frame of an org past its plan's monthly relay (FR-115) | `derp_allowance_shaped_total` | INFO, at most one per network and source per 30 s (central) or per network per 10 s (regional) |
+| central relay only (`crates/modules/network/src/derp.rs:1050`, `:1090`) | the overlay ACL denies the pair; a tunnel-leg frame over its rate | `derp_acl_denied_total` (#4805); `derp_tunnel_shaped_total` | INFO `derp: dropped a frame the overlay ACL denies`, and the shaper's INFO, each at most one per network and source per 30 s |
+| relay, both: central (`crates/modules/network/src/derp.rs:1110`), regional (`crates/derp-relay/src/main.rs:1611`) | no registration for (network, dst) here: the peer is offline, or registered on another pod or relay | `derp_miss_total` | INFO, at most one per network and destination per 30 s; on the central relay also its census line each minute (`crates/modules/network/src/derp.rs:327`) |
+| relay, both: central (`crates/modules/network/src/derp.rs:1134`), regional (`crates/derp-relay/src/main.rs:1634`) | the destination's send queue refused it: full (a lagging or half-open consumer), or closed by a socket on its way out | `derp_full_total` | WARN, at most one per network and destination per 30 s; the central relay's census line |
 | receiving node, `DerpMux::deliver` (`crates/tunnel-core/src/transport/derp.rs:622`) | the mux holds no route for the frame's source | `dropped_unrouted` (`:623`), and `DERP_INBOUND_UNROUTED`; the runtime is told, and asks the carrier it holds that peer on before it follows the peer onto DERP ([verify, then follow](overlay-nat-traversal.md#verify-then-follow-the-demote-follow-is-make-before-break-fr-139)) | the drop line; `NodeStatus.derp_inbound_drops`, which `roomler status` prints |
 | receiving node, `DerpMux::deliver` (`crates/tunnel-core/src/transport/derp.rs:603`, `:611`) | a routed consumer's queue (256 frames, `INBOUND_QUEUE`, `:80`) is full, or closed since a better tier replaced the carrier | `dropped_backpressure` (`:604`, `:617`), and `DERP_INBOUND_BACKPRESSURE` | the drop line; `NodeStatus.derp_inbound_drops` |
 
@@ -1155,7 +1155,7 @@ with the floor off the other two did nothing: the stamp's probe never started, a
 establishing pair waited in `derping` with no carrier and no deadline. The relay
 coordinator now holds the opener, and the first DERP verdict that finds no mux opens
 it, once (`RelayCoordinator::open_derp_mux_for_verdict`,
-`crates/tunnel-core/src/overlay/relay_link.rs:852`).
+`crates/tunnel-core/src/overlay/relay_link.rs:876`).
 
 ```mermaid
 flowchart TD
@@ -1173,14 +1173,26 @@ flowchart TD
 - **The mux starts connecting, not alive** (`DerpMux::begin_connecting`,
   `crates/tunnel-core/src/transport/derp.rs:688`). No carrier is built on it until its
   WS registers, and the registration wakes the walk (`MuxEvent::Recovered`), so a
-  stamped pair moves within a tick of `/derp` coming up. The startup mux is unchanged:
-  it is born alive, and floors are built at birth.
+  stamped pair moves within a tick of `/derp` coming up. The startup mux is born
+  alive, and floors are built at birth.
+- **The startup mux has a minute to register** (#5321,
+  `DerpMux::down_unless_registered`). A connect that fails marks no mux down, only a
+  socket that closes does, so on a network that stops `/derp` from the start it used to
+  read up for good: every peer sat on a floor that carried nothing, and the server was
+  never told. After `DERP_WS_DOWN_EVIDENCE` without a registration it reads down, with
+  the outage counted from the start. The floors on it go with the next sweep, up to 30 s
+  later where the last one was given up just before (`RELAY_REFRESH_COOLDOWN`), and
+  relay requests report `derp_mux_failed` at once. A registration that comes after all
+  wakes the walk. A slow start, or one while the server is being rolled, costs nothing
+  within the minute, and after it no more than the same outage costs a daemon that was
+  running. Regional muxes have no such bound (below). The switch is
+  `ROOMLERD_OVERLAY_DERP_START_BOUND` (§9).
 - **A WS that never registers reads down from the moment it was opened.** After
   `DERP_WS_DOWN_EVIDENCE` (60 s, `relay_link.rs:123`) the verdict is one this node
-  cannot serve (`derp_servable`, `:887`): the pair takes the tier it would have had
+  cannot serve (`derp_servable`, `:911`): the pair takes the tier it would have had
   without the verdict, and its relay requests report `derp_mux_failed`
-  (`derp_evidence_failed`, `:947`). A single-relay dialer asks the server for nothing
-  (its anchor does), so it sends one request only to report (`request`, `:1820`). The
+  (`derp_evidence_failed`, `:971`). A single-relay dialer asks the server for nothing
+  (its anchor does), so it sends one request only to report (`request`, `:1931`). The
   grant that answers it is dropped, as PR-B2's warm leg drops its own; the re-stamp is
   what moves the anchor back to TURN, and the dialer dials the anchor's relayed address
   as before.
@@ -1188,6 +1200,22 @@ flowchart TD
   keeps TURN and its capability verdict while its org is over the relay allowance, and
   the report re-stamps that node's pairs at once
   ([plans-and-limits.md](plans-and-limits.md), *The relay allowance*).
+- **A P7 pin ends on both ends** (#5321). When an end of a pinned pair reports so, the
+  server drops the pin, stamps both rows anew and sends the other end a pin of no length
+  (`rc:overlay.force_derp` with `ttl_ms: 0`), which ends the copy it holds. That end's
+  own `/derp` works, so it used to wait there for the rest of the half hour. The push can
+  miss it (its socket gone, half-open or full), so its next join within that half hour
+  says it once more, unless it has asked for a relay since
+  (`repush_forced_pairs_on_join`). No pair is pinned while either end's report stands:
+  30 minutes, or until that end's `/derp` registers again, or until it asks for a relay
+  with its `/derp` up (`handle_overlay_relay_request`,
+  `crates/modules/network/src/overlay.rs`). A dialer never asks while its `/derp` works,
+  so for it the registration is the way out. A report that arrives less than 45 s behind
+  the registration was sent before it, and is not kept.
+- **What bounds the asking while a report stands** is the asking end, not the server:
+  from its third dead relay link in a row it waits 60, 120, 240 and then 300 s before the
+  next request (`relay_death_backoff`, `relay_link.rs`), so about 12 an hour. A peer it
+  hears lifts that wait, and then `RELAY_REFRESH_COOLDOWN` (30 s) is the bound.
 - **Only the central mux is bounded.** A pair pinned to a regional relay keeps the pin
   through a regional outage, as before: falling back without the evidence would only
   make the server push the pin again.
@@ -1320,7 +1348,7 @@ them when the rule is compiled
 ([permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used)).
 Each compile (a node's netmap, a delta fan, the DERP allow table, an org-relay
 decision) reads the org's role ids once and reuses them for every node it resolves
-(`CompileRoles`, `crates/modules/network/src/overlay.rs:2820`), so a role the org
+(`CompileRoles`, `crates/modules/network/src/overlay.rs:2886`), so a role the org
 has deleted, or one of another org, never matches.
 
 When someone is given a role or loses one, or a role is deleted, the org's nodes are
@@ -2193,6 +2221,7 @@ prefix is still honoured.
 | `…_RELAY_MBB` | **on** (#5312) | a relay link that is ready while `/derp` carries the pair is tried beside it, and takes its place on the peer's handshake, a regrade's too (§8); off = it takes the place at once, and a regrade drops `/derp` first, as before. It acts on its own node only |
 | `…_DATA_PROOF` | **on** (#3618) | a direct carrier that never brought a data packet is asked before the one-way count gives it up, and the address of one that answers is passed by for 15 minutes: from its tier's second loss in an hour on, and in place of a direct path that works from the first ([a path that passes handshakes and loses data](overlay-nat-traversal.md#a-path-that-passes-handshakes-and-loses-data)); off = 60 s each time. It acts on its own node only |
 | `…_DERP_QUIET` | **on** (FR-139) | the `/derp` writer drops a carrier frame that was queued before its socket registered, for a carrier a direct one has replaced since: a restart's stray frame, which an older peer follows ([verify, then follow](overlay-nat-traversal.md#verify-then-follow-the-demote-follow-is-make-before-break-fr-139)); off = it goes out |
+| `…_DERP_START_BOUND` | **on** (#5321) | the `/derp` socket of the start reads down when it has not registered within 60 s, so its floors give way to a relay and the server is told (§6); off = it reads up until a socket it had closes. It acts on its own node only |
 | `…_ORG_RELAY` | off | ride a tenant-owned org relay when the server mints a session for a pair (FR-19 P4b); serving is `RELAY_SERVER_ENABLED` |
 | `…_PATHMON` | **on** | path-monitor telemetry (`on`/`shadow`/`off`). Selection is always monitor-driven since rc.282 — non-`on` values only silence the 10-min decision summaries |
 | `…_ROUTE_EVENTS` | **on** | event-driven route guard: OS route-change subscription driving immediate re-asserts; off = 2 s blind tick only |

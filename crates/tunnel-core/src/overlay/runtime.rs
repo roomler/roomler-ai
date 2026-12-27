@@ -6614,6 +6614,55 @@ mod tests {
         }
     }
 
+    /// #5321 — /derp never connects after the start: once the start's mux reads down, the
+    /// floors it was given go with the next sweep, none takes their place, and the request
+    /// for a relay reports it. The registration that comes after all brings the floor back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_whose_derp_never_connects_takes_its_floors_back() {
+        let mut g = GiveUp::new().await;
+        g.walk("test").await;
+        assert_eq!(g.on(), Some(Some(RelayKind::Derp)), "floored at birth");
+        g.asked_for_a_relay();
+
+        g.mux.down_unless_registered(Duration::from_millis(20));
+        for _ in 0..400 {
+            if !g.mux.is_alive() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!g.mux.is_alive(), "it reads down");
+        // The bound is a minute in the field, and that is what the report asks for.
+        g.mux.backdate_down_since(Duration::from_secs(60));
+        let pk = g.theirs.public.to_bytes();
+        assert!(g.wg.poke_handshake(&pk), "the next packet to the peer");
+        for _ in 0..200 {
+            g.sweep().await;
+            if g.on().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(g.on(), None, "and no floor in its place");
+        let reports: Vec<bool> = std::iter::from_fn(|| g.to_server.try_recv().ok())
+            .filter_map(|m| match m {
+                ClientMsg::OverlayRelayRequest {
+                    derp_mux_failed, ..
+                } => Some(derp_mux_failed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reports, [true], "one request, and it says why");
+
+        g.mux.mark_up();
+        g.walk("test").await;
+        assert_eq!(
+            g.on(),
+            Some(Some(RelayKind::Derp)),
+            "it connected after all"
+        );
+    }
+
     /// A peer that goes offline on its `/derp` floor is an everyday event: the
     /// sweep takes the carrier out, and the mark that says "the floor is this
     /// peer's carrier" goes with it, though nothing is asked for a peer the

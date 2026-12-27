@@ -599,7 +599,7 @@ cascade's guarantees while replacing its reactive counters:
   inbound payload between the WG and tunnel routes with `payload_is_wg_or_disco`
   ([`derp_frame.rs:39`](../crates/remote_control/src/derp_frame.rs#L39)), and the server's
   relay reads the same function to decide what its tunnel shaper applies to
-  ([`modules/network/src/derp.rs:1086`](../crates/modules/network/src/derp.rs#L1086)). It
+  ([`modules/network/src/derp.rs:1090`](../crates/modules/network/src/derp.rs#L1090)). It
   read the first byte only, 1..=4, and quinn **greases QUIC's fixed bit** by default
   (RFC 9287): an end whose peer advertised the parameter clears the bit on about half of
   what it sends, so a tunnel short header can open on any byte below 0x40. Measured over a
@@ -620,12 +620,12 @@ cascade's guarantees while replacing its reactive counters:
   Hive replica streams put `RMHIVE01` · a 12-byte tag · a QUIC packet on a DERP payload
   ([`derp.rs:171`](../crates/tunnel-core/src/transport/derp.rs#L171)). Hive is parked and no build sends one, but a 0.4.199
   peer still does, so `deliver` drops such a frame FIRST and counts it in `hive_drops()`
-  ([`derp.rs:580`](../crates/tunnel-core/src/transport/derp.rs#L580), [`derp.rs:516`](../crates/tunnel-core/src/transport/derp.rs#L516)).
+  ([`derp.rs:613`](../crates/tunnel-core/src/transport/derp.rs#L613), [`derp.rs:528`](../crates/tunnel-core/src/transport/derp.rs#L528)).
   Left to the tunnel/WG split below it, the frame would reach a tunnel's QUIC endpoint,
   boringtun or `Unrouted`, and `Unrouted` sends the overlay after a healthy DIRECT pair onto
   the relay, with a hold-down that grows to 15 minutes. The test is
   `a_parked_hive_frame_is_dropped_and_never_unrouted`
-  ([`derp.rs:921`](../crates/tunnel-core/src/transport/derp.rs#L921)). ⚠️ Nothing outside `derp.rs` reads `hive_drops()`, so
+  ([`derp.rs:1002`](../crates/tunnel-core/src/transport/derp.rs#L1002)). ⚠️ Nothing outside `derp.rs` reads `hive_drops()`, so
   `roomler status` does not print it. ⚠️ The stub goes only once no deployed agent can send
   the magic: past the rollback reach of the last release that compiled Hive
   ([retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137)).

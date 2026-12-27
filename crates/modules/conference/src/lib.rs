@@ -26,9 +26,9 @@
 //!   call session must be dropped when its socket closes, not only on an
 //!   explicit `media:leave`. The host tells every namespace handler about the
 //!   close; this one acts.
-//! - [`Module::jobs`] — the stale-call reset that ran inline in `main.rs`
-//!   under the startup lease is now a leader-gated startup job the host runs
-//!   under the same lease.
+//! - [`Module::jobs`] — what a pod that is gone left of its calls, ended at
+//!   every pod's start and each minute. The reset of every call that ran
+//!   inline in `main.rs` went with #5328.
 //! - [`Module::shutdown`] — the hand-over of this pod's rooms (their claims
 //!   released, their people on the other pods told, #5325) moved out of the
 //!   host's `shutdown_cleanup`.
@@ -291,26 +291,14 @@ impl Module for ConferenceState {
         revoke::hooks(self)
     }
 
-    /// The stale-call reset: no call can be active at server startup, so
-    /// every `in_progress` room is ended and its orphaned sessions closed.
-    /// Leader-gated — the host runs it under its startup lease, exactly where
-    /// it ran inline before P4.
-    ///
-    /// #5056 — and the call sessions of a pod that is gone, on every pod: at
-    /// its boot, which finds the lease taken when it follows another's, and
-    /// then each minute. Each leave is a compare on the session being open.
+    /// #5056, #5328 — the call sessions of a pod that is gone, and the calls
+    /// that nobody carries, on every pod: at its boot, before it listens, and
+    /// then each minute. No lease: each write is a compare on what it read,
+    /// and a call that goes on, on whichever pod, is left alone.
     fn jobs(&self) -> Vec<Job> {
-        let (reset, boot, tick) = (self.clone(), self.clone(), self.clone());
-        let gone = |state: Self| async move {
-            maintenance::end_call_sessions_of_gone_pods(&state)
-                .await
-                .map(|_| ())
-        };
+        let (boot, tick) = (self.clone(), self.clone());
+        let gone = |state: Self| async move { maintenance::sweep_calls(&state).await };
         vec![
-            Job::at_startup("stale-call-reset", true, move || {
-                let state = reset.clone();
-                async move { maintenance::stale_call_reset(&state).await }
-            }),
             Job::at_startup("gone-pod-call-sessions", false, move || gone(boot.clone())),
             Job::every(
                 "gone-pod-call-sessions-sweep",
