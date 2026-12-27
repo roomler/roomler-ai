@@ -1029,8 +1029,7 @@ impl Pipeline {
         }
         let inner = self.inner.clone();
         tokio::spawn(async move {
-            // `None` is the kill switch of FR-93 P1, which tells nothing (P1a).
-            if let Ok(Some(reach)) = tokio::task::spawn_blocking(crate::input::reach::told).await {
+            if let Some(reach) = how_far_input_reaches().await {
                 tell_reach(&inner, reach);
             }
         });
@@ -1308,6 +1307,20 @@ impl CaptureOpens for PipelineOpens {
             runtime: self.0.runtime.clone(),
         }
     }
+}
+
+/// How far a session's input reaches at this moment. Off this task: it probes
+/// the X server and reads `/proc`. `None` is the kill switch of FR-93 P1, which
+/// tells nothing (P1a).
+async fn how_far_input_reaches() -> Option<crate::input::reach::InputReach> {
+    #[cfg(test)]
+    if let Some(given) = notice_tests::given_answer() {
+        return given;
+    }
+    tokio::task::spawn_blocking(crate::input::reach::told)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// #5337 — every session on the pipeline is told how far its input reaches, and

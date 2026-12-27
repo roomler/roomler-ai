@@ -59,6 +59,9 @@ const SRFLX_MAX: usize = 16;
 /// What the agent learns about a session's viewer before its pump opens.
 #[derive(Debug, Default)]
 pub struct PairFacts {
+    /// #5337 — the viewer's name, as the person at the screen reads it. Known
+    /// before the session's media task runs, which `user` is not.
+    name: OnceLock<String>,
     user: OnceLock<String>,
     srflx: Mutex<Vec<IpAddr>>,
 }
@@ -73,6 +76,13 @@ impl PairFacts {
         let mut all = FACTS.lock().unwrap_or_else(PoisonError::into_inner);
         all.retain(|_, f| f.strong_count() > 0);
         all.insert(session_id, Arc::downgrade(&facts));
+        facts
+    }
+
+    /// [`Self::register`], with the viewer's name, from `rc:request`.
+    pub fn named(session_id: ObjectId, name: &str) -> Arc<Self> {
+        let facts = Self::register(session_id);
+        let _ = facts.name.set(name.to_owned());
         facts
     }
 

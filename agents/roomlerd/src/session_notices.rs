@@ -53,6 +53,8 @@ struct State {
     /// Puts up the notice at the screen (`peer::tell_the_screen`), which goes
     /// with the session.
     screen: Box<dyn Fn(CaptureArm) + Send + Sync>,
+    /// How long an answer is sent again until the control channel takes it.
+    sends_for: Duration,
     told: Mutex<Told>,
 }
 
@@ -91,10 +93,21 @@ impl SessionNotices {
         control_dc: &ControlDc,
         screen: impl Fn(CaptureArm) + Send + Sync + 'static,
     ) -> Self {
+        Self::that_sends_for(Duration::from_secs(30), session, control_dc, screen)
+    }
+
+    /// [`Self::with_screen`], with the time an answer is sent for given.
+    pub(crate) fn that_sends_for(
+        sends_for: Duration,
+        session: ObjectId,
+        control_dc: &ControlDc,
+        screen: impl Fn(CaptureArm) + Send + Sync + 'static,
+    ) -> Self {
         let state = Arc::new(State {
             session,
             control_dc: control_dc.clone(),
             screen: Box::new(screen),
+            sends_for,
             told: Mutex::default(),
         });
         live().insert(session, Arc::downgrade(&state));
@@ -185,13 +198,14 @@ pub(crate) fn input_reaches(session: ObjectId, reach: &InputReach) {
     );
     told.reach = Some(reach.clone());
     let (reach, control_dc) = (reach.clone(), state.control_dc.clone());
+    let sends_for = state.sends_for;
     let session = Arc::downgrade(&state);
     let sending = tokio::spawn(async move {
         let sent = crate::peer::send_control_notice(
             &control_dc,
             &crate::input::reach::payload(&reach),
             Duration::from_millis(500),
-            Duration::from_secs(30),
+            sends_for,
             Duration::from_secs(2),
         )
         .await;

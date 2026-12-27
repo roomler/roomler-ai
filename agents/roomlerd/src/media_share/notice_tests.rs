@@ -15,18 +15,75 @@ use super::tests::sink;
 use super::*;
 use crate::capture::{CaptureArm, OnOpenWait, OpenWait, WaitFor};
 use crate::input::reach::{InputReach, Reach};
+use crate::media_pair_memory::PairFacts;
 use crate::rc_sessions::{KillOrder, RcSessionRegistry};
-use crate::session_notices::SessionNotices;
+use crate::session_notices::{self, SessionNotices};
 use bson::oid::ObjectId;
 
 /// The desktop's own dialog: it asks the person at the screen whether it may be
-/// shared, and gives up after two minutes.
+/// shared, and gives up after two minutes. This one asks for remote control too,
+/// as a per-user install's automatic portal does.
 const DIALOG: OpenWait = OpenWait {
     gives_up_in: Duration::from_secs(120),
-    why: WaitFor::Dialog { control: false },
+    why: WaitFor::Dialog { control: true },
 };
 
 const NOBODY: [&str; 0] = [];
+const NOTHING: [&str; 0] = [];
+
+/// A follower that may be the owner's page, loaded again, is not asked for
+/// before this ([`MAY_COME_BACK_FOR`] in a test, and a moment).
+const MAY_COME_BACK: Duration = Duration::from_millis(1_100);
+
+/// What the device answers when it is asked how far a session's input reaches,
+/// and how often it was asked since that was given.
+static INPUT: Mutex<Option<(InputReach, u32)>> = Mutex::new(None);
+
+/// [`how_far_input_reaches`]'s answer while a cell gives one.
+pub(super) fn given_answer() -> Option<Option<InputReach>> {
+    let mut input = INPUT.lock().unwrap_or_else(|p| p.into_inner());
+    let (answer, asked) = input.as_mut()?;
+    *asked += 1;
+    Some(Some(answer.clone()))
+}
+
+/// The device's input, given for as long as this lives. The cells hold
+/// [`test_serial`] with it.
+struct Input;
+
+impl Input {
+    fn is(answer: InputReach) -> Self {
+        let input = Self;
+        input.is_now(answer);
+        input
+    }
+
+    fn is_now(&self, answer: InputReach) {
+        *INPUT.lock().unwrap() = Some((answer, 0));
+    }
+
+    fn was_asked(&self) -> u32 {
+        INPUT.lock().unwrap().as_ref().expect("given").1
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        *INPUT.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+fn answer(reach: Reach, reason: &str) -> InputReach {
+    InputReach {
+        reach,
+        reason: reason.to_owned(),
+    }
+}
+
+/// The owner's pump sends a key frame: every follower sees the picture.
+fn shows(owner: &Pipeline) {
+    owner.fan_out(&bytes::Bytes::from_static(b"key"), true, 0, 0);
+}
 
 /// The device: its live sessions, as its companion reads them.
 struct Device {
@@ -47,6 +104,11 @@ impl Device {
 
     /// A viewer connects: its session is listed from now on.
     fn connects(&self, name: &str) -> Viewer {
+        self.connects_and_is_sent_for(Duration::from_secs(30), name)
+    }
+
+    /// [`Self::connects`], and an answer is sent to it for `sends_for`.
+    fn connects_and_is_sent_for(&self, sends_for: Duration, name: &str) -> Viewer {
         let id = ObjectId::new();
         self.sessions.insert(
             id,
@@ -58,7 +120,7 @@ impl Device {
         let control_dc = sink(id).control_dc;
         let at_the_screen = Arc::new(Mutex::new(Vec::new()));
         let put_up = at_the_screen.clone();
-        let _notices = SessionNotices::with_screen(id, &control_dc, move |arm| {
+        let _notices = SessionNotices::that_sends_for(sends_for, id, &control_dc, move |arm| {
             put_up.lock().unwrap().push(arm);
         });
         Viewer {
@@ -67,12 +129,20 @@ impl Device {
             at_the_screen,
             heard: None,
             _notices,
+            _facts: PairFacts::named(id, name),
         }
     }
 
     /// The viewer's session ends: its media task goes, and its row.
     fn ends(&self, viewer: Viewer) {
         self.sessions.remove(&viewer.id);
+    }
+
+    /// The one session on the list.
+    fn only_id(&self) -> ObjectId {
+        let rows = self.sessions.list();
+        assert_eq!(rows.len(), 1);
+        ObjectId::parse_str(&rows[0].session_id).expect("its id")
     }
 
     /// The names the list has as `asking`.
@@ -105,6 +175,7 @@ struct Viewer {
         tokio::sync::mpsc::UnboundedReceiver<String>,
     )>,
     _notices: SessionNotices,
+    _facts: Arc<PairFacts>,
 }
 
 impl Viewer {
@@ -139,7 +210,6 @@ impl Viewer {
     }
 
     /// Whether its page hears a message of this type within a second.
-    #[cfg(all(target_os = "linux", feature = "portal-capture"))]
     async fn hears(&mut self, wanted: &str) -> bool {
         let (_, heard) = self.heard.as_mut().expect("it listens");
         let until = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -172,33 +242,41 @@ impl Viewer {
 
 /// The dialog is open for the first viewer, and a second one joins their
 /// picture. Nobody sees anything yet: both are `asking`, and the banner stays
-/// away, so it does not land on the dialog. It comes up once the dialog is
-/// answered, and with the first picture nobody is `asking` any more.
+/// away, so it does not land on the dialog, whether that asks for the screen or
+/// for remote control too. It comes up once the dialog is answered. The second
+/// one is `asking` until the first picture, and with it nobody is any more.
 #[tokio::test]
 async fn the_banner_stays_away_when_a_second_viewer_joins_during_the_dialog() {
     let _s = test_serial();
     let key = PipelineKey::FfmpegDc("TEST-5345-JOINS");
-    let device = Device::new();
-    let first = device.connects("first");
-    let owner = Pipeline::register(key, first.id);
-    let open = first.opens(&owner);
-    open(DIALOG);
-    assert!(!device.wants_banner(), "one viewer: {:?}", device.asking());
+    for control in [false, true] {
+        let device = Device::new();
+        let first = device.connects("first");
+        let owner = Pipeline::register(key, first.id);
+        let open = first.opens(&owner);
+        open(OpenWait {
+            why: WaitFor::Dialog { control },
+            ..DIALOG
+        });
+        assert!(!device.wants_banner(), "one viewer: {:?}", device.asking());
 
-    let second = device.connects("second");
-    let follower = second.joins(key);
-    assert_eq!(device.asking(), ["first", "second"]);
-    assert!(!device.wants_banner(), "nobody sees the screen yet");
+        let second = device.connects("second");
+        let follower = second.joins(key);
+        assert_eq!(device.asking(), ["first", "second"], "control: {control}");
+        assert!(!device.wants_banner(), "nobody sees the screen yet");
 
-    drop(open);
-    owner.on_frame();
-    assert_eq!(device.asking(), NOBODY, "the first picture");
-    assert!(device.wants_banner());
+        drop(open);
+        owner.opened(Some(CaptureArm::Portal));
+        assert_eq!(device.asking(), ["second"], "no picture yet");
+        owner.on_frame();
+        assert_eq!(device.asking(), NOBODY, "the first picture");
+        assert!(device.wants_banner());
 
-    let third = device.connects("third");
-    let late = third.joins(key);
-    assert_eq!(device.asking(), NOBODY, "who joins after the first picture");
-    drop((late, follower, owner));
+        let third = device.connects("third");
+        let late = third.joins(key);
+        assert_eq!(device.asking(), NOBODY, "who joins after the first picture");
+        drop((late, follower, owner));
+    }
 }
 
 /// The second viewer is there before the dialog is: two who connect together.
@@ -429,15 +507,11 @@ async fn the_first_picture_that_is_sent_ends_the_openings_wait() {
     drop((follower, owner));
 }
 
-/// The notice at the screen is due where the capture reads below the
-/// compositor (DRM), and each session gets its own: the one whose pump
-/// captures, the one who shares it, and the one who comes later. No other
-/// capture calls for one, and neither does a capturer that names no arm, as
-/// those of Windows and macOS do.
+/// Each session that sees the picture has its own notice on the screen.
 #[tokio::test]
-async fn each_session_has_its_own_notice_at_the_screen_and_only_for_drm() {
+async fn each_session_has_its_own_notice_on_the_screen() {
     let _s = test_serial();
-    let key = PipelineKey::FfmpegDc("TEST-5337-SCREEN");
+    let key = PipelineKey::FfmpegDc("TEST-ON-THE-SCREEN");
     for arm in [
         None,
         Some(CaptureArm::Mutter),
@@ -496,11 +570,8 @@ async fn a_session_on_its_second_pipeline_has_nothing_of_the_first() {
 #[tokio::test]
 async fn each_session_hears_once_how_far_its_input_reaches() {
     let _s = test_serial();
+    let _input = Input::is(answer(Reach::None, "no way in"));
     let key = PipelineKey::FfmpegDc("TEST-5337-REACH");
-    let answer = |reach, reason: &str| InputReach {
-        reach,
-        reason: reason.to_owned(),
-    };
     let device = Device::new();
     let mut first = device.connects("first");
     let mut second = device.connects("second");
@@ -510,6 +581,7 @@ async fn each_session_hears_once_how_far_its_input_reaches() {
     let follower = second.joins(key);
     tell_reach(&owner.inner, answer(Reach::None, "no way in"));
     let late = third.joins(key);
+    shows(&owner);
     third.listens().await;
     let heard = tokio::join!(
         first.input_answers(),
@@ -543,6 +615,241 @@ async fn each_session_hears_once_how_far_its_input_reaches() {
     drop((follower, owner));
     second.hangs_up().await;
     third.hangs_up().await;
+}
+
+/// The first viewer's pump opened its capture while the device answered `then`. It
+/// answers `now` when the second one joins: what each of them hears, and how often
+/// the device was asked since.
+async fn who_joins_later_hears(
+    then: InputReach,
+    now: InputReach,
+) -> (Vec<String>, Vec<String>, u32) {
+    let _s = test_serial();
+    let key = PipelineKey::FfmpegDc("TEST-5337-NOW");
+    let device = Device::new();
+    let (mut first, mut second) = (device.connects("first"), device.connects("second"));
+    tokio::join!(first.listens(), second.listens());
+    let input = Input::is(then);
+    let owner = Pipeline::register(key, first.id);
+    owner.opened(Some(CaptureArm::Portal));
+    let first_heard = first.input_answers().await;
+
+    input.is_now(now);
+    let follower = second.joins(key);
+    for _ in 0..3 {
+        shows(&owner);
+    }
+    let (again, second_heard) = tokio::join!(first.input_answers(), second.input_answers());
+    assert_eq!(again, NOTHING, "the first one's is told at its own open");
+    let asked = input.was_asked();
+    drop((follower, owner));
+    first.hangs_up().await;
+    second.hangs_up().await;
+    (first_heard, second_heard, asked)
+}
+
+fn not_granted() -> InputReach {
+    answer(Reach::None, "Accessibility is not granted")
+}
+
+fn granted() -> InputReach {
+    answer(Reach::Full, "Accessibility is granted")
+}
+
+const WARNED: &str = "none: Accessibility is not granted";
+
+/// Who joins hears what holds now, not what the owner was told: the person at the
+/// device has granted the input since.
+#[tokio::test]
+async fn who_comes_after_the_input_was_granted_hears_no_warning() {
+    let (first, second, _) = who_joins_later_hears(not_granted(), granted()).await;
+    assert_eq!(first, [WARNED]);
+    assert_eq!(second, NOTHING);
+}
+
+/// The input was lost since the owner's open.
+#[tokio::test]
+async fn who_comes_after_the_input_was_lost_hears_it() {
+    let (first, second, _) = who_joins_later_hears(granted(), not_granted()).await;
+    assert_eq!(first, NOTHING);
+    assert_eq!(second, [WARNED]);
+}
+
+/// Nothing changed: the second one hears what the first one did. The device is
+/// asked once for a join, whatever is shown.
+#[tokio::test]
+async fn who_comes_later_hears_what_still_holds() {
+    let (first, second, asked) = who_joins_later_hears(not_granted(), not_granted()).await;
+    assert_eq!(
+        (&first[..], &second[..]),
+        (&[WARNED.to_owned()][..], &first[..])
+    );
+    assert_eq!(asked, 1);
+}
+
+/// The input route can come and go with the capture (a portal's RemoteDesktop
+/// session). While the capture is opened again, the device would answer that
+/// nothing is reached. So a viewer who joins then is asked for at their first
+/// picture.
+#[tokio::test]
+async fn nobody_is_asked_for_while_the_capture_is_opened_again() {
+    let _s = test_serial();
+    let key = PipelineKey::FfmpegDc("TEST-5337-REOPEN");
+    let device = Device::new();
+    let (first, mut second) = (device.connects("first"), device.connects("second"));
+    second.listens().await;
+    let input = Input::is(answer(Reach::Full, "the portal's session"));
+    let owner = Pipeline::register(key, first.id);
+    tell_reach(&owner.inner, answer(Reach::Full, "the portal's session"));
+    let open = first.opens(&owner);
+    input.is_now(answer(Reach::None, "no input path"));
+    let follower = second.joins(key);
+    assert_eq!(second.input_answers().await, NOTHING, "the capture opens");
+    assert_eq!(input.was_asked(), 0);
+
+    input.is_now(answer(Reach::XwaylandOnly, "some windows"));
+    drop(open);
+    owner.on_frame();
+    shows(&owner);
+    assert_eq!(
+        second.input_answers().await,
+        ["xwayland_only: some windows"],
+        "their first picture"
+    );
+    drop((follower, owner));
+    second.hangs_up().await;
+}
+
+/// One person reloads the page. The device still has the old session, whose
+/// viewer is gone, and the new one shares its picture until that session ends
+/// and it takes the pump over. What it hears of its input is what its own open
+/// finds, as with no pump to share: an answer before that could be untrue by
+/// then, and the page would keep it.
+#[tokio::test]
+async fn a_page_loaded_again_hears_what_its_own_open_finds() {
+    let _s = test_serial();
+    let key = PipelineKey::FfmpegDc("TEST-5337-RELOAD");
+    let refused = || answer(Reach::None, "remote control was refused");
+    let gone = tests::lone_peer().await;
+    let _ = gone.close().await;
+    for (found, hears) in [
+        (answer(Reach::Full, "remote control is allowed"), None),
+        (refused(), Some("none: remote control was refused")),
+    ] {
+        let case = format!("then {:?}", found.reach);
+        let device = Device::new();
+        let old = device.connects("one person");
+        let mut new = device.connects("one person");
+        new.listens().await;
+        let input = Input::is(refused());
+        let owner = Pipeline::register(key, old.id);
+        owner.watch_owner_peer(&gone);
+        let early = new.joins(key);
+        owner.opened(Some(CaptureArm::Portal));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        shows(&owner);
+        drop(early);
+        let follower = new.joins(key);
+        shows(&owner);
+        tokio::time::sleep(MAY_COME_BACK).await;
+        assert_eq!(new.input_answers().await, NOTHING, "{case}: shares");
+
+        drop(owner);
+        device.ends(old);
+        drop(follower);
+        input.is_now(found);
+        let owner = Pipeline::register(key, new.id);
+        owner.opened(Some(CaptureArm::Portal));
+        let hears: Vec<&str> = hears.into_iter().collect();
+        assert_eq!(new.input_answers().await, hears, "{case}: takes over");
+        drop(owner);
+        new.hangs_up().await;
+    }
+}
+
+/// Two windows of one person, both there: the second one hears it too, once the
+/// first one is known not to be an old page.
+#[tokio::test]
+async fn two_windows_of_one_person_both_hear_how_far_the_input_reaches() {
+    let _s = test_serial();
+    let key = PipelineKey::FfmpegDc("TEST-5337-WINDOWS");
+    let device = Device::new();
+    let (one, mut other) = (device.connects("one person"), device.connects("one person"));
+    other.listens().await;
+    let _input = Input::is(answer(Reach::None, "no way in"));
+    let owner = Pipeline::register(key, one.id);
+    let follower = other.joins(key);
+    owner.opened(Some(CaptureArm::Portal));
+    shows(&owner);
+    tokio::time::sleep(MAY_COME_BACK).await;
+    assert_eq!(other.input_answers().await, ["none: no way in"]);
+    drop((follower, owner));
+    other.hangs_up().await;
+}
+
+/// Two answers, one after the other, before the page is there: it hears the
+/// newer one, and not the older one after it.
+#[tokio::test]
+async fn a_newer_answer_stops_the_older_one_on_its_way() {
+    let _s = test_serial();
+    let device = Device::new();
+    let mut viewer = device.connects("first");
+    session_notices::input_reaches(viewer.id, &answer(Reach::None, "no way in"));
+    session_notices::input_reaches(viewer.id, &answer(Reach::XwaylandOnly, "some windows"));
+    viewer.listens().await;
+    assert_eq!(
+        viewer.input_answers().await,
+        ["xwayland_only: some windows"]
+    );
+    viewer.hangs_up().await;
+}
+
+/// The page's control channel never took the answer. So it was not told, and the
+/// next pump the session is on tells it.
+#[tokio::test]
+async fn an_answer_that_never_went_out_is_told_again() {
+    let _s = test_serial();
+    let device = Device::new();
+    let mut viewer = device.connects_and_is_sent_for(Duration::from_millis(50), "first");
+    let no_way_in = answer(Reach::None, "no way in");
+    session_notices::input_reaches(viewer.id, &no_way_in);
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    viewer.listens().await;
+    assert_eq!(viewer.input_answers().await, NOTHING, "it gave up");
+    session_notices::input_reaches(viewer.id, &no_way_in);
+    assert_eq!(viewer.input_answers().await, ["none: no way in"]);
+    viewer.hangs_up().await;
+}
+
+/// A session's media task that ends late takes nothing from the one that was
+/// started after it.
+#[tokio::test]
+async fn an_older_media_tasks_end_leaves_the_newer_ones_notices() {
+    let _s = test_serial();
+    let device = Device::new();
+    let older = device.connects("first");
+    let _newer = SessionNotices::with_screen(older.id, &older.control_dc, |_| {});
+    drop(older);
+    session_notices::asking(device.only_id(), true);
+    assert_eq!(device.asking(), ["first"]);
+}
+
+/// The wiring, read from the source: a session's notices reach the screen, and
+/// its viewer's name is known before its media task runs.
+#[test]
+fn what_a_session_starts_with() {
+    let bare = |src: &str| src.split_whitespace().collect::<String>();
+    let notices = bare(include_str!("../session_notices.rs"));
+    let start = notices.find("pubfnstart(").expect("start");
+    let next = notices.find("pub(crate)fnwith_screen(").expect("after it");
+    let screen = "crate::peer::tell_the_screen(session,Some(arm),&rc_sessions);";
+    assert!(notices[start..next].contains(screen));
+    let peer = bare(include_str!("../peer.rs"));
+    let named = peer.find(
+        "letpair_facts=crate::media_pair_memory::PairFacts::named(session_id,&controller_name);",
+    );
+    let media = peer.find("None=>tokio::spawn(media_pump(");
+    assert!(media.is_some() && named.is_some() && named < media);
 }
 
 /// The dialog has been open for longer than the 10 s after which a silent owner
@@ -593,6 +900,73 @@ async fn past_the_dialogs_deadline_a_silent_owner_is_evicted_as_before() {
     assert!(registry().lock().unwrap().get(&key).is_none());
     assert_eq!(second.detached().await, DetachReason::PipelineClosed);
     drop((second, owner));
+}
+
+/// The person has answered, the open is back, and the pump hangs before its next
+/// picture. It waits for nobody any more: who comes then is not told to wait for
+/// the person and is not `asking`, and 10 s of silence later the pump is evicted
+/// as it always was. The same where a capture that ran was opened again; there
+/// nobody is `asking` once the open is back, because all of them saw the desktop
+/// before, and an open that was refused brings no picture to end a mark.
+#[tokio::test]
+async fn once_the_person_answered_a_silent_owner_is_evicted_as_before() {
+    let _s = test_serial();
+    let _input = Input::is(answer(Reach::Full, "uinput"));
+    let key = PipelineKey::FfmpegDc("TEST-5345-ANSWERED");
+    for again in [false, true] {
+        let device = Device::new();
+        let (first, second) = (device.connects("first"), device.connects("second"));
+        let owner = Pipeline::register(key, first.id);
+        if again {
+            owner.opened(Some(CaptureArm::Portal));
+            owner.on_frame();
+            shows(&owner);
+        }
+        let follower = second.joins(key);
+        let open = first.opens(&owner);
+        open(DIALOG);
+        owner.force_stale();
+        assert_eq!(device.asking(), ["first", "second"], "again: {again}");
+        drop(open);
+        if again {
+            assert_eq!(device.asking(), NOBODY, "they saw the desktop before");
+        } else {
+            owner.opened(Some(CaptureArm::Portal));
+            assert_eq!(device.asking(), ["second"], "until the first picture");
+        }
+
+        let asking = device.asking();
+        let mut third = device.connects("third");
+        third.listens().await;
+        let late = third.joins(key);
+        assert_eq!(device.asking(), asking, "again: {again}: who comes now");
+        assert!(!third.hears("rc:media-waiting").await, "again: {again}");
+        owner.force_stale();
+        let fourth = device.connects("fourth");
+        let joined = try_join(key, sink(fourth.id), 60).is_some();
+        assert!(!joined, "again: {again}: the owner is dead");
+        third.hangs_up().await;
+        drop((late, follower, owner));
+    }
+}
+
+/// One person reloads the page more than 10 s into the dialog. The new session
+/// takes the desktop's request over at once, as it always did. Had it waited
+/// with its own old session, an answer in the next seconds would go to that one,
+/// and the person would be asked again as it ends.
+#[tokio::test]
+async fn a_page_loaded_again_late_in_the_dialog_takes_the_wait_over() {
+    let _s = test_serial();
+    let key = PipelineKey::FfmpegDc("TEST-5345-RELOAD");
+    let device = Device::new();
+    let (old, new) = (device.connects("one person"), device.connects("one person"));
+    let owner = Pipeline::register(key, old.id);
+    let open = old.opens(&owner);
+    open(DIALOG);
+    owner.force_stale();
+    let entered = join_or_own(key, new.id, || sink(new.id), 60);
+    assert!(matches!(entered, Entered::Owner(_)));
+    drop((entered, open, owner));
 }
 
 /// Any other wait, and no word at all, leave a silent owner to its eviction.
