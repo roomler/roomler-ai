@@ -3149,6 +3149,24 @@ mod tests {
         assert_eq!(host.rebuilds_by(600).await, [60]);
     }
 
+    /// #5336 — a plane that was never bound is left alone: the first bind reads
+    /// the list itself, and a computer whose direct path is switched off has
+    /// none to come.
+    #[tokio::test(start_paused = true)]
+    async fn a_plane_that_was_never_bound_follows_no_address() {
+        let plane = CarrierPlane::new();
+        let lan = lan_follow::Lan {
+            worth: LanHost::addresses(&[5]),
+            other: vec![],
+        };
+        plane.follow_change(&lan);
+        let st = plane.lock();
+        assert!(
+            !st.rebuilding && st.follow.waits.is_none(),
+            "it asks for one"
+        );
+    }
+
     /// #5336 — a new address binds the sockets anew at once, and one time for
     /// all organisations; the control connection has no part in it.
     #[tokio::test(start_paused = true)]

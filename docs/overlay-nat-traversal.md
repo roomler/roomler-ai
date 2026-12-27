@@ -496,7 +496,7 @@ cascade's guarantees while replacing its reactive counters:
   |---|---|
   | its address changes, the old one gone first or with it | move at once |
   | the new one comes first, and the old one goes later | move 10 s after the old one went |
-  | an address comes, and there is no socket at all | are bound: at once after a start without a network, and 5 s behind the resume's own bind when that one found no address |
+  | an address comes, and there is no socket at all | are bound: at once after a start without a network, and 5 s behind the resume's own bind when that one found no address. If the address stood there without a socket before the sleep, 10 s after it came: a cable that comes a moment later is in the same bind |
   | its address goes, and the same one comes back, with no other one in between | stay: Linux compares a bound address by its value, so the socket works again |
   | it only gains one: a cable beside the Wi-Fi, a card for a cluster's pods, a failover address | stay. The new one gets its socket with the next control connection (`CarrierPlane::follow_lan`), as before |
   | containers, services, VPN clients and IPv6 addresses come and go | stay |
