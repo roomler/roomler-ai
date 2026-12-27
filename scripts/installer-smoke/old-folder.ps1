@@ -454,8 +454,9 @@ $open = [IO.File]::Open("$f\wintun.dll", 'Open', 'Read', 'Read')
 try { Update 'old-4-open' $next; Test-Kept 'old-4-open' $before } finally { $open.Close() }
 
 # Our program never waits long for another program that has a file open: the step has 60 s,
-# and its launcher answers after 90 s, for which the step is suspended here. After 150 s
-# the cell closes the file itself, which is a failure.
+# and its launcher answers after 90 s, for which the step is suspended here, once it has
+# come to the file and not before: a step suspended on its way there shows nothing. After
+# 150 s the cell closes the file itself, which is a failure.
 Add-Type -TypeDefinition @'
 using System; using System.ComponentModel; using System.Runtime.InteropServices; using System.Threading;
 namespace Smoke {
@@ -472,6 +473,7 @@ namespace Smoke {
     IntPtr file;
     public bool Late { get; private set; }
     public string Asked { get; private set; }
+    public DateTime AskedAt { get; private set; }
     public Busy(string path, int seconds, int level) {
       for (int i = 0; i < 256; i++) Marshal.WriteByte(memory, i, 0);
       file = CreateFileW(path, 0x80000000, 7, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
@@ -487,6 +489,7 @@ namespace Smoke {
     void Note() {
       lock (gate) {
         if (file == IntPtr.Zero || Asked != null) return;
+        AskedAt = DateTime.UtcNow;
         Asked = String.Format("the step came to it after {0:n0} s", (DateTime.UtcNow - since).TotalSeconds);
       }
     }
@@ -505,14 +508,20 @@ function Update-Busy([string]$label, [string]$msi, [string]$file, [int]$most, [i
   $busy = [Smoke.Busy]::new("$f\$file", 150, $Level)
   $watch = if ($Suspended) {
     Start-ThreadJob {
+      $busy = $using:busy
       $end = [DateTime]::UtcNow.AddSeconds(150)
       while ([DateTime]::UtcNow -lt $end -and -not $step) {
         $step = Get-CimInstance Win32_Process -Filter "Name='roomlerd.exe'" | Where-Object { $_.CommandLine -like '*clean-old-folder*' } | Select-Object -First 1
-        if (-not $step) { Start-Sleep -Milliseconds 500 }
+        if (-not $step) { Start-Sleep -Milliseconds 50 }
       }
       if (-not $step) { return 'the step was never seen' }
       $p = Get-Process -Id $step.ProcessId
-      if ([Smoke.Native]::NtSuspendProcess($p.Handle)) { return 'the step was not suspended' }
+      $handle = $p.Handle
+      $seen = [DateTime]::UtcNow
+      while (-not $busy.Asked -and -not $p.HasExited -and [DateTime]::UtcNow -lt $end) { Start-Sleep -Milliseconds 20 }
+      if (-not $busy.Asked) { return 'the step was seen and never came to the file' }
+      if ([Smoke.Native]::NtSuspendProcess($handle)) { return 'the step was not suspended' }
+      'the step was seen {0:n0} ms before it came to the file, and suspended {1:n0} ms after' -f ($busy.AskedAt - $seen).TotalMilliseconds, ([DateTime]::UtcNow - $busy.AskedAt).TotalMilliseconds
       if ($p.WaitForExit([int][Math]::Max(1, ($end - [DateTime]::UtcNow).TotalMilliseconds))) { return 'ended' }
       $p.Kill(); 'the step was ended by this cell'
     }
@@ -524,9 +533,10 @@ function Update-Busy([string]$label, [string]$msi, [string]$file, [int]$most, [i
   if ($busy.Late) { Add-Wrong "${label}: the update did not end within 150 s" }
   elseif ($took -gt $most) { Add-Wrong "${label}: the update took $took s, want at most $most s" }
   if ($watch) {
-    $end = Receive-Job $watch -Wait -AutoRemoveJob
-    Write-Host "${label}: the suspended step: $end"
-    if ($end -ne 'ended') { Add-Wrong "${label}: $end" }
+    $end = @(Receive-Job $watch -Wait -AutoRemoveJob)
+    Write-Host "${label}: the suspended step: $($end -join '; ')"
+    if ($end[-1] -ne 'ended') { Add-Wrong "${label}: $($end -join '; ')" }
+    if ($took -lt 85) { Add-Wrong "${label}: the update took $took s, so the step was not held for its launcher's 90 s" }
   }
   $answer = @(Select-String -LiteralPath (Join-Path $logDir "$label.log") -SimpleMatch 'CustomAction CleanOldFolder returned')
   if ($answer) { Add-Wrong "${label}: the step did not answer 0: $($answer[0].Line)" }
