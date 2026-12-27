@@ -477,7 +477,7 @@ fn build_status(query: &[u8], qend: usize, rcode: u8) -> Vec<u8> {
 /// Relay a non-overlay query to the upstream resolver and return its reply.
 /// 3 s timeout so a dead upstream can't wedge the per-query task.
 async fn forward_upstream(query: &[u8], upstream: SocketAddr) -> Option<Vec<u8>> {
-    let sock = UdpSocket::bind(("0.0.0.0", 0)).await.ok()?;
+    let sock = UdpSocket::bind(upstream::asked_from(upstream)).await.ok()?;
     sock.send_to(query, upstream).await.ok()?;
     let mut buf = vec![0u8; 1500];
     let n = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf))
@@ -2212,6 +2212,9 @@ mod scdns {
             && answer.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
     }
 }
+
+/// #5315 — which nameserver the resolver forwards to, and never itself.
+pub(super) mod upstream;
 
 #[cfg(test)]
 mod tests {

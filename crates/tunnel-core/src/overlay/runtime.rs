@@ -2558,11 +2558,11 @@ impl OverlayRuntime {
         // P5/Phase2 DNS. Compute the upstream once — the resolver's forward target
         // AND (when MagicDNS is off) the exit-DNS catch-all target. `dns_magic` is
         // the normalised suffix, `None` when MagicDNS is off.
-        let dns_upstream = network
-            .nameservers
-            .iter()
-            .find_map(|s| dns::parse_upstream(s))
-            .unwrap_or_else(|| SocketAddr::from(([1, 1, 1, 1], 53)));
+        // #5315 — the organisation's first nameserver, unless that is this device's
+        // own resolver: a query forwarded there came back to it without end. A Mac
+        // that hands port 53 over keeps it: its resolver is on ports of its own, and
+        // port 53 of the address stays the organisation's DNS server.
+        let dns_upstream = dns::upstream::of(&network, self_v4, tun.dns_hand_over().is_some());
         let dns_magic: Option<String> = network
             .magic_domain
             .as_deref()
