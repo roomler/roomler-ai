@@ -557,6 +557,7 @@ pod looks at those right after it, at its boot, before it listens, and each minu
 | None of these, and the room's media claim names a process that runs, or may | Left. A claim of a process that is gone does not count, nor one of the process that ran on this very pod before |
 | None of these and no such claim: a call that nobody joined, or an older client's session, of a pod that is gone | Ended, with `room:call_ended`, its stats record closed as `stale_reset` |
 | Redis does not answer | All of these are left, with a warning. The next minute's run asks again, until Redis answers |
+| Somebody is back while the claims are read | Left: who holds the call is read again behind them. A person whose old session is still open is not counted anew, so the count, which the end compares, does not show them |
 
 What a roll is for the people in a call:
 
@@ -573,8 +574,10 @@ pods at once, a person who came back, an orderly stop, a run cut between its wri
 under way and a start not yet joined, and a live pod right after both stores were away. And a
 pod that starts (#5328): beside a call that goes on, after a pod long dead, after one that died
 seconds ago, in a roll of the pod everybody is on and in one of both pods, with nobody back and
-somebody new, with a session that names no connection, with each kind of media claim, with a
-Redis that does not answer, after a call emptied seconds ago, and after one began.
+somebody new, with a session that names no connection, with each kind of media claim, one of a
+pod that is only silent among them, with a Redis that does not answer or answers late while
+somebody comes back, after a call emptied seconds ago, and after one began; and what the room
+hears of a call that ends.
 
 ### Who may use `media:*`: the participants of the call
 

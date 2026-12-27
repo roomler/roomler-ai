@@ -49,7 +49,9 @@ const STALE: &str = "stale_reset";
 /// What it cannot know it does not end: while the directory does not answer,
 /// every such call stays, and the next minute's run asks again. Each end
 /// compares the call and the count it read, so a person who is new in the call
-/// by then keeps it. Returns how many this pod ended.
+/// by then keeps it. One who is back is not counted anew while their old
+/// session is open, so who holds the calls is read again behind the claims,
+/// whose answer can take seconds. Returns how many this pod ended.
 pub async fn end_calls_nobody_carries(state: &ConferenceState) -> anyhow::Result<u64> {
     let calls = calls_without_a_process(state).await?;
     if calls.is_empty() {
@@ -59,9 +61,14 @@ pub async fn end_calls_nobody_carries(state: &ConferenceState) -> anyhow::Result
         let left = calls.len();
         anyhow::anyhow!("{left} calls no process answers for stay, their media claim unread: {e}")
     })?;
+    let still = calls_without_a_process(state).await?;
+    let still: HashSet<ObjectId> = still.into_iter().map(|call| call.room_id).collect();
     let mut ended = 0;
     for call in calls {
-        if carried.contains(&call.room_id) || state.room_manager.has_room(&call.room_id) {
+        if carried.contains(&call.room_id)
+            || state.room_manager.has_room(&call.room_id)
+            || !still.contains(&call.room_id)
+        {
             continue;
         }
         let this_call = doc! {
