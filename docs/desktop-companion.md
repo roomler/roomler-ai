@@ -2138,9 +2138,9 @@ flowchart LR
     have no daemon to ask (§10.8.1), and the question is said to have no surface.
   - Any other refusal of launchd's, an owner of the console that is not a person, a person who has left
     since, and a daemon that is not root open nothing either.
-  - The app stays until that person quits it or logs out. macOS itself opens it again at their next
-    login when "Reopen windows when logging back in" was ticked at the log-out, with its main window and
-    the tour (#5339). An update stops only the app of the person at
+  - The app stays until that person quits it or logs out. macOS opens it again at their next log-in
+    only if they opened its main window themselves meanwhile (#5339, §10.11).
+    An update stops only the app of the person at
     the screen, so one that was opened for somebody else stays on the old version until then.
 - **Right after a login launchd takes no start yet.** The screen is the person's 0.4 to 1.5 s before launchd
   knows the app's job (four logins read on macOS 15.7.7, 2026-12-27). For most of that it answers 125 (`Domain does not
@@ -2350,7 +2350,7 @@ How that reaches the running companion depends on the platform:
 | Platform | What opening the app again does | What the companion hears |
 |---|---|---|
 | Windows, Linux | starts a second process, which the single-instance plugin ends after it forwards its arguments to the running one | the plugin's callback (`agents/roomler-desktop/src/main.rs:108`): `a second launch` |
-| macOS | starts nothing: AppKit hands the running app a **reopen** (`applicationShouldHandleReopen`). That is a double-click in Finder or Launchpad, Spotlight, or `open -a`. `LSUIElement` gives the app no Dock tile to click | `RunEvent::Reopen`, matched by `reopened` (`main.rs:289`) and handled by `reopen` (`:306`): `a reopen shows …` |
+| macOS | starts nothing: AppKit hands the running app a **reopen** (`applicationShouldHandleReopen`). That is a double-click in Finder or Launchpad, Spotlight, `open -a`, or a click on its Dock icon, which it has while it runs (§10.11) | `RunEvent::Reopen`, matched by `reopened` (`main.rs:296`) and handled by `reopen` (`:313`): `a reopen shows …` |
 
 Until #3941 the companion had no handler for the reopen. It ran with `.run(context)`, whose
 callback does nothing, so on a Mac the menu-bar icon was the only way back to the window.
@@ -2358,7 +2358,7 @@ callback does nothing, so on a Mac the menu-bar icon was the only way back to th
 ```mermaid
 flowchart LR
     W["Windows, Linux:<br/>a second process"] --> SI["the single-instance callback<br/>decide_second_instance(its arguments)<br/>log: a second launch"]
-    M["macOS: Finder, Launchpad,<br/>Spotlight, open -a"] --> RO["RunEvent::Reopen → reopen<br/>decide_reopen: no argument<br/>log: a reopen shows …"]
+    M["macOS: Finder, the Dock,<br/>Launchpad, Spotlight, open -a"] --> RO["RunEvent::Reopen → reopen<br/>decide_reopen: no argument<br/>log: a reopen shows …"]
     SI --> O["show_main_window → open_window<br/>route to the view, if any;<br/>show; focus"]
     RO --> O
 ```
@@ -3392,6 +3392,78 @@ title bar's container and the title bar.
   after every change. On published 0.4.236, the version that ended, with its updates turned off,
   the same ten changes gave the same. The change removes the guess the frames point to; its
   field cell is the same sequence on a build that carries it.
+
+### 10.11 At the next log-in on a Mac: only an app the person opened comes back (#5339)
+
+At a log-out macOS notes the apps that run, and at the next log-in it opens them again where
+"Reopen windows when logging back in" was ticked. It ticks that box itself, and it starts them with
+no argument. So an app that a root daemon had opened for one question (§10.4) was there again at
+that person's next log-in as if they had opened it, with its main window and the Welcome tour. Read
+on 0.4.262 on macOS 15.7.7, twice; with the box unticked it stayed away.
+
+Now the app tells macOS whether it may come back:
+
+| How the app was started | At the next log-in, with the box ticked |
+|---|---|
+| for a question or a banner, and the person has not opened its main window since | it stays away: the app said `disableRelaunchOnLogin` |
+| for a question or a banner, and the person has opened its main window since | macOS opens it again: the app said `enableRelaunchOnLogin` |
+| by the person | macOS opens it again, as before. The app says nothing |
+| by launchd: the login item, or the daemon's `launchctl kickstart` | launchd starts it, as before, and macOS does not. AppKit itself holds back an app that LaunchServices did not start |
+
+With the box unticked macOS opens nothing again, whatever the app said.
+
+```mermaid
+flowchart LR
+    S([the app starts]) -->|"for a question<br/>or a banner"| N["held back<br/>disableRelaunchOnLogin"]
+    S -->|"any other start"| M["macOS decides<br/>by its box"]
+    N -->|"the person opens<br/>the main window"| T["macOS decides again<br/>enableRelaunchOnLogin"]
+    N -->|"another question,<br/>a login start"| N
+```
+
+| Piece | Where | What |
+|---|---|---|
+| which start is for a question | `for_a_prompt`, `agents/roomler-desktop/src/first_run.rs:341` | `--for-prompt`, or a start with no argument that asked the daemon and found something to show (§10.6). That is so whoever made that start: launchd at a log-in, macOS, or a person who opens the app while a question waits. A `--view=` beside it shows the window, so that start is not. Read once, in `setup` (`main.rs:251`) |
+| the person opens the main window | `opened_by_the_person`, `agents/roomler-desktop/src/relaunch.rs:42` | called where the window is shown for them: `show_window` (`tray.rs:554`: the menu-bar icon, Device status, Onboarding…, Welcome tour…, and a Start recording that was refused), `check_updates` (`tray.rs:603`), and `show_main_window` (`main.rs:275`: the app opened again from the Finder, Spotlight or the Dock, or by a second launch, §10.7) |
+| what is not that | `panels.rs` | the question's window, the banner, and the main window in the question's place where the prompt cannot be made (#2815). Nor is the tour while it is held back (§10.6), another question that reaches a running app, or Open Roomler…, which opens the browser |
+| the decision | `next`, `relaunch.rs:109` | from where the app stands and what happened: the new stand, and what macOS is told, if anything |
+| the call | `tell_macos`, `relaunch.rs:56`, by `note`, `:143` | on the main thread, where every such event is taken in its order. One log line each: `macOS is told not to open this app again at the next log-in (#5339)` and `macOS is told to decide again whether it opens this app at the next log-in (#5339)` |
+
+- ⚠️ **Each call is made once at most, and the second only after the first.** AppKit counts them up
+  and down for the life of the process, and one `enableRelaunchOnLogin` too many raises
+  `Unbalanced call to enableRelaunchOnLogin`, which ends the app. Only `next` says when.
+- **An app that is quit and started again** is a new process with a count of 0. The new start alone
+  decides.
+- **A forced quit.** By Apple's words (`NSApplication.h`) the app may be opened again "if the app was
+  running at the time the user logged out" and the count is 0. One that was quit, or forced to, does
+  not run then, whatever it had said.
+- **A restart or a shutdown of the Mac** goes by the same count: Apple's words for an installer are to
+  hold the app back right before the restart it asks for, because "if the user later restarts for
+  another reason, then your app should be brought back". Neither this nor the forced quit was tried
+  in the lab. After a loss of power there is no log-out, and Apple says nothing about it.
+- **The daemon opens the app only when it finds none of that person's (§10.4).** If one comes up in
+  between, macOS hands that one a reopen without the argument, and the app takes it for the person's.
+- **The app is in the Dock while it runs, whatever its bundle says.** `LSUIElement` is read at the
+  launch: the app starts with no Dock icon and no menu bar. As soon as it has finished launching, the
+  window library asks for the ordinary policy (tao 0.35.3: `launched`,
+  `tao-0.35.3/src/platform_impl/macos/app_state.rs:285`, with `Regular` from `app_delegate.rs:106`),
+  and nothing in `agents/roomler-desktop` asks for another. So it has a Dock icon, a place in the app
+  switcher and a full menu bar. The daemon's own process does ask, for `Accessory`, and stays out
+  (`agents/roomlerd/src/indicator/mac.rs:643`). That policy may keep an app from being opened again too:
+  the login window has a message `is UI Element app, setting relaunch to NO`. Not tried. It would also
+  change how the question's window comes to the front, and was left for a change of its own.
+- **Other systems:** no change. There the app tells nobody anything about the next log-in.
+- **Tested** on every system, in `relaunch_tests` and in `tray::tests`, with a test in macOS's place:
+  the decision cell by cell and in every order, which starts are for a question, a launch forwarded to
+  a running app, the tray's two roads, and on Linux the question's own window. They run where
+  `first_run::tests` do (§10.7). On a real Mac the app itself is opened as the root daemon opens it, and
+  then by the person, and what macOS holds of it is read (`lsappinfo`,
+  `LSPersistenceSuppressRelaunchAtLogin`): `tests/relaunch_on_a_mac.rs`, in "macOS overlay compile
+  check", step "The companion on a real Mac: what macOS holds of an app opened for a question (#5339)".
+  macOS shows whether the count is 0, never the count. No test logs anybody out.
+- **Field cells:** a one-row Mac and a person with no login item of the app, "Reopen windows when
+  logging back in" ticked. A question is answered, they log out and in, and no Roomler window and no
+  app is there; the same steps on 0.4.262 show the main window and the tour. An app they opened, or
+  whose window they opened after the question, is there again.
 
 ## 11. Testing it
 

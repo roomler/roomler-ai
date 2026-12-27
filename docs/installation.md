@@ -4761,7 +4761,7 @@ entries of its own, to grant again.
 
 | | |
 |---|---|
-| `/Applications/Roomler.app` | the **menu-bar companion** — status, routes, and the permissions panel. `LSUIElement`, so no Dock tile. The only Roomler icon you should see |
+| `/Applications/Roomler.app` | the **menu-bar companion** — status, routes, and the permissions panel. It has a Dock icon while it runs ([desktop-companion.md](desktop-companion.md) §10.11). The only Roomler icon you should see |
 | `/Library/Roomler/roomlerd.app` | the daemon. A background service with nothing to launch, so it is deliberately NOT in `/Applications`; still a bundle, because TCC attributes the two permissions to a bundle identity |
 | `/usr/local/bin/roomler` | the CLI (a small shim onto the daemon's own command surface) |
 | `/usr/local/bin/roomlerd` | the daemon on PATH, for `roomlerd enroll` / `--version` — a symlink into the bundle, not a second copy |
