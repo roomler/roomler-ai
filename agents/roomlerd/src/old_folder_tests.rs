@@ -634,6 +634,9 @@ fn the_persons_own_files_are_never_opened() {
         .zip(&held)
         .filter_map(|(name, held)| held.was_opened().then_some(name))
         .collect();
+    // Let go before anything can end the test: the folder's own removal would
+    // wait for them.
+    drop(held);
     assert_eq!(opened, [""; 0]);
     let (case, line) = ended.expect("the step ends");
     let mut want: Vec<&str> = LIBRARIES.into_iter().chain(mine).collect();
