@@ -26,6 +26,8 @@
 ///   start one, so no. Anywhere else the server is a real one that `/proc` does
 ///   not name (a display manager's Xorg, one outside this container), so yes.
 /// - No `DISPLAY`: there is nothing to connect to, and so nothing to start.
+/// - The daemon's own virtual desktop: no compositor starts a server for that
+///   display, also while its Xvfb is down.
 #[cfg(all(
     target_os = "linux",
     any(feature = "enigo-input", feature = "scrap-capture")
@@ -35,6 +37,9 @@ pub(crate) fn connect_starts_none(kind: impl FnOnce() -> String) -> bool {
     let Some(display) = var("DISPLAY") else {
         return true;
     };
+    if crate::virtual_desktop::active() {
+        return true;
+    }
     let runs = |number: &str| serves(number, |program| program.starts_with('X'));
     display_number(&display).is_some_and(runs)
         || !on_wayland(

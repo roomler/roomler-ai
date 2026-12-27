@@ -279,9 +279,10 @@ mod x11_idle {
     }
 
     /// Open the clock where there is none, `tried` at most every [`RETRY`].
-    /// Not at an Xwayland, which knows only the input of its own windows, and
-    /// which the connection could be what starts (#2029). That is asked of
-    /// logind, which can hang: only the sampler's own thread calls this.
+    /// Not at an Xwayland: one knows at most the input of its own windows (23.2
+    /// has no idle clock at all), and the connection could be what starts it
+    /// (#2029). That is asked of logind, which can hang: only the sampler's own
+    /// thread calls this.
     pub fn follow(tried: &mut Option<Instant>) {
         let is_open = IDLE.lock().unwrap_or_else(|p| p.into_inner()).is_some();
         if is_open || tried.is_some_and(|t| t.elapsed() < RETRY) {

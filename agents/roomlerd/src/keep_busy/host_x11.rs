@@ -46,6 +46,12 @@ const SETTLE_POLL: Duration = Duration::from_millis(2);
 pub const GRANULE_US: u64 = 2_000;
 /// Retry a failed connect no faster than this.
 const RECONNECT_EVERY: Duration = Duration::from_secs(5);
+/// After "it is an Xwayland" by the rule, which asks `/proc` and logind on the
+/// thread that moves the pointer.
+const XWAYLAND_EVERY: Duration = Duration::from_secs(30);
+/// After the server itself said so: this connect may have started it, and one
+/// that a compositor ends when idle would be started again by the next (#2029).
+const XWAYLAND_MET_EVERY: Duration = Duration::from_secs(600);
 /// How stale the session facts (logind) may get while keep busy runs.
 const SESSION_EVERY: Duration = Duration::from_secs(2);
 /// How often a missing session is looked for again.
@@ -322,7 +328,8 @@ impl X11Host {
         }
     }
 
-    /// The connection, (re)opened at most every [`RECONNECT_EVERY`]. An X
+    /// The connection, (re)opened at most every [`RECONNECT_EVERY`], and later
+    /// where it is an Xwayland ([`XWAYLAND_EVERY`], [`XWAYLAND_MET_EVERY`]). An X
     /// server restarts with every login, so a dead connection is dropped and
     /// opened again rather than kept.
     fn conn(&mut self) -> Result<&Conn, NoDisplay> {
@@ -362,7 +369,12 @@ impl X11Host {
                         tracing::debug!(error = %e, "keep-busy: no X display");
                     }
                     self.no_display = why;
-                    self.next_connect = Some(now + RECONNECT_EVERY);
+                    let wait = match why {
+                        NoDisplay::Xwayland if xwayland => XWAYLAND_EVERY,
+                        NoDisplay::Xwayland => XWAYLAND_MET_EVERY,
+                        _ => RECONNECT_EVERY,
+                    };
+                    self.next_connect = Some(now + wait);
                     return Err(why);
                 }
             }
@@ -609,7 +621,7 @@ mod tests {
     }
 
     /// #2029 — an X11 session ends while keep busy is on, and a Wayland one
-    /// begins on the same display: the next try, 5 s later, asks logind again
+    /// begins on the same display: the next try asks logind again
     /// and does not connect, though the daemon's environment still says X11.
     #[test]
     fn keep_busy_lets_a_wayland_session_after_an_x11_one_be() {
