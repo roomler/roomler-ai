@@ -216,7 +216,7 @@ every drain whose read walk was refused added one, and the next record reported 
 
 | Arm | Today | After |
 |---|---|---|
-| per-Machine (`install_cleanup.rs:1142-1182`) | `exists()`, then `remove_dir_all` of both segments' `service-logs` | `HeldPath::base(machine_program_data())`, `walk(["roomler", segment])`, `remove_tree("service-logs", dry_run)` |
+| per-Machine (`install_cleanup.rs:1149-1188`) | `exists()`, then `remove_dir_all` of both segments' `service-logs` | `HeldPath::base(machine_program_data())`, `walk(["roomler", segment])`, `remove_tree("service-logs", dry_run)` |
 | per-user (`:990-1032`, `:1042-1060`) | each tree checked by path, then removed by path | for each of the four trees: `HeldPath::base(profile)`, `walk(["AppData", area, "roomler"])`, `remove_tree(segment, dry_run)`. The walk that finds no link is the walk whose handles delete; `link_below` and `link_inside` leave this arm |
 | the vacated install folder (`:349-425`) | `link_component`, then `remove_file` and `remove_dir` by path | `HeldPath::base(<the install root's parent>)` (`machine_program_files()` for a per-Machine install; for a per-User one, the profile from `profile_of_account(own SID)` and `AppData\Local\Programs`), `walk`, `remove_file` per product file, `remove_empty_dir`. The running-exe guard stays |
 
@@ -271,8 +271,8 @@ the service host, the SYSTEM worker, `netd`, the per-Machine package's steps), a
 | the panic file (`:1119-1140`) | `fs::write` | the hook keeps the `Arc<HeldPath>`: `write_file("panic-<pid>-<ts>.log", ..)` |
 | the stderr file (`:810-816`) | `OpenOptions`, create and append | `append_file(name, Seal::Readable)` |
 | the encoder caps cache (`agents/roomlerd/src/encode/caps_cache.rs:339-375`, its path `:183-187`) | `create_dir_all`, `fs::write(tmp)`, `fs::rename` | `write_file(FILE_NAME, ..)`; its readers read with `read_file` |
-| the install outcome (`agents/roomlerd/src/post_install.rs:243-245`, `:291-350`) | `create_dir_all`, `fs::write` | `write_file("last-install.json", ..)` |
-| the wedged MSI log (`post_install.rs:1119-1136`) | `fs::rename` to `.prev`, `fs::copy` | `rename_file("msi-wedged.log", held, "msi-wedged.prev.log", true)`, then `write_file` of the copy, read from SYSTEM's own staging |
+| the install outcome (`agents/roomlerd/src/post_install.rs:250-252`, `:298-357`) | `create_dir_all`, `fs::write` | `write_file("last-install.json", ..)` |
+| the wedged MSI log (`post_install.rs:1138-1155`) | `fs::rename` to `.prev`, `fs::copy` | `rename_file("msi-wedged.log", held, "msi-wedged.prev.log", true)`, then `write_file` of the copy, read from SYSTEM's own staging |
 | the update-attempt marker (`agents/roomlerd/src/updater.rs:249-251`, `:261-291`) | `create_dir_all`, `fs::write` | `write_file("update-attempt", ..)` |
 
 The uploader's verdicts ledger (`crash-verdicts.txt`) is a `service-logs` writer too, and P1's since the review
@@ -287,7 +287,7 @@ above).
 **As built in P3a ([#4872](https://github.com/gjovanov/roomler-ai/pull/4872)):**
 
 - Each writer of the machine folder or its parent holds its folder with `HeldPath::machine_owned(base, target, seal)`
-  (`crates/agent-core/src/machine_tree/held.rs:485`): `machine`'s walk from an explicit base (the machine's
+  (`crates/agent-core/src/machine_tree/held.rs:596`): `machine`'s walk from an explicit base (the machine's
   `%ProgramData%`, or a test's stand-in). It reads the owner of the parent and of the machine folder through their
   handles, and refuses one that is not an administrator's (`Why::Foreign`) before anything is made, sealed, moved or
   written. A folder on the way that is not there is made with the writer's seal. A removal walks with
@@ -308,9 +308,9 @@ above).
 - A save's close moves what it keeps aside below the machine folder it holds (`kept_by`,
   `crates/agent-core/src/machine_tree.rs:5526`; `rename_below`, `:5550`): each entry is opened as itself below its
   own folder, reached by a walk, and renamed through its handle relative to the machine folder's handle, never over
-  an entry already there (`HeldPath::rename_entry_where_none_is`, `crates/agent-core/src/machine_tree/held.rs:960`).
+  an entry already there (`HeldPath::rename_entry_where_none_is`, `crates/agent-core/src/machine_tree/held.rs:1112`).
   The machine folder is held by the keep-aside's own walk (`HeldPath::machine_for_the_keep_aside`,
-  `crates/agent-core/src/machine_tree/held.rs:505`): it never follows a link and makes nothing, and it alone holds a
+  `crates/agent-core/src/machine_tree/held.rs:616`): it never follows a link and makes nothing, and it alone holds a
   machine folder or a parent owned by an account that is not an administrator. Every other writer's walk refuses
   such a folder. So what such a folder holds that was not the machine's is kept aside too, as the keep-aside by path
   kept it before P3b: the closes are written back as found, and the check refuses the tree. A walk that is refused
@@ -420,7 +420,7 @@ above).
   that open access, as at a folder whose DACL keeps Administrators out, the take opens the entry once more as an
   elevated administrator may open it to take it: with backup intent, while the right to restore files and directories
   is in effect on the take's own thread alone, for that one open alone; the process's token is left as it is
-  (`HeldPath::open_any_below_to_take`, `crates/agent-core/src/machine_tree/held.rs:1370`; `restoring`, `:1498`). That
+  (`HeldPath::open_any_below_to_take`, `crates/agent-core/src/machine_tree/held.rs:1570`; `restoring`, `:1705`). That
   open, like every open below a held folder, opens a link as the link, never what it leads to, and checks the entry's
   final path. A thread that already acts as another account is refused it. Where the process does not hold the right,
   as where a policy takes it from Administrators, the take fails with a warning, and the look stops Setup (above).
@@ -447,7 +447,7 @@ above).
     still rename or replace what the parent holds, or change the machine folder;
   - whether the look before the token may open the entry, judged for this process against that state itself, never
     by an open of a state the close will still change (`the_look_may_open`,
-    `crates/agent-core/src/machine_tree/held.rs:1610`).
+    `crates/agent-core/src/machine_tree/held.rs:1817`).
 
   Where either refuses any state, or the entry cannot be read again, Setup stops before the token
   (`NotTaken::OwnerOnly`, `crates/agent-core/src/machine_tree.rs:1543`; `untaken_before_the_token`,
@@ -472,7 +472,7 @@ above).
 - A walk below a held folder reads that folder's own listing when an open of a name is refused access: a name the
   listing shows as a reparse point is refused as a link, as a link the process may open is, by every step of a walk
   and by the opens of the takes and the seal (`HeldPath::as_listed`,
-  `crates/agent-core/src/machine_tree/held.rs:1433`; `open_any_below`, `:1336`). A listing that cannot be read
+  `crates/agent-core/src/machine_tree/held.rs:1640`; `open_any_below`, `:1534`). A listing that cannot be read
   leaves the system's answer as it is.
 - A DACL write that a take or a seal makes in the tree changes nothing that a junction or a directory symbolic link
   inside it leads to: what such a link leads to keeps its owner and DACL after each of Setup's steps before the
@@ -483,7 +483,7 @@ above).
 | the SystemContext attempt record (`agents/roomlerd/src/win_service/system_context_attempt.rs:158-162`, `:214-233`) | `create_dir_all(parent)`, `create_fresh(tmp)`, `seal_new_record`, `fs::rename` | `HeldPath` on the machine parent, `write_file(.., Seal::Readable)` |
 | the machine attention file (`crates/agent-core/src/notify.rs:123-166`, `:218-229`, `:315-319`, `:339-349`) | `create_dir_all`, `fs::write`, `remove_file` | `write_file` and `remove_file`, `Seal::Readable`; a person's own attention file in their profile is unchanged |
 | the companion's launch marker (`agents/roomlerd/src/companion/launch_once.rs:153-222`, `:248-277`, `:572`) | `create_dir_all`, `create_new`, `remove_file` | `write_file_new` (the first one wins, as `create_new` does today), `remove_file`, `Seal::Private` |
-| the peer-presence lock (`agents/roomlerd/src/system_context/peer_presence.rs:75-79`, `:177-251`, `:256-287`) | `create_dir_all`, `fs::write`, `remove_file` | `HeldPath::base(machine_program_data())` and `sealed_dir(<its folder>, Seal::Readable)`, then `write_file` and `remove_file`; its reader (`app.rs:8044`) reads through the same `HeldPath` (D4). Decided in P3a: the path stays, behind `HeldPath`; a worker running as SYSTEM writes it, and a worker that is not SYSTEM no longer does (nothing has decided on the lock since 0.3.0-rc.7) |
+| the peer-presence lock (`agents/roomlerd/src/system_context/peer_presence.rs:75-79`, `:177-251`, `:256-287`) | `create_dir_all`, `fs::write`, `remove_file` | `HeldPath::base(machine_program_data())` and `sealed_dir(<its folder>, Seal::Readable)`, then `write_file` and `remove_file`; its reader (`app.rs:8299`) reads through the same `HeldPath` (D4). Decided in P3a: the path stays, behind `HeldPath`; a worker running as SYSTEM writes it, and a worker that is not SYSTEM no longer does (nothing has decided on the lock since 0.3.0-rc.7) |
 | the machine config's saves (`crates/agent-core/src/config.rs:4365`, `:5185`, `:5987`) | `create_fresh` and `fs::rename`, after `repair(writing = true)` sealed the folder | `write_file` below the held machine folder |
 | the repair's and the adoption's opens (`machine_tree.rs:968-980`, `:1361-1427`) | `win::open` of the whole path | `HeldPath::walk` |
 | a save's close, keeping aside what was not the machine's (`crates/agent-core/src/machine_tree.rs:5353`) | `MoveFileExW` of two paths | P3b-1: `rename_entry_where_none_is` below the machine folder held by the keep-aside's own walk, which alone holds a folder or parent another account owns |
@@ -786,7 +786,7 @@ Each cell shows that what worked still works on the candidate. Nothing in them m
 
 The docs:
 
-- `docs/installation.md`, the clean-up's row (`docs/installation.md:2560`) and wherever it describes
+- `docs/installation.md`, the clean-up's row (`docs/installation.md:2776`) and wherever it describes
   `cleanup-legacy-install`: every removal acts through the folder it checked and leaves a path with a link on it,
   with a report line; the per-user arm reads the profile the system records for the session's account, and removes
   nothing when none is recorded.
@@ -853,7 +853,7 @@ Each takes its default (2026-11-12); the operator may overturn any of them.
 - **D4. The presence lock's folder**, which sits directly below `%ProgramData%`, outside the machine folder
   (`peer_presence.rs:75-79`). Options: keep its path, behind `HeldPath`; or move it below the machine folder.
   **Default: keep the path, behind `HeldPath`, in P3.** The leaf policy covers it, and moving it changes what its
-  reader reads (`app.rs:8044`) for no gain. Decided in P3a: the path stays, behind `HeldPath`; a worker running as
+  reader reads (`app.rs:8299`) for no gain. Decided in P3a: the path stays, behind `HeldPath`; a worker running as
   SYSTEM writes it, and a worker that is not SYSTEM no longer does (nothing has decided on the lock since
   0.3.0-rc.7).
 - **D5. File-transfer staging** (`agents/roomlerd/src/files.rs:1694-1696`). Options: in this FR; a design pass of
@@ -889,7 +889,7 @@ Each takes its default (2026-11-12); the operator may overturn any of them.
   P3b-3, Setup spending the enrollment token only on a machine tree its save will accept.
 - **D10. Who may read `crashes`.** Options: SYSTEM and Administrators alone (`Seal::Private`); Users read and list
   as well (`Seal::Readable`). **Default: Users read and list.** A worker that runs as the signed-in person
-  drains the supervisor's records from that folder (`app.rs:2424-2431`, `crash_recorder.rs:571`); without read
+  drains the supervisor's records from that folder (`app.rs:2705-2712`, `crash_recorder.rs:571`); without read
   those records would stay on the device. Only the write side closes.
 - **D11. The recorder's own writes inside `recordings`** (`agents/roomlerd/src/recording/recorder.rs`, `mp4.rs`,
   `export.rs`, `manager.rs`). Options: in this FR; a design pass of its own. **Default, taken on 2026-12-05: a design
@@ -933,7 +933,7 @@ Each takes its default (2026-11-12); the operator may overturn any of them.
 - The person's own daemon's files in their profile, which stay as they are.
 - macOS and Linux.
 - Folders SYSTEM makes for itself outside the machine folder, such as the updater's staging (`updater.rs:1214`).
-- Uninstall: the MSIs remove no tree of the machine folder (`agents/roomlerd/wix/main.wxs:356` removes only the
+- Uninstall: the MSIs remove no tree of the machine folder (`agents/roomlerd/wix/main.wxs:442` removes only the
   Start-menu subfolder, and `agents/roomlerd/wix-perMachine/main.wxs` removes none).
 - The clean-up's removal of the SCM service and of the Scheduled Tasks.
 

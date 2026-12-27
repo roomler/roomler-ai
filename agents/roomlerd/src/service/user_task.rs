@@ -178,6 +178,24 @@ pub(crate) fn own_autostart(lib: &impl Library, sid: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// #5330 — is no legacy task the account `sid`'s, where [`own_autostart`] found
+/// none? A question that could not be asked reads as "not its own" there. The step
+/// that takes an older folder away deletes what no task runs, so for it that is no
+/// answer but an error. `whose` asks for a task's principal.
+pub(crate) fn none_is_own(
+    whose: impl Fn(&str) -> std::io::Result<Option<String>>,
+    sid: &str,
+) -> Result<()> {
+    for name in LEGACY {
+        let of = whose(name).context("asking whose a task is")?;
+        anyhow::ensure!(
+            !of.is_some_and(|p| same_account(&p, sid)),
+            "a task of this account was not found at first"
+        );
+    }
+    Ok(())
+}
+
 /// FR-150 P1a — does `service stop --for-upgrade`, the per-user MSI's
 /// `StopOldDaemon`, find nothing to stop for the account `sid`? Yes when no
 /// daemon of its config holds a stop event this process can see
@@ -496,13 +514,25 @@ pub(crate) fn principal_user_id(xml: &str) -> Option<String> {
         .split_once("</UserId>")?
         .0
         .trim();
-    (!user.is_empty()).then(|| {
-        user.replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&apos;", "'")
-            .replace("&amp;", "&")
-    })
+    (!user.is_empty()).then(|| read_entities(user))
+}
+
+/// The text of an XML element, its entities read.
+fn read_entities(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// #5330 — the programs a task's definition runs: the `<Command>` of each of its
+/// actions, as written, with the document's entities read.
+pub(crate) fn commands(xml: &str) -> Vec<String> {
+    xml.split("<Command>")
+        .skip(1)
+        .filter_map(|rest| Some(read_entities(rest.split_once("</Command>")?.0.trim())))
+        .collect()
 }
 
 /// The tasks of the library's top folder, by name, from a
@@ -519,6 +549,10 @@ pub(crate) fn listed_names(listing: &str) -> Vec<String> {
         })
         .collect()
 }
+
+/// How often, and how many times, the launcher check is looked at for its answer.
+pub(crate) const LAUNCHER_CHECK_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+pub(crate) const LAUNCHER_CHECK_LOOKS: u32 = 20;
 
 /// A task library in memory, for the tests here and the per-user clean-up's
 /// (`install_cleanup.rs`).
@@ -754,6 +788,46 @@ mod tests {
     /// An account's own autostart task, spelled out.
     fn named(sid: &str) -> String {
         format!("Roomler-{sid}")
+    }
+
+    /// #5330 — every program a definition runs, and nothing of its arguments.
+    #[test]
+    fn a_definitions_programs_are_read() {
+        let xml = "<Task><Actions Context=\"Author\"><Exec>\
+                   <Command> C:\\Моите &amp; други\\roomlerdw.exe </Command>\
+                   <Arguments>run --supervisor task</Arguments></Exec>\
+                   <Exec><Command>\"D:\\x y\\b.exe\"</Command></Exec></Actions></Task>";
+        let wide: Vec<u8> = [0xFEFF]
+            .into_iter()
+            .chain(xml.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for text in [xml.to_string(), console_text(&wide)] {
+            let want = [r"C:\Моите & други\roomlerdw.exe", r#""D:\x y\b.exe""#];
+            assert_eq!(commands(&text), want);
+        }
+        assert!(commands("<Task><Command>C:\\open").is_empty());
+    }
+
+    /// #5330 — "no task of this account" is an answer only where each question was asked.
+    #[test]
+    fn a_task_that_could_not_be_asked_about_is_not_no_task() {
+        let says = |answer: fn(&str) -> std::io::Result<Option<String>>| {
+            none_is_own(answer, A).map_err(|e| format!("{e:#}"))
+        };
+        assert_eq!(says(|_| Ok(None)), Ok(()));
+        assert_eq!(says(|_| Ok(Some(B.into()))), Ok(()));
+        // The second name counts as the first does.
+        let refused = says(|name| match name {
+            RETIRED => Err(std::io::Error::other("schtasks was not run")),
+            _ => Ok(None),
+        });
+        assert_eq!(
+            refused,
+            Err("asking whose a task is: schtasks was not run".into())
+        );
+        let found = says(|name| Ok((name == RETIRED).then(|| A.to_lowercase())));
+        assert!(found.is_err_and(|e| e.contains("not found at first")));
     }
 
     /// FR-150 P1a's registration, with no config (no start task).

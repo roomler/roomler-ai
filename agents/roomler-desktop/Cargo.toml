@@ -138,6 +138,9 @@ libc = "0.2"
 tauri-build = { version = "2", features = [] }
 
 [dev-dependencies]
+# #5339 — tauri's own stand-in for the window library (`tauri::test`): the
+# tray's and the second launch's roads to the main window, run in a test.
+tauri = { version = "2", features = ["test"] }
 # FR-85 P5c — the edit-list save/load tests write into a real folder.
 tempfile = { workspace = true }
 # #3403 — the one way a test reads its own log lines.
