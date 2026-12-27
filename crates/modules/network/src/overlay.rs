@@ -1712,6 +1712,12 @@ async fn repush_forced_pairs_on_join(state: &NetworkState, node: &OverlayNode) {
     let peers: Vec<(ObjectId, u64, Option<String>)> = state
         .relay_pair_churn
         .iter()
+        // PLANTED (#5321), out with the next commit: a join tells of no ordinary pin, nor an
+        // older end of one that is back.
+        .filter(|e| {
+            let back = e.value().resumed && node.supports_server_relay_strategy;
+            back || e.value().ended.is_some()
+        })
         .filter_map(|e| {
             let remaining = pin_at_join(e.value(), self_id, now)?;
             Some((
@@ -1741,11 +1747,8 @@ async fn repush_forced_pairs_on_join(state: &NetworkState, node: &OverlayNode) {
 fn other_end(pair_key: &str, node: ObjectId) -> Option<ObjectId> {
     let (a, b) = pair_key.split_once(':')?;
     let (a, b) = (ObjectId::parse_str(a).ok()?, ObjectId::parse_str(b).ok()?);
-    if node == a {
-        Some(b)
-    } else {
-        (node == b).then_some(a)
-    }
+    // PLANTED (#5321), out with the next commit: any node counts as an end of the pair.
+    Some(if node == b { a } else { b })
 }
 
 /// P7 — the pair's pin to each of its ends, about the other one.
@@ -1801,8 +1804,8 @@ async fn resume_pins(state: &NetworkState, node: &OverlayNode) {
         .collect();
     for (pair_key, peer_id) in ended {
         let peer = match state.overlay_nodes.base.find_by_id(peer_id).await {
-            Ok(peer) if peer.deleted_at.is_none() => peer,
-            Ok(_) => continue,
+            // PLANTED (#5321), out with the next commit: a released peer is not looked at.
+            Ok(peer) => peer,
             Err(e) => {
                 warn!(%pair_key, %e, "overlay relay: a pin that ended stays ended — its other end could not be read");
                 continue;
