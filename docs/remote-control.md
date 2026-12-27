@@ -4887,7 +4887,7 @@ it: there is no hub timer for SSH, and the Windows worker relay waits the window
 | `only_a_question_decided_while_its_surfaces_go_up_logs_that_they_were` ([`:12723`](../agents/roomlerd/src/signaling.rs#L12723)) | #4016: the line, once, for a question decided while its surfaces go up; none, and the verdict kept, when the verdict came first |
 | `a_question_that_ended_before_its_surfaces_says_so_in_their_line` ([`:12797`](../agents/roomlerd/src/signaling.rs#L12797)) | #4016: a verdict that comes after its question was answered says the question had ended; one that comes while it stands logs the plain line |
 | `a_question_nothing_showed_is_said_at_once_and_keeps_its_window` ([`signaling.rs:12619`](../agents/roomlerd/src/signaling.rs#L12619)) | #3962: the notice leaves at once; an answer 200 s on counts, and with none the question ends as `no_prompt_surface` at its window's end, not before |
-| `a_question_nothing_can_show_is_said_at_once` ([`companion.rs:3576`](../agents/roomlerd/src/companion.rs#L3576)), `a_tray_that_is_late_is_not_said_to_show_nothing` ([`:3604`](../agents/roomlerd/src/companion.rs#L3604)), `a_tray_that_is_up_is_not_said_to_show_nothing_whatever_its_road` ([`:3626`](../agents/roomlerd/src/companion.rs#L3626)) | #3962: the table of what the surfaces came to, above |
+| `a_question_nothing_can_show_is_said_at_once` ([`companion.rs:3588`](../agents/roomlerd/src/companion.rs#L3588)), `a_tray_that_is_late_is_not_said_to_show_nothing` ([`:3616`](../agents/roomlerd/src/companion.rs#L3616)), `a_tray_that_is_up_is_not_said_to_show_nothing_whatever_its_road` ([`:3638`](../agents/roomlerd/src/companion.rs#L3638)) | #3962: the table of what the surfaces came to, above |
 | `a_marker_is_rewritten_only_while_its_question_stands` ([`consent.rs:1253`](../agents/roomlerd/src/consent.rs#L1253)) | the notification's marker rewrite writes nothing for a question that ended |
 
 ⚠️ **A click on a notification's body is not an answer** (FR-93 P6f). GNOME 50
@@ -5014,7 +5014,7 @@ manager, which waited on polkit and failed after 25 s (*"Failed to start
 transient service unit: Connection timed out"*), so a per-user host whose
 native panel could not open had no prompt at all. "Already running" now means
 the session user's own companion (`pgrep -u`), not anyone's, and since #4054 on
-a Mac that of the person at the screen (`docs/desktop-companion.md` §10.4).
+a Mac that of the person at the screen (`docs/desktop-companion.md` §10.4). A per-user install asks its own person: the start is for that person's active graphical session (`tray_session`, `agents/roomlerd/src/companion.rs`), and where they have none it says so, the companion counts as not up, and the viewer hears at once that nothing showed the question (#3962). A root daemon's start is for whoever is at the screen, a login screen among them.
 
 ⚠️ The `.pending` marker is written in ALL cases, because it is also what
 `roomlerd consent --list` reads. `ConsentRequest.surface` is what stops the

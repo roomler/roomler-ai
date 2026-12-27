@@ -2769,8 +2769,7 @@ fn tray_session(
     euid: u32,
     loginctl: &dyn Fn(&[&str]) -> Result<String>,
 ) -> Result<GraphicalSession> {
-    let _ = euid;
-    graphical_session_via(None, false, loginctl)
+    graphical_session_via((euid != 0).then_some(euid), false, loginctl)
 }
 
 /// The Linux tray's start, blocking, on the start in flight's thread: its
@@ -7105,6 +7104,9 @@ pub(crate) fn graphical_session_via(
     }
     if login_screen {
         anyhow::bail!(LOGIN_SCREEN_SHOWING)
+    }
+    if let Some(uid) = want_uid {
+        anyhow::bail!("the account with uid {uid} has no active graphical session")
     }
     anyhow::bail!("no active graphical session — nobody is at this machine's screen")
 }
