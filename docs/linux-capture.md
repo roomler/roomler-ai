@@ -625,7 +625,7 @@ it had `DISPLAY` in its environment, as it has after every restart and every upd
 | the hello's look at the attached screens (`displays::enumerate`, scrap, an X11 client on Linux) | before each hello | asks the rule below |
 | the brief's `input_reach` (§1.3) | once the person's session went to the background: logind then has no type for the desktop, and that counted as X11 | asks the rule below |
 | keep busy ([`keep-busy.md`](keep-busy.md) §4) | while it is on: tried every 5 to 30 s, and held | asks the rule, and leaves an Xwayland that runs too |
-| the presence sampler of display match ([`display-match.md`](display-match.md)) | from the daemon's start, where `DISPLAY` is set and `WAYLAND_DISPLAY` is not: tried every 30 s, and held | asks the rule, and leaves an Xwayland that runs too |
+| the presence sampler of display match ([`display-match.md`](display-match.md)) | from the daemon's start, where `DISPLAY` is set and `WAYLAND_DISPLAY` is not: tried every 30 s, and held where that Xwayland has an idle clock (23.2 has none) | asks the rule, and leaves an Xwayland that runs too |
 
 The rule is `connect_starts_none` (`agents/roomlerd/src/xwayland.rs`). The first line
 that holds decides, and nothing it reads is a connection:
@@ -633,6 +633,7 @@ that holds decides, and nothing it reads is a connection:
 | What the daemon finds | It connects |
 |---|---|
 | no `DISPLAY` | there is nothing to connect to |
+| the daemon runs a virtual desktop of its own (§2), up or down | yes: no compositor starts a server for that display |
 | an X server in `/proc` with this display's number: an Xwayland, Xorg, the virtual desktop's Xvfb | yes |
 | logind's type for the session is `wayland` or `x11` | no · yes |
 | `XDG_SESSION_TYPE` says it, or a `WAYLAND_DISPLAY` where that names neither | no · yes |
@@ -645,8 +646,12 @@ carries after a boot, and nothing reads that list
 another road reaches. `roomlerd displays` prints the same list. An Xwayland that ends
 between the look at `/proc` and the connect is started again by it, once.
 
-Keep busy and the sampler ask `is_xwayland`, which adds the second line's other half:
-an Xwayland that runs is of no use to them, so they do not connect to that one either.
+Keep busy and the sampler ask `is_xwayland`, which adds the other half of the line on
+`/proc`: an Xwayland that runs is of no use to them, so they do not connect to that one
+either. Keep busy asks again 30 s after such a "no". Where nothing told of the Xwayland
+and the server itself says what it is, keep busy lets go and waits ten minutes: that
+connect may have started it, and a compositor that ends an idle Xwayland would else be
+made to start one again and again.
 
 ⚠️ This is about a daemon that nobody uses. A **session** may still start an
 Xwayland: its input verdict (`rc:input-reach`), the X11 arm and the guard before it

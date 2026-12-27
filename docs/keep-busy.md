@@ -85,7 +85,7 @@ they follow that injector to the new server with no daemon restart
 ([`remote-control.md` §6.1c](remote-control.md#61c-the-injector-follows-the-virtual-desktop-3918)).
 While the desktop is down a tick fails quietly: keep busy's own X connection
 drops and is tried again every 5 s (`X11Host::conn`,
-`agents/roomlerd/src/keep_busy/host_x11.rs:328`; `RECONNECT_EVERY`, `:48`),
+`agents/roomlerd/src/keep_busy/host_x11.rs:335`; `RECONNECT_EVERY`, `:48`),
 both at `DEBUG`; the engine finds no session, so its state reads locked or no
 session, which is what the viewer and the tray show, and it asks the arbiter
 nothing. A move that reaches the arbiter before keep busy's connection noticed
@@ -241,7 +241,7 @@ show that one sentence.
 | **No jumps.** Each loop starts at the pointer, and a changing pattern (Shuffle, Wander, Lissajous) continues from where the last loop ended. The one exception is a blind host (GNOME through uinput), which resumes where it stopped | — |
 | **Never the first to create the injector before a display exists.** A boot-time restore waits for an unlocked session, and an injector the OS has not granted is answered for and not cached | The arbiter caches the injector, and a Noop only until it opens another (#2066). Creating it too early would cost a controller its first input until that retry |
 | **The viewer never re-asserts keep busy on connect**, unlike display-match | A reconnecting tab must not undo the person's Stop |
-| **Wayland is refused**, and without a connection where it can be told (`host_x11.rs` `conn`, L328, asks `xwayland::is_xwayland` at every try, [`linux-capture.md`](linux-capture.md) §1.4). Where nothing tells, the display itself is asked: the `XWAYLAND` extension, or monitors named `XWAYLAND*`, and that connection is let go at once. The GNOME host is asked instead (`host_linux.rs`) | XTest there moves only Xwayland's own pointer, so a calibration could pass while nothing real moves. And on GNOME the connection is what starts an Xwayland (#2029) |
+| **Wayland is refused**, and without a connection where it can be told (`host_x11.rs` `conn`, L335, asks `xwayland::is_xwayland` at every try, [`linux-capture.md`](linux-capture.md) §1.4). Where nothing tells, the display itself is asked: the `XWAYLAND` extension, or monitors named `XWAYLAND*`, and that connection is let go at once. The GNOME host is asked instead (`host_linux.rs`) | XTest there moves only Xwayland's own pointer, so a calibration could pass while nothing real moves. And on GNOME the connection is what starts an Xwayland (#2029) |
 
 ## 5. Patterns
 
