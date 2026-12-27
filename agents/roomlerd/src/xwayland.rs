@@ -40,14 +40,21 @@ pub(crate) fn connect_starts_none(kind: impl FnOnce() -> String) -> bool {
     if crate::virtual_desktop::active() {
         return true;
     }
-    let runs = |number: &str| serves(number, |program| program.starts_with('X'));
-    display_number(&display).is_some_and(runs)
+    server_runs(&display)
         || !on_wayland(
             &kind(),
             var("XDG_SESSION_TYPE").as_deref(),
             var("WAYLAND_DISPLAY").as_deref(),
             compositor_listens,
         )
+}
+
+/// Whether `/proc` shows an X server for `display`: an Xwayland, Xorg, or the
+/// virtual desktop's Xvfb. Not one that does not name its display (a display
+/// manager's Xorg), nor one outside this container.
+#[cfg(target_os = "linux")]
+pub(crate) fn server_runs(display: &str) -> bool {
+    display_number(display).is_some_and(|number| serves(number, |p| p.starts_with('X')))
 }
 
 /// Whether this process's own X display is an Xwayland, or a connect to it would
@@ -119,17 +126,7 @@ pub(crate) fn wayland_session(session_type: Option<&str>, wayland_display: Optio
 
 /// `":0"` / `":0.0"` / `"unix:1"` → the display number. `None` for anything
 /// else (a TCP display is never Xwayland's).
-#[cfg_attr(
-    not(all(
-        target_os = "linux",
-        any(
-            feature = "enigo-input",
-            feature = "scrap-capture",
-            feature = "viewer-indicator-x11"
-        )
-    )),
-    allow(dead_code)
-)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn display_number(display: &str) -> Option<&str> {
     let (host, rest) = display.rsplit_once(':')?;
     if !(host.is_empty() || host == "unix") {
@@ -140,17 +137,7 @@ pub(crate) fn display_number(display: &str) -> Option<&str> {
 }
 
 /// Does a NUL-separated command line serve display `:number`?
-#[cfg_attr(
-    not(all(
-        target_os = "linux",
-        any(
-            feature = "enigo-input",
-            feature = "scrap-capture",
-            feature = "viewer-indicator-x11"
-        )
-    )),
-    allow(dead_code)
-)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn cmdline_serves(cmdline: &[u8], number: &str) -> bool {
     let want = format!(":{number}");
     cmdline.split(|b| *b == 0).any(|a| a == want.as_bytes())
@@ -169,14 +156,7 @@ pub(crate) fn xwayland_serves(number: &str) -> bool {
 
 /// [`xwayland_serves`], for whichever X server `is_server` takes by its
 /// program's name.
-#[cfg(all(
-    target_os = "linux",
-    any(
-        feature = "enigo-input",
-        feature = "scrap-capture",
-        feature = "viewer-indicator-x11"
-    )
-))]
+#[cfg(target_os = "linux")]
 fn serves(number: &str, is_server: impl Fn(&str) -> bool) -> bool {
     let Ok(procs) = std::fs::read_dir("/proc") else {
         return false;

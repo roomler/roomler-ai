@@ -790,6 +790,48 @@ pub(crate) fn find_xauthority(uid: u32) -> Option<PathBuf> {
         .find(|c| c.is_file())
 }
 
+/// [`discover`] for the hello, which nobody asked (#5360). `wmctrl`'s question is
+/// a connection, and on GNOME Wayland the first one is what starts an Xwayland,
+/// which then stays until the person signs out. So a Wayland session's display
+/// is tried only where its X server runs already. Whoever opens Remote Apps
+/// asks [`discover`], and may start it.
+pub fn discover_unasked() -> Result<Target, Unavailable> {
+    if std::env::var("DISPLAY").is_ok() {
+        return discover(); // Our own display, taken without a question.
+    }
+    let sess = desktop_session(&crate::companion::loginctl_stdout);
+    let (found, left) = discover_unasked_with(sess, crate::xwayland::server_runs, probe);
+    if found.is_err() && !left.is_empty() {
+        tracing::info!(
+            displays = ?left,
+            "apps: not asked: no X server runs on this Wayland desktop, and the question would \
+             start one. The hello says `status` alone; opening Remote apps asks"
+        );
+    }
+    found
+}
+
+/// [`discover_unasked`] with its inputs injected, and the displays it left out.
+fn discover_unasked_with(
+    sess: Result<crate::companion::GraphicalSession, String>,
+    runs: impl Fn(&str) -> bool,
+    probe: impl Fn(&Target) -> Probe,
+) -> (Result<Target, Unavailable>, Vec<String>) {
+    let left = std::cell::RefCell::new(Vec::new());
+    let found = discover_with(sess, |target| match target {
+        Target::Session {
+            display,
+            wayland: true,
+            ..
+        } if !runs(display) => {
+            left.borrow_mut().push(display.clone());
+            Probe::NoDisplay
+        }
+        _ => probe(target),
+    });
+    (found, left.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1125,13 +1167,54 @@ mod tests {
             let said = String::from_utf8_lossy(&out.stdout);
             assert!(said.contains("the hello: "), "{said}");
             // A try ends in another word here: only root may run a program as
-            // somebody, and there is no `wmctrl` in this `PATH`.
+            // somebody, and there is no `wmctrl` in this `PATH`. The two guesses
+            // are tried where this computer has an X server on one.
+            let guess = [":0", ":1"].into_iter().any(crate::xwayland::server_runs);
             assert_eq!(
                 !said.contains("the hello: no_x_display."),
-                tries,
+                tries || guess,
                 "{kind}, its X server runs: {runs}: {said}"
             );
         }
+    }
+
+    /// #5360 — one by one: the session's own display and the two guesses, each
+    /// only where its X server runs. A Wayland session whose Xwayland runs
+    /// keeps its answer, and an X11 session is asked as before.
+    #[test]
+    fn unasked_each_wayland_display_goes_by_its_own_server() {
+        let ask = |wayland, running: &[&str]| {
+            let tried: RefCell<Vec<String>> = RefCell::new(Vec::new());
+            let (found, left) = discover_unasked_with(
+                Ok(session(Some(":7"), wayland)),
+                |display| running.contains(&display),
+                |target| {
+                    tried.borrow_mut().push(display_of(target));
+                    if running.contains(&display_of(target).as_str()) {
+                        Probe::Answered
+                    } else {
+                        Probe::NoDisplay
+                    }
+                },
+            );
+            (
+                found.ok().map(|target| display_of(&target)),
+                tried.into_inner(),
+                left,
+            )
+        };
+        let all = |of: &[&str]| of.iter().map(|d| d.to_string()).collect::<Vec<_>>();
+        let every = [":7", ":0", ":1"];
+        assert_eq!(ask(true, &[]), (None, vec![], all(&every)));
+        assert_eq!(
+            ask(true, &[":7"]),
+            (Some(":7".into()), all(&[":7"]), vec![])
+        );
+        assert_eq!(
+            ask(true, &[":1"]),
+            (Some(":1".into()), all(&[":1"]), all(&[":7", ":0"]))
+        );
+        assert_eq!(ask(false, &[]), (None, all(&every), vec![]));
     }
 
     #[test]
