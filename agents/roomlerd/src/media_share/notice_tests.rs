@@ -85,6 +85,21 @@ fn shows(owner: &Pipeline) {
     owner.fan_out(&bytes::Bytes::from_static(b"key"), true, 0, 0);
 }
 
+/// The owner's pump runs: a picture goes out every 50 ms, for as long as `during`
+/// takes.
+async fn while_it_shows<T>(owner: &Pipeline, during: impl std::future::Future<Output = T>) -> T {
+    let pump = async {
+        loop {
+            shows(owner);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::select! {
+        done = during => done,
+        () = pump => unreachable!("it runs on"),
+    }
+}
+
 /// The device: its live sessions, as its companion reads them.
 struct Device {
     sessions: RcSessionRegistry,
@@ -690,33 +705,63 @@ async fn who_comes_later_hears_what_still_holds() {
 /// The input route can come and go with the capture (a portal's RemoteDesktop
 /// session). While the capture is opened again, the device would answer that
 /// nothing is reached. So a viewer who joins then is asked for at their first
-/// picture.
+/// picture, also where the desktop asks the person at the screen again: that wait
+/// is not the word that there is no picture.
 #[tokio::test]
 async fn nobody_is_asked_for_while_the_capture_is_opened_again() {
     let _s = test_serial();
     let key = PipelineKey::FfmpegDc("TEST-5337-REOPEN");
+    for asks in [false, true] {
+        let device = Device::new();
+        let (first, mut second) = (device.connects("first"), device.connects("second"));
+        second.listens().await;
+        let input = Input::is(answer(Reach::Full, "the portal's session"));
+        let owner = Pipeline::register(key, first.id);
+        tell_reach(&owner.inner, answer(Reach::Full, "the portal's session"));
+        let open = first.opens(&owner);
+        if asks {
+            open(DIALOG);
+        }
+        input.is_now(answer(Reach::None, "no input path"));
+        let follower = second.joins(key);
+        let heard = second.input_answers().await;
+        assert_eq!(heard, NOTHING, "asks: {asks}: the capture opens");
+        assert_eq!(input.was_asked(), 0, "asks: {asks}");
+
+        input.is_now(answer(Reach::XwaylandOnly, "some windows"));
+        drop(open);
+        owner.on_frame();
+        shows(&owner);
+        assert_eq!(
+            second.input_answers().await,
+            ["xwayland_only: some windows"],
+            "asks: {asks}: their first picture"
+        );
+        drop((follower, owner));
+        second.hangs_up().await;
+    }
+}
+
+/// A viewer leaves the pump between the question to the device and its answer.
+/// The next pump they are on asks for itself, so the one they left tells them
+/// nothing.
+#[tokio::test]
+async fn who_left_before_the_answer_is_not_told_by_the_pump_they_left() {
+    let _s = test_serial();
+    let key = PipelineKey::FfmpegDc("TEST-5337-LEFT");
     let device = Device::new();
     let (first, mut second) = (device.connects("first"), device.connects("second"));
     second.listens().await;
-    let input = Input::is(answer(Reach::Full, "the portal's session"));
+    let input = Input::is(answer(Reach::None, "no input path"));
     let owner = Pipeline::register(key, first.id);
-    tell_reach(&owner.inner, answer(Reach::Full, "the portal's session"));
-    let open = first.opens(&owner);
-    input.is_now(answer(Reach::None, "no input path"));
+    tell_reach(&owner.inner, answer(Reach::Full, "all of it"));
     let follower = second.joins(key);
-    assert_eq!(second.input_answers().await, NOTHING, "the capture opens");
-    assert_eq!(input.was_asked(), 0);
-
-    input.is_now(answer(Reach::XwaylandOnly, "some windows"));
-    drop(open);
-    owner.on_frame();
+    // On this one thread the question runs only after the viewer has left.
     shows(&owner);
-    assert_eq!(
-        second.input_answers().await,
-        ["xwayland_only: some windows"],
-        "their first picture"
-    );
-    drop((follower, owner));
+    drop(follower);
+    assert_eq!(second.input_answers().await, NOTHING);
+    assert_eq!(input.was_asked(), 1, "the question was on its way");
+    drop(owner);
     second.hangs_up().await;
 }
 
@@ -780,9 +825,47 @@ async fn two_windows_of_one_person_both_hear_how_far_the_input_reaches() {
     let owner = Pipeline::register(key, one.id);
     let follower = other.joins(key);
     owner.opened(Some(CaptureArm::Portal));
+    let later = async {
+        tokio::time::sleep(MAY_COME_BACK).await;
+        other.input_answers().await
+    };
+    assert_eq!(while_it_shows(&owner, later).await, ["none: no way in"]);
+    drop((follower, owner));
+    other.hangs_up().await;
+}
+
+/// The same two windows, and the time after which the second one is asked for is
+/// over while the capture is opened again. The device would answer for a desktop
+/// that nobody sees, and the page would keep that. So it is asked once pictures go
+/// out again.
+#[tokio::test]
+async fn a_second_window_is_not_asked_for_while_the_capture_is_opened_again() {
+    let _s = test_serial();
+    let key = PipelineKey::FfmpegDc("TEST-5337-WINDOWS-REOPEN");
+    let device = Device::new();
+    let (one, mut other) = (device.connects("one person"), device.connects("one person"));
+    other.listens().await;
+    let input = Input::is(answer(Reach::Full, "the portal's session"));
+    let owner = Pipeline::register(key, one.id);
+    tell_reach(&owner.inner, answer(Reach::Full, "the portal's session"));
+    let follower = other.joins(key);
     shows(&owner);
+    let open = one.opens(&owner);
+    open(DIALOG);
+    input.is_now(answer(Reach::None, "no input path"));
     tokio::time::sleep(MAY_COME_BACK).await;
-    assert_eq!(other.input_answers().await, ["none: no way in"]);
+    assert_eq!(other.input_answers().await, NOTHING, "the capture opens");
+
+    input.is_now(answer(Reach::XwaylandOnly, "some windows"));
+    drop(open);
+    owner.on_frame();
+    let later = async {
+        tokio::time::sleep(MAY_COME_BACK).await;
+        other.input_answers().await
+    };
+    let heard = while_it_shows(&owner, later).await;
+    assert_eq!(heard, ["xwayland_only: some windows"], "pictures go out");
+    assert_eq!(input.was_asked(), 1);
     drop((follower, owner));
     other.hangs_up().await;
 }
@@ -801,6 +884,24 @@ async fn a_newer_answer_stops_the_older_one_on_its_way() {
         viewer.input_answers().await,
         ["xwayland_only: some windows"]
     );
+    viewer.hangs_up().await;
+}
+
+/// The same, and the newer answer is that everything is reached. That is told to
+/// nobody, and the older one does not go out either: the page would keep it. So it
+/// was not told, and is once it holds again.
+#[tokio::test]
+async fn an_answer_on_its_way_is_dropped_when_everything_is_reached() {
+    let _s = test_serial();
+    let device = Device::new();
+    let mut viewer = device.connects("first");
+    let no_way_in = answer(Reach::None, "no way in");
+    session_notices::input_reaches(viewer.id, &no_way_in);
+    session_notices::input_reaches(viewer.id, &answer(Reach::Full, "all of it"));
+    viewer.listens().await;
+    assert_eq!(viewer.input_answers().await, NOTHING);
+    session_notices::input_reaches(viewer.id, &no_way_in);
+    assert_eq!(viewer.input_answers().await, ["none: no way in"]);
     viewer.hangs_up().await;
 }
 
