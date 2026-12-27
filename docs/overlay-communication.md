@@ -1209,7 +1209,24 @@ flowchart TD
   with its `/derp` up (`handle_overlay_relay_request`,
   `crates/modules/network/src/overlay.rs`). A dialer never asks while its `/derp` works,
   so for it the registration is the way out. A report that arrives less than 45 s behind
-  the registration was sent before it, and is not kept.
+  the registration was sent before it: it is not kept, and it ends no pin, whose rest
+  answers the request it came with.
+- **The pin is back with that end's `/derp`** (#5321, `resume_pins`, `overlay.rs`). The
+  end that reported hears nothing of the end of the pin, since a push would take the place
+  of the relay it has just asked for. So it keeps its copy, and goes back to `/derp` on it
+  once its `/derp` is up. Its registration therefore gives the other end the pin back: on
+  the same relay, for the rest of its half hour and never longer, once per pin, and not
+  while either end's report stands. The DERP verdict carries it, and an agent moves a live
+  relay link by that only once the peer answers over `/derp`. A pair that gets no such
+  verdict (an end too old to read it, or a live org relay session) gets the pin itself. A
+  relay request that crosses the registration has its grant if it came first, with the
+  verdict behind it, and the rest of the pin if it came second.
+- **What that leaves.** A pin is the memory of one pod since its start: one that has
+  restarted can neither end a pin nor bring it back, and a `/derp` that registers on the
+  other pod brings back none. A second outage of that `/derp` inside the same half hour
+  ends the pin for good. The pair then keeps its relay link while that lives; when it dies,
+  the end that reported goes to `/derp` on its copy, and the other one meets it on its
+  floor, or, with the floor off, behind the first frame it gets from there.
 - **What bounds the asking while a report stands** is the asking end, not the server:
   from its third dead relay link in a row it waits 60, 120, 240 and then 300 s before the
   next request (`relay_death_backoff`, `relay_link.rs`), so about 12 an hour. A peer it

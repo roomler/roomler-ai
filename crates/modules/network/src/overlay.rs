@@ -1258,10 +1258,16 @@ async fn handle_overlay_relay_request(
         ),
         NodeIdentity::TunnelClient(_) => false,
     };
-    if !(evidence.derp_mux_failed && registered_since) {
+    let out_of_date = evidence.derp_mux_failed && registered_since;
+    if !out_of_date {
         keep_derp_report(state, &self_node, evidence.derp_mux_failed).await;
     }
-    let an_end_cannot_hold_derp = evidence.derp_mux_failed
+    let pair_key = pair_key(self_id, peer_node_id);
+    // #5321 — nor does it end a pin: the rest of that pin answers this request, on a
+    // `/derp` that is up at both ends.
+    let derp_mux_failed =
+        evidence.derp_mux_failed && !(out_of_date && pin_stands(state, &pair_key));
+    let an_end_cannot_hold_derp = derp_mux_failed
         || reported_unservable(&state.derp_unservable, &peer_node_id, Instant::now());
 
     // FR-115 P4c-1 — an org over its relay allowance keeps this pair on the
@@ -1300,8 +1306,6 @@ async fn handle_overlay_relay_request(
         return;
     }
 
-    let pair_key = pair_key(self_id, peer_node_id);
-
     // P7 — forced-DERP escalation: a request that lands shortly after a prior
     // grant for the same pair means that grant's carrier already died (the
     // corp-middlebox TURN-churn signature). Count those grant→re-request
@@ -1315,7 +1319,7 @@ async fn handle_overlay_relay_request(
     // window (client ignores it, server refuses TURN for the TTL). Clear the
     // pin and fall through to a normal grant; the capability gate below also
     // refuses NEW escalations while the report stands.
-    if evidence.derp_mux_failed && take_pin(state, &pair_key, peer_node_id) {
+    if derp_mux_failed && take_pin(state, &pair_key, peer_node_id) {
         warn!(
             %pair_key, requester = %self_id,
             "overlay relay: requester reports its /derp mux failed — clearing the forced-DERP pin on both ends (silent-veto healer)"
@@ -1325,7 +1329,8 @@ async fn handle_overlay_relay_request(
         // stamped DERP on both rows, then a pin of no length, which every agent that
         // honours a pin takes as the end of the one it has. Not to the requester:
         // its agent passes the pin by while its `/derp` is down, and a push now would
-        // take the slot that the grant below is for.
+        // take the slot that the grant below is for. It keeps its copy, so both ends
+        // get the pin back when its `/derp` registers ([`resume_pins`]).
         fan_pair_verdicts(state, &self_node, &peer).await;
         if peer.supports_forced_derp {
             send_to_node(
@@ -1342,7 +1347,7 @@ async fn handle_overlay_relay_request(
     }
     // #5321 — an agent that holds a pin asks for no relay, unless to report that it cannot
     // hold `/derp`: this one knows of a pin that ended, and its next join says nothing.
-    if !evidence.derp_mux_failed {
+    if !derp_mux_failed {
         end_is_known(state, &pair_key, self_id);
     }
     // #5321 — nor is a pair pinned while either end has reported so (the request at hand,
@@ -1401,26 +1406,7 @@ async fn handle_overlay_relay_request(
         if let Some(mut pc) = state.relay_pair_churn.get_mut(&pair_key) {
             pc.forced_derp_url = derp_url.clone();
         }
-        send_to_node(
-            state,
-            &self_node,
-            ServerMsg::OverlayForceDerp {
-                peer_node_id: peer.id.unwrap_or(peer_node_id),
-                ttl_ms,
-                derp_url: derp_url.clone(),
-            },
-        )
-        .await;
-        send_to_node(
-            state,
-            &peer,
-            ServerMsg::OverlayForceDerp {
-                peer_node_id: self_id,
-                ttl_ms,
-                derp_url,
-            },
-        )
-        .await;
+        push_pin(state, [&self_node, &peer], ttl_ms, derp_url).await;
         // D2 (overlay v3) — the pin through the VERDICT channel too: both
         // ends get the other's row re-stamped NOW (`pinned` resolves to
         // verdict=Derp inside `server_relay_verdict`), so a D1 consumer
@@ -1515,9 +1501,21 @@ pub struct PairChurn {
     /// (`None` = central `/derp`). Stored at escalation so every repush hands
     /// both ends the SAME URL for the pin's whole lifetime.
     forced_derp_url: Option<String>,
-    /// #5321 — a pin that ended ahead of its time: the end that may not have
-    /// heard, and until when its own copy runs. It hears at its next join.
-    ended: Option<(ObjectId, Instant)>,
+    /// #5321 — a pin that ended ahead of its time.
+    ended: Option<EndedPin>,
+    /// #5321 — this pin has come back once ([`resume_pin`]): its next end is its last.
+    resumed: bool,
+}
+
+/// #5321 — what is kept of a pin that one end's report ended, for the time it had left.
+#[derive(Debug)]
+struct EndedPin {
+    /// The other end, while it may not have heard. It hears at its next join.
+    untold: Option<ObjectId>,
+    /// Until when the pin was to run, and until when a copy of it that an end holds runs.
+    until: Instant,
+    /// The relay it was for, as [`PairChurn::forced_derp_url`].
+    derp_url: Option<String>,
 }
 
 /// P7 — is this pair currently under an unexpired forced-DERP TTL?
@@ -1557,6 +1555,8 @@ pub fn churn_note_request(pc: &mut PairChurn, now: Instant) -> bool {
         pc.forced_until = Some(now + FORCED_DERP_TTL);
         pc.cycles = 0;
         pc.window_start = None;
+        pc.ended = None;
+        pc.resumed = false;
         return true;
     }
     false
@@ -1569,9 +1569,34 @@ fn end_pin(pc: &mut PairChurn, other: ObjectId, now: Instant) -> bool {
         return false;
     };
     pc.forced_until = None;
-    pc.forced_derp_url = None;
-    pc.ended = Some((other, until));
+    pc.ended = Some(EndedPin {
+        untold: Some(other),
+        until,
+        derp_url: pc.forced_derp_url.take(),
+    });
     true
+}
+
+/// #5321 — a pin that a report ended stands again, on the same relay, for what is left of
+/// its time and never longer. Once: a `/derp` that comes and goes must not move the pair
+/// to and fro. Returns how long, and on which relay.
+fn resume_pin(pc: &mut PairChurn, now: Instant) -> Option<(Duration, Option<String>)> {
+    if pc.resumed || forced_active(pc, now) {
+        return None;
+    }
+    let ended = pc.ended.take_if(|ended| now < ended.until)?;
+    pc.forced_until = Some(ended.until);
+    pc.forced_derp_url = ended.derp_url.clone();
+    pc.resumed = true;
+    Some((ended.until.duration_since(now), ended.derp_url))
+}
+
+/// Whether the live pair is pinned now.
+fn pin_stands(state: &NetworkState, pair_key: &str) -> bool {
+    state
+        .relay_pair_churn
+        .get(pair_key)
+        .is_some_and(|pc| forced_active(&pc, Instant::now()))
 }
 
 /// [`end_pin`] for a live pair.
@@ -1590,16 +1615,18 @@ fn pin_at_join(pc: &PairChurn, node: ObjectId, now: Instant) -> Option<Duration>
         return Some(until.duration_since(now));
     }
     pc.ended
-        .filter(|(other, until)| *other == node && now < *until)
+        .as_ref()
+        .filter(|ended| ended.untold == Some(node) && now < ended.until)
         .map(|_| Duration::ZERO)
 }
 
 /// #5321 — `node` knows that the pair's pin ended: its joins say no more of it.
 fn end_is_known(state: &NetworkState, pair_key: &str, node: ObjectId) {
     if let Some(mut pc) = state.relay_pair_churn.get_mut(pair_key)
-        && pc.ended.is_some_and(|(other, _)| other == node)
+        && let Some(ended) = pc.ended.as_mut()
+        && ended.untold == Some(node)
     {
-        pc.ended = None;
+        ended.untold = None;
     }
 }
 
@@ -1623,7 +1650,7 @@ fn note_relay_request(state: &NetworkState, pair_key: &str) -> bool {
     if state.relay_pair_churn.len() > CHURN_MAP_CAP {
         state.relay_pair_churn.retain(|_, pc| {
             forced_active(pc, now)
-                || pc.ended.is_some_and(|(_, until)| now < until)
+                || pc.ended.as_ref().is_some_and(|ended| now < ended.until)
                 || pc
                     .window_start
                     .is_some_and(|ws| now.duration_since(ws) <= CHURN_WINDOW)
@@ -1681,23 +1708,14 @@ async fn repush_forced_pairs_on_join(state: &NetworkState, node: &OverlayNode) {
         return;
     }
     let Some(self_id) = node.id else { return };
-    let self_hex = self_id.to_hex();
     let now = Instant::now();
     let peers: Vec<(ObjectId, u64, Option<String>)> = state
         .relay_pair_churn
         .iter()
         .filter_map(|e| {
             let remaining = pin_at_join(e.value(), self_id, now)?;
-            let (a, b) = e.key().split_once(':')?;
-            let peer = if a == self_hex {
-                ObjectId::parse_str(b).ok()?
-            } else if b == self_hex {
-                ObjectId::parse_str(a).ok()?
-            } else {
-                return None;
-            };
             Some((
-                peer,
+                other_end(e.key(), self_id)?,
                 remaining.as_millis() as u64,
                 e.value().forced_derp_url.clone(),
             ))
@@ -1715,6 +1733,104 @@ async fn repush_forced_pairs_on_join(state: &NetworkState, node: &OverlayNode) {
         let sent = push_to_node(state, &node.node_ref, push, false).await == Delivery::Sent;
         if sent && ttl_ms == 0 {
             end_is_known(state, &pair_key(self_id, peer_id), self_id);
+        }
+    }
+}
+
+/// The other end of the pair `pair_key` names, if `node` is one of its two.
+fn other_end(pair_key: &str, node: ObjectId) -> Option<ObjectId> {
+    let (a, b) = pair_key.split_once(':')?;
+    let (a, b) = (ObjectId::parse_str(a).ok()?, ObjectId::parse_str(b).ok()?);
+    if node == a {
+        Some(b)
+    } else {
+        (node == b).then_some(a)
+    }
+}
+
+/// P7 — the pair's pin to each of its ends, about the other one.
+async fn push_pin(
+    state: &NetworkState,
+    pair: [&OverlayNode; 2],
+    ttl_ms: u64,
+    derp_url: Option<String>,
+) {
+    let [a, b] = pair;
+    for (to, about) in [(a, b), (b, a)] {
+        let Some(peer_node_id) = about.id.filter(|_| to.supports_forced_derp) else {
+            continue;
+        };
+        send_to_node(
+            state,
+            to,
+            ServerMsg::OverlayForceDerp {
+                peer_node_id,
+                ttl_ms,
+                derp_url: derp_url.clone(),
+            },
+        )
+        .await;
+    }
+}
+
+/// #5321 — `node`'s `/derp` has registered. Its report that it cannot hold one is out of
+/// date, and the pins that such a report ended ahead of their time stand again.
+pub(crate) async fn derp_registered(state: &NetworkState, node: &OverlayNode) {
+    keep_derp_report(state, node, false).await;
+    resume_pins(state, node).await;
+}
+
+/// #5321 — the end whose report ended a pin was not told of it, so it still holds its own
+/// copy, and goes back to `/derp` on it once its `/derp` is up. Nothing can take that copy
+/// away then without its relay link: a pin of no length would rebuild the link at that end
+/// alone. So the other end gets the pin back instead, for the time that copy has left
+/// ([`resume_pin`]). Not while either end has reported that it cannot hold `/derp`.
+///
+/// The verdict says it: an agent moves a live relay link by it only once the peer answers
+/// over `/derp` (#2820). A push takes that link down first, so it goes only to a pair the
+/// verdict does not put on DERP: one end does not read it, or an org relay outranks it.
+async fn resume_pins(state: &NetworkState, node: &OverlayNode) {
+    let Some(self_id) = node.id.filter(|_| forced_derp_enabled()) else {
+        return;
+    };
+    let ended: Vec<(String, ObjectId)> = state
+        .relay_pair_churn
+        .iter()
+        .filter(|e| e.value().ended.is_some())
+        .filter_map(|e| Some((e.key().clone(), other_end(e.key(), self_id)?)))
+        .collect();
+    for (pair_key, peer_id) in ended {
+        let peer = match state.overlay_nodes.base.find_by_id(peer_id).await {
+            Ok(peer) if peer.deleted_at.is_none() => peer,
+            Ok(_) => continue,
+            Err(e) => {
+                warn!(%pair_key, %e, "overlay relay: a pin that ended stays ended — its other end could not be read");
+                continue;
+            }
+        };
+        let now = Instant::now();
+        if [self_id, peer_id]
+            .iter()
+            .any(|id| reported_unservable(&state.derp_unservable, id, now))
+        {
+            continue;
+        }
+        let Some((left, derp_url)) = state
+            .relay_pair_churn
+            .get_mut(&pair_key)
+            .and_then(|mut pc| resume_pin(&mut pc, now))
+        else {
+            continue;
+        };
+        let ttl_ms = left.as_millis() as u64;
+        tracing::info!(
+            %pair_key, node = %self_id, ttl_ms,
+            relay = derp_url.as_deref().unwrap_or("central"),
+            "overlay relay: the node's /derp is back — the forced-DERP pin its report ended stands again on both ends, for the rest of its time"
+        );
+        fan_pair_verdicts(state, node, &peer).await;
+        if server_relay_verdict(state, node, &peer) != Some(RelayStrategyWire::Derp) {
+            push_pin(state, [node, &peer], ttl_ms, derp_url).await;
         }
     }
 }
@@ -4868,6 +4984,49 @@ mod tests {
 
         pc.forced_until = Some(at + FORCED_DERP_TTL);
         assert_eq!(pin_at_join(&pc, other, at), Some(FORCED_DERP_TTL));
+    }
+
+    /// #5321 — a pin that a report ended comes back on the relay it was for, and runs out
+    /// when it was to run out. It comes back once, and not at all once its time is up. The
+    /// next pin of the pair is a new one: its own time, and its own one return.
+    #[test]
+    fn a_pin_comes_back_once_and_never_for_longer() {
+        let other = ObjectId::new();
+        let t0 = Instant::now();
+        let min = |n: u64| t0 + Duration::from_secs(60 * n);
+        let url = Some("wss://derp-region.example/derp".to_string());
+        let pinned = || PairChurn {
+            forced_until: Some(t0 + FORCED_DERP_TTL),
+            forced_derp_url: url.clone(),
+            ..Default::default()
+        };
+
+        let mut pc = pinned();
+        assert_eq!(resume_pin(&mut pc, min(1)), None, "it stands");
+        assert!(end_pin(&mut pc, other, min(5)));
+        let left = Duration::from_secs(60 * 20);
+        assert_eq!(resume_pin(&mut pc, min(10)), Some((left, url.clone())));
+        assert_eq!(pc.forced_until, Some(min(30)), "the end it always had");
+        assert_eq!(pc.forced_derp_url, url);
+        assert_eq!(pin_at_join(&pc, other, min(10)), Some(left));
+        assert!(churn_note_request(&mut pc, min(12)), "asked in the middle");
+        assert_eq!(pc.forced_until, Some(min(30)), "and no longer for it");
+
+        assert!(end_pin(&mut pc, other, min(15)));
+        assert_eq!(resume_pin(&mut pc, min(16)), None, "once");
+
+        // Three dead links pin the pair anew.
+        for i in 0..CHURN_CYCLES_TO_ESCALATE as u64 {
+            arm_grant(&mut pc, min(17 + i));
+            let pins = churn_note_request(&mut pc, min(17 + i) + Duration::from_secs(30));
+            assert_eq!(pins, i == 2);
+        }
+        assert!(end_pin(&mut pc, other, min(25)));
+        assert!(resume_pin(&mut pc, min(26)).is_some());
+
+        let mut pc = pinned();
+        assert!(end_pin(&mut pc, other, min(5)));
+        assert_eq!(resume_pin(&mut pc, min(30)), None, "its time is up");
     }
 
     /// U1 — the burst-starvation lock: two ends alternating request→grant
