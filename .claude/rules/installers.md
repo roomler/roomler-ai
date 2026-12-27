@@ -228,6 +228,10 @@ paths:
 - With it a self-update goes on, at the price of a stale Apps entry a person cannot remove.
 - The daemon has to be gone first, as on a self-update: by hand with it running, Error 1310, exit 1603, no harm (`docs/installation.md`, "When a per-user upgrade fails").
 
+⚠️ **`CleanOldFolder` stays a commit action, and deletes only what proves to be ours** (#5330).
+- Deferred, it would delete the old version that a rollback needs.
+- No per-user component has a file for its key path, so Windows Installer has no record of a folder chosen by hand (up to 0.4.261). The old package's own `PATH` entry names it, and our signature proves it.
+
 ⚠️ **Nothing a custom action starts proves a policy allows a file.**
 - The installer's token is `SANDBOX_INERT`, which AppLocker does not check: the blocked launcher ran every action, with MSI exit 0, and the task it registered could not start (`0x800704EC`).
 - A scheduled task is the start with the real token, which is why `launcher_is_blocked` (`agents/roomlerd/src/service.rs`) goes through one.

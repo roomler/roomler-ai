@@ -110,9 +110,16 @@ function Update([string]$label, [string]$msi) {
   $said = if ($log) { Select-String -LiteralPath $log.FullName -SimpleMatch $lineOf | Select-Object -Last 1 }
   Write-Host "${label}: the step's last line: $(if ($said) { $said.Line } else { 'none' })"
 }
+# The end of a cell. What it left is said, and then taken away: the next one starts clean.
 function Uninstall([string]$label, [string]$msi) {
   Invoke-Msi '/x' $msi (Join-Path $logDir "$label.log") ''
   if (@(Get-OurEntries)) { Add-Wrong "${label}: PATH still has $(Get-OurEntries)" }
+  Clear-Cell
+}
+function Clear-Cell {
+  Remove-Item -LiteralPath $f -Recurse -Force -ErrorAction SilentlyContinue
+  $others = @((Get-UserPath) -split ';' | Where-Object { $_ -notlike '*Roomler*' })
+  [Environment]::SetEnvironmentVariable('PATH', ($others -join ';'), 'User')
 }
 function Get-Daemon([string]$folder) {
   @(Get-CimInstance Win32_Process -Filter "Name='roomlerd.exe' OR Name='roomlerdw.exe'" -OperationTimeoutSec 60 | Where-Object { $_.ExecutablePath -like "$folder\*" })
@@ -132,7 +139,17 @@ $next = New-Build '0.4.9402' 'next.msi' @()
 # The task's registration, the last step ahead of the commit, asks for a verb there is
 # not, and its failure counts (64 is "continue").
 $type = [int](Get-MsiValue $branch "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action``='RegisterAutostart'")
-$fails = New-Build '0.4.9401' 'fails.msi' @("UPDATE ``CustomAction`` SET ``Type``=$($type -band -bnot 64), ``Target``='no-such-verb' WHERE ``Action``='RegisterAutostart'")
+$failing = "UPDATE ``CustomAction`` SET ``Type``=$($type -band -bnot 64), ``Target``='no-such-verb' WHERE ``Action``='RegisterAutostart'"
+$fails = New-Build '0.4.9401' 'fails.msi' @($failing)
+# The same, with the step before the commit: an ordinary deferred action (512 is
+# "commit"), right ahead of the one that fails.
+$last = [int](Get-MsiValue $branch "SELECT ``Sequence`` FROM ``InstallExecuteSequence`` WHERE ``Action``='RegisterAutostart'")
+$type = [int]"0$(Get-MsiValue $branch "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action``='CleanOldFolder'")"
+$tooEarly = New-Build '0.4.9401' 'too-early.msi' @(
+  $failing,
+  "UPDATE ``CustomAction`` SET ``Type``=$($type -band -bnot 512) WHERE ``Action``='CleanOldFolder'",
+  "UPDATE ``InstallExecuteSequence`` SET ``Sequence``=$($last - 1) WHERE ``Action``='CleanOldFolder'"
+)
 # This build without the step.
 $without = New-Build '0.4.9401' 'without.msi' @("DELETE FROM ``InstallExecuteSequence`` WHERE ``Action``='CleanOldFolder'")
 
@@ -163,14 +180,25 @@ Test-Clean 'old-2-published-remainder' $f @()
 Uninstall 'old-2-published-uninstall' $new
 
 # 3. A failed update leaves the old version whole: every byte, PATH, and what a new window
-#    starts. Then the update that does not fail, with files of the person's own in the
-#    folder and the old daemon running out of it.
+#    starts. The control: with the step before the commit, the same failure costs the old
+#    version its files. Then the update that does not fail, with files of the person's own
+#    in the folder and the old daemon running out of it.
+function Update-Failing([string]$label, [string]$msi) {
+  $failed = $null
+  try { Invoke-Msi '/i' $msi (Join-Path $logDir "$label.log") '' -NoAnnotation } catch { $failed = $_.Exception.Message }
+  if ($failed -notlike '*exited 1603*') { throw "CONTROL FAILED: the update that has to fail ended with '$failed'" }
+}
 $f = "$base\3\Roomler"
+Install-Old 'old-3-control' $p261 $f
+Update-Failing 'old-3-too-early' $tooEarly
+if (@(Get-Files $f)) { throw "CONTROL FAILED: the step ran before the commit, and the old version still has $(Get-Files $f)" }
+Write-Host 'old-3: with the step before the commit, a failed update leaves nothing of the old version'
+Invoke-Msi '/x' $p261 (Join-Path $logDir 'old-3-control-uninstall.log') ''
+Clear-Cell
+
 Install-Old 'old-3-published' $p261 $f
 $before = Get-Sums $f; $path = Get-UserPath
-$failed = $null
-try { Invoke-Msi '/i' $fails (Join-Path $logDir 'old-3-fails.log') '' -NoAnnotation } catch { $failed = $_.Exception.Message }
-if ($failed -notlike '*exited 1603*') { throw "CONTROL FAILED: the update that has to fail ended with '$failed'" }
+Update-Failing 'old-3-fails' $fails
 if ((Get-Sums $f) -ne $before) { Add-Wrong "old-3-fails: the old version is not whole: $(Get-Files $f)" }
 if ((Get-UserPath) -ne $path) { Add-Wrong "old-3-fails: PATH was changed: $(Get-OurEntries)" }
 $window = Get-InNewWindow
