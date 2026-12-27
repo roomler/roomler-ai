@@ -3185,7 +3185,7 @@ error chain in the file (`crates/agent-core/src/logging.rs:2250`); run with a co
 step shows what it always showed (`crates/agent-core/src/logging.rs:2316`). A daemon's `init`,
 run in a child with a log file and a console, leaves tracing at the default filter's own level,
 INFO, not TRACE (`crates/agent-core/src/logging.rs:2359`). The Windows lane runs the module
-beside `stderr_capture` (`.github/workflows/ci.yml:2080`). In `roomlerd`,
+beside `stderr_capture` (`.github/workflows/ci.yml:2105`). In `roomlerd`,
 `the_log_role_of_each_command` (`agents/roomlerd/src/app.rs:8619`) and
 `a_failed_step_ends_with_its_whole_chain_and_its_exit_code` (`agents/roomlerd/src/app.rs:8659`)
 pin the role per command and the end line of a failure.
@@ -3643,7 +3643,7 @@ neither line: its CLI names itself after an install (`installed: roomler <v>`, `
 dash, bash 5 and bash 3.2 (macOS's `/bin/sh`), both bashes in POSIX mode, against stand-ins for the
 feed, the downloads, `sudo` and the daemon. It checks every line above, that no control byte but newline
 and tab reaches the output, and that each case runs the commands `scripts/install-sh-output-check.calls`
-records for its mode. CI runs it in the "macOS post-install roads" job (`.github/workflows/ci.yml:3343-3354`).
+records for its mode. CI runs it in the "macOS post-install roads" job (`.github/workflows/ci.yml:3368-3379`).
 Since #3931 it also runs every mode with every stand-in reading its stdin on every call, under dash
 with the script padded so that one of dash's 8 KiB reads ends inside the main block (from the
 `# ─── main ─` line to the end), and with the script cut short at sampled lines above the main block,
@@ -4276,6 +4276,7 @@ flowchart TB
 | A session on `<name>-daemon` | no pixels: the agent logs `no_display` | delegated to the worker: pixels and input |
 | What `<name>-daemon` reports | `no-gui-session`. Since FR-157 P1 it also says the screen-worker word `unsupervised`, and so does `<name>`, the person's row | the worker's permissions: in the hello when the worker has already told the daemon (on a reconnect, and on a restart of the daemon when the worker speaks first), else at once when it speaks, since its word wakes the heartbeat; `no-gui-session` again at once when the worker leaves. Since FR-157 P1 the row also says `attached`, or `not-attached` with why (`no-console-user`, `launchd-owns`, `starting`, `gave-up`), at once on each change ([`remote-control.md`](remote-control.md) §5.1b). `<name>`, the worker's own row, says no word |
 | What `roomler status --json` shows under `gui_worker` | `"attached": false` and, since FR-157 P1, `"state": "unsupervised"`: the healthy default, not a fault. Each half says it of itself | `attached`, `permissions` and `one_row` as before (`sudo roomler status --json` asks the root half), and since FR-157 P1 the same `state` and `reason` as the row, from the same read |
+| What the devices list shows (FR-157 P3) | nothing: a chip would call a healthy Mac broken | nothing while the worker is attached; else the chip `screen worker not attached: <why>`, while the Mac is online ([`ui.md`](ui.md#the-devices-lists-needs-a-person-chips)) |
 | A package update | keeps the LaunchAgent | removes it and keeps the worker (`postinstall`) |
 | The GUI half killed | launchd restarts it | the supervisor respawns it within about 6 s; the control WS stays up |
 | Nobody logged in | `<name>` offline, `<name>-daemon` online on the mesh | the same |
@@ -6254,9 +6255,9 @@ container: a case for each reading, one where launchctl writes its answer in
 pieces, a daemon that hangs on shutdown, and each row of the daemon's table above. CI's
 "macOS post-install roads"
 job runs it under the container's bash and again under bash 3.2, the version
-macOS ships (`--bash 3.2`, which fails where another version would run the script; `.github/workflows/ci.yml:3341-3342`), and "macOS overlay
+macOS ships (`--bash 3.2`, which fails where another version would run the script; `.github/workflows/ci.yml:3366-3367`), and "macOS overlay
 compile check" parses the script with a Mac's own `/bin/bash` (`bash -n`,
-`:1570-1576`).
+`:1595-1601`).
 
 **A helper that waits for live work reads `running` too** (FR-151). An install
 the helper did not start finds it so during a chain, and leaves it alone. The

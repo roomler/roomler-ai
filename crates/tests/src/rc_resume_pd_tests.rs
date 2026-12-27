@@ -53,7 +53,7 @@ use crate::fixtures::test_app::TestApp;
 use crate::rc_resume_claim_tests::{
     REMOTE_CONTROL, RESUME, WINDOW, WITHIN, answer_for, attach_seq, detached, drop_socket,
     end_reason, ended, enroll, give_member, go_live, hello, insert, leftover, now_ms, oid, one,
-    open, row, scope, scope_all, tenant_of, wait_row,
+    open, registered, row, scope, scope_all, tenant_of, wait_row,
 };
 use crate::rc_resume_ends_tests::{as_read, claiming_connection, hub_answer, remote};
 use crate::rc_resume_rejoin_tests::{controller, live_session, rejoin, rejoin_answer, request};
@@ -160,6 +160,7 @@ async fn at_window_zero_the_stale_lease_check_reads_no_row() {
     let org = SlotScope::Org(tenant);
     let (agent_id, token) = enroll(&app, &seeded, "fr138-pd-m5z").await;
     let _agent = hello(&app, &token, &[RESUME], &[]).await;
+    registered(&app, agent_id).await;
     let admin_id = oid(&seeded.admin.id);
 
     let stale = ObjectId::new();
@@ -593,6 +594,7 @@ async fn a_dead_pods_lease_is_dropped_outside_the_resume_scope_and_kept_inside()
         // No `rc-resume`: no window, so no registration read races the row
         // below. The scope list alone decides.
         let _agent = hello(&app, &token, &[], &[]).await;
+        registered(&app, agent_id).await;
         let admin_id = oid(&seeded.admin.id);
         let ghost = ObjectId::new();
         assert_eq!(
@@ -649,6 +651,7 @@ async fn a_lease_past_its_deadline_is_kept_through_the_grace_and_no_longer() {
     let tenant = tenant_of(&seeded);
     let (agent_id, token) = enroll(&app, &seeded, "fr138-pd-l4").await;
     let _agent = hello(&app, &token, &[], &[]).await;
+    registered(&app, agent_id).await;
     let admin_id = oid(&seeded.admin.id);
     let ghost = ObjectId::new();
     assert_eq!(

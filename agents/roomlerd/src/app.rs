@@ -708,7 +708,7 @@ enum Command {
     /// the same logs an operator would see in the first session).
     Caps,
     /// Enumerate attached displays and print what roomlerd will
-    /// report in `rc:agent.hello`. Cross-platform via `scrap`.
+    /// report in `rc:agent.hello`: one of 1920x1080 where it cannot tell.
     Displays,
     /// (M3 A1) Print the peer-presence lock's state. This command
     /// reads only: it writes and removes nothing. A worker running
@@ -1651,7 +1651,7 @@ async fn daemon_main() -> Result<()> {
     // Linux: ~1000 KB without it, ~1009 KB with it), and Windows gives the
     // main thread 1 MB: the debug binary overflowed there before printing a
     // line (the FR-85 recorder lane, #2225).
-    if updater::answer_capabilities_query() {
+    if updater::answer_capabilities_query() || roomlerd::indicator::answer_peer_uid_query() {
         return Ok(());
     }
 

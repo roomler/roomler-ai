@@ -166,21 +166,13 @@ async fn a_lost_publish_does_not_take_the_room_from_the_pod_that_serves_it() {
         dir.claim_nx(&key, &claim, 60).await.unwrap();
         let data = json!({ "room_id": room });
 
-        // The publish's reply is late; a reply the pod's own heartbeat took
-        // instead leaves the count as it was, and the command runs again.
-        let mut told = None;
-        for _ in 0..5 {
-            let before = redis.timeouts();
-            fwd.delay_next_reply(Duration::from_millis(3400));
-            forward_media_cmd(state, "other-pod", &uid, &conn, msg_type, Some(&data)).await;
-            let frame = next_frame_of(&mut ws, "media:error").await;
-            if redis.timeouts() > before {
-                told = frame["data"]["message"].as_str().map(str::to_string);
-                break;
-            }
-            dir.claim_nx(&key, &claim, 60).await.unwrap();
-        }
-        let told = told.expect("the publish never timed out");
+        // The reply to the publish on that pod's channel is late.
+        let before = redis.timeouts();
+        fwd.delay_reply_to("roomler:pod:other-pod", Duration::from_millis(3400));
+        forward_media_cmd(state, "other-pod", &uid, &conn, msg_type, Some(&data)).await;
+        let frame = next_frame_of(&mut ws, "media:error").await;
+        assert!(redis.timeouts() > before, "the publish never timed out");
+        let told = frame["data"]["message"].as_str().expect("a sentence");
         let kept = dir.get(&key).await.unwrap();
         assert_eq!(kept, Some(claim.clone()), "{msg_type}: the claim is gone");
         assert!(

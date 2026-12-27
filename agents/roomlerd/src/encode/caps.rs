@@ -4991,14 +4991,14 @@ pub(crate) fn assemble_in_two_children(found: &ProbeFindings, deny: &[String]) -
 /// `unavailable: {code, reason}` when there is not. It is what lets the viewer
 /// show WHY instead of hiding the button — and it matters because this struct
 /// is a boot-time snapshot (`detect` memoizes it), so `list` absent here can
-/// simply mean nobody had logged in yet when the daemon started. The reply is
-/// live; the hello is not.
+/// simply mean nobody had logged in yet when the daemon started, or that it did
+/// not ask (#5360, `discover_unasked`). The reply is live; the hello is not.
 fn apps_caps() -> Vec<String> {
     apps_caps_for(&crate::apps::apps_config())
 }
 
 /// [`apps_caps`] against an explicit config — testable without installing the
-/// process-global one, and the same seam the reply path answers through.
+/// process-global one, and never asking what would start an X server.
 fn apps_caps_for(cfg: &crate::apps::VirtualDesktopAppsConfig) -> Vec<String> {
     let mut apps: Vec<String> = Vec::new();
     if crate::apps::has_backend() {

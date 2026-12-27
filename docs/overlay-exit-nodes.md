@@ -264,7 +264,7 @@ is stored on the node's row as sent (`crates/remote_control/src/models.rs:8034`;
 the rehydrate `$unset`s it for a join that states nothing,
 `crates/services/src/dao/overlay_node.rs:394`), and reaches every client in its
 netmap peer (`crates/remote_control/src/signaling.rs:4286`, `to_netmap_peer`
-`crates/modules/network/src/overlay.rs:3449`). Absent stays absent on every
+`crates/modules/network/src/overlay.rs:3473`). Absent stays absent on every
 hop: never `null`, never read as `false`.
 
 A client decides with `v6_egress` (`crates/tunnel-core/src/overlay/runtime/route_guard.rs:453`):

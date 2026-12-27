@@ -14,6 +14,8 @@
 //!   driver sees an operation in flight with no answer and no error. Every
 //!   other connection, the driver's monitors among them, keeps passing: the
 //!   server still answers its heartbeats, and the driver still selects it.
+//!   [`MongoStall::hold_where`] names the read's filter too, for a collection that
+//!   others read meanwhile.
 //! - **release**: every held message goes on to the server, late, and the
 //!   connection passes again. What the server answers reaches the client if
 //!   the client is still there.
@@ -29,6 +31,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use bson::Document;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -42,10 +45,25 @@ const CHECKSUM_PRESENT: u32 = 1;
 /// past it is not a MongoDB message.
 const MAX_MESSAGE: usize = 48_000_000;
 
+/// What is held: a command on a collection, and only with these fields in its filter.
+struct Hold {
+    command: String,
+    collection: String,
+    filter: Document,
+}
+
+impl Hold {
+    fn takes(&self, sent: &Command) -> bool {
+        self.command == sent.command
+            && self.collection == sent.collection
+            && (self.filter.is_empty() || sent.asks_for(&self.filter))
+    }
+}
+
 #[derive(Default)]
 struct Shared {
-    /// The `(command, collection)` pairs held now.
-    holds: Mutex<Vec<(String, String)>>,
+    /// What is held now.
+    holds: Mutex<Vec<Hold>>,
     /// Messages held so far, released or not.
     held: AtomicU64,
     /// Messages held now, not yet released.
@@ -53,13 +71,10 @@ struct Shared {
 }
 
 impl Shared {
-    fn holds(&self, command: &str, collection: &str) -> bool {
+    fn holds(&self, sent: &Command) -> bool {
         // A std mutex, held for the read only, never across an await.
-        self.holds
-            .lock()
-            .expect("holds")
-            .iter()
-            .any(|(c, n)| c == command && n == collection)
+        let holds = self.holds.lock().expect("holds");
+        holds.iter().any(|hold| hold.takes(sent))
     }
 }
 
@@ -136,11 +151,18 @@ impl MongoStall {
     /// Hold every message, from now on, whose command is `command` on
     /// `collection`: `hold("insert", "ws_sessions")`.
     pub fn hold(&self, command: &str, collection: &str) {
-        self.shared
-            .holds
-            .lock()
-            .expect("holds")
-            .push((command.to_string(), collection.to_string()));
+        self.hold_where(command, collection, Document::new());
+    }
+
+    /// [`hold`](Self::hold), of those alone whose filter has every field of `filter`
+    /// with its value: `hold_where("find", "agents", doc! { "_id": id })` holds the
+    /// reads of one row, and none that lists it among others.
+    pub fn hold_where(&self, command: &str, collection: &str, filter: Document) {
+        self.shared.holds.lock().expect("holds").push(Hold {
+            command: command.to_string(),
+            collection: collection.to_string(),
+            filter,
+        });
     }
 
     /// Forward every held message, late, and hold nothing more.
@@ -245,14 +267,14 @@ async fn up(
             let _ = to.shutdown().await;
             return;
         }
-        if let Some((command, collection)) = command_of(&message)
-            && shared.holds(&command, &collection)
+        if let Some(sent) = command_of(&message)
+            && shared.holds(&sent)
         {
             shared.held.fetch_add(1, Ordering::SeqCst);
             shared.waiting.fetch_add(1, Ordering::SeqCst);
             // Marked seen first, so a release from here on is not missed.
             released.borrow_and_update();
-            while shared.holds(&command, &collection) {
+            while shared.holds(&sent) {
                 if released.changed().await.is_err() {
                     return;
                 }
@@ -273,9 +295,26 @@ async fn down(mut from: OwnedReadHalf, mut to: OwnedWriteHalf) {
 
 /// The command a client message carries, and the collection it targets: the
 /// first element of an `OP_MSG`'s body, when that element is a string
-/// (`{insert: "ws_sessions", …}` → `("insert", "ws_sessions")`). `None` for
-/// any other message: a legacy opcode, a body that starts otherwise.
-fn command_of(message: &[u8]) -> Option<(String, String)> {
+/// (`{insert: "ws_sessions", …}` → `insert` on `ws_sessions`).
+struct Command {
+    command: String,
+    collection: String,
+    /// The body, as it came: read only for a hold that names a filter.
+    body: Vec<u8>,
+}
+
+impl Command {
+    /// Whether its filter has every field of `wanted`, with that value.
+    fn asks_for(&self, wanted: &Document) -> bool {
+        let body = bson::from_slice::<Document>(&self.body).unwrap_or_default();
+        let filter = body.get_document("filter").ok();
+        filter.is_some_and(|filter| wanted.iter().all(|(k, v)| filter.get(k) == Some(v)))
+    }
+}
+
+/// The [`Command`] of a client message. `None` for any other message: a legacy
+/// opcode, a body that starts otherwise.
+fn command_of(message: &[u8]) -> Option<Command> {
     let int = |at: usize| -> Option<i32> {
         Some(i32::from_le_bytes(
             message.get(at..at + 4)?.try_into().ok()?,
@@ -297,7 +336,15 @@ fn command_of(message: &[u8]) -> Option<(String, String)> {
         let size = usize::try_from(int(at)?).ok()?;
         match kind {
             // The body: one document, the command.
-            0 => return first_string(message.get(at..at + size)?),
+            0 => {
+                let body = message.get(at..at + size)?;
+                let (command, collection) = first_string(body)?;
+                return Some(Command {
+                    command,
+                    collection,
+                    body: body.to_vec(),
+                });
+            }
             // A document sequence (an insert's documents): skipped whole.
             1 => at += size,
             _ => return None,
@@ -325,7 +372,7 @@ fn first_string(document: &[u8]) -> Option<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CHECKSUM_PRESENT, OP_MSG, command_of, host_port};
+    use super::{CHECKSUM_PRESENT, Hold, OP_MSG, command_of, host_port};
 
     /// An `OP_MSG` as a driver frames one: the header, the flags, a document
     /// sequence named `documents` when given, and the command body.
@@ -357,26 +404,49 @@ mod tests {
 
     #[test]
     fn reads_the_command_and_its_collection_past_a_document_sequence() {
+        let read = |message: &[u8]| command_of(message).map(|c| (c.command, c.collection));
         let insert = bson::doc! { "insert": "ws_sessions", "ordered": true, "$db": "t" };
         let row = bson::doc! { "_id": 1, "ended_at": bson::Bson::Null };
         assert_eq!(
-            command_of(&op_msg(&insert, &[row], 0)),
+            read(&op_msg(&insert, &[row], 0)),
             Some(("insert".into(), "ws_sessions".into()))
         );
         let find = bson::doc! { "find": "users", "filter": { "_id": 1 }, "limit": 1 };
         assert_eq!(
-            command_of(&op_msg(&find, &[], CHECKSUM_PRESENT)),
+            read(&op_msg(&find, &[], CHECKSUM_PRESENT)),
             Some(("find".into(), "users".into()))
         );
         // A command whose first element is no string (a heartbeat).
         let hello = bson::doc! { "hello": 1, "$db": "admin" };
-        assert_eq!(command_of(&op_msg(&hello, &[], 0)), None);
+        assert_eq!(read(&op_msg(&hello, &[], 0)), None);
         // A legacy opcode, and a message cut short.
         let mut legacy = op_msg(&find, &[], 0);
         legacy[12..16].copy_from_slice(&2004i32.to_le_bytes());
-        assert_eq!(command_of(&legacy), None);
+        assert_eq!(read(&legacy), None);
         let cut = op_msg(&find, &[], 0);
-        assert_eq!(command_of(&cut[..cut.len() - 8]), None);
+        assert_eq!(read(&cut[..cut.len() - 8]), None);
+    }
+
+    /// A hold with a filter takes the read of that row, whatever else the read asks, and
+    /// neither the one of another row nor one that lists the row among others.
+    #[test]
+    fn a_hold_can_name_the_row_that_is_read() {
+        let hold = Hold {
+            command: "find".into(),
+            collection: "agents".into(),
+            filter: bson::doc! { "_id": 7 },
+        };
+        let takes = |filter: bson::Document| {
+            let find = bson::doc! { "find": "agents", "filter": filter, "$db": "t" };
+            hold.takes(&command_of(&op_msg(&find, &[], 0)).expect("a command"))
+        };
+        assert!(takes(bson::doc! { "_id": 7 }));
+        assert!(takes(bson::doc! { "_id": 7, "deleted_at": null }));
+        assert!(!takes(bson::doc! { "_id": 8 }));
+        assert!(!takes(bson::doc! { "_id": { "$in": [7, 8] } }));
+        assert!(!takes(bson::doc! {}));
+        let unfiltered = bson::doc! { "find": "agents", "$db": "t" };
+        assert!(!hold.takes(&command_of(&op_msg(&unfiltered, &[], 0)).expect("a command")));
     }
 
     #[test]

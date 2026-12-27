@@ -1,11 +1,18 @@
 # FR-157: A Mac's device row says whether its screen worker is attached, and why not
 
-**Issue:** [#4494](https://github.com/gjovanov/roomler-ai/issues/4494) · **Status:** claimed 2026-11-27, from
-[#3882](https://github.com/gjovanov/roomler-ai/issues/3882). P0, the lab's RED read, is done. P2, the server read, is
-in production behind its switch, which is off. P1, the agent's word, is merged
-([#4552](https://github.com/gjovanov/roomler-ai/pull/4552), 2026-11-28) and ships since agent 0.4.240. P3, the
-devices list's chip, is built ([#5222](https://github.com/roomler/roomler-ai/pull/5222)) and shows once that switch is
-on. AC1 to AC4, AC6 and AC7 are met; nothing else is. D1–D5 were ruled on #4494 on 2026-11-27, as recommended; D6 is
+**CLOSED 2026-12-27, field-verified** (#4494) with agent 0.4.262 on production's server. All four states were read on
+the row, on the page and on the Mac itself; both Macs were virtual machines. How it works today:
+[`remote-control.md`](../remote-control.md#a-macs-screen-worker-on-its-row-fr-157-p1) §5.1b.
+
+**Anchors:** master `8c8ea1b365` (closed 2026-12-27): this spec is the record of the work. Its line anchors read at the
+commits that the second **Anchors** paragraph below names.
+
+**Issue:** [#4494](https://github.com/gjovanov/roomler-ai/issues/4494) · **Status before the close:** claimed 2026-11-27,
+from [#3882](https://github.com/gjovanov/roomler-ai/issues/3882). P0, the lab's RED read, on 2026-11-27. P2, the server
+read, in production since the same day. P1, the agent's word, merged
+([#4552](https://github.com/gjovanov/roomler-ai/pull/4552), 2026-11-28), in agents since 0.4.240. P3, the devices list's
+chip, merged 2026-12-25 ([#5222](https://github.com/roomler/roomler-ai/pull/5222)). The switch is on in production since
+2026-12-26, and P4, the field read, is of 2026-12-27. D1–D5 were ruled on #4494 on 2026-11-27, as recommended; D6 is
 P3's, built as recommended.
 **Builds on:** [FR-43](FR-43-macos-single-enrollment.md) (the one-row Mac: the supervisor, the delegation channel,
 `Status.gui_worker`), [FR-93](FR-93-wayland-out-of-the-box.md) P2b (the `desktop` brief: a claim on the row that the
@@ -318,7 +325,7 @@ from before (`applyPresence`, `ui/src/stores/agents.ts`), and says nothing until
 
 | switch | what it stops | default |
 |---|---|---|
-| `ROOMLER__RC__GUI_WORKER_READ`, a new field of `RcSettings` ([`settings.rs:967`](../../crates/config/src/settings.rs#L967), [`:1128`](../../crates/config/src/settings.rs#L1128)) | every read of the word: P2's counts and filter, and the word in the device list's response, so P3's chip has nothing to show | off, until P4's cells read green |
+| `ROOMLER__RC__GUI_WORKER_READ`, a new field of `RcSettings` ([`settings.rs:967`](../../crates/config/src/settings.rs#L967), [`:1128`](../../crates/config/src/settings.rs#L1128)) | every read of the word: P2's counts and filter, and the word in the device list's response, so P3's chip has nothing to show | on by default since the release after 0.4.262; off up to it. On in production since 2026-12-26, by its deployment's settings; P4's cells read green with it. `false` turns it off |
 | none on the agent | P1's word is inert while the server switch is off, and an older server drops it | |
 
 ### The composition baseline
@@ -370,10 +377,10 @@ docs; P5 checks that they are whole.
 |---|---|---|---|
 | P0 | the RED read of C1–C4 and the lag's split (C5), on the current release and the current server; no code | none: it reads and changes nothing | done: C1–C4 read RED (AC1) and C5's split (AC2) on 2026-11-27 (the field log); no layer comes near one beat, so P1 goes ahead (D2) |
 | P1 | the agent: `AgentCaps.gui_worker` in `crates/remote_control`, filled by a Mac's daemon, in the hello and at once on each attach, detach and change of the supervisor's state; `Status.gui_worker` takes the same `state` and `reason` (D5) | inert while `ROOMLER__RC__GUI_WORKER_READ` is off, and dropped by an older server | merged 2026-11-28, [#4552](https://github.com/gjovanov/roomler-ai/pull/4552): its tests read RED on a stub, then GREEN, in CI (AC3, AC4); it reaches the field with the next agent release, and P4 reads it there |
-| P2 | the server: the counts in both overviews, the device list's filter, and the word left out of every device response while the switch is off | `ROOMLER__RC__GUI_WORKER_READ`, default off | built, [#4516](https://github.com/gjovanov/roomler-ai/pull/4516): its integration test read RED, then GREEN, in CI (AC6); in production since 2026-11-27 with its switch off (the field log) |
-| P3 | the devices list: the chip, in the table and the cards (D6) | the same switch: off, the rows carry no word, so there is no chip | built, [#5222](https://github.com/roomler/roomler-ai/pull/5222): its tests read RED with each part taken out, then GREEN (AC7); nothing shows in production while the switch is off |
-| P4 | the field read of C1–C5 on the release with P1 and the server with P2 and P3, with the switch turned on in production (the operator's step); a wrong reading turns it off again, and the default turns on once every cell reads green | the switch | not started |
-| P5 | the docs: the field and its wire name, the chip and its page, the macOS row table, the server read, and the `docs/README.md` rows | none: docs | not started |
+| P2 | the server: the counts in both overviews, the device list's filter, and the word left out of every device response while the switch is off | `ROOMLER__RC__GUI_WORKER_READ`, off by default until P4 was done | built, [#4516](https://github.com/gjovanov/roomler-ai/pull/4516): its integration test read RED, then GREEN, in CI (AC6); in production since 2026-11-27, with its switch on since 2026-12-26 (the field log) |
+| P3 | the devices list: the chip, in the table and the cards (D6) | the same switch: off, the rows carry no word, so there is no chip | built, [#5222](https://github.com/roomler/roomler-ai/pull/5222): its tests read RED with each part taken out, then GREEN (AC7); read on production's page on 2026-12-27 (the field log) |
+| P4 | the field read of C1–C5 on the release with P1 and the server with P2 and P3, with the switch turned on in production (the operator's step); a wrong reading turns it off again, and the default turns on once every cell reads green | the switch | done 2026-12-27 on agent 0.4.262: C1 to C4 GREEN, each RED before (the field log). C4's login window came from a log-out, not from a restart. C5's five sign-ins were not run again: each change was read once, 1.1 to 2.0 s after the host's line. The switch is on by default since the release after 0.4.262 |
+| P5 | the docs: the field and its wire name, the chip and its page, the macOS row table, the server read, and the `docs/README.md` rows | none: docs | done 2026-12-27, with the close (AC12) |
 
 ## Acceptance criteria
 
@@ -388,26 +395,32 @@ docs; P5 checks that they are whole.
 - [x] **AC4** (P1, old and new together): caps without the word serialise without the key and parse to `None`, so an
   older agent's row reads `unknown`; a word with an unknown key inside it parses; `permissions` is unchanged in every
   cell.
-- [ ] **AC5** (P1, by D5): `roomler status` on a Mac shows the same `state` and `reason` as its row, so a healthy
+- [x] **AC5** (P1, by D5): `roomler status` on a Mac shows the same `state` and `reason` as its row, so a healthy
   two-row Mac no longer shows only `attached: false`.
+  Met 2026-12-27 on 0.4.262: `roomler status --json` said the row's word in each of the four states.
 - [x] **AC6** (P2): an integration test: with the switch on, both overviews count Mac rows by `state`, `reason` and
   `one_row`, online and in total, with the rows that sent no word as `unknown`, and the device list's filter returns
   exactly the org's online rows in the state asked for. With the switch off, the overviews carry no `gui_workers`, the
   list's rows carry no word, and the filter is refused.
 - [x] **AC7** (P3): Vitest: no chip for no word, `unsupervised` or `attached`; for `not-attached`, the chip D6 rules,
   with its reason in words.
-- [ ] **AC8** (P4, field, read RED first): C1, a one-row Mac with a person signed in and the worker unable to start,
+- [x] **AC8** (P4, field, read RED first): C1, a one-row Mac with a person signed in and the worker unable to start,
   reads `not-attached` with `gave-up` on the server's device list and in the org overview's counts.
-- [ ] **AC9** (P4, field, read RED first): C2, a healthy one-row Mac, reads `attached` with `one_row`.
-- [ ] **AC10** (P4, field, read RED first): C3, a healthy two-row Mac: both of its rows read `unsupervised`.
-- [ ] **AC11** (P4, field, read RED first): C4, a one-row Mac at the login window, reads `not-attached` with
+  Met 2026-12-27 on 0.4.262 (field log); RED 2026-11-27.
+- [x] **AC9** (P4, field, read RED first): C2, a healthy one-row Mac, reads `attached` with `one_row`.
+  Met 2026-12-27 on 0.4.262 (field log); RED 2026-11-27.
+- [x] **AC10** (P4, field, read RED first): C3, a healthy two-row Mac: both of its rows read `unsupervised`.
+  Met 2026-12-27 on 0.4.262 (field log); RED 2026-11-27.
+- [x] **AC11** (P4, field, read RED first): C4, a one-row Mac at the login window, reads `not-attached` with
   `no-console-user`, then `attached` after a sign-in and `not-attached` after a log-out, each within one beat (30 s) of
   the host's line.
-- [ ] **AC12** — Docs updated with diagrams, linked from `docs/README.md` (P5): the field and its wire name in
+  Met 2026-12-27 on 0.4.262: 2.0 s after the log-out's line and 1.2 s after the sign-in's (field log); RED 2026-11-27.
+- [x] **AC12** — Docs updated with diagrams, linked from `docs/README.md` (P5): the field and its wire name in
   `docs/remote-control.md`, beside what the hello promises (§5.1b); the chip and the page that shows it in
   `docs/ui.md`, the devices list's "needs a person" chips; the macOS row table in `docs/installation.md`'s macOS
   section ("What `<name>-daemon` reports"); the overview key and the filter in `docs/api.md`; and their rows in
   `docs/README.md`.
+  Met 2026-12-27, with the diagram from the supervisor to the chip in `docs/remote-control.md` §5.1b.
 
 ## Open decisions
 
@@ -470,3 +483,7 @@ left to P3.
 | 2026-11-27 23:08Z | P0: C5 on C2's Mac, five sign-ins and five log-outs, with the row polled every 2 s (251 polls, each answered 200, the row online in all). The guest's stamps are put on the poller's clock with a mid-point offset, good to about 0.35 s. | Return → row took 4.8–7.0 s. The split: Return → spawn 0.4–4.5 s, which fits the supervisor's 5 s tick (`POLL`); spawn → attach 0.0–0.3 s; attach → worker caps 0.3–2.6 s, the layer the word removes; worker caps → beat caps within 2 ms; beat caps → row within the poll's 2 s step. Log-outs: click → beat 0.1–0.2 s, beat → row 0.4–2.2 s. No layer comes near one beat, so none is fixed first, and P1 goes ahead (D2). |
 | 2026-11-27 23:15Z | P0: C4, C2's Mac restarted with nobody signed in. | At the login window `["no-gui-session"]`; after a sign-in, the pair; after a log-out, `["no-gui-session"]` again. 🔴 RED. |
 | 2026-11-27 23:19Z | P0: C1 on C2's Mac, with the person's roomler folder handed to root. | Each new worker exited with code 1 after 5 s. After five such exits the supervisor gave up, at 23:17:40Z, with a host log line that names the cause. The row reads `["no-gui-session"]`, the same as C3's root row and C4. 🔴 RED. One text on these rows names the worker: the reason of `capabilities.unavailable.audio` (code `no-session`). It is fixed, byte-identical on C3's, C4's and C1's rows, and carries no state, so it was ruled on #4494 not to be a word for one row or for the worker, and AC1 holds. After the reads the guest was deleted, its two rows removed and its organization archived. |
+| 2026-12-26 12:15Z | The deploy before the switch, once more RED: production's device list, its filter and the org overview. | No Mac's row carries `capabilities.gui_worker`; `?gui_worker=not-attached` is answered 400 with the switch's name; the overview has no `gui_workers`. 🔴 RED. |
+| 2026-12-26 12:34Z | `ROOMLER__RC__GUI_WORKER_READ` is on in production: set in the deployment's settings at 12:19Z, live with the roll to `hosted-20261226-f846ed0`. | The rows carry the word, the filter answers 200, and the overview counts the Macs by state, those with no word as `unknown`. |
+| 2026-12-27 11:57Z to 12:06Z | P4 on production (`hosted-20261227-68c8d0e`): C2, C4 and C1 on a one-row lab Mac (a virtual machine) with the published agent 0.4.262. The device list, its filter, the org overview and the devices page were read about every 25 s and at each change; `roomler status --json` in the guest at each state. | 🟢 GREEN, each state RED on 2026-11-27 (above). **C2, AC9:** `attached` with `one_row`, not in `?gui_worker=not-attached`, no chip.<br>**C4, AC11:** after a log-out the host said nobody is signed in at 11:59:50.97Z, and the row read `not-attached`, `no-console-user` 2.0 s later; the chip `nobody signed in`, grey. After 90 s a sign-in: `delegation channel attached` at 12:01:26.28Z, the row `attached` 1.2 s later, the chip gone.<br>**C1, AC8:** the person's folder given to root and the worker ended: five exits with code 1, the host gave up at 12:03:52.41Z, the row read `gave-up` 1.1 s later; the overview counts it under `not-attached`, `gave-up` with `online` 1; the chip `gave up`, yellow, its tooltip naming the log line to look for. With the folder given back and the daemon started again: `attached`, no chip.<br>**AC5:** the guest's own status said the row's word each time.<br>**Beside the bars:** after the log-out the row said `starting` for about 6 s before `no-console-user`, since the supervisor looks every 5 s.<br>⚪ Not read: the login window after a restart, five sign-ins in a row (C5), and the remedy that the tooltip names (a restart of the Mac). |
+| 2026-12-27 12:19Z to 12:22Z | P4: C3 on a fresh lab Mac (a virtual machine), the default two rows, the published agent 0.4.262. | 🟢 GREEN, RED on 2026-11-27. **AC10:** both rows online and `unsupervised`, neither in the filter, no chip on either in five looks, and both halves' `roomler status --json` the same. |

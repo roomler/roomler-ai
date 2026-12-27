@@ -55,6 +55,7 @@ use crate::NetworkState;
 use crate::derp_acl::DerpAclCache;
 use crate::overlay::{NodeIdentity, current_node};
 use axum::{
+    body::Bytes,
     extract::{
         Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
@@ -832,6 +833,9 @@ async fn handle_derp_socket(
     // at once (tungstenite clients auto-pong, which also refreshes the
     // client→server direction through the proxy). The first Ping goes at
     // once, then one every `ping_every` (#4600: `keepalive`).
+    // #5321 — each carries this socket's own bytes, and the Pong to it brings them back.
+    let ping_bytes = Bytes::from(rand::random::<[u8; 8]>().to_vec());
+    let answer_to = ping_bytes.clone();
     let mut write = tokio::spawn(async move {
         let mut ping = tokio::time::interval(ping_every);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -846,7 +850,7 @@ async fn handle_derp_socket(
                     None => break,
                 },
                 _ = ping.tick() => {
-                    if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    if ws_tx.send(Message::Ping(ping_bytes.clone())).await.is_err() {
                         break;
                     }
                 }
@@ -854,6 +858,23 @@ async fn handle_derp_socket(
         }
         let _ = ws_tx.close().await;
     });
+    // #5321 — a pin that such a report ended stands again once the node has answered: a
+    // `/derp` that registers and carries nothing back brings none. The loop calls this once,
+    // so there is one task a registration at most, and its reads hold up no frame. The task
+    // outlives the socket: both ends then hear of the pin that has just come back, and no
+    // further one does.
+    let resume = {
+        let (state, node, tx) = (state.clone(), node.clone(), out_tx.clone());
+        move || {
+            tokio::spawn(async move {
+                let registered = || {
+                    let at = state.derp_registry.get(&key);
+                    at.is_some_and(|at| at.same_channel(&tx))
+                };
+                crate::overlay::resume_pins(&state, &node, registered).await;
+            });
+        }
+    };
     // Read loop: forward each data frame to its dst within THIS network.
     // #4600 — its receive deadline runs from here. What the task awaited
     // since the registration frame was the server's own reads, never the
@@ -868,6 +889,7 @@ async fn handle_derp_socket(
         &cancel,
         silence.as_mut(),
         rx_deadline,
+        Answer::to(answer_to, resume),
         |frame| {
             forward_frame(
                 &state.derp_registry,
@@ -972,12 +994,41 @@ enum ReadEnd {
     Silent,
 }
 
+/// #5321 — what happens once the node has answered a Ping of this socket: the socket has then
+/// carried a frame each way since its registration. No other frame says so. The node sends
+/// what it has queued right behind its key, and may send a Pong that nobody asked for. So a
+/// Pong counts only with the bytes of this socket's Pings, which the WebSocket layer of the
+/// other side sends back.
+struct Answer<F> {
+    bytes: Bytes,
+    /// Taken at the answer: it happens once.
+    then: Option<F>,
+}
+
+impl<F: FnOnce()> Answer<F> {
+    /// The answer to the Pings that carry `bytes`.
+    fn to(bytes: Bytes, then: F) -> Self {
+        let then = Some(then);
+        Self { bytes, then }
+    }
+
+    fn pong(&mut self, bytes: &[u8]) {
+        if bytes == &self.bytes[..]
+            && let Some(then) = self.then.take()
+        {
+            then();
+        }
+    }
+}
+
 /// #4600 — a registered socket's read loop. It hands each data frame (a
 /// binary message) to `forward`, and ends at the node's Close, the stream's
 /// end or a failed read, at the write task's end, at the socket's cancel, or
 /// once `silence` passes: `rx_deadline` with no frame from the node. Every
 /// frame resets it before it is matched: data, the node's own Ping, its Pong
 /// to the server's, a text frame, a Close.
+///
+/// #5321 — it shows each Pong to `answer`, which knows the node's answer.
 ///
 /// The deadline never waits on a write. The write task owns the socket's
 /// sink, so a write stuck on a node that stopped reading holds that task
@@ -989,6 +1040,7 @@ async fn read_frames<S>(
     cancel: &tokio::sync::Notify,
     mut silence: Pin<&mut Sleep>,
     rx_deadline: Duration,
+    mut answer: Answer<impl FnOnce()>,
     mut forward: impl FnMut(&[u8]),
 ) -> ReadEnd
 where
@@ -1013,7 +1065,8 @@ where
         match msg {
             Some(Ok(Message::Binary(frame))) => forward(&frame[..]),
             Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return ReadEnd::Closed,
-            // Ignore text / ping / pong (axum auto-pongs).
+            Some(Ok(Message::Pong(bytes))) => answer.pong(&bytes),
+            // Ignore text / ping (axum auto-pongs).
             Some(Ok(_)) => {}
         }
     }
@@ -1647,6 +1700,7 @@ mod tests {
                 &cancel,
                 silence.as_mut(),
                 DEADLINE,
+                Answer::to(Bytes::new(), || {}),
                 |frame| forwarded.push(frame.to_vec()),
             )
             .await;
@@ -1766,12 +1820,56 @@ mod tests {
             &cancel,
             silence.as_mut(),
             DEADLINE,
+            Answer::to(Bytes::new(), || {}),
             |frame| forwarded.push(frame.to_vec()),
         )
         .await;
         assert_eq!(end, ReadEnd::Closed);
         assert_eq!(forwarded, vec![vec![9u8; 40]]);
         write.abort();
+    }
+
+    /// #5321 — a node has answered with its first Pong to a Ping of this socket, and once
+    /// however many follow. What it sends by itself says nothing of the way back, and nor does
+    /// a Pong that nobody asked for, or one to a Ping of another socket.
+    #[tokio::test]
+    async fn a_node_has_answered_with_its_first_pong_to_this_sockets_ping() {
+        let ours = Bytes::from_static(b"this one");
+        let by_itself = [
+            Message::Binary(vec![9; 40].into()),
+            Message::Ping(ours.clone()),
+            Message::Text("{}".into()),
+            Message::Pong(Bytes::new()),
+            Message::Pong(Bytes::from_static(b"that one")),
+        ];
+        let pong = Message::Pong(ours.clone());
+        for (pongs, answers) in [(0, 0), (1, 1), (3, 1)] {
+            let (node, mut frames): (Node, Frames) = futures::channel::mpsc::unbounded();
+            let pongs = std::iter::repeat_n(pong.clone(), pongs);
+            for frame in by_itself.iter().cloned().chain(pongs) {
+                node.unbounded_send(Ok(frame)).unwrap();
+            }
+            node.unbounded_send(Ok(Message::Close(None))).unwrap();
+            let silence = tokio::time::sleep(DEADLINE);
+            tokio::pin!(silence);
+            let mut write = writing();
+            let cancel = tokio::sync::Notify::new();
+            let mut answered = 0;
+
+            let end = read_frames(
+                &mut frames,
+                &mut write,
+                &cancel,
+                silence.as_mut(),
+                DEADLINE,
+                Answer::to(ours.clone(), || answered += 1),
+                |_| {},
+            )
+            .await;
+            assert_eq!(end, ReadEnd::Closed);
+            assert_eq!(answered, answers);
+            write.abort();
+        }
     }
 
     /// The loop's other ends. The node's Close, a read that failed and the
@@ -1830,6 +1928,7 @@ mod tests {
             &cancel,
             silence.as_mut(),
             DEADLINE,
+            Answer::to(Bytes::new(), || {}),
             |frame| forwarded.push(frame.to_vec()),
         )
         .await;

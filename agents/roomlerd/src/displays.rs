@@ -32,6 +32,13 @@ use roomler_ai_remote_control::models::DisplayInfo;
 /// `DisplayInfo` — a `1920×1080` "primary" stub on builds without
 /// `scrap-capture` or hosts where enumeration failed.
 ///
+/// ⚠️ It starts no X server (#2029). On Linux scrap asks X, and on a
+/// Wayland desktop that connection is what starts an Xwayland, which GNOME's
+/// own programs then hold until the person signs out. There only an X server
+/// that runs already is asked (`xwayland::connect_starts_none`), and without
+/// one the list is the stub, as it is after a boot. No page, route or viewer
+/// reads the list.
+///
 /// ⚠️ Never on a runtime thread (#3471). It takes milliseconds on an idle
 /// computer, but on Windows `CreateDXGIFactory1` asks a service first, and on
 /// a busy one that wait held the hello for 27 s. The hello asks through
@@ -39,6 +46,11 @@ use roomler_ai_remote_control::models::DisplayInfo;
 pub fn enumerate() -> Vec<DisplayInfo> {
     #[cfg(feature = "scrap-capture")]
     {
+        #[cfg(target_os = "linux")]
+        if !crate::xwayland::connect_starts_none(crate::desktop_brief::kind_now) {
+            tracing::debug!("displays: no X server runs, and asking would start one; using stub");
+            return vec![stub_primary()];
+        }
         match scrap::Display::all() {
             Ok(displays) if !displays.is_empty() => {
                 return displays
@@ -95,6 +107,43 @@ mod tests {
         // never returns an empty Vec even on headless CI runners.
         let list = enumerate();
         assert!(!list.is_empty(), "enumerator must return ≥ 1 display");
+    }
+
+    /// #2029 — the hello's look at the screens never makes the connection that
+    /// starts an X server, and asks a real one as it did. The table's displays
+    /// answer nothing, so each of these hellos carries the stub.
+    #[cfg(all(target_os = "linux", feature = "scrap-capture"))]
+    #[test]
+    fn the_hellos_look_starts_no_x_server() {
+        crate::xwayland::stand_in::each_session(
+            "displays::tests::the_hellos_look_starts_no_x_server",
+            || {
+                let mut cfg = crate::config::test_fixture();
+                cfg.advertise_local_subnets = false;
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let (displays, _) = runtime.block_on(crate::host_looks::HERE.for_hello(&cfg));
+                let stub = serde_json::to_value([stub_primary()]).unwrap();
+                assert_eq!(serde_json::to_value(displays).unwrap(), stub);
+            },
+        );
+    }
+
+    /// #2029 — an X11 session keeps its true list: the lane's X server is
+    /// asked, and the hello says its screen.
+    #[cfg(all(target_os = "linux", feature = "scrap-capture"))]
+    #[test]
+    fn an_x11_session_says_its_own_screen() {
+        if std::env::var_os("ROOMLERD_TEST_X11").is_none() {
+            eprintln!("skipped: ROOMLERD_TEST_X11 is not set");
+            return;
+        }
+        let list = enumerate();
+        let sizes: Vec<_> = list.iter().map(|d| (d.width_px, d.height_px)).collect();
+        assert_eq!(sizes, [(1280, 1024)], "{list:?}");
+        println!("x11-real: the look at the screens read the X server's own");
     }
 
     #[test]

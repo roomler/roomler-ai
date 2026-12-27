@@ -381,12 +381,15 @@ async fn a_claim_refresh_under_way_when_the_pod_begins_to_stop_brings_no_claim_b
     let dir = app.state.cluster_directory.clone().expect("a directory");
     let rooms = three_calls(&app).await;
 
-    fwd.delay_next_reply(Duration::from_millis(800));
+    // Which of the three it asks about first is not known, so the bytes are what
+    // the three keys have in common.
+    fwd.delay_reply_to(media_key(""), Duration::from_millis(800));
     let state = conf(&app).clone();
     let pass = tokio::spawn(async move { media_cluster::refresh_media_claims_once(&state).await });
     tokio::time::sleep(Duration::from_millis(200)).await;
     conf(&app).shutdown().await;
     pass.await.unwrap();
+    assert_eq!(fwd.delayed(), 1, "the refresh did not wait");
 
     for room in &rooms {
         assert_eq!(owner_of(&dir, room).await, None);
@@ -406,7 +409,7 @@ async fn a_claim_won_while_the_pod_begins_to_stop_is_given_back() {
     media_cluster::close_room_everywhere(conf(&app), &rid, media_cluster::CloseReason::Ended).await;
     assert_eq!(owner_of(&dir, &room).await, None);
 
-    fwd.delay_next_reply(Duration::from_millis(800));
+    fwd.delay_reply_to(media_key(&room), Duration::from_millis(800));
     let state = conf(&app).clone();
     let join =
         tokio::spawn(async move { media_cluster::resolve_media_route(&state, &rid, true).await });
@@ -418,6 +421,7 @@ async fn a_claim_won_while_the_pod_begins_to_stop_is_given_back() {
         media_cluster::MediaRoute::Local { create: false },
         "the join may not open the room on the pod that stops"
     );
+    assert_eq!(fwd.delayed(), 1, "the join did not wait");
     assert_eq!(owner_of(&dir, &room).await, None);
 }
 
@@ -444,7 +448,7 @@ async fn two_people_who_join_at_once_both_get_a_seat() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let router = conf(&app).room_manager.hold_answers("create_router");
-    fwd.delay_next_reply(Duration::from_millis(400));
+    fwd.delay_reply_to(media_key(&room), Duration::from_millis(400));
     for page in &mut pages {
         send_media(page, "media:join", &room).await;
     }
@@ -457,6 +461,7 @@ async fn two_people_who_join_at_once_both_get_a_seat() {
     for answer in answers {
         assert_eq!(answer["type"], "media:router_capabilities", "{answer}");
     }
+    assert_eq!(fwd.delayed(), 1, "the joins did not wait");
 }
 
 /// How long the stop waits with many calls: 200 rooms, each with a person on
