@@ -452,9 +452,9 @@ mod tests {
     fn every_worker_start_asks_for_the_sweep_first() {
         let source = include_str!("../supervisor.rs");
         let spawns = [
-            "unsafe { spawn_in_session(spawn_handle,",
+            "  spawn_in_session(spawn_handle,",
             "spawn_in_session_env(spawn_handle,",
-            "winlogon_token::spawn_system_in_session(&token,",
+            "winlogon_token::spawn_system_in_session(",
         ];
         for spawn in spawns {
             let found: Vec<usize> = source.match_indices(spawn).map(|(at, _)| at).collect();

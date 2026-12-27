@@ -59,6 +59,10 @@
 //! link, its final path checked, as every open here. The process token is
 //! never changed.
 //!
+//! An entry that another program has open is asked for again
+//! ([`crate::no_wait`]) until the call's deadline ([`HeldPath::asking_until`]),
+//! and then it is [`Why::Held`].
+//!
 //! Windows only. The machine folder's own repair and check stay FR-94's
 //! (`super::repair`, `super::check`).
 
@@ -69,15 +73,18 @@ use std::os::windows::fs::MetadataExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, RawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-    FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION,
-    FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation, NtCreateFile, NtSetInformationFile,
+    FILE_COMPLETE_IF_OPLOCKED, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE,
+    FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT,
+    FILE_RENAME_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation, NtCreateFile,
+    NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    BOOL, CloseHandle, HANDLE, LUID, RtlNtStatusToDosError, UNICODE_STRING,
+    BOOL, CloseHandle, HANDLE, LUID, RtlNtStatusToDosError, STATUS_SHARING_VIOLATION,
+    UNICODE_STRING,
 };
 use windows_sys::Win32::Security::{
     AccessCheck, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, DuplicateToken, GENERIC_MAPPING,
@@ -91,16 +98,16 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileDispositionInfoEx, FileIdExtdDirectoryInfo,
-    FileIdExtdDirectoryRestartInfo, FileIdInfo, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetLongPathNameW,
-    SetFileInformationByHandle, VOLUME_NAME_DOS,
+    FILE_DISPOSITION_INFO_EX, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_NAME_NORMALIZED,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfoEx,
+    FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, FileIdInfo,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    GetLongPathNameW, SetFileInformationByHandle, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-use super::{ADMINISTRATORS, Ace, CONTAINER_INHERIT, HeldFolder, OBJECT_INHERIT, Sd, win};
+use super::{ADMINISTRATORS, Ace, CONTAINER_INHERIT, HeldFolder, NotRead, OBJECT_INHERIT, Sd, win};
+use crate::no_wait::{self, Deadline, Held};
 
 // ─── access and status codes ──────────────────────────────────────────────
 
@@ -242,6 +249,9 @@ pub enum Why {
     Foreign { owner: String },
     /// A file with more than one name (a hard link) where one is written.
     TooManyLinks,
+    /// Another program has it open and has not let go of it: nothing is known
+    /// of the entry but that it is there.
+    Held,
     /// Anything else: the system's own answer.
     Io(std::io::Error),
 }
@@ -259,6 +269,7 @@ impl Clone for Why {
                 owner: owner.clone(),
             },
             Self::TooManyLinks => Self::TooManyLinks,
+            Self::Held => Self::Held,
             Self::Io(e) => Self::Io(match e.raw_os_error() {
                 Some(code) => std::io::Error::from_raw_os_error(code),
                 None => std::io::Error::new(e.kind(), e.to_string()),
@@ -288,6 +299,7 @@ impl std::fmt::Display for Why {
             }
             Self::Foreign { owner } => write!(f, "is owned by another account ({owner})"),
             Self::TooManyLinks => f.write_str("has more than one name (a hard link)"),
+            Self::Held => f.write_str("is open in another program, which has not let go of it"),
             Self::Io(e) => write!(f, "could not be used: {e}"),
         }
     }
@@ -299,11 +311,20 @@ impl std::fmt::Display for Refusal {
     }
 }
 
-impl std::error::Error for Refusal {}
+impl std::error::Error for Refusal {
+    /// [`Held`], which [`no_wait::is_held`] looks for.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.why {
+            Why::Held => Some(&Held),
+            _ => None,
+        }
+    }
+}
 
 impl From<Refusal> for std::io::Error {
     fn from(r: Refusal) -> Self {
         let kind = match &r.why {
+            Why::Held => return std::io::Error::new(std::io::ErrorKind::ResourceBusy, r),
             Why::Io(e) => e.kind(),
             _ => std::io::ErrorKind::PermissionDenied,
         };
@@ -365,6 +386,28 @@ pub struct HeldPath {
     /// The leaf was there, SYSTEM's or Administrators', and was sealed in
     /// place by this walk.
     resealed: bool,
+    patience: Patience,
+}
+
+/// Until when the opens below a held folder ask again for an entry that
+/// another program has open. One deadline is for one call, all the entries it
+/// opens included.
+#[derive(Debug, Clone, Copy)]
+enum Patience {
+    /// Each call from its own start: a folder can be held for as long as the
+    /// process runs.
+    Each(Duration),
+    /// A pass that said so ([`HeldPath::asking_until`]).
+    Until(Deadline),
+}
+
+impl Patience {
+    fn deadline(self) -> Deadline {
+        match self {
+            Self::Each(limit) => Deadline::after(limit),
+            Self::Until(until) => until,
+        }
+    }
 }
 
 impl std::fmt::Debug for HeldPath {
@@ -427,19 +470,26 @@ impl HeldPath {
     /// both without `\\?\` and compared without regard to case; a path on a
     /// network share is refused. D1: a base reached through a link (a
     /// relocated `ProgramData`, a redirected profile) is refused, naming both
-    /// paths.
+    /// paths. A folder that another program has open and does not share is
+    /// [`Why::Held`], as any entry below it is.
     pub fn base(base: &Path) -> Result<Self, Refusal> {
-        use std::os::windows::fs::OpenOptionsExt as _;
+        Self::base_until(base, Deadline::for_a_start()).map(Self::asking_each)
+    }
+
+    /// [`HeldPath::base`] and what is opened below it, for one pass that asks
+    /// until `until` ([`HeldPath::asking_until`]).
+    pub fn base_until(base: &Path, until: Deadline) -> Result<Self, Refusal> {
         let refuse = |why| Refusal {
             at: base.to_path_buf(),
             why,
         };
-        let file = std::fs::OpenOptions::new()
-            .access_mode(FOLDER)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-            .open(base)
-            .map_err(|e| refuse(Why::Io(e)))?;
+        let file = no_wait::open_itself(base, FOLDER, until).map_err(|e| {
+            refuse(if no_wait::is_held(&e) {
+                Why::Held
+            } else {
+                Why::Io(e)
+            })
+        })?;
         kind_of(&file, true).map_err(refuse)?;
         let long = long_path(base).map_err(|e| refuse(Why::Io(e)))?;
         let final_path = final_path(&file).map_err(|e| refuse(Why::Io(e)))?;
@@ -457,7 +507,43 @@ impl HeldPath {
             checked: final_path,
             through: false,
             resealed: false,
+            patience: Patience::Until(until),
         })
+    }
+
+    /// This folder, whose calls have a [`no_wait::START_WAIT`] each: for one
+    /// that is held after the pass that reached it.
+    fn asking_each(mut self) -> Self {
+        self.patience = Patience::Each(no_wait::START_WAIT);
+        self
+    }
+
+    /// This folder by a second handle, for one pass over the entries in it:
+    /// one [`no_wait::START_WAIT`] from now for all of them.
+    pub fn for_one_pass(&self) -> Result<Self, Refusal> {
+        let file = self.handle().try_clone();
+        Ok(Self {
+            folder: HeldFolder {
+                entry: win::Entry {
+                    file: file.map_err(|e| self.refuse(Why::Io(e)))?,
+                    writable: self.folder.entry.writable,
+                },
+                path: self.folder.path.clone(),
+            },
+            checked: self.checked.clone(),
+            through: self.through,
+            resealed: self.resealed,
+            patience: Patience::Until(Deadline::for_a_start()),
+        })
+    }
+
+    /// This folder, and each one opened below it from now on, asking until
+    /// `until` for an entry that another program has open: for a pass over
+    /// more than one, and for a caller with less time, or more, than the
+    /// [`no_wait::START_WAIT`] that each call has otherwise.
+    pub fn asking_until(mut self, until: Deadline) -> Self {
+        self.patience = Patience::Until(until);
+        self
     }
 
     /// `base(machine_program_data())`, then down the names of `target` below
@@ -520,7 +606,8 @@ impl HeldPath {
         owned: bool,
     ) -> Result<Option<Self>, Refusal> {
         let names = names_of(target, base)?;
-        let mut held = Self::base(base)?;
+        // One deadline for the whole way down.
+        let mut held = Self::base_until(base, Deadline::for_a_start())?;
         for (i, name) in names.iter().enumerate() {
             let step = match seal {
                 Some(seal) if i + 1 == names.len() && i >= 2 => Step::Leaf(seal),
@@ -536,7 +623,7 @@ impl HeldPath {
                 held.owned_by_an_administrator()?;
             }
         }
-        Ok(Some(held.ready()))
+        Ok(Some(held.ready().asking_each()))
     }
 
     /// This folder's owner, read through its handle, is an administrator of
@@ -554,9 +641,16 @@ impl HeldPath {
     /// `Ok(None)`: a folder on the way, or `dir`, is not there. A `dir` not
     /// below `base` is refused.
     pub fn below(base: &Path, dir: &Path) -> Result<Option<Self>, Refusal> {
+        let held = Self::below_until(base, dir, Deadline::for_a_start())?;
+        Ok(held.map(Self::asking_each))
+    }
+
+    /// [`HeldPath::below`] and what is opened below it, for one pass that asks
+    /// until `until`.
+    pub fn below_until(base: &Path, dir: &Path, until: Deadline) -> Result<Option<Self>, Refusal> {
         let names = names_of(dir, base)?;
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        Self::base(base)?.walk(&names)
+        Self::base_until(base, until)?.walk(&names)
     }
 
     /// The folder `name` below this one, never through a link, its final
@@ -814,7 +908,8 @@ impl HeldPath {
     /// it is not there. A file already there is appended to only when it is
     /// a plain file with one link, owned by SYSTEM or Administrators;
     /// anything else of that name is deleted by its handle (a link itself,
-    /// never what it leads to) and the file made again.
+    /// never what it leads to) and the file made again. One that another
+    /// program has open stays as it is ([`Why::Held`]).
     pub fn append_file(&self, name: &str, seal: Seal) -> Result<File, Refusal> {
         let access = APPEND | READ_ATTRIBUTES | READ_CONTROL | DELETE | SYNCHRONIZE;
         let (file, created) =
@@ -833,17 +928,24 @@ impl HeldPath {
     /// name. `Ok(None)`: it is not there.
     pub fn read_file(&self, name: &str, max_len: u64) -> Result<Option<Vec<u8>>, Refusal> {
         let path = self.path().join(name);
-        let file = match win::open_below(self.handle(), name, &path, false) {
+        let file = match win::open_below(self.handle(), name, false, self.patience.deadline()) {
             Ok(Some(file)) => file,
             Ok(None) => return Ok(None),
-            Err(e) => return Err(self.refuse_at(name, why_of_text(&e))),
+            Err(why) => return Err(self.refuse_at(name, why)),
         };
         if links_of(&file).map_err(|e| self.refuse_at(name, Why::Io(e)))? > 1 {
             return Err(self.refuse_at(name, Why::TooManyLinks));
         }
         win::read_to_end(&file, &path, max_len)
             .map(Some)
-            .map_err(|e| self.refuse_at(name, Why::Io(std::io::Error::other(e))))
+            .map_err(|not| {
+                let why = if not.held {
+                    Why::Held
+                } else {
+                    Why::Io(std::io::Error::other(not))
+                };
+                self.refuse_at(name, why)
+            })
     }
 
     /// #3799 — the last `max_len` bytes of the file `name`, read below this
@@ -857,11 +959,10 @@ impl HeldPath {
         max_len: u64,
     ) -> Result<Option<(Vec<u8>, bool)>, Refusal> {
         use std::io::{Read as _, Seek as _, SeekFrom};
-        let path = self.path().join(name);
-        let file = match win::open_below(self.handle(), name, &path, false) {
+        let file = match win::open_below(self.handle(), name, false, self.patience.deadline()) {
             Ok(Some(file)) => file,
             Ok(None) => return Ok(None),
-            Err(e) => return Err(self.refuse_at(name, why_of_text(&e))),
+            Err(why) => return Err(self.refuse_at(name, why)),
         };
         if links_of(&file).map_err(|e| self.refuse_at(name, Why::Io(e)))? > 1 {
             return Err(self.refuse_at(name, Why::TooManyLinks));
@@ -870,7 +971,10 @@ impl HeldPath {
         let from = file.metadata().map_err(io)?.len().saturating_sub(max_len);
         (&file).seek(SeekFrom::Start(from)).map_err(io)?;
         let mut bytes = Vec::new();
-        (&file).take(max_len).read_to_end(&mut bytes).map_err(io)?;
+        (&file).take(max_len).read_to_end(&mut bytes).map_err(|e| {
+            let held = NotRead::of("", &e).held;
+            self.refuse_at(name, if held { Why::Held } else { Why::Io(e) })
+        })?;
         Ok(Some((bytes, from == 0)))
     }
 
@@ -885,13 +989,12 @@ impl HeldPath {
     /// folder. `Ok(false)`: it is not there. A link at `name` is refused,
     /// never followed.
     pub fn remove_file(&self, name: &str) -> Result<bool, Refusal> {
-        let path = self.path().join(name);
-        match win::open_below(self.handle(), name, &path, true) {
+        match win::open_below(self.handle(), name, true, self.patience.deadline()) {
             Ok(Some(file)) => dispose(&file)
                 .map(|()| true)
                 .map_err(|e| self.refuse_at(name, Why::Io(e))),
             Ok(None) => Ok(false),
-            Err(e) => Err(self.refuse_at(name, why_of_text(&e))),
+            Err(why) => Err(self.refuse_at(name, why)),
         }
     }
 
@@ -905,9 +1008,8 @@ impl HeldPath {
         file: FileId,
         still: impl FnOnce() -> bool,
     ) -> Result<bool, Refusal> {
-        let path = self.path().join(name);
         let refuse = |e| self.refuse_at(name, Why::Io(e));
-        match win::open_below(self.handle(), name, &path, true) {
+        match win::open_below(self.handle(), name, true, self.patience.deadline()) {
             Ok(Some(open)) => {
                 if id_of(&open).map_err(refuse)? != file || !still() {
                     return Ok(false);
@@ -915,7 +1017,7 @@ impl HeldPath {
                 dispose(&open).map(|()| true).map_err(refuse)
             }
             Ok(None) => Ok(false),
-            Err(e) => Err(self.refuse_at(name, why_of_text(&e))),
+            Err(why) => Err(self.refuse_at(name, why)),
         }
     }
 
@@ -980,8 +1082,11 @@ impl HeldPath {
     /// never followed. The reseal hands nothing down, so names `uses` does
     /// not match are never opened and keep what they had: a hard link among
     /// them never carries a seal to a file outside. What was deleted,
-    /// or could not be opened, sealed or deleted, for one WARN.
+    /// or could not be opened, sealed or deleted, for one WARN. An entry that
+    /// another program has open is among the second: what it is, is not
+    /// known, and it stays as it is.
     pub fn keep_only_plain(&self, uses: impl Fn(&str) -> bool, seal: Seal) -> Vec<Refusal> {
+        let until = self.patience.deadline();
         let mut out = Vec::new();
         let entries = match self.entries() {
             Ok(entries) => entries,
@@ -995,6 +1100,7 @@ impl HeldPath {
                 FILE_OPEN,
                 FILE_SYNCHRONOUS_IO_NONALERT,
                 None,
+                until,
             )
         };
         for entry in entries.into_iter().filter(|e| uses(&e.name)) {
@@ -1043,6 +1149,7 @@ impl HeldPath {
     /// delete pass leaves any link that appeared since. `dry_run`: the first
     /// pass only.
     pub fn remove_tree(&self, name: &str, dry_run: bool) -> Result<TreeRemoval, Refusal> {
+        let until = self.patience.deadline();
         let mut out = TreeRemoval::default();
         let at = self.path().join(name);
         let root = match open_below(
@@ -1052,6 +1159,7 @@ impl HeldPath {
             FILE_OPEN,
             FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
             None,
+            until,
         ) {
             Ok((root, _)) => root,
             Err(code) if is_absent(code) => return Ok(out),
@@ -1062,11 +1170,11 @@ impl HeldPath {
             out.left.push((at, Why::Link));
             return Ok(out);
         }
-        scan_links(&root, &at, &mut out.left);
+        scan_links(&root, &at, until, &mut out.left);
         if !out.left.is_empty() || dry_run {
             return Ok(out);
         }
-        if delete_below(&root, &at, &mut out) {
+        if delete_below(&root, &at, until, &mut out) {
             match dispose(&root) {
                 Ok(()) => out.root_removed = true,
                 Err(e) => out.left.push((at, Why::Io(e))),
@@ -1112,9 +1220,10 @@ impl HeldPath {
             ))));
         }
         let options = FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
+        let until = self.patience.deadline();
         let (file, created, through) = match step {
             Step::Open { through } => {
-                match open_below(self.handle(), name, FOLDER, FILE_OPEN, options, None) {
+                match open_below(self.handle(), name, FOLDER, FILE_OPEN, options, None, until) {
                     Ok((file, _)) => (file, false, false),
                     Err(code) if is_absent(code) => return Ok(None),
                     // A name passed through, which this account may not list:
@@ -1129,6 +1238,7 @@ impl HeldPath {
                             FILE_OPEN,
                             FILE_DIRECTORY_FILE,
                             None,
+                            until,
                         ) {
                             Ok((file, _)) => (file, false, true),
                             Err(code) => return Err(self.refused(name, code, Kind::Dir)),
@@ -1263,6 +1373,7 @@ impl HeldPath {
             checked: final_path,
             through,
             resealed,
+            patience: self.patience,
         })
     }
 
@@ -1282,11 +1393,13 @@ impl HeldPath {
         let folder = kind == FILE_DIRECTORY_FILE;
         let kind_of_entry = if folder { Kind::Dir } else { Kind::File };
         let options = kind | FILE_SYNCHRONOUS_IO_NONALERT;
+        let until = self.patience.deadline();
         let mut last = 0;
         for owner in [true, false] {
             let sd = win::Descriptor::from_sddl(&seal.sddl(folder, owner))
                 .map_err(|e| self.refuse_at(name, Why::Io(e)))?;
-            match open_below(self.handle(), name, access, disposition, options, Some(&sd)) {
+            let sd = Some(&sd);
+            match open_below(self.handle(), name, access, disposition, options, sd, until) {
                 Ok(made) => return Ok(made),
                 // Never on a thread that acts as another account (a panic
                 // inside `as_session_user`, a transfer written as the person):
@@ -1341,6 +1454,7 @@ impl HeldPath {
             FILE_OPEN,
             FILE_SYNCHRONOUS_IO_NONALERT,
             None,
+            self.patience.deadline(),
         ) {
             Ok((file, _)) => file,
             Err(code) if is_absent(code) => return Ok(None),
@@ -1366,23 +1480,30 @@ impl HeldPath {
     /// it leads to), with `access` and its attributes, its final path checked
     /// once the thread acts as itself again; the caller judges its kind.
     /// `Ok(None)`: it is not there. [`Below::Failed`]: the right could not be
-    /// had, or the system's answer to the open.
+    /// had, or the system's answer to the open. An entry that another program
+    /// has open is asked for again with the right given back in between.
     pub(super) fn open_any_below_to_take(
         &self,
         name: &str,
         access: u32,
     ) -> Result<Option<File>, Below> {
-        let opened = restoring(|| {
-            open_below(
-                self.handle(),
-                name,
-                access | READ_ATTRIBUTES | SYNCHRONIZE,
-                FILE_OPEN,
-                FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT,
-                None,
-            )
-        })
-        .map_err(Below::Failed)?;
+        let once = || {
+            restoring(|| {
+                open_below(
+                    self.handle(),
+                    name,
+                    access | READ_ATTRIBUTES | SYNCHRONIZE,
+                    FILE_OPEN,
+                    FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT,
+                    None,
+                    Deadline::one_ask(),
+                )
+            })
+        };
+        let held = |opened: &std::io::Result<Result<_, i32>>| {
+            matches!(opened, Ok(Err(STATUS_SHARING_VIOLATION)))
+        };
+        let opened = no_wait::again(self.patience.deadline(), held, once).map_err(Below::Failed)?;
         let file = match opened {
             Ok((file, _)) => file,
             Err(code) if is_absent(code) => return Ok(None),
@@ -1413,6 +1534,7 @@ impl HeldPath {
             FILE_OPEN,
             options | FILE_SYNCHRONOUS_IO_NONALERT,
             None,
+            self.patience.deadline(),
         )
         .map(|(file, _)| file)
     }
@@ -1745,21 +1867,11 @@ fn why_of(code: i32, kind: Kind) -> Why {
         STATUS_NOT_A_DIRECTORY => Why::NotFolder,
         STATUS_FILE_IS_A_DIRECTORY if kind == Kind::File => Why::NotFile,
         STATUS_REPARSE_POINT_ENCOUNTERED => Why::Link,
+        STATUS_SHARING_VIOLATION => Why::Held,
         // SAFETY: a pure conversion of a status code.
         _ => Why::Io(std::io::Error::from_raw_os_error(
             unsafe { RtlNtStatusToDosError(code) } as i32,
         )),
-    }
-}
-
-/// #3743's `open_below` answers in words: a link and a folder by name.
-fn why_of_text(text: &str) -> Why {
-    if text.contains("is a link") {
-        Why::Link
-    } else if text.contains("is a folder") {
-        Why::NotFile
-    } else {
-        Why::Io(std::io::Error::other(text.to_string()))
     }
 }
 
@@ -1857,6 +1969,8 @@ static DONT_REPARSE: AtomicU8 = AtomicU8::new(0);
 /// where the build knows it, `OBJ_DONT_REPARSE`; shared for reading, writing
 /// and deleting, so a held entry never blocks an operator's removal. `sd`: the
 /// descriptor an entry it makes gets, from its creation. Whether it was made.
+/// One that another program has open is asked for again until `until`, and is
+/// then `STATUS_SHARING_VIOLATION`, whichever way the system said it.
 fn open_below(
     root: &File,
     name: &str,
@@ -1864,6 +1978,7 @@ fn open_below(
     disposition: u32,
     options: u32,
     sd: Option<&win::Descriptor>,
+    until: Deadline,
 ) -> Result<(File, bool), i32> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['\\', '/', ':']) {
         return Err(STATUS_INVALID_PARAMETER);
@@ -1886,28 +2001,28 @@ fn open_below(
             SecurityDescriptor: sd.map_or(std::ptr::null(), |d| d.0 as *const c_void),
             SecurityQualityOfService: std::ptr::null(),
         };
-        let mut handle: HANDLE = std::ptr::null_mut();
-        // SAFETY: a plain-data struct the call fills in; zeroes are valid.
-        let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
-        // SAFETY: `attributes` points at `object_name` (into `wide`) and at
-        // `sd`'s descriptor, which outlive the call; `root` is a live folder
-        // handle. A handle written to `handle` is owned by the caller.
-        let status = unsafe {
-            NtCreateFile(
-                &mut handle,
-                access,
-                &attributes,
-                &mut io,
-                std::ptr::null(),
-                FILE_ATTRIBUTE_NORMAL,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                disposition,
-                options | FILE_OPEN_REPARSE_POINT,
-                std::ptr::null(),
-                0,
-            )
-        };
-        (status, handle, io.Information)
+        let answer = no_wait::ask(until, |handle, io| {
+            // SAFETY: `attributes` points at `object_name` (into `wide`) and
+            // at `sd`'s descriptor, which outlive the call; `root` is a live
+            // folder handle. A handle written to `handle` is owned by `ask`,
+            // and then by the caller.
+            unsafe {
+                NtCreateFile(
+                    handle,
+                    access,
+                    &attributes,
+                    io,
+                    std::ptr::null(),
+                    FILE_ATTRIBUTE_NORMAL,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    disposition,
+                    options | FILE_OPEN_REPARSE_POINT | FILE_COMPLETE_IF_OPLOCKED,
+                    std::ptr::null(),
+                    0,
+                )
+            }
+        });
+        answer.unwrap_or((STATUS_SHARING_VIOLATION, std::ptr::null_mut(), 0))
     };
     let with_flag = DONT_REPARSE.load(Ordering::Relaxed) != 2;
     let flags = OBJ_CASE_INSENSITIVE | if with_flag { OBJ_DONT_REPARSE } else { 0 };
@@ -2066,7 +2181,7 @@ fn list(dir: &File) -> std::io::Result<Vec<HeldEntry>> {
 }
 
 /// The removal's first pass: every link below `dir`, never followed.
-fn scan_links(dir: &File, at: &Path, links: &mut Vec<(PathBuf, Why)>) {
+fn scan_links(dir: &File, at: &Path, until: Deadline, links: &mut Vec<(PathBuf, Why)>) {
     let entries = match list(dir) {
         Ok(entries) => entries,
         Err(e) => return links.push((at.to_path_buf(), Why::Io(e))),
@@ -2077,9 +2192,9 @@ fn scan_links(dir: &File, at: &Path, links: &mut Vec<(PathBuf, Why)>) {
             links.push((path, Why::Link));
         } else if entry.is_dir {
             let options = FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
-            match open_below(dir, &entry.name, FOLDER, FILE_OPEN, options, None) {
+            match open_below(dir, &entry.name, FOLDER, FILE_OPEN, options, None, until) {
                 Ok((sub, _)) if is_link(&sub).unwrap_or(true) => links.push((path, Why::Link)),
-                Ok((sub, _)) => scan_links(&sub, &path, links),
+                Ok((sub, _)) => scan_links(&sub, &path, until, links),
                 Err(code) if is_absent(code) => {}
                 Err(code) => links.push((path, why_of(code, Kind::Dir))),
             }
@@ -2088,7 +2203,7 @@ fn scan_links(dir: &File, at: &Path, links: &mut Vec<(PathBuf, Why)>) {
 }
 
 /// The removal's delete pass, below `dir`: whether everything there went.
-fn delete_below(dir: &File, at: &Path, out: &mut TreeRemoval) -> bool {
+fn delete_below(dir: &File, at: &Path, until: Deadline, out: &mut TreeRemoval) -> bool {
     let entries = match list(dir) {
         Ok(entries) => entries,
         Err(e) => {
@@ -2112,6 +2227,7 @@ fn delete_below(dir: &File, at: &Path, out: &mut TreeRemoval) -> bool {
             FILE_OPEN,
             kind | FILE_SYNCHRONOUS_IO_NONALERT,
             None,
+            until,
         ) {
             Ok((found, _)) => found,
             Err(code) if is_absent(code) => continue,
@@ -2126,7 +2242,7 @@ fn delete_below(dir: &File, at: &Path, out: &mut TreeRemoval) -> bool {
             all = false;
             continue;
         }
-        if entry.is_dir && !delete_below(&found, &path, out) {
+        if entry.is_dir && !delete_below(&found, &path, until, out) {
             all = false;
             continue;
         }

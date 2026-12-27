@@ -1139,10 +1139,10 @@ impl ConnectedGuard {
         // case the exemption was actually written for. The version passed
         // here is this binary's own, so it is a fact and not a claim.
         //
-        // Multi-org P1: PRIMARY-only. The notify subsystem has no per-org
-        // sentinel files, so a healthy SECONDARY connect must not clear a
-        // sentinel the (possibly still-broken) primary raised.
-        if clear_attention {
+        // Multi-org P1: PRIMARY-only. There are no per-org sentinel files, so a healthy
+        // SECONDARY connect must not clear what the (possibly still-broken) primary raised.
+        // Never in a unit test, which would clear what an installed daemon raised here.
+        if clear_attention && !cfg!(test) {
             crate::notify::clear_attention_on_healthy_connect_from(env!("CARGO_PKG_VERSION"));
         }
         Self { flag, lost_at_ms }

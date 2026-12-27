@@ -4324,6 +4324,13 @@ INFO desktop companion is stale/missing — refreshing own="0.4.223" recorded="0
   `known_version` and the same read of the EXE (#3908, below). Before, both read the marker alone:
   with a marker that cannot be written beside a current EXE, status called the tray too old to
   connect, and the device list showed the version the marker names.
+- Our program never waits for another program that has a file open (`marker_now`, over
+  `no_wait::read_to_string`, `crates/agent-core/src/no_wait.rs`):
+  - the refresh and its retry ask for the marker for `MARKER_WAIT` (5 s);
+  - `roomler status` and the heartbeat ask once, and else answer with the version last read
+    (`ExeVersions::while_marker_held`). A version that is not known is not reported as too old;
+  - the EXE is read the same way (`exe_version`, over `no_wait::keep`), and only what was read is
+    kept as its answer. The refresh's start of the app asks for it for 5 s (`RESPAWN_ASKS`).
 - Tests, in `swap_tests` ([`companion.rs:6517`](../agents/roomlerd/src/companion.rs#L6517)):
   `a_marker_that_cannot_be_written_is_no_reason_to_swap_again` (no second swap, one WARN, no fast
   waits) and its control `the_version_check_swaps_what_it_always_did`; in `version_resource_tests`

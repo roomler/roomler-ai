@@ -67,12 +67,15 @@
 //!
 //! ## Lifecycle
 //!
-//! 1. Updater downloads installer.
+//! 1. Updater downloads installer. Windows: it then makes the staged
+//!    COPY of the EXE for step 3, before anything of the install
+//!    begins: an update begins with its copy, or not at all
+//!    (`updater::spawn_update_with_watch`).
 //! 2. Updater spawns msiexec / dpkg / installer(8) as a child.
 //! 3. Updater spawns `roomlerd post-install-watch
 //!    --installer-pid <pid> --installer-path <path>
-//!    --expected-version <tag>` — on Windows from a staged COPY of
-//!    the EXE with `--origin-exe <install-dir exe>` appended (see
+//!    --expected-version <tag>` — on Windows from the staged COPY
+//!    with `--origin-exe <install-dir exe>` appended (see
 //!    "Why the watcher runs from a staged COPY" above).
 //! 4. Updater exits the parent agent so the OS releases its EXE
 //!    file lock.
@@ -114,6 +117,8 @@
 //!   chain is checked by the OS at install time; we trust that.
 
 use anyhow::{Context, Result};
+#[cfg(target_os = "windows")]
+use roomler_node_core::no_wait::{self, Deadline};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -154,6 +159,18 @@ pub const POST_INSTALL_SETTLE: Duration = Duration::from_secs(2);
 /// on it: [`INSTALLER_BUDGET`], twice on a Windows wedge retry, and the service
 /// settle. Past this nothing is going to write a verdict.
 pub const WATCHER_LIFETIME: Duration = Duration::from_secs(25 * 60);
+
+/// How long an update asks for a program of ours that another program has open:
+/// the updater before it makes the watcher's copy, and the watcher before each
+/// start of the installed binary (`roomler_node_core::no_wait`). Past it the
+/// step is not made, and that is what the log and the record say.
+#[cfg(target_os = "windows")]
+pub(crate) const HELD_WAIT: Duration = Duration::from_secs(5);
+
+/// How long the installed binary gets for its `--version`: what comes after it is
+/// the look at the service, and that has to come.
+#[cfg(target_os = "windows")]
+const VERSION_BUDGET: Duration = Duration::from_secs(60);
 
 /// Persistent record of the most recent install attempt. Written
 /// to `<log_dir>/last-install.json`. The new agent reads this at
@@ -382,6 +399,11 @@ fn fresh_record_path(path: &Path) -> PathBuf {
 /// #3808 — and on a Mac the machine's record ([`machine_record`]), which either half
 /// may read. Root never looks in a person's folder.
 fn outcome_paths() -> Vec<PathBuf> {
+    // A unit test has no record of its own here, and the one that is there is an
+    // installed daemon's.
+    if cfg!(test) {
+        return Vec::new();
+    }
     let own = record_paths_in(crate::logging::log_dir(), crate::logging::profile_log_dir());
     mac_record::beside(own, machine_record())
 }
@@ -970,22 +992,32 @@ fn verify_new_binary(
     let exe = origin
         .map(|p| p.to_path_buf())
         .or_else(|| std::env::current_exe().ok());
-    if let Some(p) = &exe {
+    #[cfg(target_os = "windows")]
+    let renamed = renamed_daemon_candidate(install_flavour(origin));
+    #[cfg(not(target_os = "windows"))]
+    let renamed: Option<PathBuf> = None;
+    verify_binary_at(
+        outcome,
+        expected_version,
+        exe.as_deref(),
+        renamed.as_deref(),
+    );
+}
+
+/// [`verify_new_binary`] with both places handed in: `exe`, and where the install
+/// folder's rename put it (Windows only).
+fn verify_binary_at(
+    outcome: &mut InstallOutcome,
+    expected_version: &str,
+    exe: Option<&Path>,
+    renamed: Option<&Path>,
+) {
+    #[cfg(not(target_os = "windows"))]
+    let _ = renamed;
+    if let Some(p) = exe {
         outcome.new_binary_path = Some(p.display().to_string());
-        let mut probe = std::process::Command::new(p);
-        probe.arg("--version");
-        // FR-169 — a console of its own with no window, whatever console the
-        // watcher has: a console program started from a process with none opens
-        // one on the signed-in person's screen.
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            probe.creation_flags(CREATE_NO_WINDOW);
-        }
-        match probe.output() {
-            Ok(out) if out.status.success() => {
-                let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        match version_said_by(p) {
+            Ok(version) => {
                 outcome.new_binary_version = Some(version.clone());
                 if version_matches(&version, expected_version) {
                     outcome.status = InstallStatus::SucceededVerified;
@@ -997,30 +1029,51 @@ fn verify_new_binary(
                         p.display()
                     );
                     #[cfg(target_os = "windows")]
-                    try_renamed_dir_fallback(outcome, expected_version, Some(p), origin);
+                    try_renamed_dir_fallback(outcome, expected_version, Some(p), renamed);
                 }
             }
-            Ok(out) => {
+            // One that another program has open too: the installer went through,
+            // and nothing says that this is not the release.
+            Err(why) => {
                 outcome.status = InstallStatus::SucceededUnverified;
-                outcome.note = format!(
-                    "new binary `--version` exited {}",
-                    out.status.code().unwrap_or(-1)
-                );
+                outcome.note = why;
                 #[cfg(target_os = "windows")]
-                try_renamed_dir_fallback(outcome, expected_version, Some(p), origin);
-            }
-            Err(e) => {
-                outcome.status = InstallStatus::SucceededUnverified;
-                outcome.note = format!("could not exec new binary --version: {e}");
-                #[cfg(target_os = "windows")]
-                try_renamed_dir_fallback(outcome, expected_version, Some(p), origin);
+                try_renamed_dir_fallback(outcome, expected_version, Some(p), renamed);
             }
         }
     } else {
         outcome.status = InstallStatus::SucceededUnverified;
         outcome.note = "could not resolve own current_exe path".into();
         #[cfg(target_os = "windows")]
-        try_renamed_dir_fallback(outcome, expected_version, None, origin);
+        try_renamed_dir_fallback(outcome, expected_version, None, renamed);
+    }
+}
+
+/// What `exe --version` says, or why that is not known, in the record's words.
+/// Within [`VERSION_BUDGET`], and never waiting for another program that has
+/// `exe` open ([`run_and_read`]).
+#[cfg(target_os = "windows")]
+fn version_said_by(exe: &Path) -> Result<String, String> {
+    let stdout = std::process::Stdio::piped();
+    let (answer, said) = run_and_read(exe, &["--version"], VERSION_BUDGET, stdout);
+    match answer {
+        Ok(()) => Ok(said.trim().to_string()),
+        Err(why) => Err(format!("new binary `--version`: {why}")),
+    }
+}
+
+/// What `exe --version` says, or why that is not known, in the record's words.
+#[cfg(not(target_os = "windows"))]
+fn version_said_by(exe: &Path) -> Result<String, String> {
+    match std::process::Command::new(exe).arg("--version").output() {
+        Ok(out) if out.status.success() => {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        }
+        Ok(out) => Err(format!(
+            "new binary `--version` exited {}",
+            out.status.code().unwrap_or(-1)
+        )),
+        Err(e) => Err(format!("could not exec new binary --version: {e}")),
     }
 }
 
@@ -1303,8 +1356,10 @@ fn ensure_service_running(
             || began.elapsed(),
             std::thread::sleep,
             |said| {
-                tracing::info!(service = name, said, "post-install SystemContext check");
-                outcome.note = with_note(&outcome.note, said);
+                if let Some(said) = said {
+                    tracing::info!(service = name, said, "post-install SystemContext check");
+                    outcome.note = with_note(&outcome.note, &said);
+                }
                 let _ = write_outcome(outcome);
             },
         );
@@ -1527,12 +1582,41 @@ fn relaunch_user_daemon(
     }
 }
 
-/// One verb of the installed binary, in a console of its own with no window,
-/// for at most `budget`: past it the child is ended. `Err` says why it did not
-/// start, how long it was given, or its exit code with the last line it wrote.
+/// One verb of the installed binary, in a console of its own with no window (FR-169:
+/// a console program started from a process with none opens one on the signed-in
+/// person's screen), for at most `budget`: past it the child is ended. Where another
+/// program has `exe` open, it is asked for again first, for at most [`HELD_WAIT`] and
+/// no longer than `budget`: then nothing is started ([`NotDone::in_use`]). `Err` says
+/// why it did not start, how long it was given, or its exit code with the last line
+/// it wrote.
 #[cfg(target_os = "windows")]
-fn run_bounded(exe: &Path, args: &[&str], budget: Duration) -> Result<(), String> {
+fn run_bounded(exe: &Path, args: &[&str], budget: Duration) -> Result<(), NotDone> {
     run_and_read(exe, args, budget, std::process::Stdio::null()).0
+}
+
+/// Why a verb of the installed binary was not done.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NotDone {
+    /// Another program had the binary open, and nothing was started: the step is
+    /// still to be made.
+    in_use: bool,
+    /// In the record's words.
+    why: String,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl From<String> for NotDone {
+    fn from(why: String) -> Self {
+        Self { in_use: false, why }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl std::fmt::Display for NotDone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
 }
 
 /// [`run_bounded`], and what the child wrote on its stdout, when `stdout` is a
@@ -1544,7 +1628,7 @@ fn run_and_read(
     args: &[&str],
     budget: Duration,
     stdout: std::process::Stdio,
-) -> (Result<(), String>, String) {
+) -> (Result<(), NotDone>, String) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut cmd = std::process::Command::new(exe);
@@ -1556,11 +1640,27 @@ fn run_and_read(
     if let Some(dir) = exe.parent().filter(|dir| dir.is_absolute()) {
         cmd.current_dir(dir);
     }
-    let mut child = match cmd.spawn() {
+    let kept = match no_wait::keep(
+        exe,
+        no_wait::Use::Start,
+        Deadline::after(budget.min(HELD_WAIT)),
+    ) {
+        Ok(kept) => kept,
+        Err(e) => {
+            let not = NotDone {
+                in_use: true,
+                why: format!("{} was not started: {e}", exe.display()),
+            };
+            return (Err(not), String::new());
+        }
+    };
+    let started = cmd.spawn();
+    drop(kept);
+    let mut child = match started {
         Ok(child) => child,
         Err(e) => {
             let why = format!("could not run {}: {e}", exe.display());
-            return (Err(why), String::new());
+            return (Err(why.into()), String::new());
         }
     };
     let out = child.stdout.take().map(ReadAside::start);
@@ -1572,9 +1672,9 @@ fn run_and_read(
             Ok(None) if began.elapsed() < budget => std::thread::sleep(Duration::from_millis(250)),
             Ok(None) => {
                 let _ = child.kill();
-                break Err(format!("no answer in {} s", budget.as_secs()));
+                break Err(format!("no answer in {} s", budget.as_secs()).into());
             }
-            Err(e) => break Err(format!("waiting for it: {e}")),
+            Err(e) => break Err(format!("waiting for it: {e}").into()),
         }
     };
     let said = out.map(ReadAside::said).unwrap_or_default();
@@ -1588,7 +1688,7 @@ fn run_and_read(
             .map(str::trim)
             .rfind(|l| !l.is_empty())
             .unwrap_or("");
-        Err(format!("exit {}: {last}", status.code().unwrap_or(-1)))
+        Err(format!("exit {}: {last}", status.code().unwrap_or(-1)).into())
     });
     (answer, said)
 }
@@ -1677,7 +1777,7 @@ impl UserDaemonHandle for UserDaemon {
     }
 
     fn register(&mut self) -> Result<(), String> {
-        run_bounded(&self.exe, &["service", "install"], USER_REGISTER_BUDGET)
+        run_bounded(&self.exe, &["service", "install"], USER_REGISTER_BUDGET).map_err(|e| e.why)
     }
 
     fn launch(&mut self) -> Result<(), String> {
@@ -1693,6 +1793,7 @@ impl UserDaemonHandle for UserDaemon {
         crate::win_service::companion_spawn::spawn_detached_no_inherit(
             &exe,
             &["run", "--supervisor", "task"],
+            Deadline::after(HELD_WAIT),
         )
         .map(|_| ())
         .map_err(|e| format!("{e:#}"))
@@ -2128,33 +2229,24 @@ fn try_renamed_dir_fallback(
     outcome: &mut InstallOutcome,
     expected_version: &str,
     own: Option<&std::path::Path>,
-    origin: Option<&std::path::Path>,
+    renamed: Option<&std::path::Path>,
 ) {
-    let Some(candidate) = renamed_daemon_candidate(install_flavour(origin)) else {
+    let Some(candidate) = renamed else {
         return;
     };
-    if Some(candidate.as_path()) == own || !candidate.is_file() {
+    if Some(candidate) == own || !candidate.is_file() {
         return;
     }
-    use std::os::windows::process::CommandExt;
-    // #5098 — as the own-path probe: a console of its own with no window.
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    if let Ok(out) = std::process::Command::new(&candidate)
-        .arg("--version")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        && out.status.success()
+    if let Ok(version) = version_said_by(candidate)
+        && version_matches(&version, expected_version)
     {
-        let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if version_matches(&version, expected_version) {
-            outcome.new_binary_path = Some(candidate.display().to_string());
-            outcome.new_binary_version = Some(version.clone());
-            outcome.status = InstallStatus::SucceededVerified;
-            outcome.note = format!(
-                "new binary verified at renamed install dir {} ({version}); watcher ran from the pre-rename path",
-                candidate.display()
-            );
-        }
+        outcome.new_binary_path = Some(candidate.display().to_string());
+        outcome.new_binary_version = Some(version.clone());
+        outcome.status = InstallStatus::SucceededVerified;
+        outcome.note = format!(
+            "new binary verified at renamed install dir {} ({version}); watcher ran from the pre-rename path",
+            candidate.display()
+        );
     }
 }
 
@@ -3024,11 +3116,24 @@ mod tests {
     }
 
     /// What the record holds its life by: the watcher's real budgets must fit in it.
+    /// Its verdict is in the record before it looks at the service, so what it does
+    /// for a service that is missing, or in the wrong mode, has a second one. Both
+    /// together end before anybody takes the folder with the watcher's own copy for
+    /// a leftover.
     #[cfg(target_os = "windows")]
     #[test]
     fn the_watchers_life_covers_its_budgets() {
-        let budgets = INSTALLER_BUDGET * 2 + SERVICE_SETTLE_BUDGET + POST_INSTALL_SETTLE;
+        // The version is asked for in one place, or in two (the renamed folder).
+        let verdict = INSTALLER_BUDGET * 2 + POST_INSTALL_SETTLE + (HELD_WAIT + VERSION_BUDGET) * 2;
+        let budgets = verdict + SERVICE_SETTLE_BUDGET;
+        assert_eq!(budgets, Duration::from_secs(1452));
         assert!(budgets < WATCHER_LIFETIME, "{budgets:?}");
+
+        let after = missing_service::longest_after_the_verdict();
+        assert_eq!(after, Duration::from_secs(1434));
+        assert!(after < WATCHER_LIFETIME, "{after:?}");
+        let whole = verdict + after;
+        assert!(whole < crate::updater::STALE_STAGING_DIR_AGE, "{whole:?}");
     }
 
     // P4b: pure path derivation behind the folder-rename fallback.
@@ -4686,7 +4791,7 @@ mod tests {
             Duration::from_secs(1),
             std::process::Stdio::piped(),
         );
-        assert_eq!(answer, Err("no answer in 1 s".to_string()));
+        assert_eq!(answer, Err("no answer in 1 s".to_string().into()));
         assert!(said.starts_with("Service registered: x"), "{said:?}");
         assert!(began.elapsed() < Duration::from_secs(40));
 
@@ -4695,6 +4800,149 @@ mod tests {
             &["/c", "echo first>&2& echo access is denied>&2& exit 7"],
             Duration::from_secs(60),
         );
-        assert_eq!(refused, Err("exit 7: access is denied".to_string()));
+        assert_eq!(refused, Err("exit 7: access is denied".to_string().into()));
+    }
+
+    // ----- the installed binary while another program has it open -----
+
+    #[cfg(target_os = "windows")]
+    use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+
+    /// What a step that must not wait for another program may take besides the
+    /// time it asks for.
+    #[cfg(target_os = "windows")]
+    const AT_ONCE: Duration = Duration::from_secs(5);
+
+    /// A new binary that another program has open cannot be asked for its version.
+    /// The installer went through, so the verdict is "unverified", with the reason,
+    /// and the watcher goes on to the service. No second install and no forced end
+    /// comes of it: neither the verdict nor the record of #5125 counts a failure.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_new_binary_in_use_is_unverified_and_the_watcher_goes_on() {
+        for kind in Kind::STOP_A_READ {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = dir.path().join("roomlerd.exe");
+            std::fs::write(&exe, "no program").unwrap();
+            let _holder = Holder::of(&exe, kind);
+            let looked_at = within(HELD_WAIT + AT_ONCE, move || {
+                let mut outcome = unreported("agent-v0.4.300", 1000);
+                verify_binary_at(&mut outcome, "agent-v0.4.300", Some(&exe), None);
+                outcome
+            });
+            let outcome =
+                looked_at.unwrap_or_else(|| panic!("{kind:?}: waited for the other program"));
+            assert_eq!(outcome.status, InstallStatus::SucceededUnverified);
+            let said = "another program has it open";
+            assert!(outcome.note.contains(said), "{kind:?}: {}", outcome.note);
+            assert_eq!(outcome.new_binary_version, None);
+            assert!(!user_daemon_needs_a_start(&outcome.status));
+            assert!(!crate::held_release::msi_try_counts(Some(0), false));
+        }
+    }
+
+    /// The binary at its own place answers with another version, and the one in the
+    /// renamed folder is in use: the first answer stands, and the watcher goes on.
+    /// Free, the second is the verdict.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_binary_in_use_in_the_renamed_folder_leaves_the_first_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        // A script stands in for each binary: Windows starts it by its full path.
+        let (own, renamed) = (dir.path().join("own.cmd"), dir.path().join("renamed.cmd"));
+        std::fs::write(&own, "@echo roomlerd 0.4.299\r\n").unwrap();
+        std::fs::write(&renamed, "@echo roomlerd 0.4.300\r\n").unwrap();
+        let look = {
+            let (own, renamed) = (own.clone(), renamed.clone());
+            move || {
+                let mut outcome = unreported("agent-v0.4.300", 1000);
+                let expected = outcome.expected_version.clone();
+                verify_binary_at(&mut outcome, &expected, Some(&own), Some(&renamed));
+                outcome
+            }
+        };
+        let holder = Holder::of(&renamed, Kind::Batch);
+        let outcome = within(VERSION_BUDGET + HELD_WAIT + AT_ONCE, look.clone())
+            .expect("waited for the other program");
+        assert_eq!(outcome.status, InstallStatus::SucceededUnverified);
+        assert_eq!(
+            outcome.new_binary_version.as_deref(),
+            Some("roomlerd 0.4.299")
+        );
+        drop(holder);
+        let outcome = look();
+        assert_eq!(
+            outcome.status,
+            InstallStatus::SucceededVerified,
+            "{outcome:?}"
+        );
+        assert_eq!(outcome.new_binary_path, Some(renamed.display().to_string()));
+    }
+
+    /// A binary in use is waited for no longer than its verb may take, and then
+    /// nothing is started.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_verb_of_a_binary_in_use_ends_within_its_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("verb.cmd");
+        let ran = dir.path().join("ran");
+        std::fs::write(&exe, "@echo ran> ran\r\n").unwrap();
+        let holder = Holder::of(&exe, Kind::Rwh);
+        let verb = exe.clone();
+        let budget = Duration::from_millis(300);
+        let began = std::time::Instant::now();
+        let answer = within(HELD_WAIT, move || run_bounded(&verb, &["x"], budget));
+        assert!(began.elapsed() < HELD_WAIT, "{:?}", began.elapsed());
+        let not = answer.expect("waited for the other program").unwrap_err();
+        assert!(not.in_use && not.why.contains("was not started"), "{not}");
+        assert!(!ran.exists(), "it was started");
+        drop(holder);
+        assert_eq!(run_bounded(&exe, &["x"], Duration::from_secs(60)), Ok(()));
+        assert!(ran.exists());
+    }
+
+    /// The binary is kept open for its start alone. Its child is started with handle
+    /// inheritance (its output is a pipe) and does not have it either: no handle of
+    /// ours is left on the file.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_binary_that_runs_is_not_kept_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("runs.exe");
+        std::fs::copy(cmd_exe().with_file_name("PING.EXE"), &exe).unwrap();
+        let verb = exe.clone();
+        let child = std::thread::spawn(move || {
+            run_and_read(
+                &verb,
+                &["-n", "60", "127.0.0.1"],
+                Duration::from_secs(15),
+                std::process::Stdio::piped(),
+            )
+        });
+        // Windows opens the file of a program that runs for nobody to write.
+        let runs = || {
+            let open = std::fs::OpenOptions::new().write(true).open(&exe);
+            open.is_err_and(|e| e.raw_os_error() == Some(32))
+        };
+        // Seldom asked: an open to write at the very moment of the start would be
+        // in its way.
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while {
+            std::thread::sleep(Duration::from_millis(500));
+            !runs()
+        } {
+            assert!(std::time::Instant::now() < end, "it never started");
+        }
+        // A scanner can have a file this new open for a while, too.
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while let Err(e) = Holder::try_of(&exe, Kind::Batch).map(drop) {
+            let now = std::time::Instant::now();
+            assert!(now < end, "somebody still has it open: {e}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(runs(), "the child was there to have it");
+        let (answer, _) = child.join().unwrap();
+        assert_eq!(answer, Err("no answer in 15 s".to_string().into()));
     }
 }

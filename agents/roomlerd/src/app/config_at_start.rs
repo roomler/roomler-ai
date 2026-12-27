@@ -553,6 +553,57 @@ mod tests {
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
 
+    /// The machine config is there and another program has it open: the host,
+    /// the worker's ladder and its start all stay with it, and none goes on to
+    /// the SYSTEM profile's or to the copy. The check says that it was not
+    /// judged, for which `Run` loads nothing.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_machine_config_in_use_is_the_config_to_go_by() {
+        use roomler_node_core::machine_tree::{MachineTree, Refusal, Switches};
+        use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+        use roomlerd::win_service::supervisor::{config_opens_in, rung, rung_opens};
+        // What this account may read is taken, so no administrator is needed.
+        let by_its_open = Switches {
+            repair: false,
+            check: false,
+            held: true,
+        };
+        let root = tempfile::tempdir().expect("tempdir");
+        let tree = MachineTree::under(root.path());
+        std::fs::create_dir_all(tree.folder()).expect("the folder");
+        std::fs::write(tree.config(), "agent_token = \"t\"\n").expect("the config");
+        let system_profile = root.path().join("systemprofile");
+        let profile = system_profile.join("AppData/Roaming/roomler/config.toml");
+        std::fs::create_dir_all(profile.parent().expect("its folder")).expect("the folder");
+        std::fs::write(&profile, "agent_token = \"profile\"\n").expect("the config");
+
+        let holder = Holder::of(&tree.config(), Kind::Batch);
+        let of = tree.clone();
+        let (host, ladder, checked, exists) =
+            within(std::time::Duration::from_secs(8), move || {
+                let ladder = super::super::pick_config_path(
+                    None,
+                    true,
+                    Some(of.config().as_path()),
+                    &profile,
+                    &system_profile,
+                    |p| rung_opens(&of, by_its_open, p),
+                );
+                (
+                    config_opens_in(&of, by_its_open, None),
+                    ladder,
+                    rung(&of, by_its_open, &of.config()),
+                    of.config().exists(),
+                )
+            })
+            .expect("it waits for the other program");
+        drop(holder);
+        assert!(host && exists);
+        assert_eq!(ladder, tree.config());
+        assert!(matches!(checked, Err(Refusal::Held(_))), "{checked:?}");
+    }
+
     /// While the machine config is there, the service host
     /// (`want_system_worker` over `config_opens_in`), the SYSTEM worker's
     /// ladder (`pick_config_path` over `rung_opens`), its start ([`decide`])
