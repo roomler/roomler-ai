@@ -29,9 +29,9 @@
 //! - [`Module::jobs`] — the stale-call reset that ran inline in `main.rs`
 //!   under the startup lease is now a leader-gated startup job the host runs
 //!   under the same lease.
-//! - [`Module::shutdown`] — the graceful release of this pod's media claims
-//!   (a zero-length ownerless window on a deploy) moved out of the host's
-//!   `shutdown_cleanup`.
+//! - [`Module::shutdown`] — the hand-over of this pod's rooms (their claims
+//!   released, their people on the other pods told, #5325) moved out of the
+//!   host's `shutdown_cleanup`.
 //!
 //! And [`Module::hooks`]: when someone's membership of an org or a room ends,
 //! core tells this module, which ends the call seats that membership admitted
@@ -104,6 +104,9 @@ pub struct ConferenceState {
     /// How many reconcile reads of the rooms failed in a row
     /// (`media_cluster::end_calls_of_rooms_gone`); reset by one that succeeds.
     pub(crate) media_reconcile_failed_reads: Arc<std::sync::atomic::AtomicU32>,
+    /// #5325 — this pod is stopping and gives its rooms away
+    /// (`media_cluster::hand_over_rooms`).
+    pub handover: Arc<media_cluster::Handover>,
 }
 
 impl std::ops::Deref for ConferenceState {
@@ -193,6 +196,7 @@ impl Module for ConferenceState {
             )),
             media_room_misses: Arc::default(),
             media_reconcile_failed_reads: Arc::default(),
+            handover: Arc::default(),
             core,
         };
         // C-4 — the owner-side bus handlers + the 10 s claim heartbeat, and
@@ -317,11 +321,11 @@ impl Module for ConferenceState {
         ]
     }
 
-    /// C-4 — release this pod's media claims so a graceful deploy hands each
-    /// room off with a zero-length ownerless window instead of the 30 s TTL.
+    /// #5325 — give this pod's rooms away: each claim released, so no room
+    /// waits out the 30 s TTL (C-4), then the people on the other pods told.
     fn shutdown(&self) -> impl std::future::Future<Output = ()> + Send {
         let state = self.clone();
-        async move { media_cluster::release_all_claims(&state).await }
+        async move { media_cluster::hand_over_rooms(&state).await }
     }
 }
 

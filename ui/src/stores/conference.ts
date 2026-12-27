@@ -170,6 +170,8 @@ export const useConferenceStore = defineStore('conference', () => {
   // With '0' in `roomler-call-rejoin` it hands the message to the call page's
   // own rejoin, master's, when a call page is up to take it.
   let rehomedWhenOff: ((data: RoomClosed) => void) | null = null
+  /** #5325 — the room moved while this page's first join was on its way: the join follows it when it is done. */
+  let movedWhileJoining = false
 
   // FR-127 P1 — receive what is visible. The tiles on screen by stream key
   // (a count per key, not a flag: a layout switch may mount the new tile
@@ -231,6 +233,8 @@ export const useConferenceStore = defineStore('conference', () => {
     ws.onMediaMessage('media:producer_closed', handleProducerClosed)
     ws.onMediaMessage('media:producer_paused', handleProducerPaused)
     ws.onMediaMessage('media:error', handleMediaError)
+    movedWhileJoining = false
+    ws.onMediaMessage('media:room_closed', handleRoomClosed)
 
     let capabilitiesPromise = ws.waitForMessage('media:router_capabilities')
     let transportPromise = ws.waitForMessage('media:transport_created')
@@ -279,6 +283,13 @@ export const useConferenceStore = defineStore('conference', () => {
       const { useRoomStore } = await import('./rooms')
       // #5041 — the session is re-scoped to this connection now.
       sessionOn = ws.connectionId ?? null
+      // #5325 — a rejoin that asked for the media alone finds out here that
+      // its call ended meanwhile.
+      if (rejoining) {
+        await useRoomStore()
+          .startCall(tid, rid)
+          .catch(() => {})
+      }
       await useRoomStore()
         .joinCall(tid, rid)
         .catch(() => {})
@@ -455,7 +466,6 @@ export const useConferenceStore = defineStore('conference', () => {
     if (typeof window !== 'undefined') {
       window.addEventListener('ws:reconnected', onSocketBack)
     }
-    ws.onMediaMessage('media:room_closed', handleRoomClosed)
     // FR-127 P1 — tell the server what is on screen right now: nothing, on a
     // fresh page; the tiles still mounted, on a re-join. The server holds a
     // new view client's video paused until a report names it.
@@ -464,6 +474,7 @@ export const useConferenceStore = defineStore('conference', () => {
     // #5280 — the socket can have come back after the media room's answer and
     // before the store listened for it.
     if (!rejoining && ws.connectionId) onSocketBack()
+    if (movedWhileJoining) void rejoin('rehomed')
   }
 
   /**
@@ -1023,13 +1034,20 @@ export const useConferenceStore = defineStore('conference', () => {
         ? "[conference] the call's media room moved to another pod: joining it again"
         : `[conference] the page's socket came back as ${ws.connectionId}: joining the call again on it (its old socket took the call's media and session with it)`,
     )
+    // #5325 — a room that moved took the media and nothing else: the call and
+    // this page's session in it are on the socket it still has, so it asks for
+    // the media alone. The requests for the other two go to the pod the
+    // organisation is pinned to, often the very one that stops, and a page that
+    // hung on their answer left a call it was in.
+    const mediaAlone = reason === 'rehomed' && ridesThisSocket()
     // The connection the media rode, which the join names for the server to end.
     const was = mediaOn
     dropMedia(mediaOn !== null && mediaOn === (ws.connectionId ?? null))
 
     const { useRoomStore } = await import('./rooms')
     const rooms = useRoomStore()
-    let session = false
+    if (left()) return false
+    let session = mediaAlone
     let mine: msTypes.Transport | null = null
     // The person left (or the server ended the call) while this ran: undo
     // what this pass did, and nothing the person did since.
@@ -1045,16 +1063,18 @@ export const useConferenceStore = defineStore('conference', () => {
       return false
     }
     try {
-      const on = await rooms.callConnectionId()
-      if (left()) return undo()
-      // A call the person was alone in ended with the old socket: start it
-      // again, as the page's own join does.
-      await rooms.startCall(tid, rid)
-      if (left()) return undo()
-      await rooms.joinCall(tid, rid)
-      session = true
-      if (left()) return undo()
-      sessionOn = on
+      if (!mediaAlone) {
+        const on = await rooms.callConnectionId()
+        if (left()) return undo()
+        // A call the person was alone in ended with the old socket: start it
+        // again, as the page's own join does.
+        await rooms.startCall(tid, rid)
+        if (left()) return undo()
+        await rooms.joinCall(tid, rid)
+        session = true
+        if (left()) return undo()
+        sessionOn = on
+      }
       await joinRoom(tid, rid, name, was)
       mine = sendTransport.value
       if (left()) return undo()
@@ -1098,10 +1118,11 @@ export const useConferenceStore = defineStore('conference', () => {
   }
 
   /**
-   * `media:room_closed`, taken by the store while in a call. `rehomed`: the
+   * `media:room_closed`, taken by the store from its join on. `rehomed`: the
    * call's media room moved to another pod, so the call is entered again,
-   * from the call page or the mini view alike. Any other reason is the call
-   * ending, which `room:call_ended` tears down.
+   * from the call page or the mini view alike; a first join still on its way
+   * ends first. Any other reason is the call ending, which `room:call_ended`
+   * tears down.
    */
   function handleRoomClosed(data: RoomClosed) {
     if (data.reason !== 'rehomed') return
@@ -1109,8 +1130,9 @@ export const useConferenceStore = defineStore('conference', () => {
       rehomedWhenOff?.(data)
       return
     }
-    if (!isInCall.value || data.room_id !== roomId.value) return
-    void rejoin('rehomed')
+    if (data.room_id !== roomId.value) return
+    if (isInCall.value) void rejoin('rehomed')
+    else movedWhileJoining = true
   }
 
   /** The call page's own rejoin of a folded room, run with '0' in `roomler-call-rejoin`: master's. */

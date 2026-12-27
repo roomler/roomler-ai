@@ -59,7 +59,10 @@ vi.mock('@/stores/ws', () => ({
 const rest = vi.hoisted(() => ({
   calls: [] as string[],
   gate: null as Promise<void> | null,
+  startFails: null as Error | null,
   joinFails: null as Error | null,
+  onStart: null as (() => void) | null,
+  onJoin: null as (() => void) | null,
 }))
 vi.mock('@/stores/rooms', () => ({
   useRoomStore: () => ({
@@ -69,11 +72,14 @@ vi.mock('@/stores/rooms', () => ({
     },
     startCall: async (_t: string, rid: string) => {
       rest.calls.push(`start ${rid} on ${wire.connectionId}`)
+      if (rest.startFails) throw rest.startFails
+      rest.onStart?.()
     },
     joinCall: async (_t: string, rid: string) => {
       rest.calls.push(`join ${rid} on ${wire.connectionId}`)
       if (rest.gate) await rest.gate
       if (rest.joinFails) throw rest.joinFails
+      rest.onJoin?.()
     },
     leaveCall: async (_t: string, rid: string) => {
       rest.calls.push(`leave ${rid} on ${wire.connectionId}`)
@@ -231,7 +237,10 @@ beforeEach(() => {
   wire.answers.set('media:produce_result', { id: 'srv-prod' })
   rest.calls.length = 0
   rest.gate = null
+  rest.startFails = null
   rest.joinFails = null
+  rest.onStart = null
+  rest.onJoin = null
   shown.errors.length = 0
   media.transports.length = 0
   media.produced.length = 0
@@ -472,7 +481,8 @@ describe('#5041: the connection a rejoin replaces, the folded room, the cap', ()
       ['media:leave', 'c1', undefined],
       ['media:join', 'c1', undefined],
     ])
-    expect(rest.calls).toEqual(['start r1 on c1', 'join r1 on c1'])
+    // The call and the session stayed where they were (#5325, below).
+    expect(rest.calls).toEqual([])
     expect(store.isInCall).toBe(true)
 
     store.leaveRoom()
@@ -577,6 +587,111 @@ describe('#5041: the connection a rejoin replaces, the folded room, the cap', ()
       'media:join on c2',
     ])
     expect(store.isInCall).toBe(true)
+  })
+})
+
+// A pod that stops gives its calls away and tells the people whose socket is
+// on another pod: `media:room_closed` with `rehomed`. The room took the media
+// with it and nothing else. The call and this page's session in it are on the
+// socket the page still has, so the page asks for the media alone. The requests
+// for the call and the session go to the pod the organisation is pinned to,
+// often the very one that stops: it answers 502 while it does, and a rejoin
+// that hung on them put the page out of a call it was in.
+describe('#5325: the media room of a pod that stops', () => {
+  const moved = () => wire.handlers.get('media:room_closed')?.({ room_id: 'r1', reason: 'rehomed' })
+  const joins = () => wire.sent.filter((m) => m.type === 'media:join').map((m) => m.on)
+
+  it('is followed over the socket alone: no request to the pod that stops can put the page out of the call', async () => {
+    const store = await inCall()
+    rest.startFails = rest.joinFails = new Error('Server error (502)')
+
+    moved()
+    await vi.waitFor(() => expect(!store.isInCall || media.produced.length >= 4).toBe(true))
+
+    expect(shown.errors).toEqual([])
+    expect(store.isInCall).toBe(true)
+    expect(rest.calls).toEqual([])
+    expect(joins()).toEqual(['c1'])
+  })
+
+  it('takes the session along when the page has another socket by then', async () => {
+    const store = await inCall()
+    wire.connectionId = 'c2'
+
+    moved()
+    await settle()
+
+    expect(rest.calls).toEqual(['start r1 on c2', 'join r1 on c2'])
+    expect(joins()).toEqual(['c2'])
+    expect(store.isInCall).toBe(true)
+  })
+
+  it('starts the call again when it ended meanwhile, which the join finds out', async () => {
+    const store = await inCall()
+    // No media room for a call that ended: the join is refused and its wait
+    // runs out, until the call is started.
+    wire.answers.delete('media:transport_created')
+    rest.onStart = () => wire.answers.set('media:transport_created', transportCreated())
+
+    moved()
+    await vi.waitFor(() => expect(!store.isInCall || media.produced.length >= 4).toBe(true))
+
+    expect(store.isInCall).toBe(true)
+    expect(rest.calls).toEqual(['start r1 on c1', 'join r1 on c1'])
+    expect(joins()).toEqual(['c1', 'c1'])
+  })
+
+  it('and a first join that gets no answer starts none: its page has just done that', async () => {
+    const store = useConferenceStore()
+    wire.answers.delete('media:transport_created')
+    rest.onJoin = () => wire.answers.set('media:transport_created', transportCreated())
+
+    await store.joinRoom('t1', 'r1', 'Room')
+
+    expect(rest.calls).toEqual(['join r1 on c1'])
+    expect(store.isInCall).toBe(true)
+  })
+
+  it('leaves the call and its session when the join finds no room at all', async () => {
+    const store = await inCall()
+    wire.answers.delete('media:transport_created')
+
+    moved()
+    await vi.waitFor(() => expect(store.isInCall).toBe(false))
+
+    expect(shown.errors).toHaveLength(1)
+    expect(rest.calls.at(-1)).toBe('leave r1 on c1')
+  })
+
+  it('is not followed by a page whose person leaves in the same moment', async () => {
+    const store = await inCall()
+    wire.sent.length = 0
+
+    moved()
+    store.leaveRoom()
+    await new Promise((r) => setTimeout(r, 50))
+
+    expect(joins()).toEqual([])
+    expect(store.isInCall).toBe(false)
+  })
+
+  it('is followed by a first join that hears of it on its way', async () => {
+    const store = useConferenceStore()
+    const joining = store.joinRoom('t1', 'r1', 'Room')
+    moved()
+    await joining
+    await vi.waitFor(() => expect(joins()).toEqual(['c1', 'c1']))
+    await vi.waitFor(() => expect(media.transports).toHaveLength(4))
+
+    expect(media.transports.map((t) => t.closed)).toEqual([true, true, false, false])
+    expect(store.isInCall).toBe(true)
+
+    // Once: the next join of the page follows nothing.
+    store.leaveRoom()
+    wire.sent.length = 0
+    await store.joinRoom('t1', 'r1', 'Room')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(joins()).toEqual(['c1'])
   })
 })
 

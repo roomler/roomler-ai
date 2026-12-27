@@ -765,6 +765,9 @@ async fn media_owner_shutdown_releases_claim_rejoin_wins() {
         None,
         "graceful shutdown must release the media claim"
     );
+    // #5325 — and the person on the other pod is told.
+    let m = next_media_msg(&mut ws2).await;
+    assert_eq!(m["type"], "media:room_closed", "{m}");
 
     // Rejoin on the survivor: claims fresh + materializes locally.
     send_media(&mut ws2, "media:join", &room_id).await;
