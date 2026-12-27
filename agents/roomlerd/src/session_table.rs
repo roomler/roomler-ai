@@ -3620,11 +3620,15 @@ mod tests {
         let code = signaling_code();
         let setup = connection_setup(&code);
         assert!(
-            setup.contains("serving_kept(unless_stopped(&mutshutdown,send_msg(&mutws,&hello)),"),
+            setup.contains(
+                "serving_kept(unless_stopped(&mutshutdown,Box::pin(send_msg(&mutws,&hello))),"
+            ),
             "the hello is sent while the kept sessions are served"
         );
         assert!(
-            setup.contains("serving_kept(unless_stopped(&mutshutdown,crate::overlay::maybe_start("),
+            setup.contains(
+                "serving_kept(unless_stopped(&mutshutdown,Box::pin(crate::overlay::maybe_start("
+            ),
             "the overlay starts while the kept sessions are served"
         );
     }

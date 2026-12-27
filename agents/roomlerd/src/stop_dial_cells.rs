@@ -193,6 +193,27 @@ fn secondary(label: &str) -> OrgCtx {
 fn start(cfg: AgentConfig, ctx: OrgCtx, stopped: watch::Receiver<bool>) -> Org {
     let dir = tempfile::tempdir().unwrap();
     let (view_tx, view) = watch::channel(tunnel_core::localapi::OverlayView::default());
+    let connected = Arc::new(AtomicBool::new(false));
+    let down_since = ctx.down_since_ms.clone();
+    let task = tokio::spawn(a_loop(&dir, cfg, ctx, stopped, connected.clone(), view_tx));
+    Org {
+        task,
+        connected,
+        down_since,
+        _view: view,
+        _dir: dir,
+    }
+}
+
+/// `signaling::run` for one org, not polled yet.
+fn a_loop(
+    dir: &tempfile::TempDir,
+    cfg: AgentConfig,
+    ctx: OrgCtx,
+    stopped: watch::Receiver<bool>,
+    connected: Arc<AtomicBool>,
+    view_tx: watch::Sender<tunnel_core::localapi::OverlayView>,
+) -> impl Future<Output = anyhow::Result<()>> + Send + use<> {
     let broker = crate::consent::ConsentBroker::new(
         crate::consent::Mode::AutoGrant,
         dir.path().join("consent"),
@@ -204,29 +225,20 @@ fn start(cfg: AgentConfig, ctx: OrgCtx, stopped: watch::Receiver<bool>) -> Org {
         false,
         false,
     );
-    let connected = Arc::new(AtomicBool::new(false));
-    let down_since = ctx.down_since_ms.clone();
-    let task = tokio::spawn(super::run(
+    super::run(
         ctx,
         crate::delegate::Delegation::Off,
         cfg,
         crate::encode::EncoderPreference::Software,
         stopped,
-        connected.clone(),
+        connected,
         view_tx,
         Default::default(),
         broker,
         crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
         remote_cfg,
         crate::rc_sessions::RcSessionRegistry::new(),
-    ));
-    Org {
-        task,
-        connected,
-        down_since,
-        _view: view,
-        _dir: dir,
-    }
+    )
 }
 
 impl Org {
@@ -304,6 +316,28 @@ async fn refused(server: &mut Server, logs: &Logged, times: u32) {
     }
 }
 
+/// The size of the loop's future, which a debug build moves over the stack in
+/// every layer that takes it or a part of it by value. A thread has 2 MiB, a
+/// test's as well as one of the daemon's runtime. With the setup's waits held by
+/// value in `unless_stopped` too, the future had 86,704 bytes and a loop
+/// overflowed that stack.
+///
+/// Red? Box the wait that grew (`Box::pin` where it is called), and give no
+/// thread a larger stack.
+#[test]
+fn the_loops_future_fits_a_thread_of_the_default_size() {
+    const AT_MOST: usize = 56 << 10;
+    let dir = tempfile::tempdir().unwrap();
+    let (_stop, stopped) = watch::channel(false);
+    let (view_tx, _view) = watch::channel(Default::default());
+    let cfg = crate::config::test_fixture();
+    let connected = Arc::new(AtomicBool::new(false));
+    let run = a_loop(&dir, cfg, secondary("size"), stopped, connected, view_tx);
+    let size = std::mem::size_of_val(&run);
+    println!("the loop's future: {size} bytes");
+    assert!(size <= AT_MOST, "the loop's future has {size} bytes");
+}
+
 /// Every wait between a connection's start and its loop hears the stop, inside
 /// `serving_kept`, or is one of these, with the reason it is not cut.
 #[test]
@@ -317,7 +351,7 @@ fn every_wait_of_the_setup_hears_the_stop() {
         "keepalive.tick()",
         "heartbeat.tick()",
     ];
-    const HEARS: &str = "unless_stopped(&mutshutdown,";
+    const HEARS: &str = "unless_stopped(&mutshutdown,Box::pin(";
     let setup: String = include_str!("signaling.rs")
         .split("async fn connect_once(")
         .nth(1)
@@ -337,7 +371,7 @@ fn every_wait_of_the_setup_hears_the_stop() {
         let hears = served.is_some_and(|call| {
             call.starts_with(&format!("serving_kept({HEARS}"))
                 || (call.starts_with("serving_kept(dial,")
-                    && wait.contains(&format!("letdial={HEARS}dial);")))
+                    && wait.contains(&format!("letdial={HEARS}dial));")))
         });
         let tail = wait.char_indices().rev().nth(120).map_or(0, |(at, _)| at);
         assert!(

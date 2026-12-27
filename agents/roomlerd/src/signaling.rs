@@ -2458,7 +2458,7 @@ async fn connect_once(
         // FR-138 — and the dial serves what the last connection kept meanwhile.
         // #5369 — and it ends at the order to stop.
         let dial = crate::ws_connect::dial(&control, WS_CONNECT_TIMEOUT);
-        let dial = unless_stopped(&mut shutdown, dial);
+        let dial = unless_stopped(&mut shutdown, Box::pin(dial));
         let dialled = serving_kept(dial, peers, side, kill_rx, idle_rx, &indicator).await?;
         let (ws, response) = match dialled {
             Ok(Ok(pair)) => pair,
@@ -2533,7 +2533,7 @@ async fn connect_once(
     // served meanwhile, as at the dial.
     way.next(crate::host_looks::LOOKS);
     let (displays, advertised_routes) = serving_kept(
-        unless_stopped(&mut shutdown, ctx.host_looks.for_hello(cfg)),
+        unless_stopped(&mut shutdown, Box::pin(ctx.host_looks.for_hello(cfg))),
         peers,
         side,
         kill_rx,
@@ -2661,7 +2661,7 @@ async fn connect_once(
     // FR-138 P2a-2 (L8) — the send can take `WS_SEND_TIMEOUT`, and what the
     // last connection kept is served meanwhile: its deadlines, its ends.
     serving_kept(
-        unless_stopped(&mut shutdown, send_msg(&mut ws, &hello)),
+        unless_stopped(&mut shutdown, Box::pin(send_msg(&mut ws, &hello))),
         peers,
         side,
         kill_rx,
@@ -2768,7 +2768,7 @@ async fn connect_once(
     let overlay = serving_kept(
         unless_stopped(
             &mut shutdown,
-            crate::overlay::maybe_start(
+            Box::pin(crate::overlay::maybe_start(
                 cfg,
                 &crate::overlay::LAN,
                 ctx.token.clone(),
@@ -2784,7 +2784,7 @@ async fn connect_once(
                     },
                     activity: crate::ssh::ActivitySink::new(cfg, outbound_tx.clone()),
                 },
-            ),
+            )),
         ),
         peers,
         side,
@@ -10767,9 +10767,13 @@ where
 /// begun there runs to its end. And only around a wait that may be dropped
 /// half done: one that changes something on the host first needs an owner
 /// that takes it back.
+///
+/// The wait comes boxed: this and [`serving_kept`] would each hold it once
+/// more by value, and the loop's future with it, which a debug build then
+/// moves over a thread's stack of 2 MiB.
 async fn unless_stopped<F: std::future::Future>(
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
-    wait: F,
+    wait: std::pin::Pin<Box<F>>,
 ) -> Result<F::Output, ConnectError> {
     tokio::select! {
         // The stop first: an answer that comes with it starts nothing more.
