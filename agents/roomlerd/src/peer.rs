@@ -3993,6 +3993,11 @@ async fn run_vp9_444_dc_session(
     // FR-135 §7.1 — see `media_pump`.
     media_paths: crate::media_paths::MediaPaths,
 ) {
+    // The hard key includes chroma: 444 vs 420 are different VP9 profiles, so
+    // their viewers can't share a stream.
+    let key = crate::media_share::PipelineKey::Vp9Dc {
+        chroma_444: vp9_chroma_is_444(chroma_pref.as_deref()),
+    };
     // FR-148 P0 step 4b-7 — a VP9 4:4:4 session runs no train, whichever
     // join or pump it enters (D36): its one line, at its open.
     crate::media_probe::skip(
@@ -4001,11 +4006,6 @@ async fn run_vp9_444_dc_session(
         crate::media_probe::EntryKind::Open,
         crate::media_probe::Why::Vp9444,
     );
-    // The hard key includes chroma: 444 vs 420 are different VP9 profiles, so
-    // their viewers can't share a stream.
-    let key = crate::media_share::PipelineKey::Vp9Dc {
-        chroma_444: vp9_chroma_is_444(chroma_pref.as_deref()),
-    };
     loop {
         let sink = || crate::media_share::FollowerSink {
             session_id,

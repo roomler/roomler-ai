@@ -9763,10 +9763,10 @@ mod leader {
                       stats_new:media_paths.is_new(crate::media_paths::MediaPath::Stats),};\
                       returnmedia_pump_ffmpeg_dc(";
         assert_eq!(wrapper.matches(leader).count(), 1, "{wrapper}");
-        assert!(wrapper.contains("media_paths,leader).await;"));
+        assert!(wrapper.contains("media_paths,leader,pipeline).await;"));
         let pump = squeezed(&peer_fn("media_pump_ffmpeg_dc"));
         assert!(pump.contains(
-            "media_paths:crate::media_paths::MediaPaths,entry:crate::media_probe::Entry){"
+            "media_paths:crate::media_paths::MediaPaths,entry:crate::media_probe::Entry,"
         ));
         let own = include_str!("media_probe.rs").replace("\r\n", "\n");
         let body = &own[own.find("\npub async fn start(").expect("start")..];
