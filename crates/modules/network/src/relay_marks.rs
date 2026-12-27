@@ -22,6 +22,7 @@ use roomler_ai_remote_control::{
     models::OverlayNode,
     signaling::{NetmapPeer, RelayFor},
 };
+use tracing::warn;
 
 /// An address as it is compared: never as text, since one address has several spellings.
 fn parsed(address: &str) -> Option<SocketAddr> {
@@ -30,20 +31,28 @@ fn parsed(address: &str) -> Option<SocketAddr> {
 }
 
 /// The marks of one message that are stored: each names an address of the same message and a
-/// node other than the sender, and there are at most as many as addresses.
+/// node other than the sender, and there are at most as many as addresses. An address that
+/// would lose a mark to that bound loses them all and is everybody's: with only some of them
+/// left it would be hidden from a peer that was named for it.
 ///
 /// Whether the node is in the sender's network is asked at every read ([`LiveNodes`]) and not
 /// here: an answer from now would be wrong once a peer joins or leaves.
 pub fn kept(sent: Vec<RelayFor>, candidates: &[String], sender: ObjectId) -> Vec<RelayFor> {
     let known: HashSet<SocketAddr> = candidates.iter().filter_map(|c| parsed(c)).collect();
     let mut seen = HashSet::new();
-    sent.into_iter()
-        .filter(|m| {
-            m.node_id != sender
-                && parsed(&m.endpoint)
-                    .is_some_and(|a| known.contains(&a) && seen.insert((a, m.node_id)))
-        })
+    let marks: Vec<(SocketAddr, RelayFor)> = sent
+        .into_iter()
+        .filter(|m| m.node_id != sender)
+        .filter_map(|m| Some((parsed(&m.endpoint)?, m)))
+        .filter(|(a, m)| known.contains(a) && seen.insert((*a, m.node_id)))
+        .collect();
+    let beyond = marks.iter().skip(candidates.len());
+    let cut: HashSet<SocketAddr> = beyond.map(|(a, _)| *a).collect();
+    marks
+        .into_iter()
         .take(candidates.len())
+        .filter(|(a, _)| !cut.contains(a))
+        .map(|(_, m)| m)
         .collect()
 }
 
@@ -58,7 +67,19 @@ impl LiveNodes {
         Self(Some(rows.iter().filter_map(|n| n.id).collect()))
     }
 
-    /// The network was not read: every mark counts.
+    /// From a read of the live rows among those that the marks name. After one that failed,
+    /// every mark counts.
+    pub fn read<E: std::fmt::Display>(rows: Result<Vec<OverlayNode>, E>) -> Self {
+        match rows {
+            Ok(rows) => Self::of(&rows),
+            Err(e) => {
+                warn!(%e, "overlay: the nodes that relay marks name could not be read; every mark counts for this push");
+                Self::unread()
+            }
+        }
+    }
+
+    /// Nobody was asked for: every mark counts.
     pub fn unread() -> Self {
         Self(None)
     }

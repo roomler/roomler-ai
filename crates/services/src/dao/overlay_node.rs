@@ -803,6 +803,25 @@ impl OverlayNodeDao {
             )
             .await
     }
+
+    /// Those of `among` that are active in the network: what
+    /// [`Self::list_active_in_network`] says of a few nodes, without the rest.
+    pub async fn list_active_among(
+        &self,
+        tenant_id: ObjectId,
+        network_id: ObjectId,
+        among: Vec<ObjectId>,
+    ) -> DaoResult<Vec<OverlayNode>> {
+        self.base
+            .find_many(
+                doc! {
+                    "_id": { "$in": among },
+                    "tenant_id": tenant_id, "network_id": network_id, "deleted_at": null,
+                },
+                None,
+            )
+            .await
+    }
 }
 
 #[cfg(test)]

@@ -563,6 +563,8 @@ flowchart LR
   whatever the ACL's posture is.
 - A mark hides one of the sender's own addresses, and that is all it can do. The recipient is
   not told that one was left out, nor for whom it is.
+- At most as many marks as addresses are kept. An address that would lose one to that bound loses
+  them all and is everybody's again, so it is never hidden from a peer it was marked for.
 - The marks are stored with the addresses in one write and go with them at a re-join. Whether a
   marked node is in the network is asked when a row is made for a peer, not when the message comes.
 - An older server ignores the field. Agents send it from the release that carries their half of

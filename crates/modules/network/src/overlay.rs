@@ -28,7 +28,7 @@
 //! tenant+network-scoped query, so the cross-tenant gate is structural);
 //! Phase 4 swaps in `policy::evaluate_overlay`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -2160,23 +2160,23 @@ async fn fan_upsert_shaped(state: &NetworkState, node: &OverlayNode, epoch: u64,
     }
 }
 
-/// #5309 — who is in the pair's network, for a push that has only the two rows
-/// in hand. It is read only when one of them marks an address.
+/// #5309 — which of the nodes that the pair's rows mark an address for are in
+/// its network now, for a push that has only the two rows in hand. Only those
+/// are read, and not the whole network: this runs at every push of a pair.
+/// Nothing is read when neither row marks an address.
 async fn live_beside(state: &NetworkState, a: &OverlayNode, b: &OverlayNode) -> LiveNodes {
-    if a.relay_for.is_empty() && b.relay_for.is_empty() {
+    let marks = a.relay_for.iter().chain(&b.relay_for);
+    let named: HashSet<ObjectId> = marks.map(|m| m.node_id).collect();
+    if named.is_empty() {
         return LiveNodes::unread();
     }
-    match state
-        .overlay_nodes
-        .list_active_in_network(a.tenant_id, a.network_id)
-        .await
-    {
-        Ok(rows) => LiveNodes::of(&rows),
-        Err(e) => {
-            warn!(%e, "overlay: the pair's network could not be read; every relay mark counts for this push");
-            LiveNodes::unread()
-        }
-    }
+    let nodes = &state.overlay_nodes;
+    let named = named.into_iter().collect();
+    LiveNodes::read(
+        nodes
+            .list_active_among(a.tenant_id, a.network_id, named)
+            .await,
+    )
 }
 
 /// D2 — re-stamp ONE pair's verdicts on both ends, now.
@@ -4178,7 +4178,7 @@ mod tests {
                 "{mode:?}"
             );
         }
-        // The network could not be read: what is for others stays out.
+        // Whom the marks name could not be read: what is for others stays out.
         let acl = AclCtx {
             mode: OverlayAclMode::Off,
             policies: vec![],
@@ -4188,7 +4188,8 @@ mod tests {
             owner_user_id: None,
             role_ids: vec![],
         };
-        let row = shape_peer(&acl, &src, &a, None, true, &LiveNodes::unread()).unwrap();
+        let failed = LiveNodes::read(Err("the database is down"));
+        let row = shape_peer(&acl, &src, &a, None, true, &failed).unwrap();
         assert_eq!(
             row.endpoints,
             ["192.168.1.5:41641", "203.0.113.7:1", "203.0.113.7:4"]

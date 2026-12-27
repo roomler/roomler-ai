@@ -259,6 +259,46 @@ async fn a_mark_on_a_node_outside_the_organization_counts_for_nothing() {
     }
 }
 
+/// A pair's own push asks only for the nodes that its marks name, and hears of those that are
+/// live in this network of this organization.
+#[tokio::test]
+async fn of_the_nodes_that_marks_name_the_live_ones_of_the_network_count() {
+    let app = TestApp::spawn().await;
+    let org = app.seed_tenant("marks-named").await;
+    let foreign = app.seed_tenant("marks-named-2").await;
+    let a = Device::new(&app, &org, 1).await;
+    let b = Device::new(&app, &org, 2).await;
+    let gone = Device::new(&app, &org, 3).await;
+    let stranger = Device::new(&app, &foreign, 4).await;
+    let removed = app
+        .auth_delete(
+            &format!("/api/tenant/{}/agent/{}", org.tenant_id, gone.agent),
+            &org.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert!(removed.status().is_success(), "{}", removed.status());
+
+    let id = |d: &Device| ObjectId::parse_str(&d.node).unwrap();
+    let named = vec![id(&b), id(&gone), id(&stranger), ObjectId::new()];
+    let nodes = &app.state.network().overlay_nodes;
+    let (ours, theirs) = (
+        a.row(&app).await.network_id,
+        stranger.row(&app).await.network_id,
+    );
+    for (org, network, live) in [
+        (a.org, ours, vec![id(&b)]),
+        (stranger.org, theirs, vec![id(&stranger)]),
+        (stranger.org, ours, vec![]),
+        (a.org, theirs, vec![]),
+    ] {
+        let read = nodes.list_active_among(org, network, named.clone()).await;
+        let ids: Vec<ObjectId> = read.unwrap().iter().filter_map(|n| n.id).collect();
+        assert_eq!(ids, live);
+    }
+}
+
 /// An older node marks nothing, and its list is everybody's as before. A message without
 /// marks also takes away the ones of the message before it, and so does a join.
 #[tokio::test]
