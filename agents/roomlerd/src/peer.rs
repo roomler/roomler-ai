@@ -780,7 +780,7 @@ impl AgentPeer {
             use roomler_ai_remote_control::permissions::Permissions;
             crate::input::arbiter::global().session_open(
                 session_id,
-                controller_name,
+                controller_name.clone(),
                 permissions.contains(Permissions::INPUT),
                 input_mode
                     .as_deref()
@@ -1270,7 +1270,7 @@ impl AgentPeer {
         let privacy_ctx_for_callback = privacy_ctx.clone();
         // FR-148 P1 — registered before the pump is spawned, which finds it by
         // the session's id.
-        let pair_facts = crate::media_pair_memory::PairFacts::register(session_id);
+        let pair_facts = crate::media_pair_memory::PairFacts::named(session_id, &controller_name);
         let session_end_for_callback = session_end.clone();
         pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
             let label = dc.label().to_string();
@@ -3881,6 +3881,8 @@ async fn run_ffmpeg_dc_session(
     // codec ignores the flag).
     let profile_label: &'static str = codec.pipeline_label(chroma444);
     let key = crate::media_share::PipelineKey::FfmpegDc(profile_label);
+    let _notices =
+        crate::session_notices::SessionNotices::start(session_id, &control_dc, &rc_sessions);
     // FR-148 P0 step 4b-7 — how the session reaches its next join or pump.
     let mut entry = crate::media_probe::EntryKind::Open;
     loop {
@@ -3998,6 +4000,8 @@ async fn run_vp9_444_dc_session(
     let key = crate::media_share::PipelineKey::Vp9Dc {
         chroma_444: vp9_chroma_is_444(chroma_pref.as_deref()),
     };
+    let _notices =
+        crate::session_notices::SessionNotices::start(session_id, &control_dc, &rc_sessions);
     // FR-148 P0 step 4b-7 — a VP9 4:4:4 session runs no train, whichever
     // join or pump it enters (D36): its one line, at its open.
     crate::media_probe::skip(
@@ -4204,12 +4208,8 @@ async fn media_pump_vp9_444_dc(
         // that joined while the capture opened, and the ones that join later.
         pipeline.tell_unavailable(reason);
     }
-    // FR-93 P6g — and an arm the compositor shows nothing for still says, at
-    // the screen, who is viewing it.
-    tell_the_screen(session_id, capturer.arm(), &rc_sessions);
-    // FR-93 P1 — and what its input will reach. After the capture opened: a
-    // portal capture registers its input route as it opens.
-    spawn_input_reach_notice(session_id, control_dc.clone());
+    // #5337 — and every session on the pipeline is told what is due of this capture.
+    pipeline.opened(capturer.arm());
     // P3 — bounded reopen backoff for the capture-error arm (500 ms → 10 s
     // on consecutive failures; quiet spell resets). See `ReopenBackoff`.
     let mut reopen_backoff = capture::ReopenBackoff::new();
@@ -6142,13 +6142,13 @@ fn spawn_audio_unavailable_notice(
 /// says so at the screen. The DRM arm reads the scanout below GNOME and KDE, so
 /// neither raises its screen-sharing indicator: the companion's banner, or a
 /// notification with **Disconnect**, takes its place
-/// ([`crate::indicator::notify::viewing`]). Called once per pump, after its
-/// first open: a reopen keeps its arm.
+/// ([`crate::indicator::notify::viewing`]). Each session that sees the picture has
+/// its own notice on the screen (`session_notices`). A reopen keeps its arm.
 #[cfg_attr(
     not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
     allow(dead_code)
 )]
-fn tell_the_screen(
+pub(crate) fn tell_the_screen(
     session_id: bson::oid::ObjectId,
     arm: Option<crate::capture::CaptureArm>,
     rc_sessions: &crate::rc_sessions::RcSessionRegistry,
@@ -6515,7 +6515,7 @@ pub(crate) fn shared_media_waiting_hook_as(
     if !notices {
         return own;
     }
-    let share = pipeline.wait_teller();
+    let share = pipeline.wait_teller().until_the_open_returns();
     Box::new(move |wait| {
         own(wait);
         share.tell(wait);
@@ -7185,12 +7185,12 @@ async fn media_pump_ffmpeg_dc(
         // that joined while the capture opened, and the ones that join later.
         pipeline.tell_unavailable(reason);
     }
-    // FR-93 P6g — and an arm the compositor shows nothing for still says, at
-    // the screen, who is viewing it.
-    tell_the_screen(session_id, capturer.arm(), &rc_sessions);
-    // FR-93 P1 — and what its input will reach. After the capture opened: a
-    // portal capture registers its input route as it opens.
-    spawn_input_reach_notice(session_id, control_dc.clone());
+    // #5337 — and every session on the pipeline is told what is due of this
+    // capture (`session_notices`): each has its own notice on the screen, and
+    // each viewer hears how far its input reaches. After the capture opened: a
+    // portal capture registers its input route as it opens, and asked before
+    // that, the device would say that nothing is reached.
+    pipeline.opened(capturer.arm());
     // FR-135 R4b (#4769) — `staged`, read once before the open (R12 needs it
     // there): the capture moves onto a stage, which asks it at the cadence and
     // reopens it, and this pump takes the newest frame; its own reopens run
