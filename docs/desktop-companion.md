@@ -2112,7 +2112,8 @@ flowchart LR
   for anybody's app, as FR-93 P6b had already stopped doing on Linux. With one person's app running and
   another at the screen after a fast user switch, the question went to "the app", none was started for
   the person at the screen, and it was on no screen there. Read on 0.4.260 with the session panel
-  switched off; by the code a question that panel does not take goes the same way. The app of the one
+  switched off; by the code a question that panel does not take went the same way. On 0.4.262 both
+  questions are in the app of the person at the screen (§10.8.3). The app of the one
   who left could not have answered a root daemon's question: the person socket serves whoever is at the
   screen, and asks the seat again before it takes an answer (§12.3). A daemon that runs as a person has
   a socket of its own, which asks no seat. It counts its own person's app, and only while they are the
@@ -2128,7 +2129,7 @@ flowchart LR
   the way the supervisor starts their screen worker. On Windows and Linux the daemon's start needs no
   login item either.
   - The app is told that it is for a prompt, so its tour waits (§10.6). The daemon writes nothing into
-    their home, and a login starts no app for them, as before.
+    their home, and starts no app for them at a login, as before.
   - Root opens the bundle only when it is root's own and nobody else can write it. The package installs
     it so (`0:0`, folders and the program `755`, `Info.plist` `644`), and the installer's CI job checks
     that. The rule is the one `one-row` starts a person's child by (`one_row::not_roots_alone`).
@@ -2136,8 +2137,17 @@ flowchart LR
     have no daemon to ask (§10.8.1), and the question is said to have no surface.
   - Any other refusal of launchd's, an owner of the console that is not a person, a person who has left
     since, and a daemon that is not root open nothing either.
-  - The app stays until that person quits it or logs out. An update stops only the app of the person at
+  - The app stays until that person quits it or logs out. macOS itself opens it again at their next
+    login when "Reopen windows when logging back in" was ticked at the log-out, with its main window and
+    the tour (#5339). An update stops only the app of the person at
     the screen, so one that was opened for somebody else stays on the old version until then.
+- **Right after a login launchd takes no start yet.** The screen is the person's 0.4 to 1.5 s before launchd
+  knows the app's job (four logins read on macOS 15.7.7, 2026-12-27). For most of that it answers 125 (`Domain does not
+  support specified action`), then 113 for 0.4 s at most, then it starts the app by itself.
+  - After a 113 a one-row Mac's root daemon waits 0.5 s and asks again.
+  - After a 125 the start fails at once. The app that launchd starts shows the question then, but the
+    viewer has been told that nothing could show it (`docs/remote-control.md` §11.2). By the code; none
+    of the questions read has met a 125.
 - **A `launchctl` of the start is stopped after 5 s (`LAUNCHCTL_WITHIN`, #4054)**, the opening among
   them. One start is in flight for everybody, so one that hung held the next person's start too.
 - Two readings of "the app is up" on a Mac to know. For up to 5 s after a switch the road to the app is
@@ -2962,19 +2972,18 @@ sequenceDiagram
   | with `ROOMLERD_PERSON_SOCKET=0` alone (C10) | `why=person_socket`, and no surface, as before FR-149 | 0.4.239 |
   | with `ROOMLERD_SESSION_PANEL=0`, the root daemon started again with someone signed in (C17) | `native=true panel=root`, answered there; `panel=session` again once the switch is removed; one panel each time | 0.4.260 |
   | with `ROOMLERD_SESSION_PANEL=0` after a reboot that refused the root daemon's panel, after a log-out and a log-in, back from a user switch, and on a locked screen (C18) | `why=switch_off`, in the app, answered there | 0.4.260 |
-  | with `ROOMLERD_SESSION_PANEL=0`, switched away to the second person (C18) | `companion=Some(true)`, and on **no screen**: the next point | 0.4.260 |
+  | with `ROOMLERD_SESSION_PANEL=0`, switched away to the second person, who had never opened the app (C18) | `started the desktop companion for a prompt`, `companion=Some(true)`; in an app of their own, answered there. On 0.4.260 it was on **no screen**: the next point | 0.4.262 |
+  | with `ROOMLERD_SESSION_PANEL=0`, at the login window | `companion=Some(false) have_surface=false`, no app started; the viewer's page says at once that nothing there could show it (#3962) | 0.4.262 |
+  | at the second person, by a second viewer while the panel is busy | `session_panel=busy`, in the app of the second person, answered there; then the first question on the panel | 0.4.262 |
 
-- ⚠️ **With two people signed in, the app of the one in the background counts as the other's (#4054).** Whether the app
-  runs is asked for any account (`pgrep -x roomler-desktop`, `pgrep_running`,
-  [`companion.rs:5414`](../agents/roomlerd/src/companion.rs#L5414), the macOS step at
-  [`:2144`](../agents/roomlerd/src/companion.rs#L2144)), where Linux asks for the account at the screen
-  (`companion_running_for_uid`, [`:5039`](../agents/roomlerd/src/companion.rs#L5039)). So after a fast user switch the
-  first person's app makes the log say `companion=Some(true)`, no app is started for the person at the console, and the
-  question is on no screen until its window ends.
-  - Read with the session panel switched off: C18's row above.
-  - Not read, by the code: with the session panel on, a question that goes to the app takes the same check (the panel
-    is busy, or gives no answer in time, or its channel ends after `shown`). A question the session panel shows is
-    not touched by it.
+- **With two people signed in, a question goes to the app of the one at the screen (#4054, since 0.4.262).** Until then
+  the app was looked for under any account, so the app of the person in the background counted as the other's, none was
+  started, and the question was on no screen until its window ended. How the app is found and started now is in §10.4.
+  - Read on 0.4.262 on a one-row Mac, with the session panel off and on: the last three rows above. Also a switch within
+    20 s of the last question, both ways, twice each: the app is asked for the person who is there now.
+  - Not read: a two-row Mac with a second person at the screen. Its root half opens no app for a person without the app's
+    LaunchAgent, and says at once that nothing could show the question. That was read with the app ended and its job
+    taken out of launchd, for the one person who was there.
 
 ### 10.9 A click on the prompt is acted on, or logged (#3873)
 

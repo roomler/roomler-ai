@@ -1185,7 +1185,7 @@ A supervised Mac's root daemon serves its sessions through a screen worker:
 one-row Mac whose worker never started read the same on their rows:
 `no-gui-session`. Since P1, a Mac's daemon also says whether its worker is
 attached, and why not. The word is `AgentCaps.gui_worker`
-([`models.rs:686`](../crates/remote_control/src/models.rs#L686)), sent as the
+([`models.rs:713`](../crates/remote_control/src/models.rs#L713)), sent as the
 caps key `gui_worker` of `rc:agent.hello` and `rc:agent.heartbeat`:
 
 ```json
@@ -1204,23 +1204,47 @@ caps key `gui_worker` of `rc:agent.hello` and `rc:agent.heartbeat`:
 
 `one_row` is the daemon's `macos_one_row`, left out when false. The
 spellings are `GuiWorkerBrief::STATES` and `::REASONS`
-([`models.rs:2180-2188`](../crates/remote_control/src/models.rs#L2180-L2188)),
+([`models.rs:2304-2312`](../crates/remote_control/src/models.rs#L2304-L2312)),
 locked by `gui_worker_spellings_are_locked` and only ever added to. The daemon
 names each one through the constants beside them
-([`models.rs:2199-2214`](../crates/remote_control/src/models.rs#L2199-L2214)),
+([`models.rs:2323-2338`](../crates/remote_control/src/models.rs#L2323-L2338)),
 never through a literal of its own.
 
+**From the supervisor to the page:**
+
+```mermaid
+flowchart TD
+    D["the supervisor's last decision,<br/>the delegation channel, the switches"] --> W["gui_worker_word:<br/>state, reason, one_row"]
+    W --> S["roomler status --json,<br/>on the Mac itself"]
+    W --> B["rc:agent.hello, and each rc:agent.heartbeat<br/>on which the word changed"]
+    B --> C[("the server keeps it<br/>with the device's caps")]
+    C --> Q{"ROOMLER__RC__GUI_WORKER_READ"}
+    Q -- "off, the default" --> N["no answer carries the word,<br/>and ?gui_worker= is a 400"]
+    Q -- "on, as in production" --> R["the device list: the row's word,<br/>and the ?gui_worker= filter"]
+    Q -- "on, as in production" --> O["gui_workers in the org's<br/>and the platform's overview"]
+    R --> P{"a Mac that is online<br/>and says not-attached?"}
+    P -- "yes" --> H["the chip:<br/>screen worker not attached: why"]
+    P -- "no" --> E["no chip"]
+```
+
+| Step | Where |
+|---|---|
+| the word leaves every device answer while the switch is off | `caps_as_served`, [`fleet/src/agent.rs:3199`](../crates/modules/fleet/src/agent.rs#L3199) |
+| the list and its filter | `list_agents`, [`fleet/src/agent.rs:2002`](../crates/modules/fleet/src/agent.rs#L2002); the answers are in [api.md](api.md) |
+| the counts | `gui_workers_if_read`, [`stats.rs:431`](../crates/api/src/routes/stats.rs#L431) |
+| the chip, its colour and its tooltip | `screenWorkerChip`, [`agentCodecChips.ts:122`](../ui/src/components/admin/agentCodecChips.ts#L122); the page is in [ui.md](ui.md#the-devices-lists-needs-a-person-chips) |
+
 **One function builds it.** `gui_worker_word`
-([`macos_supervisor.rs:197-233`](../agents/roomlerd/src/macos_supervisor.rs#L197-L233))
+([`macos_supervisor.rs:210-246`](../agents/roomlerd/src/macos_supervisor.rs#L210-L246))
 reads three facts the daemon already holds. The first is its switches: root,
 `macos_supervise_gui_worker` and `macos_one_row`, set once at start
-([`app.rs:5298-5305`](../agents/roomlerd/src/app.rs#L5298-L5305)). The second
+([`app.rs:5406-5410`](../agents/roomlerd/src/app.rs#L5406-L5410)). The second
 is whether a worker holds the delegation channel. The third is the
 supervisor's last `Action`. It is pure, so it is tested on every OS. The map
 from `Action` is one `match` with no catch-all arm, so a new `Action` cannot
 compile without a word. The row and `roomler status` both read it through the
 delegate host (`DelegateHost::gui_worker_word` and `worker_status`,
-[`delegate.rs:2357-2374`](../agents/roomlerd/src/delegate.rs#L2357-L2374),
+[`delegate.rs:2357-2359`](../agents/roomlerd/src/delegate.rs#L2357-L2359),
 [`:2311-2323`](../agents/roomlerd/src/delegate.rs#L2311-L2323)), so the two
 never disagree.
 
@@ -1232,9 +1256,9 @@ never disagree.
 | any other OS | any | none |
 
 Each connection decides this once, in `connect_once`
-([`signaling.rs:2526-2532`](../agents/roomlerd/src/signaling.rs#L2526-L2532),
+([`signaling.rs:2584-2590`](../agents/roomlerd/src/signaling.rs#L2584-L2590),
 `says_word` and `word_without_host` at
-[`macos_supervisor.rs:241-260`](../agents/roomlerd/src/macos_supervisor.rs#L241-L260)).
+[`macos_supervisor.rs:254-273`](../agents/roomlerd/src/macos_supervisor.rs#L254-L273)).
 
 ```mermaid
 sequenceDiagram
@@ -1255,17 +1279,17 @@ sequenceDiagram
 ```
 
 **When it moves.** `Announcer::now` reads the word with the other words
-([`signaling.rs:9358-9363`](../agents/roomlerd/src/signaling.rs#L9358-L9363)),
+([`signaling.rs:9364-9369`](../agents/roomlerd/src/signaling.rs#L9364-L9369)),
 and `Announced` compares it with them
-([`:9247-9252`](../agents/roomlerd/src/signaling.rs#L9247-L9252)). So the hello
+([`:9248-9253`](../agents/roomlerd/src/signaling.rs#L9248-L9253)). So the hello
 carries it, and so does every beat on which it changed
-([`stub_caps`, `:9595`](../agents/roomlerd/src/signaling.rs#L9595)). A beat on
+([`stub_caps`, `:9607`](../agents/roomlerd/src/signaling.rs#L9607)). A beat on
 which it did not change sends no caps for it. Three things wake the loops that
 hold the host, so the heartbeat announces the word at once:
 
 - **The supervisor's new decision.** The supervisor tells the host at the
   transition it already logs once
-  ([`macos_supervisor.rs:1960-1964`](../agents/roomlerd/src/macos_supervisor.rs#L1960-L1964)),
+  ([`macos_supervisor.rs:2019-2023`](../agents/roomlerd/src/macos_supervisor.rs#L2019-L2023)),
   never on its 5 s tick. The host wakes the loops only when the decision
   differs from the last one
   ([`note_supervisor`, `delegate.rs:2337-2350`](../agents/roomlerd/src/delegate.rs#L2337-L2350)).
@@ -1279,19 +1303,33 @@ hold the host, so the heartbeat announces the word at once:
   Before P1 the end woke the loops only when the worker had sent its caps.
 
 The heartbeat's caps line logs the word as `gui_worker`
-([`signaling.rs:3545-3557`](../agents/roomlerd/src/signaling.rs#L3545-L3557)).
+([`signaling.rs:3609-3623`](../agents/roomlerd/src/signaling.rs#L3609-L3623)).
 
 ⚠️ **The word is a claim by the host, like `desktop`.** No session decision,
 consent check, permission or ACL reads it. The server reads it only while
-`ROOMLER__RC__GUI_WORKER_READ` is on (FR-157 P2, off by default), and an older
-server drops the key.
+`ROOMLER__RC__GUI_WORKER_READ` is on (FR-157 P2). It is off by default, and on in
+production since 2026-12-26. An older server drops the key.
+
+**Read in the field** on 0.4.262 (2026-12-27, two lab Macs, both virtual
+machines), from the server's device list and the page:
+
+| The Mac | Its row | The chip | From the host's own line to the row |
+|---|---|---|---|
+| one row, a person signed in | `attached` | none | |
+| one row, the person signs out | `not-attached`, `no-console-user` | `nobody signed in`, grey | 2.0 s |
+| the same, the person signs in again | `attached` | none | 1.2 s |
+| one row, the worker cannot start | `not-attached`, `gave-up` | `gave up`, yellow | 1.1 s |
+| two rows, both halves | `unsupervised` | none | |
+
+After a sign-out the row says `starting` for up to about 6 s first, because the
+worker is gone before the supervisor's next look, which comes every 5 s.
 
 ⚠️ **`permissions` keeps its meaning.** It still says what a session would get,
 and the word says why. With no worker attached, a Mac's root row still says
 `no-gui-session`.
 
 `roomler status --json` gives the same `state` and `reason` under `gui_worker`
-(FR-157 D5, [`crates/localapi/src/lib.rs:574-585`](../crates/localapi/src/lib.rs#L574-L585)),
+(FR-157 D5, [`crates/localapi/src/lib.rs:622-633`](../crates/localapi/src/lib.rs#L622-L633)),
 beside `attached`, `permissions` and `one_row`, whose meaning does not change.
 That `one_row` is the host's: both switches on. The word's `one_row` is the
 config's `macos_one_row` alone, so the two differ only on a root daemon with
@@ -4511,6 +4549,7 @@ viewer was just told of. So the companion's verdict keeps "late" apart from "not
 | What the surfaces came to | The notice |
 |---|---|
 | no companion installed, nobody at the screen, or its start failed; and no panel and no notification | sent |
+| a Mac in the first one or two seconds after a sign-in, before launchd takes a start for that person: the start fails at once | sent, though launchd starts the app by itself a moment later and it shows the question. By the code; not read |
 | a Mac's daemon that runs as a person, with somebody else at the screen (#4054), and no panel | sent, though that person's app could show the question in a second session of theirs, such as Screen Sharing |
 | the companion's start ran out of its 2.5 s wait, or ended with no answer: it goes on, and the app may come up | none, and none from the verdict kept of it for 2 s |
 | the companion is up, and a Mac's road to it is closed: a worker or a per-user half that starts opens it | none |
