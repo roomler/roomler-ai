@@ -21,6 +21,9 @@
 //! could PASS while nothing on the real screen moves. The question is what
 //! THIS connection drives, so it is asked of the server (the `XWAYLAND`
 //! extension, or RandR monitors named `XWAYLAND*`), not of the environment.
+//! Where it can be told without a connection, none is made
+//! (`xwayland::is_xwayland`, #2029): GNOME starts an Xwayland for whoever
+//! connects first.
 
 use std::time::{Duration, Instant};
 
@@ -43,6 +46,12 @@ const SETTLE_POLL: Duration = Duration::from_millis(2);
 pub const GRANULE_US: u64 = 2_000;
 /// Retry a failed connect no faster than this.
 const RECONNECT_EVERY: Duration = Duration::from_secs(5);
+/// After "it is an Xwayland" by the rule, which asks `/proc` and logind on the
+/// thread that moves the pointer.
+const XWAYLAND_EVERY: Duration = Duration::from_secs(30);
+/// After the server itself said so: this connect may have started it, and one
+/// that a compositor ends when idle would be started again by the next (#2029).
+const XWAYLAND_MET_EVERY: Duration = Duration::from_secs(600);
 /// How stale the session facts (logind) may get while keep busy runs.
 const SESSION_EVERY: Duration = Duration::from_secs(2);
 /// How often a missing session is looked for again.
@@ -105,6 +114,8 @@ pub enum NoDisplay {
     /// display's `XAUTHORITY` — or the `DISPLAY` names nothing usable. Not
     /// something waiting fixes.
     Refused,
+    /// It is an Xwayland, or a connect would start one.
+    Xwayland,
 }
 
 /// Which connect failures are a refusal rather than an absence.
@@ -317,7 +328,8 @@ impl X11Host {
         }
     }
 
-    /// The connection, (re)opened at most every [`RECONNECT_EVERY`]. An X
+    /// The connection, (re)opened at most every [`RECONNECT_EVERY`], and later
+    /// where it is an Xwayland ([`XWAYLAND_EVERY`], [`XWAYLAND_MET_EVERY`]). An X
     /// server restarts with every login, so a dead connection is dropped and
     /// opened again rather than kept.
     fn conn(&mut self) -> Result<&Conn, NoDisplay> {
@@ -326,10 +338,21 @@ impl X11Host {
             if self.next_connect.is_some_and(|t| now < t) {
                 return Err(self.no_display);
             }
-            match Conn::open() {
+            // Asked at every try: the session behind the display can change.
+            let xwayland = crate::xwayland::is_xwayland(crate::desktop_brief::kind_now);
+            let refused = (
+                NoDisplay::Xwayland,
+                "keep busy connects to no Xwayland".to_string(),
+            );
+            let opened = if xwayland {
+                Err(refused)
+            } else {
+                // One that nothing told of is let go at once.
+                Conn::open().and_then(|c| if c.xwayland { Err(refused) } else { Ok(c) })
+            };
+            match opened {
                 Ok(c) => {
                     tracing::info!(
-                        xwayland = c.xwayland,
                         idle_clock = c.has_idle,
                         randr_monitors = c.randr_monitors,
                         "keep-busy: X display opened"
@@ -346,7 +369,12 @@ impl X11Host {
                         tracing::debug!(error = %e, "keep-busy: no X display");
                     }
                     self.no_display = why;
-                    self.next_connect = Some(now + RECONNECT_EVERY);
+                    let wait = match why {
+                        NoDisplay::Xwayland if xwayland => XWAYLAND_EVERY,
+                        NoDisplay::Xwayland => XWAYLAND_MET_EVERY,
+                        _ => RECONNECT_EVERY,
+                    };
+                    self.next_connect = Some(now + wait);
                     return Err(why);
                 }
             }
@@ -400,10 +428,8 @@ impl Host for X11Host {
             // The X server is not up yet, or is restarting for a login.
             Err(NoDisplay::Unreachable) => return SessionState::Absent,
             Err(NoDisplay::Refused) => return SessionState::Unsupported(Reason::Unsupported),
+            Err(NoDisplay::Xwayland) => return SessionState::Unsupported(Reason::Wayland),
         };
-        if c.xwayland {
-            return SessionState::Unsupported(Reason::Wayland);
-        }
         if !c.has_idle {
             return SessionState::Unsupported(Reason::NoIdleClock);
         }
@@ -563,12 +589,84 @@ mod tests {
         assert!(!is_xwayland_monitor_name(b"eDP-1"));
     }
 
+    /// How long `host` leaves the display alone from here on, in fives: up to
+    /// five seconds may have gone by since it said so.
+    fn next_try(host: &X11Host) -> u64 {
+        let left = host.next_connect.expect("it waits") - Instant::now();
+        left.as_secs_f64().div_euclid(5.0) as u64 * 5 + 5
+    }
+
+    /// #2029 — keep busy refuses an Xwayland, so on a Wayland desktop it says so
+    /// and connects to none, whether one runs or its connect would start one. A
+    /// real X server is asked as before; the table's do not answer, which reads
+    /// as a server that is not there yet. A tick soon after asks nothing.
+    #[test]
+    fn keep_busy_starts_no_x_server_and_holds_no_xwayland() {
+        crate::xwayland::stand_in::sessions(
+            "keep_busy::host_x11::tests::keep_busy_starts_no_x_server_and_holds_no_xwayland",
+            || {
+                let mut host = X11Host::new();
+                let says = host.session();
+                assert_eq!(host.session(), says);
+                println!("keep busy: {says:?}, again in {} s.", next_try(&host));
+            },
+            |session| {
+                Some(if session.wayland() {
+                    (0, "keep busy: Unsupported(Wayland), again in 30 s.")
+                } else {
+                    (1, "keep busy: Absent, again in 5 s.")
+                })
+            },
+        );
+    }
+
+    /// #2029 — an X11 session ends while keep busy is on, and a Wayland one
+    /// begins on the same display: the next try asks logind again
+    /// and does not connect, though the daemon's environment still says X11.
+    #[test]
+    fn keep_busy_lets_a_wayland_session_after_an_x11_one_be() {
+        crate::xwayland::stand_in::sessions(
+            "keep_busy::host_x11::tests::keep_busy_lets_a_wayland_session_after_an_x11_one_be",
+            || {
+                let mut host = X11Host::new();
+                assert_eq!(host.session(), SessionState::Absent, "no answer yet");
+                crate::xwayland::stand_in::logind_changes("Type=x11", "Type=wayland");
+                assert!(
+                    host.next_connect.is_some(),
+                    "it waits before it tries again"
+                );
+                host.next_connect = None;
+                println!("then: {:?}.", host.session());
+            },
+            |session| (session.what == "X11").then_some((1, "then: Unsupported(Wayland).")),
+        );
+    }
+
     /// Every real-X test shares ONE display, and to keep busy another test's
     /// move IS a person — measured: run in parallel, the end-to-end test
     /// paused, correctly, 0.3 s in, for the other test's `move_mouse`. So
     /// they take turns (and CI runs the X step with `--test-threads=1`, for
     /// the capture tests on the same display).
     static ONE_DISPLAY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// #2029 — an Xwayland that nothing told of (it runs outside this `/proc`,
+    /// or this connect started it): the server says it itself. Keep busy lets it
+    /// go, and leaves the display alone for ten minutes, so that a compositor
+    /// that ends an idle Xwayland is not made to start one again and again.
+    #[test]
+    fn a_server_that_says_it_is_an_xwayland_is_let_go() {
+        if std::env::var_os("ROOMLERD_TEST_X11").is_none() {
+            return;
+        }
+        let _turn = ONE_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        let display = std::env::var("DISPLAY").expect("an X display (xvfb-run)");
+        let mut host = X11Host::new();
+        let says = crate::xwayland::stand_in::as_an_old_xwayland(&display, || host.session());
+        assert_eq!(says, SessionState::Unsupported(Reason::Wayland));
+        assert!(host.conn.is_none(), "it holds the connection");
+        assert_eq!(next_try(&host), 600);
+        println!("x11-real: keep busy let go of a server that says it is an Xwayland");
+    }
 
     /// Against a REAL X server: `ROOMLERD_TEST_X11=1 xvfb-run -a cargo test
     /// -p roomlerd --features enigo-input --lib keep_busy::host_x11 --

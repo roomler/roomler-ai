@@ -331,7 +331,7 @@ export interface AgentCapabilities {
    *  reason}`. The viewer shows the Apps entry for 'list' OR 'status' and
    *  lets the live reply say what is true now — the hello is a boot-time
    *  snapshot, so 'status' without 'list' can just mean nobody had logged in
-   *  yet when the daemon started. Empty / unset on older agents, and on macOS
+   *  yet when the daemon started, or that it did not ask (#5360). Empty / unset on older agents, and on macOS
    *  agents before FR-97 P2c — the browser hides the Apps menu. Mirrors `AgentCaps.apps` in
    *  `crates/remote_control/src/models.rs`. */
   apps?: string[]

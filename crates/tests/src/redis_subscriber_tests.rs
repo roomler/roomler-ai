@@ -837,6 +837,8 @@ async fn healthy(cfg: Healthy) {
         async move {
             loop {
                 tokio::time::sleep(every).await;
+                // Any answer, on any of the two pods' connections: how the
+                // subscribers live with slow ones is what this run measures.
                 fwd.delay_next_reply(delay);
             }
         }

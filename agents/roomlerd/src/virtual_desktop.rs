@@ -9543,4 +9543,26 @@ mod supervise_tests {
         assert!(status.success(), "the keeper left with {status}");
         assert!(took < Duration::from_secs(6), "the teardown took {took:?}");
     }
+
+    /// #2029 — this daemon's own desktop while its X server is down, beside a
+    /// Wayland login screen: no compositor starts a server for that display, so
+    /// keep busy, which asks this, goes on connecting there.
+    #[cfg(feature = "enigo-input")]
+    #[test]
+    fn beside_a_wayland_login_screen_the_desktop_that_is_down_is_still_asked() {
+        crate::xwayland::stand_in::sessions(
+            "virtual_desktop::supervise_tests::\
+             beside_a_wayland_login_screen_the_desktop_that_is_down_is_still_asked",
+            || {
+                let own = Desktop::new(std::env::var("DISPLAY").unwrap(), plan(String::new()));
+                *DESKTOP.lock().unwrap() = Some(Arc::new(own));
+                let xwayland = crate::xwayland::is_xwayland(crate::desktop_brief::kind_now);
+                println!("an Xwayland: {xwayland}.");
+            },
+            |session| {
+                (session.what == "Wayland by logind's word alone")
+                    .then_some((0, "an Xwayland: false."))
+            },
+        );
+    }
 }
