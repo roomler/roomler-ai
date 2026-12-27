@@ -141,6 +141,20 @@ pub(super) fn direct_endpoints_changed(old: &NetmapPeer, new: &NetmapPeer) -> bo
     old.lan_endpoints != new.lan_endpoints || old.srflx_endpoints != new.srflx_endpoints
 }
 
+/// #5336 — is `probe` out to an address of the peer's own (one of its
+/// interfaces) that `old` named and `new` does not? The addresses its NAT gives
+/// it are not asked about: the server drops those at every join of the peer's
+/// and has them back when the peer has asked its STUN servers again, mostly the
+/// same ones, so a punch would end for nothing. Nor is a source nobody named,
+/// where an accepted initiation came from, or a relay's address. Pure.
+pub(super) fn probe_outrun(probe: &UpgradeProbe, old: &NetmapPeer, new: &NetmapPeer) -> bool {
+    let names = |peer: &NetmapPeer| {
+        let mut own = peer.lan_endpoints.iter();
+        own.any(|e| e.trim().parse() == Ok(probe.dst))
+    };
+    probe.tier != DirectTier::Relay && names(old) && !names(new)
+}
+
 /// P3 PR-B — one peer's direct-tier candidates (extracted verbatim from
 /// `install_peers`, where PR-A computed them inline). PR-E: these ARE the
 /// dial targets now — the monitor's `decide()` is the only selection filter
@@ -369,6 +383,38 @@ pub(super) struct UpgradeProbe {
 }
 
 impl OverlayRuntime {
+    /// rc.225 — the netmap may have brought other direct endpoints for a peer:
+    /// what was measured against the old ones says nothing about these, so the
+    /// peer gets a clean slate in the monitor (penalties, strikes and quality).
+    ///
+    /// #5336 — and a probe that is still out to an address the peer has left
+    /// ends here. Nobody answers it, and until its deadline it would turn away
+    /// the initiation the peer sends from its new address
+    /// ([`Self::handle_direct_inbound`] leaves a probe's place to it).
+    pub(super) async fn peer_moved(
+        &self,
+        wg: &mut WgDevice,
+        upgrade_probes: &mut HashMap<ObjectId, UpgradeProbe>,
+        old: &NetmapPeer,
+        new: &NetmapPeer,
+    ) {
+        if !direct_endpoints_changed(old, new) {
+            return;
+        }
+        let peer = &new.node_id;
+        self.shadow(|s| s.mon.on_endpoint_change(peer));
+        debug!(%peer, "overlay: peer's direct endpoints changed — cleared its path-monitor evidence");
+        if upgrade_probes
+            .get(peer)
+            .is_some_and(|p| probe_outrun(p, old, new))
+            && let Some(p) = upgrade_probes.remove(peer)
+        {
+            wg.drop_direct_probe(&p.pubkey).await;
+            self.shadow(|s| s.mon.on_probe_outrun(peer));
+            info!(%peer, dst = %p.dst, tier = ?p.tier, "overlay: the peer left the address a probe is out to — the probe ends without a verdict");
+        }
+    }
+
     /// rc.137/139 — find carriers that are one-way / dead and repair them.
     /// Health is LOCK-FREE: each sweep snapshots `(tx, rx)` (atomic reads — no
     /// `Tunn` lock, so it can't stall the packet path like the rc.136

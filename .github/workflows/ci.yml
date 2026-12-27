@@ -3693,6 +3693,28 @@ jobs:
         # individually fast (<1s), so the whole step stays well under a minute.
         run: cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- --test-threads=1
 
+      - name: The direct sockets follow a real kernel's addresses (#5336)
+        # The network monitor's own `ip`, its sample, the rule, two runtimes and
+        # the sockets, with addresses that come and go as containers, services and
+        # VPNs make them. The test changes addresses, so it runs in a network namespace of
+        # its own (a fresh sysfs shows that one's interfaces) and fails in any
+        # other. It takes about 3 min: a rebuild has a pace, and the test waits
+        # for it three times.
+        run: |
+          set -o pipefail
+          BIN=$(cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib \
+                  --no-run --message-format=json \
+                | jq -r 'select(.profile.test == true) | .executable' | head -1)
+          echo "test binary: $BIN"
+          sudo unshare -nmp --fork --mount-proc sh -c 'mount -t sysfs sysfs /sys && exec "$0" "$@"' \
+            "$BIN" --ignored --exact --nocapture \
+            overlay::runtime::tests::the_sockets_follow_a_real_kernels_addresses \
+            2>&1 | tee follow-lan.txt
+          if ! grep -qE '^test result: ok\. 1 passed' follow-lan.txt; then
+            echo "::error::the test did not run in a namespace of its own"
+            exit 1
+          fi
+
       - name: Test the tunnel CLI (roomler-cli --lib)
         # FR-97 P6b: no lane ran the CLI's own tests before this one, so its
         # self-update (the artifact picked per host, the version an archive

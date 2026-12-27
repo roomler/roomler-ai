@@ -49,6 +49,9 @@ pub mod host_ledger;
 pub mod hostfw;
 pub mod hosts;
 pub mod ingress;
+/// #5336 — Linux: which changed LAN addresses the direct sockets follow, and
+/// how often.
+pub(crate) mod lan_follow;
 /// A LAN interface's own prefix route made unusable underneath it (a next
 /// hop that is not on its LAN, a VPN's stale gateway): detected and repaired
 /// with the prefix's two on-link halves. Never routes around a capture.

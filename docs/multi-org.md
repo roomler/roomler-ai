@@ -601,7 +601,7 @@ receive that returns it, so reading on cannot spin. std reads 10052 as
 Default ON since rc.339 (after the 4-host field soak: winhost-a + fleet-host-2 +
 fleet-host-1 + buildhost, both flags, 08-08→08-10). Explicit `overlay_shared_carrier =
 false` is the kill switch: per-runtime binds, byte-identical to the
-pre-plane behavior, retained until the compensation-stack deletion.
+pre-plane behavior, retained until the compensation-stack deletion. On Linux such a host follows a changed LAN address only with its next control connection ([overlay-nat-traversal.md](overlay-nat-traversal.md), #5336).
 Rebuilds under the flag are PLANE-WIDE (P1-d): any org's trigger
 tears every org down (`Teardown`/ack, 3 s straggler timeout), the plane
 re-binds ONCE, and every org re-establishes on `Ready`.
