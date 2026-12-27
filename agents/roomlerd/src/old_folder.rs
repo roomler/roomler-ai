@@ -29,7 +29,9 @@
 //! signature on it, a text only when it names Roomler, and a library only when no
 //! program of somebody else's in the folder could need it. Each is deleted
 //! through a handle of the folder, held from the drive down without following a
-//! link (`HeldPath`). Everything else stays.
+//! link (`HeldPath`). Everything else stays, and so does the desktop app: the
+//! daemon fetched it (`companion`), not the package, and it can be running. It
+//! holds none of the nine, since it is linked without the runtime libraries.
 //!
 //! ## When nothing is touched
 //!

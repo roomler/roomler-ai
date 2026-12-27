@@ -1605,13 +1605,15 @@ flowchart TD
   the way: each folder is opened by handle from the drive down.
 - **What goes.** The nine files of the package by name, and each only with its own proof: a program with our
   signature, `LICENSE.txt` and `README.txt` if they name Roomler, the four libraries if no program of somebody
-  else's lies in the folder. A file the package did not put there stays, and the folder with it.
+  else's lies in the folder. A file the package did not put there stays, and the folder with it. That goes for
+  the desktop app too (`roomler-desktop.exe` and its `.version`), which the daemon fetches beside itself: a folder
+  that a daemon has run from keeps those two files. The new daemon fetches its own.
 - **What it runs as.** The person, with the person's own rights and no elevation. A folder those rights do not
   reach stays, and so do its files.
 - **The old daemon.** On a self-update it has left before the installer starts. On an update by hand
   `StopOldDaemon` ends it, whatever folder it runs from, and the step comes after that. What still runs from the
-  folder then, a `roomler` in an open terminal for example, keeps all nine files until the next update, and a new
-  window starts the new version already.
+  folder then, a daemon that hangs or a `roomler` in an open terminal, keeps all nine files until the next update,
+  and a new window starts the new version already.
 - **Its trace.** One line in the person's log, from `clean-old-folder: ` on, with the folder and what became of it.
 
 **An uninstall of 0.4.261 or older from such a folder leaves everything**: the same nine files and the `PATH`

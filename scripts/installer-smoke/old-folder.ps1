@@ -68,6 +68,10 @@ function Get-Files([string]$folder) {
 function Get-Sums([string]$folder) {
   (Get-Files $folder | ForEach-Object { "$_ $((Get-FileHash -LiteralPath (Join-Path $folder $_)).Hash)" }) -join "`n"
 }
+# What is in the folder and not of the package: the person's own, and the desktop app that
+# the daemon fetches beside itself.
+function Get-Others([string]$folder) { @(Get-Files $folder | Where-Object { $package -notcontains $_ }) }
+function Get-OthersSums([string]$folder) { (Get-Others $folder | ForEach-Object { "$_ $((Get-FileHash -LiteralPath (Join-Path $folder $_)).Hash)" }) -join "`n" }
 # What `roomler` is in a window opened now, and what it says of its version.
 function Get-InNewWindow {
   $was = $env:PATH
@@ -236,13 +240,20 @@ function Start-OldDaemon([string]$label) {
   $up
 }
 $null = Start-OldDaemon 'old-3'
+# The desktop app the daemon has fetched by now, running out of the old folder too.
+$app = if (Test-Path -LiteralPath "$f\roomler-desktop.exe") { Start-Process -FilePath "$f\roomler-desktop.exe" -PassThru }
+Start-Sleep -Seconds 10
+function Get-AppState { if (-not $app) { 'was not fetched' } elseif ($app.HasExited) { "ended by itself, with $($app.ExitCode)" } else { "runs, pid $($app.Id)" } }
+Write-Host "old-3: beside the package: $((Get-Others $f) -join ', '); the desktop app $(Get-AppState)"
+$others = Get-Others $f; $sums = Get-OthersSums $f
+if (@($mine.Keys | Where-Object { $others -notcontains $_ })) { throw 'old-3: the files of the person are not there, so this cell proves nothing' }
 Update 'old-3-update' $new
 $up = @(Get-Daemon $f)
 if ($up) { Add-Wrong "old-3-update: $($up.Name -join ' and ') still run out of $f" }
-Test-Clean 'old-3-update' $f @($mine.Keys)
-foreach ($name in $mine.Keys) {
-  if ((Get-Content -LiteralPath (Join-Path $f $name) -Raw -ErrorAction SilentlyContinue) -ne $mine[$name]) { Add-Wrong "old-3-update: $name is not as it was" }
-}
+Test-Clean 'old-3-update' $f $others
+if ((Get-OthersSums $f) -ne $sums) { Add-Wrong "old-3-update: what is not the package's is not as it was: $((Get-Others $f) -join ', ')" }
+Write-Host "old-3-update: the desktop app $(Get-AppState)"
+if ($app -and -not $app.HasExited) { $app.Kill($true); $null = $app.WaitForExit(10000) }
 Uninstall 'old-3-uninstall' $new
 @(Get-Daemon '*') | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Remove-Item -LiteralPath $config -Recurse -Force
@@ -260,9 +271,9 @@ function Test-Kept([string]$label, [string]$before) {
 Add-Type -Namespace Smoke -Name Native -MemberDefinition '[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr process);'
 $f = "$base\4\Roomler"
 Install-Old 'old-4-published' $p261 $f
-$before = Get-Sums $f
 $hung = @(Start-OldDaemon 'old-4' | ForEach-Object { Get-Process -Id $_.ProcessId })
 foreach ($p in $hung) { if ([Smoke.Native]::NtSuspendProcess($p.Handle)) { throw "old-4: pid $($p.Id) was not suspended" } }
+$before = Get-Sums $f; $others = Get-Others $f
 Update 'old-4-hung' $new
 $still = @(Get-Daemon $f)
 if ($still.Count -lt $hung.Count) { throw "old-4-hung: only $($still.Count) of $($hung.Count) old processes are left, so this cell proves nothing" }
@@ -274,7 +285,7 @@ foreach ($p in $hung) { $p.Kill(); $null = $p.WaitForExit(10000) }
 $open = [IO.File]::Open("$f\wintun.dll", 'Open', 'Read', 'Read')
 try { Update 'old-4-open' $next; Test-Kept 'old-4-open' $before } finally { $open.Close() }
 Update 'old-4-later' $later
-Test-Clean 'old-4-later' $f @()
+Test-Clean 'old-4-later' $f $others
 Uninstall 'old-4-uninstall' $later
 
 # 5. Another account, no administrator, with a folder of its own choosing in its profile.
@@ -282,8 +293,11 @@ $two = New-Person 'smoke-5330'
 $own2 = "$env:SystemDrive\Users\$($two.Name)\AppData\Local\Programs\Roomler"
 # As that account: one run of msiexec, and then what the account has: its PATH, a new
 # window of its own, and the step's last line.
+$theirLogs = "$base\logs"
+New-Item -ItemType Directory -Path $theirLogs -Force | Out-Null
+icacls $theirLogs /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
 function Start-Theirs([string]$label, [string]$verb, [string]$msi, [string]$props) {
-  $run = if ($verb) { "`$p = Start-Process msiexec.exe -ArgumentList '$verb `"$msi`" /qn /norestart $props' -Wait -PassThru; if (`$p.ExitCode) { exit `$p.ExitCode }" }
+  $run = if ($verb) { "`$p = Start-Process msiexec.exe -ArgumentList '$verb `"$msi`" /qn /norestart /l*v `"$theirLogs\$label.log`" $props' -Wait -PassThru; if (`$p.ExitCode) { exit `$p.ExitCode }" }
   Invoke-As $two $label "$run`n$see"
 }
 $see = @'
@@ -335,6 +349,7 @@ try {
   Uninstall 'old-6-uninstall' $new
 } finally {
   Restore-UserInstalls $policyWas
+  Copy-Item "$theirLogs\*.log" $logDir -ErrorAction SilentlyContinue
 }
 Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue
 
