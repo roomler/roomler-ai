@@ -3421,7 +3421,7 @@ flowchart LR
 
 | Piece | Where | What |
 |---|---|---|
-| which start is for a question | `for_a_prompt`, `agents/roomler-desktop/src/first_run.rs:341` | `--for-prompt`, or a start with no argument that asked the daemon and found something to show (§10.6). That is so whoever made that start: launchd at a log-in, macOS, or a person who opens the app while a question waits. A `--view=` beside it shows the window, so that start is not. Read once, in `setup` (`main.rs:252`) |
+| which start is for a question | `for_a_prompt`, `agents/roomler-desktop/src/first_run.rs:341` | `--for-prompt`, or a start with no argument that asked the daemon and found something to show (§10.6). That is so whoever made that start: launchd at a log-in, macOS, or a person who opens the app while a question waits. A `--view=` beside it shows the window, so that start is not. Read once, in `setup` (`main.rs:251`) |
 | the person opens the main window | `opened_by_the_person`, `agents/roomler-desktop/src/relaunch.rs:42` | called where the window is shown for them: `show_window` (`tray.rs:554`: the menu-bar icon, Device status, Onboarding…, Welcome tour…, and a Start recording that was refused), `check_updates` (`tray.rs:603`), and `show_main_window` (`main.rs:275`: the app opened again from the Finder, Spotlight or the Dock, or by a second launch, §10.7) |
 | what is not that | `panels.rs` | the question's window, the banner, and the main window in the question's place where the prompt cannot be made (#2815). Nor is the tour while it is held back (§10.6), another question that reaches a running app, or Open Roomler…, which opens the browser |
 | the decision | `next`, `relaunch.rs:109` | from where the app stands and what happened: the new stand, and what macOS is told, if anything |
@@ -3447,10 +3447,10 @@ flowchart LR
   `tao-0.35.3/src/platform_impl/macos/app_state.rs:285`, with `Regular` from `app_delegate.rs:106`),
   and nothing in `agents/roomler-desktop` asks for another. So it has a Dock icon, a place in the app
   switcher and a full menu bar. The daemon's own process does ask, for `Accessory`, and stays out
-  (`agents/roomlerd/src/indicator/mac.rs:643`). By its messages the login window opens no app without
-  a Dock icon again, so that policy would also have ended #5339. It would change how the question's
-  window comes to the front too, and was left for a change of its own.
-- **Other systems:** nothing. Windows and Linux open no app again by such a list.
+  (`agents/roomlerd/src/indicator/mac.rs:643`). That policy may keep an app from being opened again too:
+  the login window has a message `is UI Element app, setting relaunch to NO`. Not tried. It would also
+  change how the question's window comes to the front, and was left for a change of its own.
+- **Other systems:** no change. There the app tells nobody anything about the next log-in.
 - **Tested** on every system, in `relaunch_tests` and in `tray::tests`, with a test in macOS's place:
   the decision cell by cell and in every order, which starts are for a question, a launch forwarded to
   a running app, the tray's two roads, and on Linux the question's own window. They run where
