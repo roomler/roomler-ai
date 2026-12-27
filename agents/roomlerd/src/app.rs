@@ -1598,7 +1598,7 @@ async fn daemon_main() -> Result<()> {
     // Linux: ~1000 KB without it, ~1009 KB with it), and Windows gives the
     // main thread 1 MB: the debug binary overflowed there before printing a
     // line (the FR-85 recorder lane, #2225).
-    if updater::answer_capabilities_query() {
+    if updater::answer_capabilities_query() || roomlerd::indicator::answer_peer_uid_query() {
         return Ok(());
     }
 
