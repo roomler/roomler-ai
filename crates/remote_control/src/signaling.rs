@@ -1849,7 +1849,16 @@ pub enum ClientMsg {
     /// Node trickles updated connectivity candidates; the server fans a
     /// delta to permitted peers.
     #[serde(rename = "rc:overlay.endpoints")]
-    OverlayEndpoints { candidates: Vec<String> },
+    OverlayEndpoints {
+        candidates: Vec<String>,
+        /// #5309 — whom the relay addresses among `candidates` were allocated
+        /// for. It comes with the addresses, never in a message after them, so
+        /// there is no moment in which one is everybody's. Additive both ways:
+        /// an older node sends none (its list stays everybody's), an older
+        /// server ignores it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        relay_for: Vec<RelayFor>,
+    },
 
     /// Node trickles its server-reflexive (srflx) candidates — its public
     /// `ip:port` discovered via STUN on its own traffic sockets (NAT-traversal
@@ -3649,8 +3658,8 @@ pub enum ServerMsg {
     OverlayForceDerp {
         #[serde(with = "oid_hex")]
         peer_node_id: ObjectId,
-        /// How long the pin lasts, in ms (server-side TTL mirrored so both
-        /// ends expire together).
+        /// How long the pin lasts, in ms (the server's TTL, so both ends expire
+        /// together). `0` ends the one this end holds (#5321).
         ttl_ms: u64,
         /// Multi-region DERP: the REGIONAL relay both ends must dial for this
         /// pair (server-computed from the pair's relay homes, pushed
@@ -3832,6 +3841,18 @@ pub struct IceServer {
     pub username: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
+}
+
+/// #5309 — one relay address of a node and the peer it was allocated for:
+/// nobody answers on it but that peer. In `rc:overlay.endpoints`, and stored
+/// with the addresses it came with ([`crate::models::OverlayNode::relay_for`]).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct RelayFor {
+    /// One of the message's `candidates`.
+    pub endpoint: String,
+    /// The peer's overlay node.
+    #[serde(with = "oid_hex")]
+    pub node_id: ObjectId,
 }
 
 /// Phase B (overlay v3) — the MEASURED capability vector on the wire
@@ -8692,13 +8713,22 @@ mod tests {
     fn overlay_endpoints_and_leave_roundtrip() {
         let e = ClientMsg::OverlayEndpoints {
             candidates: vec!["198.51.100.7:51820".into()],
+            relay_for: vec![],
         };
         let s = serde_json::to_string(&e).unwrap();
-        assert!(s.contains(r#""t":"rc:overlay.endpoints""#));
+        // #5309 — a message without marks is the one every server knows.
+        assert_eq!(
+            s,
+            r#"{"t":"rc:overlay.endpoints","candidates":["198.51.100.7:51820"]}"#
+        );
         assert!(matches!(
             serde_json::from_str::<ClientMsg>(&s).unwrap(),
-            ClientMsg::OverlayEndpoints { .. }
+            ClientMsg::OverlayEndpoints { relay_for, .. } if relay_for.is_empty()
         ));
+
+        let s = r#"{"t":"rc:overlay.endpoints","candidates":["198.51.100.7:51820"],"relay_for":[{"endpoint":"198.51.100.7:51820","node_id":"507f1f77bcf86cd799439014"}]}"#;
+        let marked: ClientMsg = serde_json::from_str(s).unwrap();
+        assert_eq!(serde_json::to_string(&marked).unwrap(), s);
 
         let l = ClientMsg::OverlayLeave {};
         let s = serde_json::to_string(&l).unwrap();

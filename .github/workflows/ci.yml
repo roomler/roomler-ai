@@ -1238,7 +1238,10 @@ jobs:
         # it. Its unmap was never flushed, and on the FR-93 lab's GNOME 50 the
         # panel stayed up after the person at the screen had approved. This
         # Xvfb has no font packages, so the panel's `fixed` fallback is tested
-        # too.
+        # too. #2029: two more X servers: root runs one, as a display manager
+        # may run a session's, and the panel comes up on it; `nobody` runs a
+        # second one, which is not the display's, and there is no panel on it
+        # (`indicator::x11`).
         #
         # FR-97 P3a — the live pointer on X11, against the same Xvfb: the
         # capture worker's XFixes reader puts the pointer in the cursor
@@ -1282,12 +1285,19 @@ jobs:
           set -o pipefail
           # Probe, failover, refresh and install, each bounded (#3710).
           bash .github/actions/ci-linux-system-deps/ci-apt.sh install -y --no-install-recommends -- xvfb xauth
-          xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" env ROOMLERD_TEST_X11=1 cargo test -p roomlerd --features scrap-capture,enigo-input,viewer-indicator-x11,clipboard --lib -- capture::pointer capture::x11_cursor keep_busy::host_x11 capture::xwayland_probe_tests indicator::x11 input::layout_x11 virtual_desktop::wm_nudge_tests virtual_desktop::supervise_tests probe_target:: --nocapture --test-threads=1 2>&1 | tee /tmp/x11-tests.log
+          sudo -b Xvfb :7078 -screen 0 1280x1024x24 -noreset -nolisten tcp -ac > /tmp/x7078.log 2>&1
+          sudo -b -u nobody Xvfb :7077 -screen 0 1280x1024x24 -noreset -nolisten tcp -ac > /tmp/x7077.log 2>&1
+          for _ in $(seq 100); do [ -S /tmp/.X11-unix/X7077 ] && [ -S /tmp/.X11-unix/X7078 ] && break; sleep 0.1; done
+          [ "$(stat -c %U /tmp/.X11-unix/X7077 /tmp/.X11-unix/X7078 | tr '\n' ' ')" = "nobody root " ] || { echo "::error::the two X servers are not up"; cat /tmp/x7077.log /tmp/x7078.log; exit 1; }
+          xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" env ROOMLERD_TEST_X11=1 ROOMLERD_TEST_X11_SECOND=:7077 ROOMLERD_TEST_X11_ROOTS=:7078 cargo test -p roomlerd --features scrap-capture,enigo-input,viewer-indicator-x11,clipboard --lib -- capture::pointer capture::x11_cursor keep_busy::host_x11 capture::xwayland_probe_tests indicator::x11 input::layout_x11 virtual_desktop::wm_nudge_tests virtual_desktop::supervise_tests probe_target:: --nocapture --test-threads=1 2>&1 | tee /tmp/x11-tests.log
           grep -q "x11-real: XTest motion reset the idle counter" /tmp/x11-tests.log
           grep -q "x11-real: ran with idle" /tmp/x11-tests.log
           grep -q "x11-real: Xvfb does not advertise XWAYLAND" /tmp/x11-tests.log
           grep -q "x11-real: an XWAYLAND monitor reads as Xwayland" /tmp/x11-tests.log
           grep -q "x11-real: a dismissed prompt left the screen" /tmp/x11-tests.log; grep -q "x11-real: a click on the panel said what its button says" /tmp/x11-tests.log; grep -q "x11-real: a start connected to nothing" /tmp/x11-tests.log; grep -q "x11-real: the kill switch gave back the connection at the start" /tmp/x11-tests.log; grep -q "x11-real: a Wayland question left a display with no Xwayland alone" /tmp/x11-tests.log; grep -q "x11-real: a panel the X server never put up was not said to be up" /tmp/x11-tests.log
+          grep -q "x11-real: the panel came up on the display's file" /tmp/x11-tests.log
+          grep -q "x11-real: a second server that is not the display's got no panel" /tmp/x11-tests.log
+          grep -q "x11-real: a server that root runs took the panel" /tmp/x11-tests.log
           grep -q "x11-real: the X11 pointer reached the cursor channel" /tmp/x11-tests.log
           grep -q "x11-real: the recorder's pointer read back where it was put" /tmp/x11-tests.log
           grep -q "x11-real: the layouts .* read back, and the switch to de-DE and back took" /tmp/x11-tests.log
@@ -2401,9 +2411,9 @@ jobs:
       - name: Clippy roomlerd (recording, incl. tests)
         if: matrix.part == 1
         run: cargo clippy -p roomlerd --features recording,openh264-encoder,synthetic-frame-source --tests -- -D warnings
-      - name: The identity rule — unit tests (the table, argv, env, impersonation)
+      - name: The identity rule — unit tests (the table, argv, env, impersonation, a console lookup that hangs)
         if: matrix.part == 1
-        run: cargo test -p roomlerd --lib --features recording,openh264-encoder,synthetic-frame-source -- recording::launch --nocapture
+        run: cargo test -p roomlerd --lib --features recording,openh264-encoder,synthetic-frame-source -- recording::launch recording::remote::console_lookup_tests --nocapture
       # #1727 — not the recorder, but this is the one lane that builds
       # roomlerd's lib tests on Windows, and `win_service` is Windows-only:
       # its units ran in NO lane before. The same test binary as the step
@@ -3918,3 +3928,31 @@ jobs:
       - uses: actions/checkout@v4
       - name: Fail the scripts' downloads and read what they do
         run: node scripts/install-fetch-check.cjs
+
+  codesign-retry:
+    # #5340 — the Mac packages are signed through scripts/signing/
+    # codesign-retry.sh, which asks again when Apple's timestamp service does
+    # not answer. Its cases run against a stand-in for codesign, and the last
+    # one fails when a workflow calls a timestamped codesign by itself. A
+    # release is the only other place that runs the script.
+    #
+    # On the image that signs the .pkg too: macOS's own bash 3.2 decides whether
+    # a loop's failure ends a step, and GNU's bash 3.2 decides it differently
+    # (in the bash:3.2 container the step goes on).
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: A Mac signature is tried again when the timestamp service is silent (${{ matrix.os }})
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run every case
+        run: bash scripts/signing/codesign-retry-test.sh

@@ -346,7 +346,7 @@ sequenceDiagram
 
 | `reason` | the server sends it when | `roomler status` says |
 |---|---|---|
-| `address_space_exhausted` | every ordinal of the block is leased and the pool is empty: `allocate_host` answers `Validation` ([`overlay.rs:567-570`](../crates/modules/network/src/overlay.rs#L567-L570)) | retrying will not help; an operator has to act |
+| `address_space_exhausted` | every ordinal of the block is leased and the pool is empty: `allocate_host` answers `Validation` ([`overlay.rs:574-577`](../crates/modules/network/src/overlay.rs#L574-L577)) | retrying will not help; an operator has to act |
 | `network_unavailable` | the tenant's network row cannot be read or created, or an allocated ordinal falls outside the network's address space | retrying will not help; an operator has to act |
 | `store_unavailable` | any other allocation failure: a store fault | transient — a retry may succeed |
 | `unknown` | a reason this build does not know, from a newer server | retrying will not help; an operator has to act |
@@ -357,11 +357,11 @@ either case: its signalling loop reconnects on its own ladder, and a retry at th
 refusal would race it.
 
 - **The wire.** `rc:overlay.join_refused { reason, detail }`
-  ([`signaling.rs:3596-3602`](../crates/remote_control/src/signaling.rs#L3596-L3602)) goes only to a
+  ([`signaling.rs:3605-3611`](../crates/remote_control/src/signaling.rs#L3605-L3611)) goes only to a
   node whose join set `supports_join_refusal`
   ([`signaling.rs:1727`](../crates/remote_control/src/signaling.rs#L1727)). An older node keeps the
   old silence, and the server's ERROR line, `alert = "overlay_join_refused"`
-  ([`overlay.rs:302-319`](../crates/modules/network/src/overlay.rs#L302-L319)), is then the only
+  ([`overlay.rs:309-326`](../crates/modules/network/src/overlay.rs#L309-L326)), is then the only
   trace. The frame is a new top-level variant, which an old agent drops as an unknown
   frame, so it needed no forward-compatible pre-roll.
 - **The device.** The daemon logs `overlay: the server REFUSED our join` at ERROR and

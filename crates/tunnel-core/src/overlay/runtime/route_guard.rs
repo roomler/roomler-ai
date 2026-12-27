@@ -397,6 +397,11 @@ pub(super) fn exit_exemption_set(
         if let Some(a) = inst.public_direct_dst {
             set.insert(a.ip());
         }
+        // #5312 — and those of the relay link that is tried beside a `/derp` one.
+        if let Some((own, dst)) = inst.trying {
+            set.extend(own.map(|a| a.ip()));
+            set.insert(dst.ip());
+        }
     }
     // P7 — a DERP carrier's `relay_parts` hold SYNTHETIC `127.x.y.z`
     // placeholder addresses (pubkey-derived, non-routable); they must never

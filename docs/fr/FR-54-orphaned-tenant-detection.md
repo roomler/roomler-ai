@@ -59,6 +59,10 @@ the network's CIDR, its live node count, its backing agents, and the newest
 `updated_at` — enough for an operator to tell a week-old accident from a
 year-old experiment before deciding anything.
 
+Only a tenant row that is not there makes an orphan (#5332). A read that fails says
+nothing about the org: the run, a dry one too, ends with an error, and since everything
+is read before anything is released, nothing was.
+
 Applying releases the mesh through the **existing** teardown
 (`ws::overlay::release_overlay_node`), never by deleting rows directly. The
 guards in that path are the whole reason it exists: it tombstones under a CAS,

@@ -1028,7 +1028,7 @@ worker and every socket and timer on it: the shape #3830 measured for a hung log
 
 The lookup now runs on a thread of its own, named `account-lookup`, through one
 lookup in flight **per account name** (`one_in_flight::OneInFlightPerKey`,
-[`one_in_flight.rs:407`](../agents/roomlerd/src/one_in_flight.rs#L407); the
+[`one_in_flight.rs:426`](../agents/roomlerd/src/one_in_flight.rs#L426); the
 daemon's `ACCOUNTS`, [`exec.rs:1564`](../agents/roomlerd/src/exec.rs#L1564)). The
 session's own task awaits it `ACCOUNT_LOOKUP_WAIT` (1.5 s) at most
 (`unix_priv::session_account`,
@@ -1093,7 +1093,7 @@ hung, every ask held its blocking thread for as long as the hang lasted. They no
 the same lookup in flight (`unix_priv::account_blocking`,
 [`exec.rs:1325`](../agents/roomlerd/src/exec.rs#L1325), through
 `OneInFlightPerKey::ask_blocking`,
-[`one_in_flight.rs:452`](../agents/roomlerd/src/one_in_flight.rs#L452)), 1.5 s at most
+[`one_in_flight.rs:471`](../agents/roomlerd/src/one_in_flight.rs#L471)), 1.5 s at most
 from the caller's own thread. The recorder's uid is looked up through one lookup in
 flight per uid (`account_name`, [`exec.rs:1490`](../agents/roomlerd/src/exec.rs#L1490)).
 An ask from the recorder's launch and an exec as the same account share one lookup.
@@ -2621,7 +2621,7 @@ A 0.4.199 SYSTEM service also still claims its grants with `one_command=true`.
 `a_ticketed_ssh_request_is_refused_and_audited`
 (`crates/tests/src/parked_wire_tests.rs:43`), `ssh_audit_rows_written_before_p2_list`
 (`:118`) and `ssh_audit_rows_written_before_p2_still_load`
-(`crates/remote_control/src/models.rs:10156`) lock it. The other surfaces FR-90
+(`crates/remote_control/src/models.rs:10163`) lock it. The other surfaces FR-90
 left reserved are listed in
 [retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137).
 
