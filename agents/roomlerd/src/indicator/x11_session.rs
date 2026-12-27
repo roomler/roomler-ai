@@ -425,6 +425,21 @@ mod tests {
         assert!(why.contains("a read that ends with no answer"), "{why}");
     }
 
+    /// So it is where logind names a session and goes away before it is read.
+    #[test]
+    fn a_logind_that_goes_away_between_the_reads_is_not_known() {
+        for whose in [Some(1000), None] {
+            let gone = AtomicBool::new(false);
+            let logind = Logind::that(move |args| match args[0] {
+                _ if gone.swap(true, SeqCst) => Err(anyhow::anyhow!("Connection refused")),
+                "show-user" => Ok("Sessions=c1\n".into()),
+                _ => Ok("c1 1000 u1000 seat0\n".into()),
+            });
+            let said = logind.has_session(whose, ":0", Instant::now() + SOON);
+            assert_eq!(said, Err("Connection refused".into()), "{whose:?}");
+        }
+    }
+
     /// A logind that hangs holds no caller past its time and one thread for
     /// all of them. Nothing is asked once the time is over, and logind is
     /// asked anew when it answers again.
