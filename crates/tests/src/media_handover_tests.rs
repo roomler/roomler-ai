@@ -215,6 +215,73 @@ async fn a_join_that_reaches_the_stopping_pod_over_the_bus_is_served_by_the_pod_
     );
 }
 
+/// Only a pod that stops gives a join back without a name, and only then does
+/// the pod that asked take the room. An owner that has lost its claim serves
+/// the room it holds, and one that cannot read its claim opens the room
+/// itself: were the join given back there, the call would be on two pods.
+#[tokio::test]
+async fn an_owner_that_goes_on_serves_the_join_though_its_claim_is_gone_or_unreadable() {
+    let (app1, app2) = TestApp::spawn_pair(|_| {}).await;
+    let Some(dir) = app1.state.cluster_directory.clone() else {
+        eprintln!("skipping: no Redis available");
+        return;
+    };
+    let (tenant, room_id, _host, _member, conn) = call_across_pods(&app1, &app2).await;
+    let (rid, key) = (oid_of(&room_id), media_key(&room_id));
+    let mut redis = redis::Client::open(test_redis_url())
+        .expect("the lane's Redis")
+        .get_multiplexed_async_connection()
+        .await
+        .expect("the lane's Redis");
+
+    for claim in ["gone", "unreadable"] {
+        conf(&app1).media_claim_tokens.remove(&rid);
+        let _: () = redis::cmd("DEL")
+            .arg(&key)
+            .query_async(&mut redis)
+            .await
+            .unwrap();
+        if claim == "unreadable" {
+            // A list where the claim belongs: reading it is an error. And the
+            // pod does not hold the room any more, so it has to ask.
+            conf(&app1).room_manager.remove_room(&rid);
+            let _: () = redis::cmd("RPUSH")
+                .arg(&key)
+                .arg("no claim")
+                .query_async(&mut redis)
+                .await
+                .unwrap();
+            assert!(dir.get(&key).await.is_err());
+        }
+
+        let served = media_cluster::forward_media_cmd(
+            conf(&app2),
+            &app1.state.pod.pod_id,
+            &oid_of(&tenant.member.id),
+            &conn,
+            "media:join",
+            Some(&serde_json::json!({ "room_id": room_id })),
+        )
+        .await;
+
+        assert!(served, "claim {claim}: the join was given up");
+        assert_eq!(
+            conf(&app1).room_manager.get_connection_room(&conn),
+            Some(rid),
+            "claim {claim}: seated on the owner"
+        );
+        assert!(
+            !conf(&app2).room_manager.has_room(&rid),
+            "claim {claim}: the call is on two pods"
+        );
+    }
+    let _: () = redis::cmd("DEL")
+        .arg(&key)
+        .query_async(&mut redis)
+        .await
+        .unwrap();
+}
+
 /// The join was on its way through the pod when that began to stop, and got
 /// its seat after the room's people were told. The person is told as well.
 #[tokio::test]
