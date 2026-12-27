@@ -355,6 +355,10 @@ mod org_session_cap_tests;
 mod overlay_fan_log_tests;
 #[cfg(test)]
 mod overlay_growth_tests;
+/// #5309 — a peer is told the relay address that was allocated for it, and not
+/// another peer's.
+#[cfg(test)]
+mod overlay_relay_marks_tests;
 #[cfg(test)]
 mod overlay_route_offer_tests;
 #[cfg(test)]
