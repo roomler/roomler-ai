@@ -73,7 +73,8 @@
 //!    --installer-pid <pid> --installer-path <path>
 //!    --expected-version <tag>` — on Windows from a staged COPY of
 //!    the EXE with `--origin-exe <install-dir exe>` appended (see
-//!    "Why the watcher runs from a staged COPY" above).
+//!    "Why the watcher runs from a staged COPY" above), and which
+//!    process the updater is ([`starter`]).
 //! 4. Updater exits the parent agent so the OS releases its EXE
 //!    file lock.
 //! 5. Watcher polls the installer PID until it exits or 10 min
@@ -135,6 +136,10 @@ mod rolled_back_mode;
 /// check to the timer.
 mod failed_lately;
 pub(crate) use failed_lately::first_check_held;
+
+/// #5362 — the process that started this watcher, which a per-user relaunch waits
+/// for.
+pub mod starter;
 
 /// #3808 — the record of an install root makes on a Mac.
 pub(crate) mod mac_record;
@@ -480,7 +485,18 @@ pub fn watch(
     expected_version: String,
     origin_exe: Option<PathBuf>,
     already_exited: bool,
+    starter: Option<starter::Starter>,
 ) -> Result<InstallOutcome> {
+    // #5362 — first of all, while it most likely still runs: from here on its number
+    // is nobody else's.
+    #[cfg(target_os = "windows")]
+    let starter = starter
+        .filter(|_| {
+            install_flavour(origin_exe.as_deref()) == crate::updater::WindowsInstallFlavour::PerUser
+        })
+        .and_then(starter::Starter::open);
+    #[cfg(not(target_os = "windows"))]
+    let _ = starter;
     let started_unix = unix_now();
     let mut outcome = InstallOutcome {
         installer_pid,
@@ -640,6 +656,7 @@ pub fn watch(
             flavour,
             origin_exe.as_deref(),
             failed.as_ref(),
+            starter,
         );
     }
     let _ = write_outcome(&outcome);
@@ -1249,10 +1266,11 @@ fn ensure_service_running(
     flavour: crate::updater::WindowsInstallFlavour,
     origin: Option<&Path>,
     failed: Option<&rolled_back_mode::FailedInstall>,
+    starter: Option<starter::Held>,
 ) {
     if flavour != crate::updater::WindowsInstallFlavour::PerMachine {
         if watcher_relaunch_wanted(std::env::var(WATCHER_RELAUNCH_ENV).ok().as_deref()) {
-            settle_user_daemon(outcome, origin);
+            settle_user_daemon(outcome, origin, starter);
         } else {
             start_user_daemon_after_a_failure(outcome);
         }
@@ -1424,6 +1442,9 @@ fn watcher_relaunch_wanted(value: Option<&str>) -> bool {
 /// host in the tests.
 #[cfg(any(target_os = "windows", test))]
 trait UserDaemonHandle {
+    /// #5362 — the process that started this watcher has ended, now or within
+    /// `budget`. So it has where the watcher was told of none ([`starter`]).
+    fn starter_ended(&mut self, budget: Duration) -> bool;
     /// A daemon for this config holds its stop event.
     fn up(&mut self) -> bool;
     /// `service start`: a `/Run` of the account's task.
@@ -1473,19 +1494,58 @@ fn rung_answer(rung: &str, answer: Result<(), String>) -> String {
 /// `service start`; the launcher itself. The first rung after which a daemon
 /// holds its stop event ends the ladder, and every rung taken is in the
 /// answer.
+///
+/// #5362 — an install that did not go through can be over before the process that
+/// began it, a daemon that is leaving. So that one is waited for first, for
+/// [`starter::WAITED_FOR`] at most, and while it runs no daemon counts as up:
+/// `so_far` gets that for the record after [`starter::ENDS_WITHIN`], and once more
+/// right before a daemon is started (`failed_lately`'s rule). Past the whole wait
+/// the task is registered again, for its own starts, which come later.
 #[cfg(any(target_os = "windows", test))]
 fn relaunch_user_daemon(
     went_through: bool,
     host: &mut impl UserDaemonHandle,
     elapsed: impl Fn() -> Duration,
     sleep: impl Fn(Duration),
+    mut so_far: impl FnMut(&InstallDaemon),
 ) -> InstallDaemon {
     let running = |how: &str, rungs: Vec<String>| InstallDaemon {
         running: true,
         how: Some(how.to_string()),
         rungs,
     };
+    let down = |rungs: &[String]| InstallDaemon {
+        running: false,
+        how: None,
+        rungs: rungs.to_vec(),
+    };
     let mut rungs = Vec::new();
+    if !went_through && !host.starter_ended(starter::ENDS_WITHIN) {
+        rungs.push(format!(
+            "the program that began the update has not ended after {} s",
+            starter::ENDS_WITHIN.as_secs()
+        ));
+        so_far(&down(&rungs));
+        if !host.starter_ended(starter::WAITED_FOR - starter::ENDS_WITHIN) {
+            rungs.push(format!(
+                "nor after {} s, so no daemon can be started yet",
+                starter::WAITED_FOR.as_secs()
+            ));
+            let registered = host.register();
+            let starts_later = registered.is_ok();
+            rungs.push(rung_answer("service install", registered));
+            if starts_later {
+                rungs.push(
+                    "the task starts the daemon by itself within 10 minutes, once that program \
+                     has ended"
+                        .into(),
+                );
+            }
+            return down(&rungs);
+        }
+        rungs.push(format!("it ended after {} s", elapsed().as_secs()));
+        so_far(&down(&rungs));
+    }
     let first_wait = if went_through {
         USER_DAEMON_FIRST_WAIT
     } else {
@@ -1520,11 +1580,7 @@ fn relaunch_user_daemon(
         return running(InstallDaemon::OUTSIDE_ITS_TASK, rungs);
     }
     rungs.push(not_up());
-    InstallDaemon {
-        running: false,
-        how: None,
-        rungs,
-    }
+    down(&rungs)
 }
 
 /// One verb of the installed binary, in a console of its own with no window,
@@ -1648,11 +1704,17 @@ struct UserDaemon {
     /// copy in the staging folder, and a task registered from it would name a
     /// launcher in `%TEMP%`.
     exe: PathBuf,
+    /// #5362 — the process that started this watcher.
+    starter: Option<starter::Held>,
 }
 
 #[cfg(target_os = "windows")]
 impl UserDaemon {
-    fn resolve(origin: Option<&Path>, new_binary: Option<&str>) -> Result<Self> {
+    fn resolve(
+        origin: Option<&Path>,
+        new_binary: Option<&str>,
+        starter: Option<starter::Held>,
+    ) -> Result<Self> {
         let config = crate::config::default_config_path()?;
         let stop_event = crate::win_service::stop_event::user_stop_event_name(
             &crate::instance_lock::instance_id(&config),
@@ -1662,12 +1724,20 @@ impl UserDaemon {
             (None, Some(n)) => PathBuf::from(n),
             (None, None) => std::env::current_exe()?,
         };
-        Ok(Self { stop_event, exe })
+        Ok(Self {
+            stop_event,
+            exe,
+            starter,
+        })
     }
 }
 
 #[cfg(target_os = "windows")]
 impl UserDaemonHandle for UserDaemon {
+    fn starter_ended(&mut self, budget: Duration) -> bool {
+        self.starter.as_ref().is_none_or(|it| it.ended(budget))
+    }
+
     fn up(&mut self) -> bool {
         crate::win_service::stop_event::user_stop_event_held(&self.stop_event)
     }
@@ -1701,9 +1771,14 @@ impl UserDaemonHandle for UserDaemon {
 
 /// FR-150 P1b — the per-user arm: the ladder, and its answer in the record.
 #[cfg(target_os = "windows")]
-fn settle_user_daemon(outcome: &mut InstallOutcome, origin: Option<&Path>) {
+fn settle_user_daemon(
+    outcome: &mut InstallOutcome,
+    origin: Option<&Path>,
+    starter: Option<starter::Held>,
+) {
     let went_through = !user_daemon_needs_a_start(&outcome.status);
-    let mut host = match UserDaemon::resolve(origin, outcome.new_binary_path.as_deref()) {
+    let resolved = UserDaemon::resolve(origin, outcome.new_binary_path.as_deref(), starter);
+    let mut host = match resolved {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "the per-user daemon cannot be looked at: the relaunch is master's");
@@ -1717,6 +1792,14 @@ fn settle_user_daemon(outcome: &mut InstallOutcome, origin: Option<&Path>) {
         &mut host,
         || began.elapsed(),
         std::thread::sleep,
+        |so_far| {
+            tracing::warn!(
+                rungs = so_far.rungs.join("; "),
+                "post-install: the program that began the update is slow to end (#5362)"
+            );
+            outcome.daemon = Some(so_far.clone());
+            let _ = write_outcome(outcome);
+        },
     );
     let rungs = found.rungs.join("; ");
     if found.running {
@@ -1728,7 +1811,7 @@ fn settle_user_daemon(outcome: &mut InstallOutcome, origin: Option<&Path>) {
     } else {
         tracing::warn!(
             rungs,
-            "post-install: NO per-user daemon runs after the install, and every rung was taken (FR-150)"
+            "post-install: NO per-user daemon runs after the install (FR-150)"
         );
     }
     outcome.daemon = Some(found);
@@ -3029,6 +3112,10 @@ mod tests {
     fn the_watchers_life_covers_its_budgets() {
         let budgets = INSTALLER_BUDGET * 2 + SERVICE_SETTLE_BUDGET + POST_INSTALL_SETTLE;
         assert!(budgets < WATCHER_LIFETIME, "{budgets:?}");
+        // #5362 — on a per-user install, the process that began it, then each rung.
+        let rungs = USER_DAEMON_RUNG_WAIT * 3 + USER_REGISTER_BUDGET;
+        let after = starter::WAITED_FOR + rungs;
+        assert!(after < WATCHER_LIFETIME, "{after:?}");
     }
 
     // P4b: pure path derivation behind the folder-rename fallback.
@@ -3887,6 +3974,9 @@ mod tests {
     /// (`"install"`: by itself, the install's own one-shot, counted from the
     /// start). `start` answers as the task does: refused while there is no
     /// task, until `register` puts one back.
+    ///
+    /// #5362 — the process that started the watcher ends at `starter_ends`. Where
+    /// that is the daemon (`leaves`), its task drops every start until then.
     struct ScriptedUser {
         clock: Rc<Cell<Duration>>,
         by: Option<&'static str>,
@@ -3895,6 +3985,20 @@ mod tests {
         task: bool,
         refuse_register: bool,
         asked: Vec<&'static str>,
+        starter_ends: Duration,
+        leaves: Leaves,
+        starter_waits: Vec<Duration>,
+    }
+
+    /// #5362 — whether the process that started the watcher is the daemon.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Leaves {
+        /// It is the `self-update` command, or nobody's number was handed over.
+        No,
+        /// A daemon that holds its stop event until it ends: an update's.
+        Up,
+        /// One that never had it: the crash-loop rollback begins before it does.
+        Unseen,
     }
 
     impl ScriptedUser {
@@ -3909,7 +4013,21 @@ mod tests {
                 task: true,
                 refuse_register: false,
                 asked: Vec::new(),
+                starter_ends: Duration::ZERO,
+                leaves: Leaves::No,
+                starter_waits: Vec::new(),
             }
+        }
+
+        /// Started by a process that ends `ends_s` after the install.
+        fn started_by(mut self, leaves: Leaves, ends_s: u64) -> Self {
+            self.leaves = leaves;
+            self.starter_ends = Duration::from_secs(ends_s);
+            self
+        }
+
+        fn is_leaving(&self) -> bool {
+            self.leaves != Leaves::No && self.clock.get() < self.starter_ends
         }
 
         fn step(&mut self, s: &'static str) {
@@ -3921,10 +4039,22 @@ mod tests {
     }
 
     impl UserDaemonHandle for ScriptedUser {
+        fn starter_ended(&mut self, budget: Duration) -> bool {
+            self.starter_waits.push(budget);
+            let now = self.clock.get();
+            let until = now + budget;
+            self.clock.set(self.starter_ends.clamp(now, until));
+            self.starter_ends <= until
+        }
         fn up(&mut self) -> bool {
-            self.up_at.is_some_and(|t| self.clock.get() >= t)
+            (self.leaves == Leaves::Up && self.is_leaving())
+                || self.up_at.is_some_and(|t| self.clock.get() >= t)
         }
         fn start(&mut self) -> Result<(), String> {
+            if self.is_leaving() {
+                self.asked.push("start");
+                return Ok(());
+            }
             if !self.task {
                 self.asked.push("start");
                 return Err("no auto-start task is registered".into());
@@ -3948,14 +4078,26 @@ mod tests {
     }
 
     fn run_ladder(went_through: bool, host: &mut ScriptedUser) -> (InstallDaemon, Duration) {
+        let (found, took, so_far) = run_ladder_and_its_record(went_through, host);
+        assert_eq!(so_far, [], "nothing is slow here");
+        (found, took)
+    }
+
+    /// The ladder, and each thing it had written before its answer.
+    fn run_ladder_and_its_record(
+        went_through: bool,
+        host: &mut ScriptedUser,
+    ) -> (InstallDaemon, Duration, Vec<InstallDaemon>) {
         let (now, tick) = (host.clock.clone(), host.clock.clone());
+        let mut written = Vec::new();
         let found = relaunch_user_daemon(
             went_through,
             host,
             move || now.get(),
             move |d| tick.set(tick.get() + d),
+            |so_far| written.push(so_far.clone()),
         );
-        (found, host.clock.get())
+        (found, host.clock.get(), written)
     }
 
     /// FR-150 P1b — the install's own one-shot brings the daemon back: no
@@ -4083,6 +4225,135 @@ mod tests {
         assert_eq!(found.how.as_deref(), Some(InstallDaemon::BY_THE_TASK));
         assert!(host.asked.is_empty(), "{:?}", host.asked);
         assert_eq!(took, Duration::ZERO);
+    }
+
+    /// #5362 — the daemon that began the update is up at the first look and gone at
+    /// 3 s: it is not the one that stays, and the task starts another. The same for
+    /// the rollback's, which holds no stop event while it leaves: a start before its
+    /// end would be dropped.
+    #[test]
+    fn the_daemon_that_leaves_is_not_the_one_that_stays() {
+        for leaves in [Leaves::Up, Leaves::Unseen] {
+            let mut host = ScriptedUser::new(Some("start"), 2).started_by(leaves, 3);
+            let (found, took) = run_ladder(false, &mut host);
+            assert_eq!(
+                found,
+                InstallDaemon {
+                    running: true,
+                    how: Some(InstallDaemon::STARTED_THROUGH_THE_TASK.into()),
+                    rungs: vec!["service start: asked".into()],
+                }
+            );
+            assert_eq!(host.asked, ["start"]);
+            assert_eq!(took, Duration::from_secs(5));
+        }
+    }
+
+    /// #5362 — the `self-update` command leaves, and the daemon beside it stays: it
+    /// is found, and no second one is started.
+    #[test]
+    fn a_daemon_beside_the_self_update_command_is_found() {
+        let mut host = ScriptedUser::new(Some("install"), 0).started_by(Leaves::No, 2);
+        let (found, took) = run_ladder(false, &mut host);
+        assert_eq!(found.how.as_deref(), Some(InstallDaemon::BY_THE_TASK));
+        assert!(found.running && found.rungs.is_empty(), "{found:?}");
+        assert!(host.asked.is_empty(), "{:?}", host.asked);
+        assert_eq!(took, Duration::from_secs(2));
+    }
+
+    /// #5362 — a daemon that takes longer to leave than its own steps may never
+    /// counts as running. The record says so meanwhile, and again right before the
+    /// start, which comes when it has ended.
+    #[test]
+    fn a_daemon_that_leaves_late_is_followed_by_another() {
+        let mut host = ScriptedUser::new(Some("start"), 2).started_by(Leaves::Up, 45);
+        let (found, took, so_far) = run_ladder_and_its_record(false, &mut host);
+        let slow = "the program that began the update has not ended after 30 s";
+        assert_eq!(
+            found,
+            InstallDaemon {
+                running: true,
+                how: Some(InstallDaemon::STARTED_THROUGH_THE_TASK.into()),
+                rungs: vec![
+                    slow.into(),
+                    "it ended after 45 s".into(),
+                    "service start: asked".into(),
+                ],
+            }
+        );
+        assert_eq!(took, Duration::from_secs(47));
+        let written: Vec<_> = so_far.iter().map(|d| (d.running, d.rungs.len())).collect();
+        assert_eq!(written, [(false, 1), (false, 2)], "{so_far:?}");
+        assert_eq!(so_far[0].rungs, [slow]);
+    }
+
+    /// #5362 — one that never leaves: the wait ends, no daemon is said to run, and
+    /// the task is registered again, whose own starts come later.
+    #[test]
+    fn a_daemon_that_never_leaves_is_not_said_to_run() {
+        let never = u64::MAX;
+        for refused in [false, true] {
+            let mut host = ScriptedUser::new(Some("start"), 2).started_by(Leaves::Up, never);
+            host.refuse_register = refused;
+            let (found, took, so_far) = run_ladder_and_its_record(false, &mut host);
+            assert!(!found.running && found.how.is_none(), "{found:?}");
+            assert!(so_far.iter().all(|d| !d.running), "{so_far:?}");
+            let mut rungs = vec![
+                "the program that began the update has not ended after 30 s",
+                "nor after 240 s, so no daemon can be started yet",
+            ];
+            if refused {
+                rungs.push("service install: exit 1: Access is denied");
+            } else {
+                rungs.push("service install: asked");
+                rungs.push(
+                    "the task starts the daemon by itself within 10 minutes, once that program \
+                     has ended",
+                );
+            }
+            assert_eq!(found.rungs, rungs);
+            assert_eq!(host.asked, ["register"]);
+            assert_eq!(took, starter::WAITED_FOR);
+        }
+    }
+
+    /// #5362 — an install that went through waits for nobody: not one look, step or
+    /// second more than before, whoever began it.
+    #[test]
+    fn an_install_that_went_through_does_not_wait_for_its_starter() {
+        let mut host = ScriptedUser::new(Some("install"), 70).started_by(Leaves::Unseen, u64::MAX);
+        let (found, took) = run_ladder(true, &mut host);
+        assert_eq!(found.how.as_deref(), Some(InstallDaemon::BY_THE_TASK));
+        assert!(found.rungs.is_empty(), "{found:?}");
+        assert!(host.starter_waits.is_empty(), "{:?}", host.starter_waits);
+        assert_eq!(took, Duration::from_secs(70));
+    }
+
+    /// #5362 — beside another program's install that runs on (1618), each daemon
+    /// that is started leaves at once (`daemon_error::leaves_for_an_install`). The
+    /// record is right that none runs, and a one-shot of the task that a rung
+    /// registered brings it back after the ladder.
+    #[test]
+    fn beside_another_install_the_tasks_own_start_comes_after_the_ladder() {
+        let mut host = ScriptedUser::new(Some("register"), 180).started_by(Leaves::Up, 3);
+        let (found, took) = run_ladder(false, &mut host);
+        assert!(!found.running, "{found:?}");
+        assert_eq!(host.asked, ["start", "register", "start", "launch"]);
+        assert_eq!(took, Duration::from_secs(3 + 3 * 30));
+        host.clock.set(Duration::from_secs(3 + 30 + 180));
+        assert!(host.up());
+    }
+
+    /// #5362 — the first wait is what a daemon's own steps may take, one after the
+    /// other. The 15 s are `signaling`'s for a socket that takes no write.
+    #[test]
+    fn the_first_wait_covers_the_steps_of_a_daemon_that_leaves() {
+        let steps = crate::signaling::PEER_CLOSE_BUDGET
+            + Duration::from_secs(15)
+            + crate::run_end::MARK_BUDGET
+            + crate::runtime_exit::SHUTDOWN_BUDGET
+            + crate::EXIT_DNS_PURGE_WAIT;
+        assert_eq!(starter::ENDS_WITHIN, steps);
     }
 
     /// FR-150 P1b's kill switch: `0` keeps master's arm, anything else the

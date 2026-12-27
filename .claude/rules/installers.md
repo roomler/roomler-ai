@@ -247,6 +247,8 @@ paths:
 - Never `DETACHED_PROCESS`: a console tool the watcher runs without `CREATE_NO_WINDOW` of its own would open a window on the signed-in desktop (`run_recovery_cmd`'s `taskkill` has had one since FR-169; a future spawn may not).
 - Its handler only notes the stop in `last-install.json`, waiting at most 200 ms for the record (`console_event_answer`, `agents/roomlerd/src/post_install.rs`). `docs/update-outcome.md` §3.
 
+⚠️ **After a failed per-user install no daemon counts as up until the process that began the update has ended** (#5362, `post_install/starter.rs`).
+
 ⚠️ **The watcher registers a per-Machine service an update left unregistered, and never undoes a person** (#5098, `agents/roomlerd/src/post_install/missing_service.rs`, `docs/update-outcome.md` §3).
 - What the service was is read by the UPDATER, before the installer starts, and handed on in the watcher's own environment. Read later it is gone, and after a rollback the record of the last switch can say OFF.
 - Only a service that was registered and not disabled comes back, and not one the watcher saw removed after the install. A new reason to register needs its own proof that the service was there.

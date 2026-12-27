@@ -1338,7 +1338,11 @@ watcher runs too:
 ```mermaid
 flowchart TD
     V["the installer went through"] --> W{"up within 120 s?"}
-    F["the installer failed or timed out"] --> W0{"up already?<br/>a rollback's start"}
+    F["the installer failed or timed out"] --> P{"has the program that began<br/>the update ended within 30 s?"}
+    P -- yes --> W0{"up already?<br/>a rollback's start, or a daemon<br/>beside self-update"}
+    P -- "no, and the record says so" --> P2{"ended within 4 min?"}
+    P2 -- yes --> W0
+    P2 -- no --> R6["not running yet: the task is registered<br/>again, for its own starts"]
     W -- yes --> R1["running, by the task"]
     W0 -- yes --> R1
     W -- no --> S["service start:<br/>a /Run of the account's task"]
@@ -1356,15 +1360,40 @@ flowchart TD
 
 | `daemon` in `last-install.json` | What brought it back |
 |---|---|
-| `running: true`, `how: "by the task"` | the install's own one-shot, or a rollback's start; `rungs` is empty |
+| `running: true`, `how: "by the task"` | the install's own one-shot, a rollback's start, or a daemon that a `self-update` command ran beside; the watcher took no rung |
 | `how: "started through the task"` | `service start`: the task is there, and its account may run it even where it may not replace it |
 | `how: "after the task was registered again"` | the task was gone, and the installed binary's `service install` put it back |
 | `how: "outside its task"` | neither start worked, so the watcher started the launcher itself (`run --supervisor task`); the next `service start` puts it back under its task |
-| `running: false` | nothing: every rung was taken, and `rungs` says what each answered |
+| `running: false` | nothing so far: `rungs` says what each rung answered, or that the program that began the update had not ended (below) |
 
 - **120 s** is past the first one-shot, which fires 60 s after `RegisterAutostart`, so no start
   of the watcher's races Restart Manager's late stop (#2711). A failed install starts at the
-  first rung, as #3292's start did.
+  first rung, as #3292's start did, once the program that began the update has ended.
+- **After a failed install the watcher first waits for the program that began the update to
+  end (#5362).** An installer that ends at once (1618, another install runs; 1602, declined)
+  is over while the old daemon still leaves, and until then that daemon holds its stop event
+  and its task drops every start. Before, the watcher took it for the daemon that stays, and
+  the device was offline until the next sign-in: read on 0.4.261 with a standard account, no
+  daemon 13 min after a 1618 and after an early 1602. (The task's own starts, 1, 3 and 10 min
+  after it was registered, hide this on a device installed minutes before.) The updater
+  hands the watcher its process number and start time, and the watcher opens that process as
+  its first step, so a new process with the same number is never waited for
+  (`post_install/starter.rs`). The `self-update` command ends the same way, and a daemon
+  beside it is found running. An install that went through waits for nobody.
+
+  | The daemon that began the update | Who starts one again | At the worst |
+  |---|---|---|
+  | ends within 30 s, what its own steps may take (several viewers that do not answer can take it longer) | the watcher, through its rungs | a few seconds after that end; 30 s more for each rung that does not help |
+  | ends within 4 min | the same; the record says `running: false` and why until then | the same |
+  | hangs, and its own watchdog ends it | its launcher, as after a crash (below) | 2 s after that end |
+  | still runs after 4 min | its task, which the watcher registers again: it starts the daemon 1, 3 and 10 min later | 7 min after that end; if it ends later than that last start, the next sign-in |
+
+  Beside another program's install that runs on (1618), a daemon the watcher starts can leave
+  again at once with exit 75 (`leaves_for_an_install`, `daemon_error.rs`). The record then
+  ends at `running: false`, which is right at that moment, and the starts of the task that
+  `service install` registered bring the daemon back 1, 3 or 10 min after it. The last of them
+  comes when the update's attempt is more than ten minutes old, so that daemon stays, whatever
+  the other install does.
 - **The rungs run the binary the install laid down** (`--origin-exe`; `UserDaemon::resolve`,
   `post_install.rs:1592`), never the watcher's own image. That is a copy in the staging
   folder, and a task registered from it would name a launcher in `%TEMP%`. The launcher is
@@ -1514,7 +1543,8 @@ built MSI, because WiX orders actions that share a parent by itself.
 
 **An install that never reaches its script has no rollback.** `msiexec` exits 1618 while
 another install holds the machine's mutex, so on a self-update the daemon has left and no
-action ran. The watcher starts the task on a failed verdict (#3292), and since FR-150 P1b
+action ran. The watcher starts the task on a failed verdict (#3292), since #5362 only once the
+old daemon has ended, and since FR-150 P1b
 climbs the rest of its ladder (above) when that does not bring the daemon back. It runs in
 the watcher of the release being updated FROM, so the first update onto a release with that
 start does not have it: that device stays down until the next sign-in.
