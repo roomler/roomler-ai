@@ -134,7 +134,7 @@ already held the stale row, so a VPN reconnect does not cure it.
 
 That case is repaired, not reported
 (`crates/tunnel-core/src/overlay/lan_repair.rs:165`, run from the network-state
-sample before the capture probe at `netstate.rs:1118`):
+sample before the capture probe at `netstate.rs:1129`):
 
 ```mermaid
 flowchart TD
@@ -464,6 +464,63 @@ cascade's guarantees while replacing its reactive counters:
   about once a minute: the chattiest made 7,486 sweeps in 7,482 distinct
   minutes. A host on two orgs has a gate per org runtime, so it sweeps up to
   once a minute for each.
+- **A changed LAN address on Linux (#5336).** The gate above opens on a class
+  of signal that Linux never has: `ip -o monitor route addr link` prints the
+  changes with no mark of what they are. So the comparison behind it never ran
+  there, and a host whose address changed kept its sockets on the old one until
+  the control connection came back: 20.8 to 21.5 s in eight measured changes,
+  with the pair dark for 23.1 to 48.5 s.
+
+  Linux compares the snapshots instead. Each one holds the addresses *worth* a
+  direct socket (`NetSnapshot::lan`, `lan_follow::addresses`), and the plane
+  binds its sockets anew when the last bind did not read one of them
+  (`CarrierPlane::follow_change`). The question is asked after every change,
+  so it needs no class, and the answer is nearly always no.
+
+  ```mermaid
+  flowchart TD
+      D[any netstate delta] --> W{an address worth a socket<br/>that the last bind did not read?}
+      W -- no --> N[nothing]
+      W -- yes --> P{is the pace free?}
+      P -- yes --> R[bind the direct sockets anew,<br/>once for all organisations]
+      P -- no --> L[look again when it is, with<br/>the addresses as they are then]
+      L --> W
+  ```
+
+  | An address | Followed | Why |
+  |---|---|---|
+  | on a network card, or on the bridge, bond, VLAN or container link the host's traffic leaves by | yes | a LAN peer reaches the host there |
+  | of a container bridge, a veth, a pod network, a dummy with service addresses | no | nobody outside the host reaches it, and it changes with every workload |
+  | of a tunnel, by its kind and not its name: any VPN, and our own TUN | no | it is no LAN |
+  | link-local, or IPv6 | no | the direct LAN sockets are IPv4 |
+  | a `/32` beside another address of the same interface | no | it moves between hosts (keepalived, kube-vip) |
+  | that went, and the same one that comes back | no | its socket works again as it is back: Linux compares a bound address by value |
+
+  A rebuild cuts every direct carrier of every organisation for a moment, so it
+  has a pace (`lan_follow::Pace`): at once, then not within 30 s of any other
+  rebuild, and each one right behind the last doubles that, to 5 minutes at the
+  most. An address that waits is not forgotten. The look behind a new control
+  connection asks no pace (`CarrierPlane::follow_lan`), so the slowest case is
+  what every change was before.
+
+  ⚠️ Do not ask the monitor for its marks (`ip monitor label`). It would open
+  the gate above for every line. One container that comes and goes prints
+  dozens, and is a material change both times, which the gate answers at once
+  with a forced revalidation of every direct carrier: the storm of the table
+  above again, on every container host. An iproute2 from before the word
+  (3.10) refuses it, and that host would have no monitor at all.
+
+  CI drives the whole road on a real kernel, in a network namespace of its own
+  (`the_sockets_follow_a_real_kernels_addresses`, with two organisations on the
+  shared sockets and one on its own). One run on a PC, 2026-12-27:
+
+  | Step | Measured |
+  |---|---|
+  | another address: the change is seen, the sockets are bound, every server is told | 4.2 s |
+  | bridges, a veth, service addresses, a tunnel, a `/32`, IPv6, come and go for 40 s | 13 changes heard, no rebuild |
+  | the address goes for 4 s and comes back | no rebuild |
+  | the monitor's child ends just before the change | 2.8 s |
+  | a second change right behind it | 63.8 s, the pace |
 - **Demote-follow (#27) — the other end.** Fast conviction on ONE end is not
   enough, because a transition's outage is `max(both ends)`, not `min`. The end
   whose network did **not** change gets no Major, so it has no fast lane at all

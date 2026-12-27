@@ -60,6 +60,11 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
   - `SystemTun::is_alive` says no for such a device, or the process-lifetime cache gives it to the next runtime.
 - A refused WRITE is one lost packet, never the device's end: a Linux TUN refuses every one while its link is down.
 
+#### A changed LAN address on Linux (`docs/overlay-nat-traversal.md`, #5336)
+
+- ⚠️ **The lines of `ip -o monitor route addr link` hold no class, and `label` must not be asked for**: it would open the arm of the forced pokes (`lifecycle::netchange_action`) for every container that comes or goes.
+  - The snapshots say which address changed (`overlay/lan_follow.rs`), and only an address *worth* a socket that the last bind did not read binds the sockets anew. A rebuild cuts every direct carrier of every organisation, so a wider rule is a storm on container hosts, cluster nodes and VPN clients.
+
 #### Overlay exit nodes (`docs/overlay-exit-nodes.md`, default-OFF)
 
 - **An admin approval writes `is_exit_node` and adds `/0` to `approved_routes`.** The route list is the data-plane signal, not the flag alone.

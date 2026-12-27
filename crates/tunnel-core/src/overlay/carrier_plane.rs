@@ -53,6 +53,7 @@ use tracing::{debug, info, warn};
 
 use super::direct;
 use super::disco::DiscoInbound;
+use super::lan_follow;
 use super::wg::{
     Carrier, DirectInbound, Ingress, UNKNOWN_INIT_MAX_SOURCES, UNKNOWN_INIT_MIN_INTERVAL, WgSender,
     authenticate_init_with, is_wg_shaped, process_inbound,
@@ -192,7 +193,19 @@ struct PlaneState {
     /// P1-d — rebuild-in-flight latch + cooldown stamp (the plane twin of
     /// the per-runtime `pending_rebuild`/`last_rebuild` pair).
     rebuilding: bool,
-    last_rebuild: Option<Instant>,
+    last_rebuild: Option<tokio::time::Instant>,
+    /// #5336 — Linux: the changed LAN addresses the sockets follow.
+    follow: Follow,
+}
+
+/// #5336 — what [`CarrierPlane::follow_change`] keeps between two looks.
+#[derive(Default)]
+struct Follow {
+    pace: lan_follow::Pace,
+    /// The newest look's addresses, for the one that waits.
+    lan: Vec<Ipv4Addr>,
+    /// A look waits for the pace. One at a time.
+    waits: bool,
 }
 
 /// The shared direct-carrier plane. See the module docs.
@@ -259,6 +272,7 @@ impl CarrierPlane {
                 subscribers: Vec::new(),
                 rebuilding: false,
                 last_rebuild: None,
+                follow: Follow::default(),
             }),
             index_alloc: AtomicU32::new(0),
             srflx_gate: tokio::sync::Mutex::new(false),
@@ -1726,6 +1740,69 @@ impl CarrierPlane {
         }
     }
 
+    /// #5336 — Linux: the network monitor's look after a change found `lan`,
+    /// the addresses worth a direct socket ([`lan_follow::addresses`]). One
+    /// that the last bind did not read moves the sockets, within seconds
+    /// and with no word from the control connection, which a changed address
+    /// has cut as well. Every runtime says it after every change, so the
+    /// answer is nearly always no.
+    ///
+    /// The [`Pace`](lan_follow::Pace) holds back what comes too soon behind
+    /// another rebuild. That look is taken again when it is due, with the
+    /// addresses as they are then: there may be no further change to bring it.
+    pub(crate) fn follow_change(self: &Arc<Self>, lan: &[Ipv4Addr]) {
+        let mut st = self.lock();
+        let Some(bound_to) = st.bound_to.clone() else {
+            return; // the first bind is still to come, and reads the list itself
+        };
+        st.follow.lan = lan.to_vec();
+        let unbound = lan_follow::unbound(&bound_to, lan);
+        if unbound.is_empty() {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let wait = if st.rebuilding {
+            super::runtime::REBUILD_COOLDOWN // it may have read the list before
+        } else {
+            st.follow.pace.wait(st.last_rebuild, now)
+        };
+        if wait.is_zero() {
+            st.follow.pace.began(now);
+            drop(st);
+            info!(
+                ?unbound,
+                ?bound_to,
+                "carrier plane: LAN address set changed — binding the direct sockets anew"
+            );
+            self.request_rebuild("net-change", true);
+        } else if !std::mem::replace(&mut st.follow.waits, true) {
+            info!(
+                ?unbound,
+                wait_s = wait.as_secs(),
+                "carrier plane: a new LAN address waits for the pace of the rebuilds"
+            );
+            let plane = Arc::downgrade(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                let Some(plane) = plane.upgrade() else {
+                    return;
+                };
+                let lan = {
+                    let mut st = plane.lock();
+                    st.follow.waits = false;
+                    st.follow.lan.clone()
+                };
+                plane.follow_change(&lan);
+            });
+        }
+    }
+
+    /// How often the sockets were bound.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn test_binds(&self) -> u32 {
+        self.binds_performed.load(Ordering::Relaxed)
+    }
+
     /// #3471 — are these the LAN sockets the plane has now? A rebuild from
     /// before the caller subscribed was not told to it, and nobody reads the
     /// old sockets any more. One that still runs ends with a
@@ -1832,7 +1909,7 @@ impl CarrierPlane {
         {
             let mut st = self.lock();
             st.rebuilding = false;
-            st.last_rebuild = Some(Instant::now());
+            st.last_rebuild = Some(tokio::time::Instant::now());
             for s in &st.subscribers {
                 // A dropped Ready means that org NEVER re-establishes after
                 // this plane-wide rebuild — Teardown has an ack + straggler
@@ -2637,6 +2714,155 @@ mod tests {
             let at = format!("{bound_to:?}, now {found:?}");
             assert_eq!(plane.lock().rebuilding, rebuilds, "{at}");
         }
+    }
+
+    /// #5336 — a plane on a host whose addresses a test sets, by their last
+    /// number. A rebuild takes 2 s and binds the addresses the host had as it
+    /// began. Three organisations say every change.
+    struct LanHost {
+        plane: Arc<CarrierPlane>,
+        has: Arc<Mutex<Vec<Ipv4Addr>>>,
+        rebuilds: Arc<Mutex<Vec<u64>>>,
+        start: tokio::time::Instant,
+        _runtime: crate::driver::AbortOnDrop<()>,
+    }
+
+    impl LanHost {
+        fn on(first: &[u8]) -> Self {
+            let plane = CarrierPlane::new();
+            let has = Arc::new(Mutex::new(Self::addresses(first)));
+            plane.lock().bound_to = Some(has.lock().unwrap().clone());
+            let rebuilds = Arc::new(Mutex::new(Vec::new()));
+            let start = tokio::time::Instant::now();
+            let mut steps = plane.subscribe_events();
+            let task = {
+                let (plane, has, rebuilds) = (plane.clone(), has.clone(), rebuilds.clone());
+                tokio::spawn(async move {
+                    let mut read = Vec::new();
+                    while let Some(step) = steps.recv().await {
+                        match step {
+                            PlaneEvent::Teardown { ack } => {
+                                rebuilds.lock().unwrap().push(start.elapsed().as_secs());
+                                read = has.lock().unwrap().clone();
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                let _ = ack.send(()).await;
+                            }
+                            PlaneEvent::Ready => plane.lock().bound_to = Some(read.clone()),
+                        }
+                    }
+                })
+            };
+            Self {
+                plane,
+                has,
+                rebuilds,
+                start,
+                _runtime: crate::driver::AbortOnDrop::new(task),
+            }
+        }
+
+        fn addresses(last: &[u8]) -> Vec<Ipv4Addr> {
+            last.iter().map(|n| Ipv4Addr::new(192, 0, 2, *n)).collect()
+        }
+
+        async fn at(&self, second: u64) {
+            tokio::time::sleep_until(self.start + Duration::from_secs(second)).await;
+        }
+
+        async fn has_at(&self, second: u64, last: &[u8]) {
+            self.at(second).await;
+            let lan = Self::addresses(last);
+            *self.has.lock().unwrap() = lan.clone();
+            for _organisation in 0..3 {
+                self.plane.follow_change(&lan);
+            }
+        }
+
+        /// When each rebuild began, up to `second`.
+        async fn rebuilds_by(self, second: u64) -> Vec<u64> {
+            self.at(second).await;
+            let at = self.rebuilds.lock().unwrap().clone();
+            assert_eq!(
+                self.plane.lock().bound_to,
+                Some(self.has.lock().unwrap().clone()),
+                "the sockets are where the host is"
+            );
+            at
+        }
+    }
+
+    /// #5336 — a new address binds the sockets anew at once, and one time for
+    /// all organisations; the control connection has no part in it.
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_lan_address_binds_the_sockets_anew_at_once() {
+        let host = LanHost::on(&[5]);
+        host.has_at(10, &[5]).await; // some other change: nothing to do
+        host.has_at(20, &[6]).await;
+        assert_eq!(host.rebuilds_by(600).await, [20]);
+    }
+
+    /// #5336 — an address that goes binds nothing anew, nor does the same one
+    /// that comes back. Another one that comes after a gap does, at once.
+    #[tokio::test(start_paused = true)]
+    async fn an_address_that_only_went_leaves_the_sockets_alone() {
+        let host = LanHost::on(&[5]);
+        for n in 0..50 {
+            host.has_at(20 * n, &[]).await;
+            host.has_at(20 * n + 7, &[5]).await;
+        }
+        host.has_at(1000, &[]).await;
+        host.has_at(1005, &[6]).await;
+        assert_eq!(host.rebuilds_by(2000).await, [1005]);
+    }
+
+    /// #5336 — a second change soon after the first is not lost: nothing else
+    /// may come to ask. It waits for the pace, and is let go if the host is
+    /// back where the sockets are.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_inside_the_pace_is_looked_at_again_when_it_is_due() {
+        let host = LanHost::on(&[5]);
+        host.has_at(0, &[6]).await;
+        host.has_at(10, &[7]).await;
+        assert_eq!(host.rebuilds_by(600).await, [0, 32], "a second change");
+
+        let host = LanHost::on(&[5]);
+        host.has_at(0, &[6]).await;
+        host.has_at(10, &[7]).await;
+        host.has_at(20, &[6]).await;
+        assert_eq!(host.rebuilds_by(600).await, [0], "and back again");
+    }
+
+    /// #5336 — an address that changes while the sockets are bound anew, too
+    /// late to be read by that bind.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_during_a_rebuild_is_followed_too() {
+        let host = LanHost::on(&[5]);
+        host.has_at(0, &[6]).await;
+        host.has_at(1, &[7]).await;
+        assert_eq!(host.rebuilds_by(600).await, [0, 32], "after our own");
+
+        // The control connection's look began that one.
+        let host = LanHost::on(&[5]);
+        host.at(3).await;
+        host.plane.follow_lan(&LanHost::addresses(&[6]));
+        host.has_at(4, &[6]).await;
+        assert_eq!(host.rebuilds_by(600).await, [3, 35], "after a look's");
+    }
+
+    /// #5336 — a host whose own address is never the same twice costs its
+    /// pairs a rebuild every five minutes, not one a change.
+    #[tokio::test(start_paused = true)]
+    async fn a_storm_of_addresses_is_no_storm_of_rebuilds() {
+        let host = LanHost::on(&[1]);
+        for n in 0..300u64 {
+            host.has_at(4 * n, &[(n % 250) as u8 + 2]).await;
+        }
+        let rebuilds = host.rebuilds_by(2400).await;
+        assert!(
+            rebuilds.len() <= 8 && rebuilds.windows(2).skip(4).all(|w| w[1] - w[0] >= 300),
+            "{} in 20 minutes: {rebuilds:?}",
+            rebuilds.len()
+        );
     }
 
     /// PR-B1 — the ensure_bound race lock: two orgs attaching concurrently
