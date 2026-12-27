@@ -4,11 +4,13 @@
 //!
 //! An X server that root runs, as a login screen may start one, is the
 //! session's own where logind names an active X11 session of the daemon's
-//! account on exactly that display (`super::x11`, "Whose X server").
-//! [`Logind`] asks for it at each connect:
+//! account on exactly that display, and for a root daemon an active X11
+//! session of anyone (`super::x11`, "Whose X server"). [`Logind`] asks for it
+//! at each connect:
 //!
-//! - `loginctl show-user` names the account's sessions and `show-session`
-//!   says of each its type, its state and its display, one `key=value` a line.
+//! - `loginctl show-user` names the account's sessions, `list-sessions`
+//!   everyone's, and `show-session` says of each its type, its state and its
+//!   display, one `key=value` a line.
 //! - `State=active` counts, not `Active=yes`: a session with no seat reads
 //!   `Active=yes` while it closes, too.
 //! - One read runs at a time, on a thread of its own ([`OneInFlightPerKey`]).
@@ -24,13 +26,13 @@ use std::time::Instant;
 
 use anyhow::Result;
 
-use crate::companion::{loginctl_show, show_field};
+use crate::companion::{loginctl_show, session_ids, show_field};
 use crate::one_in_flight::{Asked, OneInFlightPerKey};
 
 /// What `loginctl <args>` prints, or why it printed nothing.
 type Loginctl = Arc<dyn Fn(&[&str]) -> Result<String> + Send + Sync>;
 
-/// The reads that run, one for each account and display.
+/// The reads that run, one for each account, or anyone, and display.
 type Reads = OneInFlightPerKey<(Option<u32>, u32), Result<bool, String>>;
 
 /// logind, as the panel asks it.
@@ -86,20 +88,28 @@ fn has_session(
     number: u32,
     loginctl: &dyn Fn(&[&str]) -> Result<String>,
 ) -> Result<bool> {
-    let uid = whose.unwrap_or(0);
-    let user = loginctl(&["show-user", &uid.to_string()])?;
-    let sessions = show_field(&user, "Sessions").unwrap_or_default();
+    let ids: Vec<String> = match whose {
+        Some(uid) => {
+            let user = loginctl(&["show-user", &uid.to_string()])?;
+            let named = show_field(&user, "Sessions").unwrap_or_default();
+            named.split_whitespace().map(str::to_owned).collect()
+        }
+        None => {
+            let list = loginctl(&["list-sessions", "--no-legend"])?;
+            session_ids(&list).into_iter().map(str::to_owned).collect()
+        }
+    };
     // One that ended since it was named is none.
-    Ok(sessions.split_whitespace().any(|id| {
-        loginctl(&["show-session", id]).is_ok_and(|session| is_on(&session, uid, number))
+    Ok(ids.iter().any(|id| {
+        loginctl(&["show-session", id]).is_ok_and(|session| is_on(&session, whose, number))
     }))
 }
 
-/// Whether `session`, as `loginctl show-session` prints it, is `uid`'s active
-/// X11 session on display `:number`.
-fn is_on(session: &str, uid: u32, number: u32) -> bool {
+/// Whether `session`, as `loginctl show-session` prints it, is an active X11
+/// session of `whose` account, or of anyone for `None`, on display `:number`.
+fn is_on(session: &str, whose: Option<u32>, number: u32) -> bool {
     let says = |key: &str, value: &str| show_field(session, key).as_deref() == Some(value);
-    says("User", &uid.to_string())
+    whose.is_none_or(|uid| says("User", &uid.to_string()))
         && says("Type", "x11")
         && says("State", "active")
         && show_field(session, "Display").and_then(|display| self::number(&display)) == Some(number)

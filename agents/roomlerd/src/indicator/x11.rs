@@ -60,7 +60,10 @@
 //! - or it runs as root, and logind names an active X11 session of this
 //!   daemon's account on exactly that display ([`super::x11_session`]). Where
 //!   the unit's user namespace has no number for root, the account is read
-//!   outside it ([`super::x11_server`]).
+//!   outside it ([`super::x11_server`]);
+//! - for a root daemon root's server counts where that session is anyone's, a
+//!   login screen's too: its question is for whoever is at the screen, as the
+//!   companion it starts is.
 //!
 //! What is not known in time is not taken, and the question goes to the next
 //! surface.
@@ -253,8 +256,8 @@ struct Server {
 enum NotOurs {
     /// It runs as this account.
     Another(u32),
-    /// Root runs it, and this daemon's account has no active X11 session on
-    /// its display.
+    /// Root runs it, and this daemon's account, or for a root daemon anyone, has
+    /// no active X11 session on its display.
     NoSession,
     /// Whom it runs as is not known, and why.
     NotKnown(String),
@@ -271,11 +274,17 @@ impl Server {
         }
     }
 
+    /// Whether this is a root daemon.
+    fn is_roots(&self) -> bool {
+        self.own == 0
+    }
+
     /// Whether the server of `display` behind `connection` is the session's
     /// own: it runs as this daemon's account (an Xwayland, or an Xorg that the
     /// person's own login started), or as root (an Xorg that the login screen
-    /// started) with an active X11 session of that account on the display. One
-    /// whose account or session cannot be read is not. By `by`.
+    /// started) with an active X11 session of that account on the display, or
+    /// for a root daemon of anyone. One whose account or session cannot be read
+    /// is not. By `by`.
     fn is_ours(&self, connection: &UnixStream, display: &str, by: Instant) -> Result<(), NotOurs> {
         let not_known = |why: &str| {
             NotOurs::NotKnown(format!(
@@ -305,8 +314,10 @@ impl Server {
                 }
             }
         }
-        // Root runs it. A root daemon asks the same for root's own account.
-        match self.logind.has_session(Some(self.own), display, by) {
+        // Root runs it. A root daemon's question is for whoever is at the
+        // screen, as its companion is.
+        let whose = (!self.is_roots()).then_some(self.own);
+        match self.logind.has_session(whose, display, by) {
             Ok(true) => Ok(()),
             Ok(false) => Err(NotOurs::NoSession),
             Err(why) => Err(NotOurs::NotKnown(format!(
@@ -372,9 +383,17 @@ impl Display {
         let is_ours = |connection: &UnixStream| self.server.is_ours(connection, &name, by);
         crate::capture::x_connect_local(&name, is_ours).map_err(|none| match none {
             NoXServer::NotTaken(NotOurs::NotKnown(why)) => why,
-            NoXServer::NotTaken(NotOurs::NoSession) => "root runs the server of this X display, \
-                 and logind names no active X11 session of this account on it"
-                .into(),
+            NoXServer::NotTaken(NotOurs::NoSession) => {
+                let whose = if self.server.is_roots() {
+                    ""
+                } else {
+                    " of this account"
+                };
+                format!(
+                    "root runs the server of this X display, and logind names no active X11 \
+                     session{whose} on it"
+                )
+            }
             NoXServer::NotTaken(NotOurs::Another(uid)) => {
                 let why = format!("the server of this X display runs as uid {uid}");
                 tracing::warn!(

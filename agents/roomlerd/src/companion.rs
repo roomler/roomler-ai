@@ -6863,7 +6863,7 @@ pub(crate) struct GraphicalSession {
 /// ⚠️ Ids are NOT numeric — logind hands out `c1`, `c2` for greeter sessions —
 /// so they stay strings.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn session_ids(list_output: &str) -> Vec<&str> {
+pub(crate) fn session_ids(list_output: &str) -> Vec<&str> {
     list_output
         .lines()
         .filter_map(|l| l.split_whitespace().next())
