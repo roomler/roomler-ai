@@ -6362,6 +6362,8 @@ async fn run_cmd(
             if *shutdown_rx.borrow() {
                 tracing::info!("signaling task exited via internal shutdown signal; marking graceful");
                 graceful_shutdown = true;
+                // #5369 — the primary may end first; not at an OS stop (there, why).
+                roomlerd::runtime_exit::other_loops_end(&mut org_tasks).await;
             }
         }
         _ = tokio::signal::ctrl_c() => {

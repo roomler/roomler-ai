@@ -2768,6 +2768,18 @@ pub(crate) fn loop_fixture() -> LoopFixture {
     LoopFixture { _guard: guard }
 }
 
+/// #5369 — [`loop_fixture`], but the probe never answers. Only in a child of the
+/// test binary that runs nothing else: an answer, once in, stays in.
+#[cfg(test)]
+pub(crate) fn unanswered_fixture() -> LoopFixture {
+    let guard = crate::encode::DENY_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(!PROCESS.answered(), "this process has an answer already");
+    PROCESS.started.store(true, Ordering::SeqCst);
+    LoopFixture { _guard: guard }
+}
+
 /// #3548 — how many `caps-probe` children this test binary has tried to start.
 /// A lib test reads this rather than waiting for a failure: a panic on the probe's
 /// own thread would fail no test.

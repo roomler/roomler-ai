@@ -1402,7 +1402,10 @@ pub async fn run(
     // for it in its connection (`crate::held_requests`).
     let caps_waited = std::time::Instant::now();
     if crate::encode::caps::start_probing(live_on_this_host(rc_sessions.clone())) {
-        if !crate::encode::caps::first_answer_within(crate::encode::caps::FIRST_ANSWER_WAIT).await {
+        // #5369 — a stop ends this wait, and the loop's top ends the loop.
+        let answer =
+            crate::encode::caps::first_answer_within(crate::encode::caps::FIRST_ANSWER_WAIT);
+        if let Ok(false) = unless_stopped(&mut shutdown, Box::pin(answer)).await {
             info!(
                 waited_ms = caps_waited.elapsed().as_millis() as u64,
                 "caps probe: no answer yet; connecting with the encoders that need no driver, \
@@ -10754,7 +10757,8 @@ where
 }
 
 /// #5369 — `wait`, one of [`connect_once`]'s on the way to a socket that
-/// serves, unless the order to stop comes first or was there before it. Then
+/// serves, or [`run`]'s first one, unless the order to stop comes first or was
+/// there before it. Then
 /// `wait` is dropped where it is, and the attempt has failed
 /// ([`ConnectError::Stopped`]). Before, the loop heard a stop only once its
 /// socket served, so a server that took the connection and never answered

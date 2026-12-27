@@ -34,6 +34,44 @@ use std::time::{Duration, Instant};
 /// teardown before it, and long enough for the drops that revert host state.
 pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(3);
 
+/// #5369 — how long the other organisations' loops have to end by themselves
+/// once the primary's has, all of them together. Without it they were cut off
+/// right there, and a connected one with a session open said no goodbye.
+///
+/// Only at a stop from inside: an update, a requested restart, a rollback. A
+/// stop by the system waits for no loop, as before, because the system ends the
+/// process soon after it asks: the service host after 8 s, a Windows session's
+/// end after 5 s, launchd after 5 s on macOS 15. What follows the loops can
+/// take that long already: the clean stop's mark, [`SHUTDOWN_BUDGET`] and the
+/// purges of the routes.
+///
+/// ⚠️ An update's installer stops the service too, and that stop can come while
+/// this waits. The 2 s are bearable there. The order to stop follows the
+/// installer's start at once, so the wait has begun before the installer comes to
+/// the service; loops that hear the order need milliseconds; and before #5369 a
+/// primary that was dialling held this same place for up to 30 s.
+///
+/// ⚠️ A loop's own end may need longer: up to 5 s for a session that does not
+/// close (`signaling::PEER_CLOSE_BUDGET`), and 2 s for a goodbye nobody answers.
+/// Such a loop is cut off, as every loop was before.
+pub const OTHER_LOOPS_BUDGET: Duration = Duration::from_secs(2);
+
+/// Waits until each of `loops` has ended, [`OTHER_LOOPS_BUDGET`] at most for all
+/// of them. The caller aborts what is left. Returns how many that is.
+pub async fn other_loops_end<T>(loops: &mut [tokio::task::JoinHandle<T>]) -> usize {
+    let ended = futures::future::join_all(loops.iter_mut());
+    let _ = tokio::time::timeout(OTHER_LOOPS_BUDGET, ended).await;
+    let left = loops.iter().filter(|l| !l.is_finished()).count();
+    if left > 0 {
+        tracing::warn!(
+            left,
+            waited_s = OTHER_LOOPS_BUDGET.as_secs(),
+            "shutdown: an organization's loop has not ended in time and is cut off (#5369)"
+        );
+    }
+    left
+}
+
 /// Shut `rt` down, waiting at most `budget` for its tasks and blocking work.
 /// Returns how long it took; a result at the budget means something blocked
 /// was left behind.
@@ -142,6 +180,28 @@ impl Clock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5369 — one limit for all the loops, not one for each, and none of it is
+    /// spent where every loop has ended.
+    #[tokio::test(start_paused = true)]
+    async fn loops_that_do_not_end_are_cut_at_one_limit() {
+        let stuck = || tokio::spawn(std::future::pending::<()>());
+        let mut loops = [tokio::spawn(async {}), stuck(), stuck()];
+        let asked = tokio::time::Instant::now();
+        assert_eq!(other_loops_end(&mut loops).await, 2, "how many are left");
+        assert_eq!(asked.elapsed().as_secs(), OTHER_LOOPS_BUDGET.as_secs());
+        for left in &loops {
+            left.abort();
+        }
+        let [_, one, two] = loops;
+        assert!(one.await.unwrap_err().is_cancelled());
+        assert!(two.await.unwrap_err().is_cancelled());
+
+        let asked = tokio::time::Instant::now();
+        let mut ended = [tokio::spawn(async {}), tokio::spawn(async {})];
+        assert_eq!(other_loops_end(&mut ended).await, 0);
+        assert_eq!(asked.elapsed(), Duration::ZERO, "nothing to wait for");
+    }
 
     /// A DNS purge is handed over only where the next start waits for it.
     #[test]

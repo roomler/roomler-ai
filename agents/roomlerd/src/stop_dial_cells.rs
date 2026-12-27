@@ -28,7 +28,7 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 use super::OrgCtx;
 use crate::config::AgentConfig;
 use crate::host_looks::HostLooks;
-use crate::session_setup_cells::Logged;
+use crate::session_setup_cells::{Device, GOODBYE, Logged, viewed};
 use crate::token_slot::TokenSlot;
 
 /// The bar: from the order to stop to the loop's end.
@@ -703,11 +703,12 @@ fn with_no_stop_an_attempt_that_is_answered_serves() {
 }
 
 /// With no stop, as before: a server that never answers costs the attempt its
-/// 30 s, no less and no more. Then the attempt has failed, an outage begins,
-/// and the loop dials again.
+/// 30 s, give or take the room below: it still runs after 26 s and has failed
+/// after 32 s. Then an outage begins, and the loop dials again.
 #[test]
 fn with_no_stop_a_silent_server_costs_the_attempt_its_whole_limit() {
-    /// Room for a slow machine on either side of the limit.
+    /// Room for a slow machine before the limit. [`jump`] goes a second further
+    /// than it is told, so the two looks are 26 s and 32 s into the attempt.
     const ROOM: Duration = Duration::from_secs(5);
     let probe = crate::encode::caps::loop_fixture();
     let logs = Logged::start();
@@ -733,9 +734,9 @@ fn with_no_stop_a_silent_server_costs_the_attempt_its_whole_limit() {
     });
 }
 
-/// Two organisations and one stop, as at a daemon's end: the one that is
-/// connected and the one that dials a silent server both end, and neither
-/// waits for the other.
+/// Two loops and one stop: the one that is connected and the one that dials a
+/// silent server both end, and neither waits for the other. How the daemon ends
+/// its loops is the next cell.
 #[test]
 fn two_organisations_end_at_one_stop() {
     let probe = crate::encode::caps::loop_fixture();
@@ -757,4 +758,126 @@ fn two_organisations_end_at_one_stop() {
         two.no_outage();
         assert!(dial.given_up().await, "the attempt's socket outlives it");
     });
+}
+
+/// A daemon that stops itself while its primary dials a silent server, in
+/// `run_cmd`'s own order, on a runtime with threads as the daemon's is: one
+/// order to stop, the primary's end, the others' own end within their limit, the
+/// abort. The second organisation is connected, and a viewer has a session open
+/// there, whose close takes longer than the primary's end. Its server still
+/// hears a goodbye.
+#[test]
+fn a_connected_organisation_says_goodbye_at_a_stop_while_the_primary_dials() {
+    let _probe = crate::encode::caps::loop_fixture();
+    let daemon = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    daemon.block_on(async {
+        let (second, mut plane) = Device::start().await;
+        let mut conn = plane.next().await;
+        let browser = viewed(&mut conn).await;
+        let mut silent = Server::start().await;
+        let stopped = second.stopping.subscribe();
+        let mut primary = start(silent.config(), secondary("first"), stopped);
+        let _dial = silent.next().await;
+
+        let asked = Instant::now();
+        second.stopping.send(true).unwrap();
+        primary.ends(asked).await;
+        let mut others = [second.task];
+        let left = crate::runtime_exit::other_loops_end(&mut others).await;
+        println!("every loop ended {:?} after the stop", asked.elapsed());
+        for one in &others {
+            one.abort();
+        }
+
+        let goodbye = conn.says(&[GOODBYE], PATIENCE).await;
+        assert!(goodbye.is_some(), "the second organisation is cut off");
+        assert_eq!(left, 0, "it ended by itself");
+        let _ = browser.close().await;
+    });
+}
+
+/// `run_cmd` waits for the other loops at a stop from inside and at no other: a
+/// stop by the system has less time left than what follows the loops can take.
+#[test]
+fn only_a_stop_from_inside_waits_for_the_other_loops() {
+    const WAITS: &str = "runtime_exit::other_loops_end(&mutorg_tasks).await;";
+    let app: String = include_str!("app.rs")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(str::split_whitespace)
+        .collect();
+    let (_, end) = app.split_once("res=sig_task=>{").expect("the inside arm");
+    let (inside, rest) = end.split_once("tokio::signal::ctrl_c()").unwrap();
+    let (heard, waited) = inside.split_once("if*shutdown_rx.borrow(){").unwrap();
+    assert!(waited.contains(WAITS), "the inside arm waits for them");
+    assert!(!heard.contains(WAITS), "and only where they heard a stop");
+    assert!(
+        rest.contains("fortinorg_tasks{t.abort();}"),
+        "then the abort"
+    );
+    assert_eq!(app.matches(WAITS).count(), 1, "no other stop waits");
+}
+
+/// The loop's first wait, for the encoder probe's first answer, 10 s at most.
+/// In a child of this test binary, because every other cell needs the answer in.
+#[test]
+fn a_stop_ends_the_wait_for_the_encoders_first_answer() {
+    const CHILD: &str = "STOP_DIAL_CELLS_NO_ANSWER";
+    const CHECKED: &str = "the loop ended with no answer in";
+    if std::env::var_os(CHILD).is_none() {
+        let name = "a_stop_ends_the_wait_for_the_encoders_first_answer";
+        let module = module_path!().split_once("::").unwrap().1;
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(format!("{module}::{name}"))
+            .args(["--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains(CHECKED), "the child ran the cell: {said}");
+        return;
+    }
+    let probe = crate::encode::caps::unanswered_fixture();
+    probe.block_on(async {
+        let mut server = Server::start().await;
+        let (stop, stopped) = watch::channel(false);
+        let mut org = start(server.config(), secondary("probing"), stopped);
+        let early = tokio::time::timeout(Duration::from_millis(500), server.dials.recv());
+        assert!(early.await.is_err(), "the loop waits before it dials");
+        let asked = Instant::now();
+        stop.send(true).unwrap();
+        let took = org.ends(asked).await;
+        assert!(took < BAR, "the loop ended {took:?} after the stop");
+        assert!(server.dials.try_recv().is_err(), "it dials no more");
+    });
+    println!("{CHECKED}");
+}
+
+/// A stop that is there when a wait begins, seen before or not, ends it, and the
+/// wait is not looked at.
+#[tokio::test]
+async fn a_stop_that_is_already_there_ends_a_wait() {
+    let (stop, mut stopped) = watch::channel(false);
+    stop.send(true).unwrap();
+    for seen in [false, true] {
+        assert_eq!(stopped.has_changed().unwrap(), !seen);
+        let never = Box::pin(std::future::pending::<()>());
+        let ends = super::unless_stopped(&mut stopped, never);
+        let end = tokio::time::timeout(BAR, ends).await.expect("within BAR");
+        assert!(matches!(end, Err(super::ConnectError::Stopped)), "{seen}");
+    }
+    let looked = AtomicBool::new(false);
+    let ready = Box::pin(async { looked.store(true, Ordering::SeqCst) });
+    let end = super::unless_stopped(&mut stopped, ready).await;
+    assert!(matches!(end, Err(super::ConnectError::Stopped)));
+    assert!(!looked.load(Ordering::SeqCst), "the stop comes first");
 }
