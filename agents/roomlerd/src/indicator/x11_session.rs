@@ -210,10 +210,10 @@ mod tests {
     #[test]
     fn a_session_counts_by_its_uid_its_type_its_state_and_its_display() {
         let ours = (1000, "x11", "active", ":0");
-        let rows: [(&str, &[Session<'_>], &str, bool); 16] = [
+        let rows: [(&str, &[Session<'_>], &str, bool); 17] = [
             ("the account's", &[ours], ":0", true),
             ("its display with a screen", &[ours], ":0.0", true),
-            ("its display with a host", &[ours], "unix:0", true),
+            ("its display with a host", &[ours], "unix:0", false),
             (
                 "the session's with a screen",
                 &[(1000, "x11", "active", ":0.0")],
@@ -262,6 +262,12 @@ mod tests {
             (
                 "a host's display",
                 &[(1000, "x11", "active", "a-host:0")],
+                ":0",
+                false,
+            ),
+            (
+                "the session's with a host",
+                &[(1000, "x11", "active", "unix:0")],
                 ":0",
                 false,
             ),
