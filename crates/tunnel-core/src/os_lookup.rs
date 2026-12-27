@@ -10,11 +10,22 @@
 //! its own, and the process's exit ends it. What is asked is the same.
 //!
 //! Such a call still costs a thread and a socket while it lasts, so whoever asks
-//! again and again keeps to one at a time. The check has [`one_at_a_time`].
+//! again and again keeps to one at a time. The check has [`one_at_a_time`], and the
+//! daemon's own names have the rule of [`crate::ctl_dns`].
 
 use std::io;
+use std::net::{SocketAddr, ToSocketAddrs};
 
 use tokio::sync::oneshot;
+
+/// `hostport` asked of the OS as `tokio::net::lookup_host` asks it, with the same
+/// answer in the same order. No thread is started for an address.
+pub(crate) async fn lookup(hostport: String) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(address) = hostport.parse() {
+        return Ok(vec![address]);
+    }
+    on_its_own_thread(move || Ok(hostport.to_socket_addrs()?.collect())).await?
+}
 
 /// Runs `call` on a thread that a runtime's end does not wait for.
 async fn on_its_own_thread<T: Send + 'static>(

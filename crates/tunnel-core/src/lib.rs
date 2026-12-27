@@ -75,7 +75,6 @@ pub mod liveness;
 pub mod mux;
 /// #5364 — a name asked of the OS resolver on a thread of its own, so that no
 /// stop waits for a resolver that says nothing.
-#[cfg_attr(not(feature = "overlay"), allow(dead_code))]
 mod os_lookup;
 /// Overlay L3 data plane (userspace WireGuard mesh) — feature `overlay`.
 #[cfg(feature = "overlay")]
