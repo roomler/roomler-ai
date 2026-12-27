@@ -556,7 +556,7 @@ all strings, so a newer agent's word reaches an older server as a word:
 | `type` | `wayland` · `x11` · `tty` · `none` | that session's type |
 | `desktop` | `gnome`, `KDE`, … (absent when logind names none) | logind's `Desktop` |
 | `capture_arm` | `mutter` · `drm` · `portal` · `x11` · `none` | the arm a session opened **now** would try first |
-| `input_reach` | `full` · `xwayland_only` · `none` | the `rc:input-reach` verdict (`input/reach.rs:291`), with the portal's input route predicted for a portal or mutter arm with `portal_input` on. ⚠️ **It never starts an X server.** GNOME starts Xwayland **on demand** for any client that connects, so on a Wayland desktop the brief connects only to an Xwayland already running (found in `/proc`), and with none it reads "no X server". It is also read again only when another field changed. The per-session `rc:input-reach` stays the authority |
+| `input_reach` | `full` · `xwayland_only` · `none` | the `rc:input-reach` verdict (`input/reach.rs:291`), with the portal's input route predicted for a portal or mutter arm with `portal_input` on. ⚠️ **It never starts an X server** (§1.4): where a connection could be what starts one, the brief reads "no X server". It is also read again only when another field changed. The per-session `rc:input-reach` stays the authority |
 
 `capture_arm` is `capture::planned_arm` (`capture/mod.rs:1702`), a pure function
 that walks `open_with`'s own order (`:3401`). The two sit together in one file
@@ -609,6 +609,43 @@ grouped by `type` and `capture_arm`, with `total` and `online`:
 
 A device that never sent a brief (Windows, macOS, an agent older than P2b) is not
 counted. `machines.total` beside it says how many devices there are.
+
+### 1.4 A daemon at rest starts no X server (#2029)
+
+On a Wayland desktop the X server is an Xwayland. GNOME starts it **on demand**, for
+the first client that connects, and then connects four helper programs of its own,
+which hold it until the person signs out. So one read that connects and lets go at
+once is enough. Until #2029 a per-user daemon made that connection in three places,
+at each start with `DISPLAY` in its environment, which is every restart and every
+update (a daemon that a boot starts has none):
+
+| Who connected | When | Now |
+|---|---|---|
+| the consent panel | at the daemon's start, and held | at a question ([`remote-control.md`](remote-control.md#112-consent) §11.2) |
+| the hello's look at the attached screens (`displays::enumerate`, scrap, an X11 client on Linux) | before each hello | asks the rule below |
+| the brief's `input_reach` (§1.3) | once the person's session went to the background: logind then has no type for the desktop, and that counted as X11 | asks the rule below |
+
+The rule is `connect_starts_none` (`agents/roomlerd/src/xwayland.rs`). The first line
+that holds decides, and nothing it reads is a connection:
+
+| What the daemon finds | It connects |
+|---|---|
+| no `DISPLAY` | there is nothing to connect to |
+| an X server in `/proc` with this display's number: an Xwayland, Xorg, the virtual desktop's Xvfb | yes |
+| logind's type for the session is `wayland` or `x11` | no · yes |
+| `XDG_SESSION_TYPE` says it, or a `WAYLAND_DISPLAY` where that names neither | no · yes |
+| a compositor listens in the person's runtime folder (`$XDG_RUNTIME_DIR/wayland-*` in `/proc/net/unix`): a unit that was given `DISPLAY` alone | no |
+| none of these: a container that was given an X server, an X session started by hand | yes: a real server is there, and `/proc` need not show it |
+
+Without a connection the hello carries one display of 1920×1080, the stub it also
+carries after a boot, and nothing reads that list
+([`remote-control.md`](remote-control.md) §19.1); the brief says `none`, or what
+another road reaches. `roomlerd displays` prints the same list. An Xwayland that ends
+between the look at `/proc` and the connect is started again by it, once.
+
+⚠️ This is about a daemon that nobody uses. A **session** may still start an
+Xwayland: its input verdict (`rc:input-reach`), the X11 arm and the guard before it
+(§1.1), the X11 injector and the clipboard ask X. So does **keep busy** while it is on.
 
 ## 2. The X11 arm, and the virtual desktop
 

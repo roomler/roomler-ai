@@ -11170,7 +11170,7 @@ another.
 
   | Look | What the hello says | Who reads it |
   |---|---|---|
-  | the displays | the stub every device without a list sends, one display of 1920×1080 | nothing: the server stores the list, and no route, page or viewer reads it |
+  | the displays | the stub every device without a list sends, one display of 1920×1080. Also on a Wayland desktop where no Xwayland runs: the look asks X, and would start one ([`linux-capture.md`](linux-capture.md) §1.4) | nothing: the server stores the list, and no route, page or viewer reads it |
   | the local subnets (`advertise_local_subnets`) | no `advertised_routes` at all, never an empty or a shorter list; the server then leaves the list of the hello before (`AgentDao::update_hello`) | an admin, as suggestions for the device's routes. What was approved is a list of its own (`Agent.routes`) and does not change |
 
 - The late answer goes with the next hello. The overlay's own routes are
