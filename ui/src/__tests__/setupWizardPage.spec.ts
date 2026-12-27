@@ -62,7 +62,7 @@ interface Run {
   relaunch?: Dict
   features?: Dict
   /** What a command answers, over the answers below. */
-  answers?: Record<string, () => unknown>
+  answers?: Record<string, (payload?: Dict) => unknown>
 }
 
 let calls: Array<[string, Dict | undefined]> = []
@@ -78,10 +78,11 @@ async function open(run: Run = {}) {
   nextDetection = null
   nextFeatures = run.features ?? null
   document.documentElement.innerHTML = PAGE.replace(/<!doctype[^>]*>/i, '')
-  const answers: Record<string, () => unknown> = {
+  const answers: Record<string, (payload?: Dict) => unknown> = {
     cmd_load_state: () => run.persisted ?? {},
     cmd_launch_options: () => run.launch ?? { role: null, server: null, relaunched: false },
     cmd_default_server_url: () => 'https://roomler.ai',
+    cmd_server_origin: (payload) => String(payload?.server).replace(/^http:/i, 'https:').replace(/\/+$/, ''),
     cmd_default_device_name: () => 'this-pc',
     cmd_detect_install: () => detection(nextDetection ?? run.agent ?? agent()),
     cmd_system_context_needs_elevation: () => run.needsElevation === true,
@@ -91,7 +92,7 @@ async function open(run: Run = {}) {
   }
   const invoke = (name: string, payload?: Dict) => {
     calls.push([name, payload])
-    return Promise.resolve(answers[name]?.())
+    return Promise.resolve(answers[name]?.(payload))
   }
   ;(window as unknown as { __TAURI__: unknown }).__TAURI__ = {
     core: {
@@ -211,6 +212,36 @@ describe('what Welcome preselects', () => {
     await open({ agent: unix('macos') })
     expect(picked()).toBe('daemon-user')
     expect(el('role-title-daemon-user').textContent).toContain('recommended')
+  })
+})
+
+describe('the address the page holds', () => {
+  const saved = () => (calls.filter(([c]) => c === 'cmd_save_state').at(-1)?.[1]?.state as Dict).serverUrl
+
+  it('a saved one is https from the start, for the restart too', async () => {
+    await open({ persisted: { serverUrl: 'http://x.example/' }, needsElevation: true })
+    expect(calls.find(([c]) => c === 'cmd_detect_install')?.[1]).toEqual({ server: 'https://x.example' })
+    await click('elevation-relaunch')
+    expect(calls.find(([c]) => c === 'cmd_relaunch_elevated')?.[1]).toEqual({
+      role: 'daemon-system',
+      server: 'https://x.example',
+    })
+  })
+
+  it('a typed one is https from the Server page on', async () => {
+    await open({ agent: unix('linux') })
+    await click('welcome-continue')
+    const input = el<HTMLInputElement>('server-url')
+    input.value = 'http://x.example/'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await vi.advanceTimersByTimeAsync(600)
+    expect(input.value).toBe('http://x.example/')
+    await click('server-continue')
+    expect(el('step-token').hidden).toBe(false)
+    expect(saved()).toBe('https://x.example')
+    await click('token-back')
+    expect(input.value).toBe('https://x.example')
+    expect(el<HTMLButtonElement>('server-continue').disabled).toBe(false)
   })
 })
 

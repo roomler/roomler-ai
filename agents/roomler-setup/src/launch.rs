@@ -28,7 +28,7 @@ use crate::role::Role;
 
 /// The role to preselect.
 pub const ROLE_FLAG: &str = "--role";
-/// The Server page's URL, when it is not the default.
+/// The server's address, as every step uses it.
 pub const SERVER_FLAG: &str = "--server";
 /// The limited copy's local app-data folder ([`elevated_webview_folder`]).
 pub const SESSION_DATA_FLAG: &str = "--session-data";
