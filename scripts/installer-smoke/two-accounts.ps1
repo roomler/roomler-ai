@@ -5,46 +5,22 @@
 # Published packages and this build, on accounts of this file's own that are no
 # administrators, and for the cells with a daemon on this script's own account. Runs on a
 # throwaway Windows runner, as an administrator, with no Roomler product installed.
-# $New: the per-user MSI under test, any build of it.
-param([string]$New)
+# $Build: the per-user MSI under test, any one newer than the published ones here.
+param([string]$Build)
 . $env:INSTALLER_RUN
 . $env:PM_CELLS
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $share = "$env:SystemDrive\smoke-5348"
 New-Item -ItemType Directory -Path $share -Force | Out-Null
-if (-not $New) {
+if (-not $Build) {
   $found = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP 'fr133\branch-*-peruser.msi'))
   if ($found.Count -ne 1) { throw 'want the per-user MSI of the FR-133 step' }
-  $New = $found[0].FullName
+  $Build = $found[0].FullName
 }
-$branch = $New
+$branch = $Build
+$issue = '#5348, one package for more than one account'
 . "$PSScriptRoot\per-user.ps1"
-$wrong = @()
-function Add-Wrong([string]$what) { $script:wrong += $what; Write-Host "::error title=#5348, one package for more than one account::$what" }
-# A cell that cannot go on is wrong, and the ones after it still run.
-$script:cell = 0
-function Invoke-Cell([string]$name, [scriptblock]$body) {
-  $script:cell++
-  Write-Host "=== $script:cell. $name"
-  $clock = [Diagnostics.Stopwatch]::StartNew()
-  try { & $body } catch { Add-Wrong "cell $script:cell, ${name}: $($_.Exception.Message)" }
-  Write-Host "=== $script:cell took $([int]$clock.Elapsed.TotalSeconds) s"
-}
-function New-Pair { (New-Person "smoke-$script:cell-a"), (New-Person "smoke-$script:cell-b") }
-# What a cell starts from. Without it the cell proves nothing.
-function Install-First($who, [string]$label, [string]$msi, [string]$sum) {
-  $state = Invoke-TheirMsi $who $label '/i' $msi ''
-  if ($state.Exit -ne 0 -or $state.Sum -ne $sum) { throw "${label}: exited $($state.Exit), with roomlerd.exe '$($state.Sum)': this cell proves nothing" }
-}
-function Update($who, [string]$label, [string]$msi, [string]$sum) {
-  $state = Invoke-TheirMsi $who $label '/i' $msi ''
-  if ($state.Exit -ne 0) { Add-Wrong "${label}: the update exited $($state.Exit)" }
-  Test-Whole $label $state $sum
-  $state
-}
-function Uninstall($who, [string]$label, [string]$msi) { Test-Gone $label (Invoke-TheirMsi $who $label '/x' $msi '') }
-function Get-State($who, [string]$label) { Invoke-Person $who $label '' }
 
 # An older version that an update could not remove: its package is gone from this
 # computer (docs/installation.md, "When a per-user upgrade fails"). Hands back what
@@ -79,6 +55,7 @@ $p262 = Save-Published '0.4.262'
 $new = New-Build '0.4.9501' 'new.msi' @()
 $later = New-Build '0.4.9502' 'later.msi' @()
 $fails = New-FailingBuild '0.4.9503' 'fails.msi'
+$last = New-Build '0.4.9504' 'last.msi' @()
 try {
   # roomlerd.exe of each package, so that a cell can tell whose files are there.
   $who = New-Person 'smoke-sums'
@@ -88,20 +65,21 @@ try {
     $state = Invoke-TheirMsi $who $label '/i' $msi ''
     if ($state.Exit -ne 0 -or -not $state.Sum) { throw "${label}: exited $($state.Exit)" }
     $sums[$msi] = $state.Sum
+    $wantValues[$state.Sum] = @($state.Values)
     Uninstall $who "$label-uninstall" $msi
   }
-  $sums[$later] = $sums[$new]
+  $sums[$later] = $sums[$last] = $sums[$new]
   if (@($sums.Values | Sort-Object -Unique).Count -ne 3) { throw 'two packages have the same roomlerd.exe, so nothing here can tell them apart' }
 
   Invoke-Cell 'an older published version stays registered, and the uninstall takes everything' {
-    $one = New-Person "smoke-$script:cell"; $old = Copy-Package $p262
+    $one = New-One; $old = Copy-Package $p262
     Install-First $one 'older-1-published' $old $sums[$p262]
     $null = Update-KeepingOlder $one 'older-2-update' $old $new $sums[$new]
     Uninstall $one 'older-3-uninstall' $new
   }
 
   Invoke-Cell 'that older version is removed later, by hand, and the current files stay' {
-    $one = New-Person "smoke-$script:cell"; $old = Copy-Package $p262
+    $one = New-One; $old = Copy-Package $p262
     Install-First $one 'later-1-published' $old $sums[$p262]
     Show-Package (Update-KeepingOlder $one 'later-2-update' $old $new $sums[$new])
     $state = Invoke-TheirMsi $one 'later-3-older-out' '/x' $old ''
@@ -111,7 +89,7 @@ try {
   }
 
   Invoke-Cell 'the same by sweep-old-versions' {
-    $one = New-Person "smoke-$script:cell"; $old = Copy-Package $p261
+    $one = New-One; $old = Copy-Package $p261
     Install-First $one 'sweep-1-published' $old $sums[$p261]
     Show-Package (Update-KeepingOlder $one 'sweep-2-update' $old $new $sums[$new])
     $state = Invoke-Person $one 'sweep-3-older-out' '& "$env:LOCALAPPDATA\Programs\Roomler\roomlerd.exe" sweep-old-versions --flavour peruser; "EXIT $LASTEXITCODE"'
@@ -162,7 +140,7 @@ try {
   }
 
   Invoke-Cell 'three releases with the oldest still registered, a repair, and one uninstall' {
-    $one = New-Person "smoke-$script:cell"; $old = Copy-Package $p262
+    $one = New-One; $old = Copy-Package $p262
     Install-First $one 'three-1-published' $old $sums[$p262]
     $null = Update-KeepingOlder $one 'three-2-update' $old $new $sums[$new]
     $null = Update $one 'three-3-update' $later $sums[$later]
@@ -174,18 +152,23 @@ try {
   }
 
   Invoke-Cell 'a published version lives through an update that fails' {
-    $one = New-Person "smoke-$script:cell"
+    $one = New-One
     Install-First $one 'fails-1-published' $p262 $sums[$p262]
     $state = Invoke-TheirMsi $one 'fails-2-update' '/i' $fails ''
     if ($state.Exit -ne 1603) { throw "fails-2-update: exited $($state.Exit): this cell proves nothing" }
     Test-Whole 'fails-2-update' $state $sums[$p262]
   }
   Invoke-Cell 'this build lives through an update that fails' {
-    $one = New-Person "smoke-$script:cell"
+    $one = New-One
     Install-First $one 'fails-3-build' $new $sums[$new]
     $state = Invoke-TheirMsi $one 'fails-4-update' '/i' $fails ''
     if ($state.Exit -ne 1603) { throw "fails-4-update: exited $($state.Exit): this cell proves nothing" }
     Test-Whole 'fails-4-update' $state $sums[$new]
+    # Read, not judged: what the next update and its uninstall make of what the failed
+    # one left registered (docs/installation.md, "When a per-user upgrade fails").
+    $null = Update $one 'fails-5-next' $last $sums[$last]
+    $state = Invoke-TheirMsi $one 'fails-6-out' '/x' $last ''
+    Write-Host "READ after a failed update, the next one and its uninstall: exit $($state.Exit), folder $($state.Folder), PATH $(@($state.Path).Count), shortcut $($state.Shortcut), registered '$($state.Records.Versions -join ', ')'"
   }
 
   # A running daemon, on this script's own account. Nothing answers on this port, so the
@@ -224,7 +207,7 @@ try {
       Install-First $me "$name-1" $from $sums[$from]
       $old = Start-Daemon "$name-2"
       $state = Invoke-TheirMsi $me "$name-3-update" '/i' $to ''
-      if ($state.Exit -notin 0, 3010) { Add-Wrong "$name-3-update: exited $($state.Exit)" }
+      if ($state.Exit -ne 0) { Add-Wrong "$name-3-update: exited $($state.Exit)" }
       Test-Whole "$name-3-update" $state $sums[$to]
       Test-Daemon "$name-3-update" $old
     }
@@ -243,5 +226,4 @@ try {
 } finally {
   Restore-UserInstalls $policyWas
 }
-if ($wrong) { throw "#5348: $($wrong -join ' | ')" }
-Write-Host 'OK: an account''s uninstall takes its own package whole, whoever else has it and whatever older version is still registered'
+Complete-Cells 'an account''s uninstall takes its own package whole, whoever else has it and whatever older version is still registered'

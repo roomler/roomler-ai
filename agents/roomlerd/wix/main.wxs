@@ -126,6 +126,18 @@
             <Directory Id='LocalAppDataFolder'>
                 <Directory Id='ProgramsFolder' Name='Programs'>
                     <Directory Id='RoomlerFolder' Name='Roomler'>
+                        <!-- #5348: two components for each thing this package puts on the
+                             computer. An older version of the same account can stay
+                             registered (MajorUpgrade above), and Windows Installer leaves
+                             a component that a second product uses where it is, whatever
+                             the uninstall was. So the files, the PATH entry and the
+                             shortcut are in components that no release up to 0.4.262 has.
+                             The first eight keep their Guid and their registry value, and
+                             have nothing else: through them this version still counts as a
+                             user of what an older one put here, and removing that one
+                             later leaves this one's files alone. Never drop one, never
+                             put a file into one, and never change a Guid of the sixteen
+                             (install_detect/upgrade_codes.rs holds them). -->
                         <Component Id='AgentExe' Guid='3A8C9F21-4E7D-4A8E-9F3B-8D1C2E7F5A62'>
                             <RegistryValue
                                 Root='HKCU'
@@ -134,10 +146,21 @@
                                 Type='integer'
                                 Value='1'
                                 KeyPath='yes' />
+                        </Component>
+                        <Component Id='AgentExeFile' Guid='261895BC-2AF6-4295-B081-8621A45F4467'>
+                            <RegistryValue
+                                Root='HKCU'
+                                Key='Software\Roomler\Agent'
+                                Name='installed_exe_file'
+                                Type='integer'
+                                Value='1'
+                                KeyPath='yes' />
+                            <!-- #5348: an uninstall takes the eight older values too where their
+                                 component stays behind for a version that is still registered. -->
+                            <RemoveRegistryKey Root='HKCU' Key='Software\Roomler\Agent' Action='removeOnUninstall' />
                             <!-- P3d Slice B: the daemon EXE is now `roomlerd.exe`.
-                                 The File Id stays `roomler_agent_exe`, and the
-                                 component Id + Guid are unchanged, for stable
-                                 component identity across upgrade. The custom actions
+                                 The File Id stays `roomler_agent_exe`, for a stable
+                                 identity across upgrade. The custom actions
                                  below run through the launcher, which starts THIS
                                  (the real daemon) file. -->
                             <!-- RETIRED-NAME-ANCHOR(3): an MSI FileKey is installer IDENTITY, and
@@ -196,6 +219,15 @@
                                 Type='integer'
                                 Value='1'
                                 KeyPath='yes' />
+                        </Component>
+                        <Component Id='TunnelExeFile' Guid='29B130C4-2081-44F6-B083-3A70C3F26D0B'>
+                            <RegistryValue
+                                Root='HKCU'
+                                Key='Software\Roomler\Agent'
+                                Name='installed_tunnel_cli_file'
+                                Type='integer'
+                                Value='1'
+                                KeyPath='yes' />
                             <!-- RETIRED-NAME-ANCHOR(3): roomler_tunnel_cli_exe is installer IDENTITY;
                                  upgrades key off the FileKey, so it is frozen deliberately even though
                                  the crate is `roomler-cli` now. docs/fr/FR-21 -->
@@ -230,6 +262,15 @@
                                 Type='integer'
                                 Value='1'
                                 KeyPath='yes' />
+                        </Component>
+                        <Component Id='LauncherExeFile' Guid='77D43D59-B744-42A0-B86C-4BFC290C85E6'>
+                            <RegistryValue
+                                Root='HKCU'
+                                Key='Software\Roomler\Agent'
+                                Name='installed_launcher_file'
+                                Type='integer'
+                                Value='1'
+                                KeyPath='yes' />
                             <File
                                 Id='roomlerdw_exe'
                                 Name='roomlerdw.exe'
@@ -244,6 +285,15 @@
                                 Type='integer'
                                 Value='1'
                                 KeyPath='yes' />
+                        </Component>
+                        <Component Id='LicenseTxtFile' Guid='64579B6D-A654-476F-8C0D-5F1D437C6ABE'>
+                            <RegistryValue
+                                Root='HKCU'
+                                Key='Software\Roomler\Agent'
+                                Name='installed_license_file'
+                                Type='integer'
+                                Value='1'
+                                KeyPath='yes' />
                             <File
                                 Id='license_txt'
                                 Name='LICENSE.txt'
@@ -255,6 +305,15 @@
                                 Root='HKCU'
                                 Key='Software\Roomler\Agent'
                                 Name='installed_readme'
+                                Type='integer'
+                                Value='1'
+                                KeyPath='yes' />
+                        </Component>
+                        <Component Id='ReadmeTxtFile' Guid='B4637A7D-50FC-4893-834C-C6677F8FFB95'>
+                            <RegistryValue
+                                Root='HKCU'
+                                Key='Software\Roomler\Agent'
+                                Name='installed_readme_file'
                                 Type='integer'
                                 Value='1'
                                 KeyPath='yes' />
@@ -275,6 +334,15 @@
                                 Root='HKCU'
                                 Key='Software\Roomler\Agent'
                                 Name='installed_wintun'
+                                Type='integer'
+                                Value='1'
+                                KeyPath='yes' />
+                        </Component>
+                        <Component Id='WintunDllFile' Guid='2D732F7E-B2AF-472C-962F-5A0737140D2F'>
+                            <RegistryValue
+                                Root='HKCU'
+                                Key='Software\Roomler\Agent'
+                                Name='installed_wintun_file'
                                 Type='integer'
                                 Value='1'
                                 KeyPath='yes' />
@@ -327,6 +395,15 @@
                                 Type='integer'
                                 Value='1'
                                 KeyPath='yes' />
+                        </Component>
+                        <Component Id='VcRedistCrtFile' Guid='8EACACE2-145E-40CB-923F-2EC52E434515'>
+                            <RegistryValue
+                                Root='HKCU'
+                                Key='Software\Roomler\Agent'
+                                Name='installed_vcredist_crt_file'
+                                Type='integer'
+                                Value='1'
+                                KeyPath='yes' />
                             <File Id='crt_msvcp140' Name='msvcp140.dll' DiskId='1' Source='target\release\msvcp140.dll' />
                             <File Id='crt_vcruntime140' Name='vcruntime140.dll' DiskId='1' Source='target\release\vcruntime140.dll' />
                             <File Id='crt_vcruntime140_1' Name='vcruntime140_1.dll' DiskId='1' Source='target\release\vcruntime140_1.dll' />
@@ -339,11 +416,17 @@
             <Directory Id='ProgramMenuFolder'>
                 <Directory Id='ProgramMenuSubfolder' Name='Roomler'>
                     <Component Id='ApplicationShortcut' Guid='6D3F4A02-8B5E-4D4C-B03F-9C4D5E6F7081'>
+                        <RegistryValue
+                            Root='HKCU'
+                            Key='Software\Roomler\Agent'
+                            Name='installed'
+                            Type='integer'
+                            Value='1'
+                            KeyPath='yes' />
+                    </Component>
+                    <Component Id='ApplicationShortcutFile' Guid='668B0CAF-9664-4F5E-AF70-7E45012E3AC2'>
                         <!-- FR-133 P1: the Start-menu entry's NAME follows the
-                             product's; its Id and the component's Guid are identity
-                             and stay. MajorUpgrade here is afterInstallExecute (see
-                             it above): this product, this entry included, is in
-                             place before the old one is removed. #3292: it starts
+                             product's; its Id is identity and stays. #3292: it starts
                              the task, through the launcher, so a click opens no
                              terminal and never leaves a daemon nothing supervises. -->
                         <Shortcut
@@ -357,7 +440,7 @@
                         <RegistryValue
                             Root='HKCU'
                             Key='Software\Roomler\Agent'
-                            Name='installed'
+                            Name='installed_file'
                             Type='integer'
                             Value='1'
                             KeyPath='yes' />
@@ -377,15 +460,23 @@
             InstallDefault='local'
             Absent='disallow'>
             <ComponentRef Id='AgentExe' />
+            <ComponentRef Id='AgentExeFile' />
             <!-- P4b: tunnel CLI + user-PATH append. -->
             <ComponentRef Id='TunnelExe' />
+            <ComponentRef Id='TunnelExeFile' />
             <!-- #3292: the windowless launcher. -->
             <ComponentRef Id='LauncherExe' />
+            <ComponentRef Id='LauncherExeFile' />
             <ComponentRef Id='LicenseTxt' />
+            <ComponentRef Id='LicenseTxtFile' />
             <ComponentRef Id='ReadmeTxt' />
+            <ComponentRef Id='ReadmeTxtFile' />
             <ComponentRef Id='WintunDll' />
+            <ComponentRef Id='WintunDllFile' />
             <ComponentRef Id='VcRedistCrt' />
+            <ComponentRef Id='VcRedistCrtFile' />
             <ComponentRef Id='ApplicationShortcut' />
+            <ComponentRef Id='ApplicationShortcutFile' />
         </Feature>
 
         <Property Id='ARPHELPLINK' Value='https://roomler.ai/' />
@@ -526,7 +617,8 @@
             <Custom Action='AutostartBackOnRollback' After='DaemonBackOnRollback'>
                 WIX_UPGRADE_DETECTED OR (REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE)
             </Custom>
-            <InstallExecute After='AutostartBackOnRollback' />
+            <!-- #5348: only in an update. -->
+            <InstallExecute After='AutostartBackOnRollback'>WIX_UPGRADE_DETECTED</InstallExecute>
             <!--
               Run RegisterAutostart on every fresh install, repair,
               and MajorUpgrade. Skip during full uninstall — there's

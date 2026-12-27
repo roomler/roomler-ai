@@ -222,6 +222,9 @@ paths:
 ⚠️ **`InstallExecute` stays right before `RemoveExistingProducts`, so the MSI's schedule is `afterInstallExecute`.**
 - With anything spooled ahead of it, that action fails every upgrade, healthy ones included: `Error 2613`, exit 1603 (measured on signed candidates).
 - ICE63 only warns, and a compile or a sequence read does not see it: only a real upgrade does.
+- Per-user, the row is only in an update (`WIX_UPGRADE_DETECTED`, #5348). Keep it so.
+
+⚠️ **The per-user package has two components for each thing (#5348). Drop none, change no Guid, put nothing into the older eight.** An older version that is still registered would keep this one's files at an uninstall, or take them along when it goes.
 
 ⚠️ **`IgnoreRemoveFailure='yes'` on the per-user `MajorUpgrade` keeps a device updating after a failed upgrade; it does not make a rollback work.**
 - A standard user's rollback cannot restore the Installer's registration (error 5 on each registry open, `Error in rollback skipped`), so the failed product stays registered with no package. Without the attribute, every later release stops at Error 1714, System Error 1612 (measured).

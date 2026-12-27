@@ -1,6 +1,7 @@
 # What a Windows account has of the per-user package, and the packages the cells install.
-# For dot-sourcing, after $share and $branch are set: a folder every account may read,
-# and the per-user MSI under test. Needs $env:PM_CELLS (Edit-Msi, Get-MsiValue).
+# For dot-sourcing, after $share, $branch and $issue are set: a folder every account may
+# read, the per-user MSI under test, and what a cell that is wrong is filed under. Needs
+# $env:INSTALLER_RUN and $env:PM_CELLS.
 . "$PSScriptRoot\account.ps1"
 $theirLogs = "$share\logs"
 New-Item -ItemType Directory -Path $theirLogs -Force | Out-Null
@@ -16,6 +17,7 @@ function Disable-RestartManager {
 
 # A published per-user package, by its version and its sha256.
 $published = @{
+  '0.4.189' = '838ee2c922cec4e48b23c6385273c5549081132e3d6cfa4037f6d1c8af578bf6'
   '0.4.261' = 'fa3466107632027da1b4b9c7c280b446a06a96e7292322876ae92f56b39fd19f'
   '0.4.262' = '8ca0683a657baac21f8b47c99c4bb57239bac009e82580430ecff13ef01113f3'
 }
@@ -74,7 +76,7 @@ if (Test-Path -LiteralPath $exe) { $sum = (Get-FileHash -LiteralPath $exe).Hash.
     Names = $names; Folder = (Test-Path -LiteralPath $d); Sum = $sum; Says = $says
     Path = @([Environment]::GetEnvironmentVariable('PATH', 'User') -split ';' | Where-Object { $_ -like '*Roomler*' })
     Shortcut = (Test-Path -LiteralPath "$([Environment]::GetFolderPath('Programs'))\Roomler\Roomler.lnk")
-    Values = $(if ($key) { @($key.GetValueNames() | Sort-Object) } else { @() })
+    Values = @(if ($key) { $key.GetValueNames() | Sort-Object })
   } | ConvertTo-Json -Compress)
 '@
 # Windows Installer's own records of the account: the versions registered, and how many
@@ -111,12 +113,16 @@ function Invoke-TheirMsi($who, [string]$label, [string]$verb, [string]$msi, [str
 }
 
 # --- what a cell wants ---
+# The registry values of the package with this roomlerd.exe, as a first install writes them.
+$wantValues = @{}
 function Test-Whole([string]$label, $state, [string]$sum, [switch]$NoTask) {
   $missing = @($package | Where-Object { $state.Names -notcontains $_ })
   if ($missing) { Add-Wrong "${label}: the package lacks $($missing -join ', ')" }
   if ($state.Sum -ne $sum) { Add-Wrong "${label}: roomlerd.exe is '$($state.Sum)', want '$sum'" }
   if (@($state.Path).Count -ne 1) { Add-Wrong "${label}: PATH has '$($state.Path -join ';')', want one entry of ours" }
   if (-not $state.Shortcut) { Add-Wrong "${label}: the Start menu has no Roomler" }
+  $lost = @($wantValues[$sum] | Where-Object { $state.Values -notcontains $_ })
+  if ($lost) { Add-Wrong "${label}: the registry lacks our $($lost -join ', ')" }
   if ("$($state.Says)" -notlike 'roomler *') { Add-Wrong "${label}: roomler --version says '$($state.Says)'" }
   if (-not $NoTask -and $state.Records.Tasks -ne 1) { Add-Wrong "${label}: the account has $($state.Records.Tasks) tasks of ours, want 1" }
 }
@@ -128,3 +134,46 @@ function Test-Gone([string]$label, $state) {
   if (@($state.Values).Count) { Add-Wrong "${label}: the registry still has $(@($state.Values).Count) values of ours" }
   if ($state.Records.Tasks) { Add-Wrong "${label}: the account's task is still there" }
 }
+
+# --- the cells ---
+$wrong = @()
+function Add-Wrong([string]$what) { $script:wrong += $what; Write-Host "::error title=$issue::$what" }
+# An account for this cell alone. Its profile goes with the cell: a profile here is large,
+# and twenty of them filled the runner's disk.
+$script:people = @()
+function New-One([string]$name = "smoke-$script:cell") { $who = New-Person $name; $script:people += $who; $who }
+function New-Pair { (New-One "smoke-$script:cell-a"), (New-One "smoke-$script:cell-b") }
+function Remove-People {
+  foreach ($who in $script:people) {
+    try { Get-CimInstance Win32_UserProfile -Filter "SID='$($who.Sid)'" -OperationTimeoutSec 60 | Remove-CimInstance -OperationTimeoutSec 120 } catch { Write-Host "the profile of $($who.Name) stays: $($_.Exception.Message)" }
+  }
+  $script:people = @()
+}
+# A cell that cannot go on is wrong, and the ones after it still run.
+$script:cell = 0
+function Invoke-Cell([string]$title, [scriptblock]$body) {
+  $script:cell++
+  Write-Host "=== $script:cell. $title ($([math]::Round((Get-PSDrive C).Free / 1GB, 1)) GB free)"
+  $started = [Diagnostics.Stopwatch]::StartNew()
+  try { & $body } catch { Add-Wrong "cell $script:cell, ${title}: $($_.Exception.Message)" }
+  Write-Host "=== $script:cell took $([int]$started.Elapsed.TotalSeconds) s"
+  Remove-People
+}
+# The end of a script of cells.
+function Complete-Cells([string]$good) {
+  if ($wrong) { Write-Host "$($wrong.Count) wrong in $script:cell cells"; exit 1 }
+  Write-Host "OK: $script:cell cells; $good"
+}
+# What a cell starts from. Without it the cell proves nothing.
+function Install-First($who, [string]$label, [string]$msi, [string]$sum) {
+  $state = Invoke-TheirMsi $who $label '/i' $msi ''
+  if ($state.Exit -ne 0 -or $state.Sum -ne $sum) { throw "${label}: exited $($state.Exit), with roomlerd.exe '$($state.Sum)': this cell proves nothing" }
+}
+function Update($who, [string]$label, [string]$msi, [string]$sum) {
+  $state = Invoke-TheirMsi $who $label '/i' $msi ''
+  if ($state.Exit -ne 0) { Add-Wrong "${label}: the update exited $($state.Exit)" }
+  Test-Whole $label $state $sum
+  $state
+}
+function Uninstall($who, [string]$label, [string]$msi) { Test-Gone $label (Invoke-TheirMsi $who $label '/x' $msi '') }
+function Get-State($who, [string]$label) { Invoke-Person $who $label '' }

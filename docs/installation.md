@@ -1509,7 +1509,7 @@ daemon back within a second, row online). `InstallExecute` sits between them and
 `RemoveExistingProducts`, because that action refuses to run with anything spooled ahead of
 it: `Error 2613`, exit 1603, on every upgrade, healthy ones included (measured on signed
 candidates; ICE63 only warns). It flushes those two and nothing else, so the old product's
-removal still comes before any new file. `installer-smoke` holds the order against the
+removal still comes before any new file. Since #5348 the package has it only in an update. `installer-smoke` holds the order against the
 built MSI, because WiX orders actions that share a parent by itself.
 
 **An install that never reaches its script has no rollback.** `msiexec` exits 1618 while
@@ -1555,8 +1555,9 @@ What it does not do:
 
 - **It does not remove the stale entry.** The entry stays through every later release. A
   person's Uninstall of it answers 1612 and changes nothing, because its package is gone.
-  Uninstalling the current entry stops the daemon and removes the task, and the stale
-  product keeps the files it shares with that release in the folder.
+  Uninstalling the current entry removes that version whole since #5348
+  ([below](#an-uninstall-takes-its-own-version-whole-5348)); up to 0.4.262 the stale product
+  kept the files, the `PATH` entry and the shortcut it shared with that version.
 - **It does not help a hand upgrade with the daemon running.** The old product did not leave
   and `StopOldDaemon` comes after `InstallFiles`, so `roomlerd.exe` is in use: Error 1310,
   exit 1603, no change, row online on the old version. `roomlerd service stop` first, and it
@@ -1567,6 +1568,53 @@ What it does not do:
   update onto a release with that start, the device stays down until the next sign-in.
 
 The per-machine table has no such attribute, and none of this was read on it.
+
+#### An uninstall takes its own version whole (#5348)
+
+Up to 0.4.262 the uninstall of the per-user package could end with 0 and leave everything where it
+was, or end with 1603. Read on the published packages 0.4.260 to 0.4.262, on hosted Windows runners
+with standard accounts:
+
+| The account's uninstall | Up to 0.4.262 | Since #5348 |
+|---|---|---|
+| an older version of the same account is still registered (above) | exit 0; the nine files, the `PATH` entry and the shortcut stay, the task goes | everything goes |
+| two accounts have the same version, and this is the last of the two uninstalls | exit 1603, everything stays, and the product is no longer registered | everything goes |
+| two accounts have different versions | everything goes | everything goes |
+
+**An older version that stays registered.** Windows Installer counts, for each component, the products
+of the account that use it, and leaves a component where it is while there is another one. It goes by
+the component's Guid alone, and every release up to 0.4.262 has the same eight. So the package has two
+components for each thing now (`agents/roomlerd/wix/main.wxs`):
+
+```mermaid
+flowchart LR
+    O["an older version,<br/>still registered"] -->|uses| E["the eight components<br/>of every release:<br/>one registry value each"]
+    N["the version with #5348"] -->|uses| E
+    N -->|uses, alone| F["eight newer components:<br/>the files, PATH, the shortcut"]
+    U["uninstall of the newer version"] -->|takes| F
+    R["removal of the older version, later"] -.->|"takes nothing:<br/>the newer one uses them too"| E
+```
+
+- **The files are in the newer eight**, which no older version uses, so the uninstall takes them. It
+  takes the older eight's registry values too (`RemoveRegistryKey`).
+- **The older eight stay in the package, with their value and nothing else.** Without them the removal of
+  the older version, by hand or by `roomlerd sweep-old-versions`, would delete the files of the version
+  that is installed: it is one folder. Measured with a trial package that had only new ones.
+- `install_detect::upgrade_codes`'s tests hold the sixteen Guids and what is in each component.
+
+**Two accounts on one version.** `InstallExecute` is in the package only in an update.
+
+**Which package has to have it.** An uninstall runs the table of the version that is installed, and an
+update removes the old version by the OLD version's table. So the uninstall of a version with #5348 is
+whole, whatever version it came from. A version up to 0.4.262 keeps its own uninstall as it was.
+
+**The way out of the 1603.** Install a version with #5348, by hand or with `scripts/install.ps1`, and
+uninstall that one: everything goes. The same version again ends with 1603, and a newer one up to 0.4.262
+installs, but its uninstall takes nothing.
+
+**What stays:** an older version that has #5348 itself and stays registered uses the newer eight, so it
+keeps the files as before. An older version stays registered when its package is gone from
+`C:\Windows\Installer`, and when a standard user's update failed and was rolled back (the table above).
 
 ### Two accounts on one machine: a task each (#3801)
 
