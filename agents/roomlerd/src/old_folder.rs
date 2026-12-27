@@ -26,12 +26,16 @@
 //!
 //! The package's own nine files, and the folder when nothing else is in it
 //! ([`PROGRAMS`], [`LIBRARIES`], [`TEXTS`]). A program goes only with our
-//! signature on it, a text only when it names Roomler, and a library only when no
-//! program of somebody else's in the folder could need it. Each is deleted
-//! through a handle of the folder, held from the drive down without following a
-//! link (`HeldPath`). Everything else stays, and so does the desktop app: the
-//! daemon fetched it (`companion`), not the package, and it can be running. It
-//! holds none of the nine, since it is linked without the runtime libraries.
+//! signature on it, a text only when it names Roomler, and a library only when
+//! nothing in the folder can be a program of somebody else's that needs it
+//! ([`needs_the_libraries`]). Each is deleted through a handle of the folder,
+//! held from the drive down without following a link (`HeldPath`). Everything
+//! else stays, and so does the desktop app: the daemon fetched it (`companion`),
+//! not the package, and it can be running. It holds none of the nine, since it is
+//! linked without the runtime libraries.
+//!
+//! No file but the package's own and the desktop app is ever opened. The person's
+//! are judged by their names.
 //!
 //! ## When nothing is touched
 //!
@@ -40,7 +44,8 @@
 //! - the account's task still runs a program from the old folder: its
 //!   registration was refused, and the old daemon is the one the device has;
 //! - the per-machine package is in the folder;
-//! - the folder is reached through a link, or is not on a fixed disk;
+//! - the folder is a link, lies behind one, or is not on a fixed disk: that is
+//!   decided without following anything, and such an entry is no candidate;
 //! - any of the above could not be read.
 //!
 //! Another account can have its own per-user Roomler in the same folder, and
@@ -48,19 +53,34 @@
 //! (`install_detect::others_in_folder`).
 //!
 //! A file that something has open keeps all of them: a half-empty folder would
-//! be no proof of itself the next time. The entry goes to the end of `PATH`, so a
-//! new window starts the new version, and the next update looks again.
+//! be no proof of itself the next time. The entry is at the end of `PATH` by then,
+//! before the first file goes, so a new window starts the new version whatever
+//! comes of the files, and the next update looks again.
 //!
-//! ## When it runs
+//! ## When it runs, and for how long
 //!
 //! After the commit (`CleanOldFolder` in `wix/main.wxs`, `Execute='commit'`). A
 //! failed update never reaches it, so it leaves the old version whole (#3292).
+//!
+//! Windows Installer waits for it, and every other installation on the computer
+//! waits for Windows Installer. But a file can be held so that whoever opens it
+//! waits for the holder (an oplock), and a disk can stop answering. So the step
+//! has [`BOUND`], and the launcher that Windows Installer waits for has its own,
+//! for a process that cannot even end (`ends::OLD_FOLDER_BOUND` in `roomlerdw`).
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
-use roomler_node_core::machine_tree::HeldPath;
+use roomler_node_core::machine_tree::{HeldEntry, HeldPath};
 
 use crate::install_detect::Other;
+
+/// How long the whole step may take. It takes a quarter of a second, and took six
+/// with a hung daemon in the folder (both on CI's Windows). Ten times that is for
+/// a slow disk and a scanner that reads the three programs with it. A step that is
+/// cut short costs nothing: the next update does what is left.
+pub const BOUND: Duration = Duration::from_secs(60);
 
 /// The package's programs, `roomlerd.exe` last: it is what proves the folder.
 const PROGRAMS: [&str; 3] = ["roomlerdw.exe", "roomler.exe", DAEMON];
@@ -73,6 +93,15 @@ const LIBRARIES: [&str; 4] = [
     "vcruntime140_1.dll",
 ];
 const TEXTS: [&str; 2] = ["LICENSE.txt", "README.txt"];
+/// The desktop app, which the daemon fetches beside itself, and the note of its
+/// version.
+const DESKTOP_APP: &str = "roomler-desktop.exe";
+const DESKTOP_APP_VERSION: &str = "roomler-desktop.exe.version";
+/// The endings of files that Windows starts no program from.
+const NO_PROGRAM: [&str; 24] = [
+    "bmp", "cfg", "conf", "csv", "doc", "docx", "gif", "ini", "jpeg", "jpg", "json", "lnk", "log",
+    "md", "pdf", "png", "rtf", "toml", "txt", "url", "xls", "xlsx", "xml", "zip",
+];
 
 /// An account's `PATH` as its registry value has it: the type, and the text in
 /// UTF-16 with no NUL.
@@ -162,50 +191,81 @@ fn on_a_fixed_disk(folder: &Path) -> bool {
 /// The folders the account's `PATH` names in the installer's form that hold a
 /// `roomlerd.exe`, but for `own`, the one this package is in. `None` when `PATH`
 /// does not name `own`.
+///
+/// Every entry is somebody's, so none is followed: each folder is opened from the
+/// drive down, and one that is a link, or lies behind one, is no candidate. What it
+/// points to can be a shared folder that takes a minute to say it is not there.
 fn older_folders(path: &UserPath, own: &Path) -> Option<Vec<PathBuf>> {
-    let named: Vec<PathBuf> = entries(&path.text)
-        .filter_map(written_by_the_installer)
-        .filter(|folder| on_a_fixed_disk(folder))
-        .collect();
-    let is_own = |folder: &Path| crate::install_cleanup::same_dir(folder, own);
-    if !named.iter().any(|folder| is_own(folder)) {
-        return None;
-    }
+    // A folder's number is its volume's own, so the drive counts with it.
+    let number = |folder: &Path| {
+        let drive = folder
+            .to_string_lossy()
+            .chars()
+            .next()?
+            .to_ascii_uppercase();
+        Some((drive, hold(folder).ok()??.1.id().ok()?))
+    };
+    let own_number = number(own);
+    let mut own_is_named = false;
     let mut older: Vec<PathBuf> = Vec::new();
-    for folder in named {
-        if folder.join(DAEMON).is_file()
-            && !is_own(&folder)
-            && !older.iter().any(|had| same_text(had, &folder))
-        {
+    for folder in entries(&path.text).filter_map(written_by_the_installer) {
+        if same_text(&folder, own) {
+            own_is_named = true;
+            continue;
+        }
+        if older.iter().any(|had| same_text(had, &folder)) || !on_a_fixed_disk(&folder) {
+            continue;
+        }
+        let Some(this) = number(&folder) else {
+            continue;
+        };
+        // The same folder by another name, a short one (`PROGRA~1`).
+        if own_number == Some(this) {
+            own_is_named = true;
+        } else if std::fs::symlink_metadata(folder.join(DAEMON)).is_ok_and(|file| file.is_file()) {
             older.push(folder);
         }
     }
-    Some(older)
+    own_is_named.then_some(older)
 }
 
-/// Is `file` a program or a library (`MZ`)? One that cannot be read counts.
-fn is_a_program(file: &Path) -> bool {
-    use std::io::Read as _;
-    let mut start = [0u8; 2];
-    match std::fs::File::open(file).and_then(|mut f| f.read_exact(&mut start)) {
-        Ok(()) => start == *b"MZ",
-        Err(e) => e.kind() != std::io::ErrorKind::UnexpectedEof,
-    }
+/// Can this file be a program of somebody else's, which finds the package's
+/// libraries beside itself? By the name alone: the person's files are not opened.
+///
+/// It errs towards yes. A name whose ending is not on the list counts, and so does
+/// a link and a file whose content is not on this disk: then the libraries stay,
+/// four files that nothing starts. A program under a document's name counts as no:
+/// Windows starts none from there, and another program that did would find these
+/// four missing.
+fn needs_the_libraries(entry: &HeldEntry) -> bool {
+    let ending = entry.name.rsplit_once('.').map(|(_, ending)| ending);
+    let harmless = ending.is_some_and(|ending| {
+        NO_PROGRAM.iter().any(|e| e.eq_ignore_ascii_case(ending))
+            || entry.name.eq_ignore_ascii_case(DESKTOP_APP_VERSION)
+    });
+    !entry.is_dir && (entry.is_link || !entry.is_here || !harmless)
 }
 
 fn look(machine: &impl Machine, held: &HeldPath) -> Look {
     let folder = held.path();
-    let ours = |name: &str| machine.signed_by_us(&folder.join(name));
     let listed = match held.entries() {
         Ok(listed) => listed,
         Err(refused) => return Look::Leave(refused.to_string()),
     };
+    // A file of the package, on this disk: the only ones that are opened.
     let has = |name: &str| {
         listed
             .iter()
-            .any(|e| !e.is_dir && !e.is_link && e.name.eq_ignore_ascii_case(name))
+            .any(|e| !e.is_dir && !e.is_link && e.is_here && e.name.eq_ignore_ascii_case(name))
     };
-    if !ours(DAEMON) || (has("roomler.exe") && !ours("roomler.exe")) {
+    let is_one_of = |name: &str, names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(name));
+    let ours: Vec<&'static str> = PROGRAMS
+        .into_iter()
+        .chain([DESKTOP_APP])
+        .filter(|name| has(name) && machine.signed_by_us(&folder.join(name)))
+        .collect();
+    let cli_is_there = listed.iter().any(|e| is_one_of(&e.name, &["roomler.exe"]));
+    if !ours.contains(&DAEMON) || (cli_is_there && !ours.contains(&"roomler.exe")) {
         return Look::Leave("its programs do not carry our signature".into());
     }
     match machine.task_runs() {
@@ -227,10 +287,8 @@ fn look(machine: &impl Machine, held: &HeldPath) -> Look {
         Ok(Some(Other::Account)) => return Look::EntryOnly,
         Ok(None) => {}
     }
-    let a_library = |name: &str| LIBRARIES.iter().any(|own| own.eq_ignore_ascii_case(name));
     let somebody_elses = listed.iter().any(|e| {
-        let file = folder.join(&e.name);
-        !e.is_dir && !a_library(&e.name) && is_a_program(&file) && !machine.signed_by_us(&file)
+        !is_one_of(&e.name, &LIBRARIES) && !is_one_of(&e.name, &ours) && needs_the_libraries(e)
     });
     let names_us = |name: &str| {
         let text = held.read_file(name, 1 << 20);
@@ -240,16 +298,20 @@ fn look(machine: &impl Machine, held: &HeldPath) -> Look {
     let libraries = LIBRARIES
         .into_iter()
         .filter(|name| has(name) && !somebody_elses);
-    let programs = PROGRAMS.into_iter().filter(|name| has(name) && ours(name));
+    let programs = PROGRAMS.into_iter().filter(|name| ours.contains(name));
     Look::Clean(texts.chain(libraries).chain(programs).collect())
 }
 
 /// Has something the file open, or is it a running program? Then a write to it is
 /// refused (`ERROR_SHARING_VIOLATION`), as it is on one this account may not
-/// change.
+/// change. First the look that waits for nobody (#5132), for a file whose holder is
+/// asked before anybody else may open it; it says nothing of a running program.
 fn held_by_something(file: &Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt as _;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    if crate::held_files::is_held(file) {
+        return true;
+    }
     std::fs::OpenOptions::new()
         .write(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
@@ -263,35 +325,51 @@ fn hold(folder: &Path) -> Result<Option<(HeldPath, HeldPath)>, String> {
     crate::install_cleanup::hold_with_parent(&drive, folder).map_err(|refused| refused.to_string())
 }
 
-/// One folder: its line for the log, and whether its entry goes (`Some(false)`),
-/// moves to the end (`Some(true)`) or stays (`None`).
-fn clean(machine: &impl Machine, folder: &Path) -> (String, Option<bool>) {
+/// Take the folder's entry out of `PATH`, or put it behind every other
+/// (`at_the_end`). `PATH` is everybody's, so it is read again each time.
+fn put_entry(machine: &mut impl Machine, folder: &Path, at_the_end: bool) -> Result<(), String> {
+    let path = machine.user_path()?;
+    let new = without(&path, folder, at_the_end);
+    if new == path {
+        return Ok(());
+    }
+    machine.write_user_path(&new)
+}
+
+/// One folder: its line for the log, and whether its entry goes too.
+fn clean(machine: &mut impl Machine, folder: &Path) -> (String, bool) {
     let shown = folder.display();
     let left = |why: &dyn std::fmt::Display| format!("{shown} is left as it is: {why}");
     let (above, held) = match hold(folder) {
         Ok(Some(held)) => held,
-        Ok(None) => return (left(&"it is not there"), None),
-        Err(refused) => return (left(&refused), None),
+        Ok(None) => return (left(&"it is not there"), false),
+        Err(refused) => return (left(&refused), false),
     };
     let files = match look(machine, &held) {
-        Look::Leave(why) => return (left(&why), None),
+        Look::Leave(why) => return (left(&why), false),
         Look::EntryOnly => {
             let why = "is out of PATH; its files stay, as another account may use them";
-            return (format!("{shown} {why}"), Some(false));
+            return (format!("{shown} {why}"), true);
         }
         Look::Clean(files) => files,
     };
+    // Before the first file goes: the step can be cut short from here on, and a new
+    // window may not start what is left of the old version.
+    let entry = match put_entry(machine, folder, true) {
+        Ok(()) => String::new(),
+        Err(why) => format!("; its entry stays where it is in PATH: {why}"),
+    };
     if let Some(open) = files.iter().find(|f| held_by_something(&folder.join(f))) {
         let why = format!("{open} in it cannot be deleted now; the next update looks again");
-        return (left(&why), Some(true));
+        return (left(&(why + &entry)), false);
     }
     for (gone, file) in files.iter().enumerate() {
         if let Err(refused) = held.remove_file(file) {
             let why = format!(
-                "{shown}: {gone} of {} files deleted: {refused}",
+                "{shown}: {gone} of {} files deleted: {refused}{entry}",
                 files.len()
             );
-            return (why, Some(true));
+            return (why, false);
         }
     }
     drop(held);
@@ -303,54 +381,99 @@ fn clean(machine: &impl Machine, folder: &Path) -> (String, Option<bool>) {
     };
     let sep = if rest.starts_with(';') { "" } else { " " };
     let what = format!("{shown}: deleted {}{sep}{rest}", files.join(", "));
-    (what, Some(false))
+    (what, true)
 }
 
-/// The step, for the package in `own`. Its lines are for the log.
-fn clean_older_folders(machine: &mut impl Machine, own: &Path) -> Vec<String> {
+/// What the step says while it is at work.
+enum Said {
+    /// It turns to this folder.
+    At(PathBuf),
+    /// A line for the log.
+    Line(String),
+}
+
+/// The step, for the package in `own`.
+fn clean_older_folders(machine: &mut impl Machine, own: &Path, say: &mut dyn FnMut(Said)) {
     let path = match machine.user_path() {
         Ok(path) => path,
-        Err(why) => return vec![format!("the account's PATH could not be read: {why}")],
+        Err(why) => {
+            let why = format!("the account's PATH could not be read: {why}");
+            return say(Said::Line(why));
+        }
     };
     let Some(older) = older_folders(&path, own) else {
-        return vec!["the account's PATH does not name this package yet".into()];
+        let why = "the account's PATH does not name this package yet";
+        return say(Said::Line(why.into()));
     };
-    let mut lines = Vec::new();
     for folder in older {
-        let (line, entry) = clean(machine, &folder);
-        lines.push(line);
-        let Some(at_the_end) = entry else { continue };
-        // Read again: the files took a moment, and PATH is everybody's.
-        let written = machine.user_path().and_then(|path| {
-            let new = without(&path, &folder, at_the_end);
-            if new == path {
-                Ok(())
-            } else {
-                machine.write_user_path(&new)
-            }
-        });
-        if let Err(why) = written {
-            lines.push(format!("PATH keeps {}: {why}", folder.display()));
+        say(Said::At(folder.clone()));
+        let (line, entry_goes) = clean(machine, &folder);
+        say(Said::Line(line));
+        if entry_goes && let Err(why) = put_entry(machine, &folder, false) {
+            let why = format!("PATH keeps {}: {why}", folder.display());
+            say(Said::Line(why));
         }
     }
-    lines
+}
+
+/// The lines of `work`, for at most `bound`. It runs on a thread of its own, which
+/// is left behind when the time is up: the process ends then, and Windows ends the
+/// call that the thread is in.
+fn within(
+    bound: Duration,
+    work: impl FnOnce(&mut dyn FnMut(Said)) + Send + 'static,
+) -> Vec<String> {
+    let (tell, told) = mpsc::channel();
+    let until = Instant::now() + bound;
+    let work = std::thread::spawn(move || {
+        work(&mut |said| {
+            let _ = tell.send(said);
+        });
+    });
+    let (mut lines, mut at) = (Vec::new(), "PATH's folders".to_string());
+    loop {
+        match told.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(Said::At(folder)) => at = folder.display().to_string(),
+            Ok(Said::Line(line)) => lines.push(line),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let why = "a program that holds a file, or the disk, gives no answer";
+                let secs = bound.as_secs();
+                lines.push(format!(
+                    "{at}: not done within {secs} s, as {why}; the next update looks again"
+                ));
+                return lines;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if work.join().is_err() {
+                    lines.push(format!(
+                        "{at}: the step failed; the next update looks again"
+                    ));
+                }
+                return lines;
+            }
+        }
+    }
 }
 
 /// `roomlerd clean-old-folder`, the per-user MSI's last step.
 pub fn run() -> String {
-    let own = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.to_path_buf()));
-    let package = crate::updater::install_dir_with_name(
-        crate::updater::WindowsInstallFlavour::PerUser,
-        crate::updater::INSTALL_FOLDER_NAME,
-    );
-    let lines = match (own, package) {
-        (Some(own), Some(package)) if crate::install_cleanup::same_dir(&own, &package) => {
-            clean_older_folders(&mut live::Live, &own)
+    let lines = within(BOUND, |say| {
+        let own = std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.to_path_buf()));
+        let package = crate::updater::install_dir_with_name(
+            crate::updater::WindowsInstallFlavour::PerUser,
+            crate::updater::INSTALL_FOLDER_NAME,
+        );
+        match (own, package) {
+            (Some(own), Some(package)) if crate::install_cleanup::same_dir(&own, &package) => {
+                clean_older_folders(&mut live::Live, &own, say);
+            }
+            _ => say(Said::Line(
+                "not run from this account's per-user package".into(),
+            )),
         }
-        _ => vec!["not run from this account's per-user package".into()],
-    };
+    });
     if lines.is_empty() {
         "clean-old-folder: PATH names no older one".into()
     } else {

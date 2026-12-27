@@ -842,6 +842,12 @@ daemon running out of it, an open file and the update after it, an account that 
 folder for two accounts. Each reads the files, the `PATH` and what `roomler` starts in a new window. The unit
 tests of `agents/roomlerd/src/old_folder.rs` hold the cases a runner cannot make.
 
+Four more cells hold a file of the old folder under an oplock that its holder never gives up, so whoever opens
+the file waits: to be read, to be deleted, to be deleted half way through, and to be read with the step suspended
+besides. The first and the third end at the step's bound of 60 s, the second at once, the last at the launcher's
+90 s, and every installation answers 0. The cell lets go after 150 s, which is a failure. The update after them has
+a link to a shared folder in `PATH` that does not answer, and takes no longer for it.
+
 ```mermaid
 sequenceDiagram
     participant W as Windows job

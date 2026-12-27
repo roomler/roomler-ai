@@ -149,8 +149,8 @@ $p260 = Save-Published '0.4.260' '14803259e9de7b6ee19c5a74510e341b38f1f5b8cb8ff5
 $p261 = Save-Published '0.4.261' 'fa3466107632027da1b4b9c7c280b446a06a96e7292322876ae92f56b39fd19f'
 $new = New-Build '0.4.9401' 'new.msi' @()
 $next = New-Build '0.4.9402' 'next.msi' @()
-$kept = 3..5 | ForEach-Object { New-Build "0.4.940$_" "kept-$_.msi" @() }
-$later = New-Build '0.4.9406' 'later.msi' @()
+$kept = 3..6 | ForEach-Object { New-Build "0.4.940$_" "kept-$_.msi" @() }
+$later = New-Build '0.4.9407' 'later.msi' @()
 # The task's registration, the last step ahead of the commit, asks for a verb there is
 # not, and its failure counts (64 is "continue").
 $type = [int](Get-MsiValue $branch "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action``='RegisterAutostart'")
@@ -339,7 +339,7 @@ foreach ($p in $hung) { $p.Kill(); $null = $p.WaitForExit(10000) }
 $open = [IO.File]::Open("$f\wintun.dll", 'Open', 'Read', 'Read')
 try { Update 'old-4-open' $next; Test-Kept 'old-4-open' $before } finally { $open.Close() }
 
-# An exclusive oplock: whoever opens the file waits until its holder lets go of it, and this
+# An exclusive oplock (level 7): whoever opens the file waits until its holder lets go of it, and this
 # holder never does. A cloud client or a server for shared folders holds files like that.
 # The installation may not wait for it, so the step has a bound (60 s). The launcher that
 # Windows Installer waits for has its own (90 s), for a step that cannot even end: here it
@@ -361,11 +361,11 @@ namespace Smoke {
     IntPtr file;
     public bool LetGoLate { get; private set; }
     public string Asked { get; private set; }
-    public Oplock(string path, int seconds) {
+    public Oplock(string path, int seconds, int level) {
       for (int i = 0; i < 256; i++) Marshal.WriteByte(memory, i, 0);
       file = CreateFileW(path, 0x80000000, 7, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
       if (file == new IntPtr(-1)) throw new Win32Exception();
-      Marshal.WriteInt16(memory, 0, 1); Marshal.WriteInt16(memory, 2, 12); Marshal.WriteInt32(memory, 4, 7); Marshal.WriteInt32(memory, 8, 1);
+      Marshal.WriteInt16(memory, 0, 1); Marshal.WriteInt16(memory, 2, 12); Marshal.WriteInt32(memory, 4, level); Marshal.WriteInt32(memory, 8, 1);
       Marshal.WriteIntPtr(memory, 128 + 24, answered.SafeWaitHandle.DangerousGetHandle());
       bool done = DeviceIoControl(file, 0x90240, memory, 12, memory + 64, 24, IntPtr.Zero, memory + 128);
       int error = Marshal.GetLastWin32Error();
@@ -391,8 +391,8 @@ namespace Smoke {
   }
 }
 '@
-function Update-Held([string]$label, [string]$msi, [string]$file, [int]$most, [switch]$Suspended) {
-  $held = [Smoke.Oplock]::new("$f\$file", 150)
+function Update-Held([string]$label, [string]$msi, [string]$file, [int]$most, [int]$Level = 7, [switch]$Suspended) {
+  $held = [Smoke.Oplock]::new("$f\$file", 150, $Level)
   $watch = if ($Suspended) {
     Start-ThreadJob {
       $end = [DateTime]::UtcNow.AddSeconds(150)
@@ -428,6 +428,14 @@ Update-Held 'old-4-stuck' $kept[1] 'roomlerd.exe' 110 -Suspended
 Test-Kept 'old-4-stuck' $before
 Update-Held 'old-4-delete' $kept[2] 'wintun.dll' 80
 Test-Kept 'old-4-delete' $before
+# A shared one (level 3) lets everybody open the file, and nobody delete it: the step finds
+# that out half way. A new window starts the new version all the same.
+Update-Held 'old-4-half' $kept[3] 'msvcp140.dll' 80 -Level 3
+$left = Get-Files $f
+Write-Host "old-4-half: PATH, ours: $((Get-OurEntries) -join ';'); $f holds $($left -join ', ')"
+if ($left -notcontains 'roomlerd.exe' -or $left -contains 'wintun.dll') { Add-Wrong "old-4-half: want the folder half empty, and roomlerd.exe there to prove it: $($left -join ', ')" }
+if (((Get-OurEntries) -join ';') -ne "$own\;$f\") { Add-Wrong "old-4-half: PATH has '$(Get-OurEntries)', want the new folder and then $f\" }
+Test-New 'old-4-half'
 
 # Nobody holds anything any more: the next update takes the files. PATH also names a link
 # to a shared folder that does not answer (an address of RFC 5737's, which is nobody's), in

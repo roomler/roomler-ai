@@ -1116,7 +1116,7 @@ Details worth knowing:
   `.prev`, the attempt record, the machine attention file and the companion's
   launch marker below the folder that holds each, held by handle at the end of
   a walk from `%PROGRAMDATA%` that never passes through a link
-  (`crates/agent-core/src/machine_tree/held.rs:485`). When
+  (`crates/agent-core/src/machine_tree/held.rs:498`). When
   `%PROGRAMDATA%\roomler` or the machine folder is owned by an account that is
   not an administrator of this computer, each stops before it changes
   anything; a save fails with `…\config.toml is not written, and nothing on
@@ -1421,7 +1421,7 @@ on, with `Count` 10 and `PT1M` registered. It retries only a start that could no
 all: with a task naming a missing launcher it fired each minute, answering `0x80070002`. So
 before P2 a per-user daemon that crashed stayed down until the next sign-in or `roomlerd
 service start`. Now the launcher runs the daemon in a loop (`supervise`,
-`agents/roomlerdw/src/ends.rs:149-185`) and reads each end from one table (`end_of`,
+`agents/roomlerdw/src/ends.rs:182-218`) and reads each end from one table (`end_of`,
 `ends.rs:65-79`), one more row of `Install`'s (`agents/roomlerd/src/service.rs:29-43`):
 
 ```mermaid
@@ -1592,9 +1592,10 @@ flowchart TD
     T -->|"yes, or it cannot be read"| L
     T -->|no| O{"can another account's<br/>Roomler be in it?"}
     O -->|yes| E["the entry goes, the files stay"]
-    O -->|no| H{"is one of our files in use?"}
-    H -->|yes| B["the files stay, the entry goes behind the new one;<br/>the next update looks again"]
-    H -->|no| D["our files go, then the entry,<br/>then the folder if it is empty"]
+    O -->|no| M["the entry goes behind the new one"]
+    M --> H{"is one of our files in use?"}
+    H -->|yes| B["the files stay;<br/>the next update looks again"]
+    H -->|no| D["our files go, then the folder<br/>if it is empty, then the entry"]
 ```
 
 - **Where the folder is learnt from.** From the entry the old package wrote into this account's `PATH`
@@ -1602,15 +1603,25 @@ flowchart TD
   the update. An entry a person typed, without the `\` or with a variable in it, is not looked at.
 - **What proves the folder.** Its `roomlerd.exe`, and its `roomler.exe` if it has one, carry our publisher's
   signature, checked as the updater checks a download. It lies on a fixed disk, and no link or junction is on
-  the way: each folder is opened by handle from the drive down.
+  the way: each folder is opened by handle from the drive down. An entry that is a link, or lies behind one, is
+  passed over without a look at what it points to, which can be a shared folder on another computer.
 - **What goes.** The nine files of the package by name, and each only with its own proof: a program with our
-  signature, `LICENSE.txt` and `README.txt` if they name Roomler, the four libraries if no program of somebody
-  else's lies in the folder. A file the package did not put there stays, and the folder with it. That goes for
+  signature, `LICENSE.txt` and `README.txt` if they name Roomler, the four libraries if nothing in the folder can
+  be a program of somebody else's that needs them. A file the package did not put there stays, and the folder with
+  it. That goes for
   the desktop app too (`roomler-desktop.exe` and its `.version`), which the daemon fetches beside itself: a folder
   that a daemon has run from keeps those two files. The new daemon fetches its own. Nothing starts the old one any
   more: the entry that opens the app at sign-in, the shortcut in the Start menu and the task name the new folder, and
   the daemon looks for the app only beside itself. An old app that is open during the update stays open until it is
   closed or the person signs out.
+- **The person's own files are not opened.** Whether one can be a program is read from its name. Documents,
+  pictures and the like (`NO_PROGRAM` in `old_folder.rs`) are none. Every other name counts as one, and so does a
+  link and a file whose content is not on this disk (a cloud client's). The look errs towards leaving the four
+  libraries, which nothing starts.
+- **How long it may take: 60 s**, and `roomlerdw`, which Windows Installer waits for, waits 90 s for it and then
+  answers 0. The step takes a quarter of a second. But whoever opens a file can be made to wait for the program that
+  holds it (an oplock, as cloud clients and file servers use them), and a disk can stop answering. The next update
+  then does what is left.
 - **What it runs as.** The person, with the person's own rights and no elevation. A folder those rights do not
   reach stays, and so do its files.
 - **The old daemon.** On a self-update it has left before the installer starts. On an update by hand
@@ -1618,6 +1629,7 @@ flowchart TD
   folder then, a daemon that hangs or a `roomler` in an open terminal, keeps all nine files until the next update,
   and a new window starts the new version already.
 - **Its trace.** One line in the person's log, from `clean-old-folder: ` on, with the folder and what became of it.
+  A step that `roomlerdw` had to leave behind has only its start there.
 
 **An uninstall of 0.4.261 or older from such a folder leaves everything**: the same nine files and the `PATH`
 entry, with exit 0. The packages are out, so no release can change that. Installing the current per-user
@@ -3280,8 +3292,8 @@ Since FR-169 the per-Machine MSI ships the launcher the per-user MSI has run sin
 (`LauncherExe`, `agents/roomlerd/wix-perMachine/main.wxs:203`, in the feature at `:345`), and
 all seven of its EXE custom actions run it. `roomlerdw.exe` is a windows-subsystem program, so it
 gets no console; it starts its sibling `roomlerd.exe` with `CREATE_NO_WINDOW` and `NUL` for stdio
-(`agents/roomlerdw/src/main.rs:121-147`), waits for it once, and leaves with its exit code
-(`wait_once`, `agents/roomlerdw/src/ends.rs:139-144`). The step is still `roomlerd.exe` with the
+(`agents/roomlerdw/src/main.rs:124-150`), waits for it once, and leaves with its exit code
+(`wait_once`, `agents/roomlerdw/src/ends.rs:172-177`). The step is still `roomlerd.exe` with the
 same verb, so its role, its log, the service's image path (`current_exe`) and what it answers are
 as before. Each step's start line says whether its console has a window (`console_window`,
 `crates/agent-core/src/logging.rs:708`), so a device's own installer log shows what an update
@@ -3292,7 +3304,7 @@ did.
 in msiexec's log (`returned actual error code 127000005`), and has no `installer step started`
 line in the installer log, never ran: the launcher could not start `roomlerd.exe`. The code is
 "127", then Windows' error number in six digits (#5098; `no_daemon`,
-`agents/roomlerdw/src/ends.rs:200-205`). Take the 127000000 off and ask Windows what is left:
+`agents/roomlerdw/src/ends.rs:233-238`). Take the 127000000 off and ask Windows what is left:
 
 | Exit code | Error | Windows' text for it, in short | What it says here |
 |---|---|---|---|
@@ -3327,7 +3339,7 @@ the launcher beside stand-in files, its installer steps in small MSIs of their o
 |---|---|---|
 | msiexec, a deferred step of either MSI | no dialog, in any release: msiexec starts the step with them off | no dialog; the step ends with 0xC0000135 (-1073741515 in the log) |
 | Task Scheduler, the per-user task | no dialog, in any release, for the same reason | no dialog; 0xC0000135 for a missing DLL, 0xC000012F for a damaged one |
-| Explorer: the per-user Start menu entry (`service start`) | none since the launcher turns them off for the start itself (`with_no_error_dialog`, `agents/roomlerdw/src/main.rs:181`); before that a dialog, and the launcher waited for it | a dialog that names the DLL, and the launcher waits for it |
+| Explorer: the per-user Start menu entry (`service start`) | none since the launcher turns them off for the start itself (`with_no_error_dialog`, `agents/roomlerdw/src/main.rs:203`); before that a dialog, and the launcher waited for it | a dialog that names the DLL, and the launcher waits for it |
 
 The last column is Windows' loader, which reports to the daemon that has already started, in the
 daemon's own mode. The launcher turns the dialogs off for its own thread only, so it does not

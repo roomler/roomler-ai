@@ -37,6 +37,9 @@
 //!   runs (`--version` for the launcher check, `service start` for the start
 //!   task) and the daemon's run with `ROOMLERDW_SUPERVISE=0` are waited for
 //!   once, as before P2.
+//! * #5330: the per-user MSI's last step, `clean-old-folder`, is waited for no
+//!   longer than [`ends::OLD_FOLDER_BOUND`]: it opens files that another program
+//!   can hold for good, and Windows Installer waits for this process.
 //! * It stays while the daemon runs and leaves with the daemon's code, because
 //!   Task Scheduler watches THIS process: its `Running` state, `IgnoreNew` and
 //!   `LastTaskResult` must keep meaning what they meant for the daemon.
@@ -151,6 +154,25 @@ impl ends::Seam for Launcher {
             Ok(status) => status.code().unwrap_or(1),
             Err(_) => 1,
         }
+    }
+
+    fn wait_within(
+        &mut self,
+        mut daemon: std::process::Child,
+        bound: std::time::Duration,
+    ) -> Option<i32> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        let millis = u32::try_from(bound.as_millis()).unwrap_or(u32::MAX - 1);
+        // SAFETY: the child's own handle, open until `daemon` is dropped.
+        let ended = unsafe { WaitForSingleObject(daemon.as_raw_handle(), millis) };
+        if ended == WAIT_OBJECT_0 {
+            return Some(self.wait(daemon));
+        }
+        // Asked to end and not waited for: a call it is in can keep it.
+        let _ = daemon.kill();
+        None
     }
 
     fn session_ending(&self) -> bool {
@@ -268,6 +290,8 @@ mod tests {
         ending_after_sleeps: Option<usize>,
         clock: Duration,
         slept: Vec<Duration>,
+        /// The bounds it was asked to wait within.
+        bounds: Vec<Duration>,
     }
 
     impl Script {
@@ -279,6 +303,7 @@ mod tests {
                 ending_after_sleeps: None,
                 clock: Duration::ZERO,
                 slept: Vec::new(),
+                bounds: Vec::new(),
             }
         }
 
@@ -313,6 +338,15 @@ mod tests {
         fn wait(&mut self, (code, ran): (i32, Duration)) -> i32 {
             self.clock += ran;
             code
+        }
+
+        fn wait_within(&mut self, daemon: (i32, Duration), bound: Duration) -> Option<i32> {
+            self.bounds.push(bound);
+            if daemon.1 > bound {
+                self.clock += bound;
+                return None;
+            }
+            Some(self.wait(daemon))
         }
 
         fn session_ending(&self) -> bool {
@@ -538,6 +572,7 @@ mod tests {
             assert_eq!(ends::launch(args, None, &mut host), 1, "{args:?}");
             assert_eq!(host.ran(), 1, "{args:?}");
             assert!(host.slept.is_empty(), "{args:?}");
+            assert!(host.bounds.is_empty(), "{args:?}: waited for without end");
         }
 
         // A verb whose start fails leaves at once with the launcher's code.
@@ -547,6 +582,80 @@ mod tests {
             ends::NO_DAEMON
         );
         assert_eq!(host.tried, 1);
+    }
+
+    /// #5330 — the MSI's last step is waited for no longer than its bound, and then
+    /// the answer is 0. Its own answer counts when it gives one, and it is the one
+    /// verb with a bound.
+    #[test]
+    fn the_old_folder_step_is_waited_for_no_longer_than_its_bound() {
+        let bound = ends::OLD_FOLDER_BOUND;
+        for (code, ran, answer) in [
+            (0, SEC, 0),
+            (1, SEC, 1),
+            (3, bound, 3),
+            (1, bound + SEC, 0),
+            (0, 24 * 3600 * SEC, 0),
+        ] {
+            let mut host = Script::new(vec![Ok((code, ran))]);
+            assert_eq!(
+                ends::launch(&["clean-old-folder"], None, &mut host),
+                answer,
+                "{code} after {ran:?}"
+            );
+            assert_eq!((host.tried, &host.bounds), (1, &vec![bound]));
+            assert_eq!(host.clock, ran.min(bound));
+        }
+        let mut host = Script::new(vec![Err(Some(5))]);
+        assert_eq!(
+            ends::launch(&["clean-old-folder"], None, &mut host),
+            127_000_005
+        );
+        let others: [&[&str]; 5] = [
+            &["Clean-Old-Folder"],
+            &["clean-old-folder", "--now"],
+            &["clean-old-folders"],
+            &["cleanup-legacy-install", "--target-flavour", "perUser"],
+            &["service", "install"],
+        ];
+        for args in others {
+            let mut host = Script::new(vec![Ok((1, 24 * 3600 * SEC))]);
+            assert_eq!(ends::launch(args, None, &mut host), 1, "{args:?}");
+            assert!(host.bounds.is_empty(), "{args:?}");
+        }
+    }
+
+    /// The Windows side: a program that runs on is left at the bound, and ended.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_that_runs_on_is_left_at_the_bound() {
+        let system = std::env::var_os("SystemRoot").expect("a Windows folder");
+        let mut launcher = super::Launcher {
+            daemon: std::path::Path::new(&system).join(r"System32\PING.EXE"),
+            args: ["-n", "60", "127.0.0.1"].map(Into::into).into(),
+            job: None,
+            clock: std::time::Instant::now(),
+        };
+        let runs_on = launcher.spawn().expect("started");
+        let pid = runs_on.id();
+        assert_eq!(launcher.wait_within(runs_on, SEC), None);
+        assert!(launcher.now() < 20 * SEC, "{:?}", launcher.now());
+        let gone = || {
+            let list = std::process::Command::new("tasklist")
+                .args(["/NH", "/FI", &format!("PID eq {pid}")])
+                .output()
+                .expect("asked");
+            !String::from_utf8_lossy(&list.stdout).contains("PING.EXE")
+        };
+        let until = std::time::Instant::now() + 20 * SEC;
+        while !gone() {
+            assert!(std::time::Instant::now() < until, "{pid} was not ended");
+            std::thread::sleep(SEC);
+        }
+
+        launcher.args = ["-n", "1", "127.0.0.1"].map(Into::into).into();
+        let ends_itself = launcher.spawn().expect("started");
+        assert_eq!(launcher.wait_within(ends_itself, 30 * SEC), Some(0));
     }
 
     /// FR-150 D4 — `ROOMLERDW_SUPERVISE=0` waits once; any other value, and

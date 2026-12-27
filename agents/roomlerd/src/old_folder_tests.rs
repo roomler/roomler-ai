@@ -5,7 +5,7 @@
 //! `PATH`, the signatures, the task and Windows Installer's records are a list.
 
 use super::*;
-use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
 
 const SZ: u32 = 1;
 const EXPAND_SZ: u32 = 2;
@@ -28,7 +28,8 @@ struct Device {
     unsigned: Vec<PathBuf>,
     task: Result<Vec<String>, String>,
     others: Result<Option<Other>, &'static str>,
-    writes: RefCell<usize>,
+    /// Every text that was written to PATH.
+    written: Arc<Mutex<Vec<String>>>,
 }
 
 impl Machine for Device {
@@ -39,7 +40,7 @@ impl Machine for Device {
         if let Some(why) = &self.path_closed {
             return Err(why.clone());
         }
-        *self.writes.borrow_mut() += 1;
+        self.written.lock().unwrap().push(text(path));
         self.path = path.clone();
         Ok(())
     }
@@ -92,6 +93,18 @@ fn entry(folder: &Path) -> String {
     format!("{}\\", folder.display())
 }
 
+/// The names in `folder`, sorted, and none when it is not there.
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .map(|dir| {
+            dir.map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
 /// The new package in its own folder, the old one in another, and both in PATH,
 /// the old one first.
 struct Case {
@@ -120,7 +133,7 @@ fn case() -> Case {
         unsigned: Vec::new(),
         task: Ok(vec![own.join("roomlerdw.exe").display().to_string()]),
         others: Ok(None),
-        writes: RefCell::new(0),
+        written: Arc::default(),
     };
     Case {
         _root: guard,
@@ -133,17 +146,19 @@ fn case() -> Case {
 
 impl Case {
     fn run(&mut self) -> String {
-        clean_older_folders(&mut self.device, &self.own).join("; ")
+        let mut lines = Vec::new();
+        clean_older_folders(&mut self.device, &self.own, &mut |said| {
+            if let Said::Line(line) = said {
+                lines.push(line);
+            }
+        });
+        lines.join("; ")
+    }
+    fn writes(&self) -> usize {
+        self.device.written.lock().unwrap().len()
     }
     fn left(&self) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(&self.old)
-            .map(|dir| {
-                dir.map(|e| e.unwrap().file_name().into_string().unwrap())
-                    .collect()
-            })
-            .unwrap_or_default();
-        names.sort();
-        names
+        names_in(&self.old)
     }
     fn path_is(&self, want: &[&str], line: &str) {
         assert_eq!(text(&self.device.path), want.join(";"), "{line}");
@@ -160,7 +175,7 @@ impl Case {
         let line = self.run();
         assert!(line.contains(why), "{line}");
         assert_eq!((self.left(), self.device.path.clone()), before, "{line}");
-        assert_eq!(*self.device.writes.borrow(), 0, "{line}");
+        assert_eq!(self.writes(), 0, "{line}");
         self.own_is_whole();
     }
 }
@@ -175,9 +190,15 @@ fn the_older_package_and_its_entry_go() {
     case.path_is(&[r"%USERPROFILE%\bin", r"C:\Tools\", &own], &line);
     assert_eq!(case.device.path.kind, EXPAND_SZ);
     case.own_is_whole();
+    // Behind the new one first, and out of PATH once the files are gone.
+    let behind = format!(r"%USERPROFILE%\bin;C:\Tools\;{own};{}", entry(&case.old));
+    assert_eq!(
+        *case.device.written.lock().unwrap(),
+        [behind, text(&case.device.path)]
+    );
     // The next update finds nothing, and writes nothing.
     assert_eq!(case.run(), "");
-    assert_eq!(*case.device.writes.borrow(), 1);
+    assert_eq!(case.writes(), 2);
 }
 
 #[test]
@@ -228,6 +249,56 @@ fn a_file_with_one_of_our_names_that_is_not_ours_stays() {
     want.extend(["README.txt", "roomlerdw.exe"]);
     want.sort_unstable();
     assert_eq!(case.left(), want, "{line}");
+}
+
+/// Not opened, so not known: whatever is no document counts as such a program.
+#[test]
+fn a_name_that_says_nothing_counts_as_somebody_elses_program() {
+    let entry = |name: &str| HeldEntry {
+        name: name.into(),
+        id: roomler_node_core::machine_tree::FileId([0; 16]),
+        is_dir: false,
+        is_link: false,
+        is_here: true,
+        len: 2,
+        modified_unix: 0,
+    };
+    for name in ["a.txt", "b.PDF", "x.exe.log", "roomler-desktop.exe.version"] {
+        assert!(!needs_the_libraries(&entry(name)), "{name}");
+        // A link can be to anything, and one elsewhere is not looked into.
+        let link = HeldEntry {
+            is_link: true,
+            ..entry(name)
+        };
+        let elsewhere = HeldEntry {
+            is_here: false,
+            ..entry(name)
+        };
+        assert!(needs_the_libraries(&link) && needs_the_libraries(&elsewhere));
+    }
+    for name in [
+        "tool.exe",
+        "a.dll",
+        "a.scr",
+        "a.com",
+        "a.pyd",
+        "a.ocx",
+        "a.txt.exe",
+        "a.txt ",
+        "txt",
+        "",
+        ".",
+        "a.",
+        "tool.exe.old",
+        "a.version",
+    ] {
+        assert!(needs_the_libraries(&entry(name)), "{name:?}");
+    }
+    let folder = HeldEntry {
+        is_dir: true,
+        ..entry("tools.exe")
+    };
+    assert!(!needs_the_libraries(&folder));
 }
 
 /// A program of somebody else's in the folder can be what loads the libraries.
@@ -334,7 +405,7 @@ fn an_open_file_keeps_the_folder_for_the_next_update() {
             case.path_is(&[r"%USERPROFILE%\bin", r"C:\Tools\", &own, &old], &line);
         }
     }
-    assert_eq!(*case.device.writes.borrow(), 1);
+    assert_eq!(case.writes(), 1);
     let line = case.run();
     assert!(!case.old.exists(), "{line}");
     case.path_is(&[r"%USERPROFILE%\bin", r"C:\Tools\", &own], &line);
@@ -387,8 +458,10 @@ struct Asked {
 }
 
 impl Oplock {
-    /// Reading, writing and the handle are the holder's own.
+    /// Nobody opens the file before the holder has answered.
     const EXCLUSIVE: u32 = 7;
+    /// Others may open it, to write too. Nobody deletes it before the answer.
+    const SHARED: u32 = 3;
 
     fn on(file: &Path, level: u32) -> Self {
         use std::os::windows::fs::OpenOptionsExt as _;
@@ -454,6 +527,91 @@ fn run_within(mut case: Case) -> Option<(Case, String)> {
         let _ = done.send((case, line));
     });
     answer.recv_timeout(std::time::Duration::from_secs(10)).ok()
+}
+
+/// The step cut short after two seconds, with `level` held on `name`: how long it
+/// took, its line, what is left in the folder, and the texts written to PATH.
+fn cut_short(name: &str, level: u32) -> (Duration, String, Vec<String>, Vec<String>) {
+    let Case {
+        _root,
+        own,
+        old,
+        mut device,
+        ..
+    } = case();
+    let _held = Oplock::on(&old.join(name), level);
+    let written = device.written.clone();
+    let started = Instant::now();
+    let line = within(Duration::from_secs(2), move |say| {
+        clean_older_folders(&mut device, &own, say);
+    });
+    let took = started.elapsed();
+    let written = written.lock().unwrap().clone();
+    (took, line.join("; "), names_in(&old), written)
+}
+
+/// A file whose holder never answers holds nothing up but the step, and that for
+/// its bound. Read for its signature, the folder has not proved itself: nothing
+/// goes. Held against its deletion, the entry is behind the new one already, and
+/// `roomlerd.exe` is there to prove the folder to the next update.
+#[test]
+fn a_holder_that_never_answers_costs_the_bound_and_no_more() {
+    let short = "not done within 2 s";
+    let again = "the next update looks again";
+    let (took, line, left, written) = cut_short("roomlerd.exe", Oplock::EXCLUSIVE);
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert!(line.contains(short) && line.ends_with(again), "{line}");
+    assert!(line.contains("Стара Roomler"), "{line}");
+    assert_eq!((left.len(), written.len()), (PACKAGE.len(), 0), "{line}");
+
+    let (took, line, left, written) = cut_short("msvcp140.dll", Oplock::SHARED);
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert!(line.contains(short) && line.ends_with(again), "{line}");
+    assert!(left.iter().any(|name| name == DAEMON), "{left:?}");
+    assert!(!left.iter().any(|name| name == "wintun.dll"), "{left:?}");
+    assert_eq!(written.len(), 1, "{written:?}");
+    assert!(written[0].ends_with("Стара Roomler\\"), "{written:?}");
+
+    // The look before the first deletion waits for nobody.
+    let (took, line, left, written) = cut_short("wintun.dll", Oplock::EXCLUSIVE);
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(
+        line.contains("wintun.dll in it cannot be deleted now"),
+        "{line}"
+    );
+    assert_eq!((left.len(), written.len()), (PACKAGE.len(), 1), "{line}");
+}
+
+/// The step ends by itself: its lines, all of them, and at once.
+#[test]
+fn a_step_that_ends_is_not_waited_for() {
+    let started = Instant::now();
+    let lines = within(Duration::from_secs(600), |say| {
+        say(Said::At("one".into()));
+        say(Said::Line("first".into()));
+        say(Said::Line("second".into()));
+    });
+    assert_eq!(lines, ["first", "second"]);
+    let lines = within(Duration::from_secs(600), |say| {
+        say(Said::At("one".into()));
+        panic!("a fault of the step's own");
+    });
+    assert_eq!(lines, ["one: the step failed; the next update looks again"]);
+    assert!(started.elapsed() < Duration::from_secs(60));
+}
+
+/// Windows Installer waits for the launcher, so the launcher's bound is the
+/// longer one: the step's, and half a minute for its start and its end.
+#[test]
+fn the_launcher_waits_a_little_longer_than_the_step() {
+    let launcher = include_str!("../../roomlerdw/src/ends.rs");
+    let secs = (BOUND + Duration::from_secs(30)).as_secs();
+    for want in [
+        format!("pub const OLD_FOLDER_BOUND: Duration = Duration::from_secs({secs});"),
+        "pub const OLD_FOLDER_STEP: &str = \"clean-old-folder\";".into(),
+    ] {
+        assert!(launcher.contains(&want), "{want}");
+    }
 }
 
 /// What the person put there is judged by its name. It is not opened: that

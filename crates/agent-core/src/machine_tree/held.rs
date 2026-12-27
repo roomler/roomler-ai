@@ -89,6 +89,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -325,9 +326,21 @@ pub struct HeldEntry {
     pub is_dir: bool,
     /// A junction or a symbolic link (any reparse point).
     pub is_link: bool,
+    /// Its content is on this disk ([`content_is_here`]).
+    pub is_here: bool,
     pub len: u64,
     /// The last write, in seconds since the Unix epoch.
     pub modified_unix: i64,
+}
+
+/// #5330 — is the content of a file with these attributes on this disk? Windows
+/// fetches that of a cloud client's file, or an archive's, for whoever opens or
+/// reads it.
+fn content_is_here(attributes: u32) -> bool {
+    const ELSEWHERE: u32 = FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    attributes & ELSEWHERE == 0
 }
 
 /// What [`HeldPath::remove_tree`] did.
@@ -645,6 +658,11 @@ impl HeldPath {
     /// This folder's final path, as checked.
     pub fn path(&self) -> &Path {
         &self.folder.path
+    }
+
+    /// The folder's own number on its volume, whatever name led to it.
+    pub fn id(&self) -> Result<FileId, Refusal> {
+        id_of(&self.folder.entry.file).map_err(|e| self.refuse(Why::Io(e)))
     }
 
     /// The leaf was there, SYSTEM's or Administrators', and this walk sealed
@@ -2053,6 +2071,7 @@ fn list(dir: &File) -> std::io::Result<Vec<HeldEntry>> {
                     id: FileId(entry.FileId.Identifier),
                     is_dir: entry.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
                     is_link: entry.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+                    is_here: content_is_here(entry.FileAttributes),
                     len: entry.EndOfFile.max(0) as u64,
                     modified_unix: (entry.LastWriteTime - WINDOWS_TO_UNIX_100NS) / 10_000_000,
                 });

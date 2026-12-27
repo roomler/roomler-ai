@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{Below, HeldPath, Seal, Why};
+use super::{Below, HeldPath, Seal, Why, content_is_here};
 use crate::machine_tree::test_support::{
     between_check_and_use, elevated_or_skip, icacls, junction, local_guest, owner, protected,
     same_account, sddl, sealed,
@@ -258,6 +258,43 @@ fn short_path(path: &Path) -> PathBuf {
     } as usize;
     assert!(n > 0 && n < buf.len(), "GetShortPathNameW");
     PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]))
+}
+
+/// #5330 — each of the three attributes says that a file's content is elsewhere,
+/// and a listing says it of the file, without opening it. Of the three only
+/// "offline" can be set by hand; the others are a cloud client's.
+#[test]
+fn a_listing_says_whose_content_is_not_on_this_disk() {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW,
+    };
+    for here in [0, FILE_ATTRIBUTE_NORMAL, 0x20, 0x8_0020, 0x10_0020] {
+        assert!(content_is_here(here), "{here:#x}");
+    }
+    for elsewhere in [0x1000, 0x4_0000, 0x40_0000] {
+        assert!(!content_is_here(elsewhere | 0x20), "{elsewhere:#x}");
+    }
+    let root = tempfile::tempdir().unwrap();
+    for name in ["here.txt", "away.txt"] {
+        std::fs::write(root.path().join(name), name).unwrap();
+    }
+    let away = root.path().join("away.txt");
+    let away: Vec<u16> = away.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: a NUL-terminated name that outlives the call.
+    let set = unsafe { SetFileAttributesW(away.as_ptr(), FILE_ATTRIBUTE_OFFLINE) };
+    assert_ne!(set, 0);
+    let mut listed: Vec<(String, bool)> = base_of(root.path())
+        .entries()
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.name, e.is_here))
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [("away.txt".to_string(), false), ("here.txt".into(), true)]
+    );
 }
 
 /// #5131 — one certain file is removed, and nothing else that is at its name by
