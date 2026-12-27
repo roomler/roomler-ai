@@ -2,7 +2,7 @@
 // Copyright (C) 2026 G ROX EOOD
 //! Background work a module declares; the host schedules it.
 //!
-//! The server runs its startup maintenance (stale-call reset, thread
+//! The server runs its startup maintenance (managed roles, thread
 //! migration, orphan sweeps) behind a 120 s Mongo lease so exactly one pod
 //! does it. A module declares its work in two shapes here and never touches
 //! the lease or the runtime itself — the host owns both: an `AtStartup` job

@@ -230,13 +230,13 @@ async fn main() -> anyhow::Result<()> {
     // module contributes nothing here either.
     roomler_ai_db::indexes::apply_index_sets(&db, &app_state.modules.index_sets()).await?;
 
-    // S6 — leader-gate the startup maintenance below: one pod runs it, not two
-    // at once. Who is alive the lease does not say: that a start leaves the
-    // calls of a living pod is the job's own rule (#5328). A short Mongo lease
+    // S6 — leader-gate the startup maintenance below (the managed roles, the
+    // threads' metadata, the modules' leader-gated jobs). A short Mongo lease
     // elects exactly one maintenance runner per window: the filtered upsert
     // succeeds for one pod (fresh insert, or expired-lease takeover) and fails
-    // with a duplicate-key / zero-match for everyone else. A skipped reset is
-    // healed by the media:join get-or-create belt in ws/handler.rs.
+    // with a duplicate-key / zero-match for everyone else. It does not say who
+    // is alive, so the calls in progress are no part of this (#5328): each pod
+    // sweeps them by the process records (`conference::maintenance`).
     let startup_leader = {
         let locks = db.collection::<bson::Document>("locks");
         let now = bson::DateTime::now();
@@ -257,13 +257,13 @@ async fn main() -> anyhow::Result<()> {
     };
     if !startup_leader {
         info!(
-            "Startup maintenance lease held elsewhere — skipping stale-call reset + thread migration"
+            "Startup maintenance lease held elsewhere — skipping role reconcile + thread migration"
         );
     }
 
-    // FR-69 P4 — the modules' startup jobs under the same lease: the
-    // stale-call reset (the calls nobody carries) is
-    // conference's leader-gated job now. A failing job is logged, not fatal —
+    // FR-69 P4 — the modules' startup jobs, the leader-gated ones under the
+    // same lease: conference sweeps the calls that pods which are gone left
+    // behind, on every pod. A failing job is logged, not fatal —
     // exactly what the inline block did with its `.ok()`.
     app_state.modules.run_startup_jobs(startup_leader).await;
     // #4448 — and their periodic jobs, on this pod's runtime until the

@@ -590,7 +590,7 @@ async fn a_roll_after_a_pods_start_tells_no_one() {
     let rid = &tenant.rooms[0].id;
     let (admin, member) = (&tenant.admin.access_token, &tenant.member.access_token);
     let (old_a, old_m) = an_hour_long_call(&app, tid, rid, admin, member).await;
-    roomler_ai_mod_conference::maintenance::stale_call_reset(conference(&app))
+    roomler_ai_mod_conference::maintenance::sweep_calls(conference(&app))
         .await
         .unwrap();
 

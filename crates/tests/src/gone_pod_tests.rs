@@ -12,9 +12,11 @@
 
 use bson::{Bson, DateTime, Document, doc, oid::ObjectId};
 use futures::StreamExt;
+use roomler_ai_mod_conference::maintenance;
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::cluster_tests::{conf, next_media_msg, send_media};
 use crate::fixtures::redis_blackout::RedisBlackout;
 use crate::fixtures::test_app::TestApp;
 
@@ -824,10 +826,6 @@ async fn a_live_pod_is_not_gone_right_after_both_stores_were_away() {
 
 // ── #5328: a pod that starts, and the calls that go on ──────────
 
-fn conf(app: &TestApp) -> &roomler_ai_mod_conference::ConferenceState {
-    crate::cluster_tests::conf(app)
-}
-
 async fn room(app: &TestApp, rid: &str) -> Document {
     app.db
         .collection::<Document>("rooms")
@@ -967,9 +965,7 @@ async fn a_call_of_a_pod_that_died_seconds_ago_is_ended_by_a_later_sweep() {
         )
         .await
         .unwrap();
-    roomler_ai_mod_conference::maintenance::end_call_sessions_of_gone_pods(conf(&app))
-        .await
-        .unwrap();
+    maintenance::sweep_calls(conf(&app)).await.unwrap();
     assert_eq!(room_call(&app, rid).await, ("ended".to_string(), 0));
 }
 
@@ -1011,9 +1007,10 @@ async fn a_roll_of_the_pod_everybody_is_on_keeps_their_call() {
 }
 
 /// A session with no connection id (an older client's join) names no
-/// process, so no sweep ends it. A start ends its call when every process
+/// process, so it does not end with one. Its call ends when every process
 /// that runs began after the session: the socket it belonged to is gone.
-/// While one runs that was there before it, the person may be on that one.
+/// While one runs that was there before it, the person may be on that one,
+/// and for a minute after it stopped they may be on their way back.
 #[tokio::test]
 async fn a_session_without_a_connection_holds_its_call_while_an_older_pod_runs() {
     let (alive, starting) = TestApp::spawn_pair(|_| {}).await;
@@ -1036,9 +1033,22 @@ async fn a_session_without_a_connection_holds_its_call_while_an_older_pod_runs()
         "the person may be on the pod that ran all the time"
     );
 
+    // That pod starts anew. A third one, there before them too, stopped a
+    // moment ago: whoever was on it is dialing. Two minutes on nobody has.
     process_began(&alive, MINUTE).await;
-    starting.state.modules.run_startup_jobs(true).await;
-    assert_eq!(room_call(&alive, rid).await, ("ended".to_string(), 0));
+    process(&alive, &a_pod("pod-went"), SLOW, began, ago(5_000)).await;
+    for (stopped, then) in [(5_000, "in_progress"), (2 * MINUTE, "ended")] {
+        let at = doc! { "stopped_at": ago(stopped), "seen_at": ago(stopped) };
+        alive
+            .db
+            .collection::<Document>("pod_processes")
+            .update_one(doc! { "_id": SLOW }, doc! { "$set": at })
+            .await
+            .unwrap();
+        starting.state.modules.run_startup_jobs(true).await;
+        let now = room_call(&alive, rid).await.0;
+        assert_eq!(now, then, "the third pod stopped {stopped} ms ago");
+    }
     assert_eq!(open_sessions(&alive, rid).await, 0);
     let record = call_record(&alive, rid).await;
     assert_eq!(record.get_str("end_reason"), Ok("stale_reset"), "{record}");
@@ -1076,22 +1086,34 @@ async fn a_call_whose_media_a_living_pod_serves_is_left_alone() {
         directory.claim_lww(&key, &token).await.unwrap();
     }
 
+    // Its own, whose claim Redis has lost for the moment.
+    let own = crate::cluster_tests::start_call_in_new_room(&starting, &tenant, "own").await;
+    call_began(&alive, &own, HOUR).await;
+    let key = roomler_ai_api::cluster::directory::media_key(&own);
+    let claim = directory.get(&key).await.unwrap().expect("its claim");
+    assert!(directory.release(&key, &claim).await.unwrap());
+
     starting.state.modules.run_startup_jobs(true).await;
 
+    assert_eq!(room_call(&alive, &own).await.0, "in_progress", "its own");
     assert_eq!(room_call(&alive, served).await.0, "in_progress");
     assert_eq!(room_call(&alive, dead).await.0, "ended", "a gone process");
     assert_eq!(room_call(&alive, mine).await.0, "ended", "this pod before");
 }
 
 /// Redis does not answer, so nothing says who serves a call: a start ends
-/// none that may be alive. Redis answers again, and the next start does.
+/// none that may be alive. It is not left there for good: each minute's run
+/// asks again, and ends the call once Redis answers. By then this pod may
+/// have a person of its own on a session without a connection id, whose call
+/// stays.
 #[tokio::test]
-async fn a_redis_that_does_not_answer_ends_no_call() {
+async fn a_call_a_silent_redis_left_is_ended_by_a_later_run() {
     let fwd = RedisBlackout::start(&crate::fixtures::redis_blackout::test_redis_url()).await;
     let app = TestApp::spawn_with_settings(|s| s.redis.url = fwd.url_for(&s.redis.url)).await;
     let tenant = app.seed_tenant("bootsilent").await;
     let (tid, rid) = (&tenant.tenant_id, &tenant.rooms[0].id);
-    call(&app, tid, rid, &tenant.admin.access_token, "start", None).await;
+    let admin = &tenant.admin.access_token;
+    call(&app, tid, rid, admin, "start", None).await;
     call_began(&app, rid, HOUR).await;
     nobody_serves(&app, rid).await;
 
@@ -1100,12 +1122,186 @@ async fn a_redis_that_does_not_answer_ends_no_call() {
     assert_eq!(room_call(&app, rid).await.0, "in_progress");
 
     fwd.pass();
+    let here = crate::cluster_tests::start_call_in_new_room(&app, &tenant, "Here").await;
+    call(&app, tid, &here, admin, "join", None).await;
+    call_began(&app, &here, HOUR).await;
+    nobody_serves(&app, &here).await;
+    process_began(&app, 2 * HOUR).await;
     let until = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     while room_call(&app, rid).await.0 != "ended" {
         assert!(tokio::time::Instant::now() < until, "the call never ended");
-        app.state.modules.run_startup_jobs(true).await;
+        let _ = maintenance::sweep_calls(conf(&app)).await;
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
+    maintenance::sweep_calls(conf(&app)).await.unwrap();
+    assert_eq!(room_call(&app, &here).await.0, "in_progress");
+}
+
+/// The last leaves of a call ran as its pod stopped and the end did not: the
+/// room has been empty for seconds, and its pages dial again. The call waits
+/// for them. Nobody comes, and a run after the minute ends it.
+#[tokio::test]
+async fn a_call_that_emptied_seconds_ago_waits_for_its_pages() {
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("bootempty").await;
+    let (tid, rid) = (&tenant.tenant_id, &tenant.rooms[0].id);
+    let admin = &tenant.admin.access_token;
+    let id = connection_of(SLOW, 1);
+    call(&app, tid, rid, admin, "start", None).await;
+    call(&app, tid, rid, admin, "join", Some(&id)).await;
+    call_began(&app, rid, HOUR).await;
+    nobody_serves(&app, rid).await;
+    for (left, then) in [(5_000, "in_progress"), (2 * MINUTE, "ended")] {
+        app.db
+            .collection::<Document>("room_members")
+            .update_one(
+                doc! { "room_id": oid(rid), "sessions.connection_id": &id },
+                doc! { "$set": { "sessions.$.left_at": ago(left) } },
+            )
+            .await
+            .unwrap();
+        app.state.modules.run_startup_jobs(true).await;
+        assert_eq!(room_call(&app, rid).await.0, then, "empty for {left} ms");
+    }
+}
+
+/// The pod that takes the place of `stopped`: same name, same database, a
+/// process of its own. It sweeps before it listens, with the lease.
+async fn successor(stopped: &TestApp) -> TestApp {
+    let (name, pod) = (stopped.db.name().to_string(), &stopped.state.pod.pod_id);
+    let next = TestApp::spawn_with_settings(|s| {
+        s.database.name = name;
+        s.app.pod_id = Some(pod.clone());
+    })
+    .await;
+    next.state.modules.run_startup_jobs(true).await;
+    next
+}
+
+/// The process of `app` stopped `ms` ago.
+async fn stopped_since(app: &TestApp, ms: i64) {
+    app.db
+        .collection::<Document>("pod_processes")
+        .update_one(
+            doc! { "_id": &app.state.pod.epoch },
+            doc! { "$set": { "stopped_at": ago(ms) } },
+        )
+        .await
+        .unwrap();
+}
+
+/// The usual roll: both pods are replaced, one after the other, and the
+/// people of each are back within a minute. It is one call throughout, with
+/// two people in it, though each has two sessions open until the sweep ends
+/// the one of the pod that went.
+#[tokio::test]
+async fn a_roll_of_both_pods_keeps_the_call_and_counts_nobody_twice() {
+    let (old1, old2) = TestApp::spawn_pair(|_| {}).await;
+    let tenant = old1.seed_tenant("rollboth").await;
+    let (tid, rid) = (&tenant.tenant_id, &tenant.rooms[0].id);
+    let (admin, member) = (&tenant.admin.access_token, &tenant.member.access_token);
+    room_join(&old1, tid, rid, member).await;
+    let (_a, a1) = connect(&old1, admin).await;
+    let (_m, m1) = connect(&old2, member).await;
+    call(&old1, tid, rid, admin, "start", None).await;
+    call(&old1, tid, rid, admin, "join", Some(&a1)).await;
+    call(&old2, tid, rid, member, "join", Some(&m1)).await;
+    call_began(&old1, rid, HOUR).await;
+    let one_call = room(&old1, rid).await.get_object_id("current_call_id").ok();
+    assert!(one_call.is_some());
+    let still_that_call = async |app: &TestApp, when: &str| {
+        assert_eq!(
+            room_call(app, rid).await,
+            ("in_progress".to_string(), 2),
+            "{when}"
+        );
+        let now = room(app, rid).await.get_object_id("current_call_id").ok();
+        assert_eq!(now, one_call, "{when}: another call");
+    };
+
+    roomler_ai_api::state::shutdown_cleanup(&old1.state).await;
+    stopped_since(&old1, 50_000).await;
+    let new1 = successor(&old1).await;
+    still_that_call(&new1, "the first pod started").await;
+    let (mut a, a2) = connect(&new1, admin).await;
+    call(&new1, tid, rid, admin, "start", None).await;
+    call(&new1, tid, rid, admin, "join", Some(&a2)).await;
+    still_that_call(&new1, "the first person is back").await;
+
+    roomler_ai_api::state::shutdown_cleanup(&old2.state).await;
+    stopped_since(&old2, 50_000).await;
+    let new2 = successor(&old2).await;
+    still_that_call(&new2, "the second pod started").await;
+    let (mut m, m2) = connect(&new2, member).await;
+    call(&new2, tid, rid, member, "start", None).await;
+    call(&new2, tid, rid, member, "join", Some(&m2)).await;
+    still_that_call(&new2, "the second person is back").await;
+
+    stopped_since(&old1, 2 * MINUTE).await;
+    stopped_since(&old2, 2 * MINUTE).await;
+    let (one, two) = tokio::join!(
+        maintenance::sweep_calls(conf(&new1)),
+        maintenance::sweep_calls(conf(&new2)),
+    );
+    one.and(two).unwrap();
+    still_that_call(&new1, "the old sessions ended").await;
+    for (id, open) in [(&a1, false), (&m1, false), (&a2, true), (&m2, true)] {
+        let s = session(&new1, rid, id).await;
+        assert_eq!(s.get_datetime("left_at").is_err(), open, "{s}");
+    }
+    for page in [&mut a, &mut m] {
+        let heard = room_frames(page, 1_000).await;
+        assert!(
+            !heard
+                .iter()
+                .any(|t| t == "room:call_started" || t == "room:call_ended"),
+            "a page heard {heard:?}"
+        );
+    }
+}
+
+/// The pod went and its person does not come back. For the minute until the
+/// sweep the call stands in the room list, with them counted. Whoever joins
+/// it meanwhile is in a call that works, and stays in it when the sweep takes
+/// the other one out.
+#[tokio::test]
+async fn a_call_nobody_came_back_to_can_be_joined_until_it_ends() {
+    let (app, stopping) = TestApp::spawn_pair(|_| {}).await;
+    let tenant = app.seed_tenant("rollnobody").await;
+    let (tid, rid) = (&tenant.tenant_id, &tenant.rooms[0].id);
+    let (admin, member) = (&tenant.admin.access_token, &tenant.member.access_token);
+    room_join(&app, tid, rid, member).await;
+    let (_page, gone) = connect(&stopping, admin).await;
+    call(&stopping, tid, rid, admin, "start", None).await;
+    call(&stopping, tid, rid, admin, "join", Some(&gone)).await;
+    call_began(&app, rid, HOUR).await;
+    roomler_ai_api::state::shutdown_cleanup(&stopping.state).await;
+    let next = successor(&stopping).await;
+    assert_eq!(room_call(&app, rid).await, ("in_progress".to_string(), 1));
+
+    let (mut page, id) = connect(&app, member).await;
+    call(&app, tid, rid, member, "start", None).await;
+    call(&app, tid, rid, member, "join", Some(&id)).await;
+    send_media(&mut page, "media:join", rid).await;
+    for answer in ["media:router_capabilities", "media:transport_created"] {
+        assert_eq!(next_media_msg(&mut page).await["type"], answer);
+    }
+    assert_eq!(room_call(&app, rid).await, ("in_progress".to_string(), 2));
+
+    stopped_since(&stopping, 2 * MINUTE).await;
+    maintenance::sweep_calls(conf(&next)).await.unwrap();
+    assert_eq!(room_call(&app, rid).await, ("in_progress".to_string(), 1));
+    assert!(
+        session(&app, rid, &id)
+            .await
+            .get_datetime("left_at")
+            .is_err()
+    );
+    assert_eq!(
+        conf(&app).room_manager.get_connection_room(&id),
+        Some(oid(rid)),
+        "their seat"
+    );
 }
 
 /// A call that began this moment has nobody in it yet, and its media may not

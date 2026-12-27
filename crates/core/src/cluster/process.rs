@@ -233,23 +233,33 @@ async fn ask(core: &Core, epoch: &str, last_seen: &DateTime) {
     }
 }
 
-/// When the oldest of the other processes that run, or may, began (#5328): a
-/// socket opened before that is on none of them.
-pub async fn others_began(core: &Core) -> Result<Option<DateTime>, mongodb::error::Error> {
-    let not_stopped: Vec<Document> = records(core)
-        .find(doc! { "_id": { "$ne": &core.pod.epoch }, "stopped_at": Bson::Null })
+/// When the oldest process that runs, or may, began, this one included
+/// (#5328): a socket opened before that is on none of them. One that went
+/// less than `back_within` ago counts too: its pages are on their way back.
+pub async fn oldest_began(
+    core: &Core,
+    back_within: Duration,
+) -> Result<Option<DateTime>, mongodb::error::Error> {
+    let on_record: Vec<Document> = records(core)
+        .find(doc! {})
         .projection(doc! { "started_at": 1 })
         .await?
         .try_collect()
         .await?;
-    let began: HashMap<&str, DateTime> = not_stopped
+    let began: HashMap<String, DateTime> = on_record
         .iter()
-        .filter_map(|r| Some((r.get_str("_id").ok()?, *r.get_datetime("started_at").ok()?)))
+        .filter_map(|r| {
+            let epoch = r.get_str("_id").ok()?.to_string();
+            Some((epoch, *r.get_datetime("started_at").ok()?))
+        })
         .collect();
-    let lives = lives(core, began.keys().map(|epoch| epoch.to_string()).collect()).await?;
+    let lives = lives(core, began.keys().cloned().collect()).await?;
     Ok(began
         .into_iter()
-        .filter(|(epoch, _)| !matches!(lives.get(*epoch), Some(Life::Gone { .. })))
+        .filter(|(epoch, _)| match lives.get(epoch) {
+            Some(Life::Gone { silent, .. }) => *silent < back_within,
+            _ => true,
+        })
         .map(|(_, began)| began)
         .min())
 }
