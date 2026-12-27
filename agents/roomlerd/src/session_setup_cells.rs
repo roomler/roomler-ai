@@ -474,13 +474,13 @@ async fn offered(
 /// The lines logged on this thread while it lives. The loop fixture's runtime
 /// polls every task it spawns on this thread, so the loop's lines land here
 /// too. Through the one capture helper (#3403).
-struct Logged {
+pub(crate) struct Logged {
     log: roomler_log_capture::Captured,
     _scope: roomler_log_capture::Scope,
 }
 
 impl Logged {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let log = roomler_log_capture::Captured::default();
         let subscriber = roomler_log_capture::fmt(log.clone())
             .with_target(false)
@@ -492,7 +492,7 @@ impl Logged {
         }
     }
 
-    fn lines_with(&self, needle: &str) -> Vec<String> {
+    pub(crate) fn lines_with(&self, needle: &str) -> Vec<String> {
         self.log
             .text()
             .lines()

@@ -10728,6 +10728,11 @@ where
     })
 }
 
+/// #5369 — the order to stop while the loop connects, through [`run`].
+#[cfg(test)]
+#[path = "stop_dial_cells.rs"]
+mod stop_dial_cells;
+
 #[cfg(test)]
 mod tests {
     use super::*;
