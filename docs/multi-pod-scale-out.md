@@ -141,9 +141,9 @@ rejected there is NO data plane crossing pods), keyspace notifications
   (`ws/handler.rs` media:join): local room ⇒ serve; else GET the claim ⇒
   absent ⇒ Mongo `in_progress` check ⇒ `SET NX` (winner creates, loser
   routes); foreign owner ⇒ route; self-with-stale-epoch ⇒ release +
-  re-claim (race-free owner-restart healing). Owner death: claim released
-  by graceful shutdown (zero window on deploys) or ≤30 s TTL (crash) ⇒
-  participants' ICE fails ⇒ UI rejoins ⇒ fresh claim on a live pod. Claim
+  re-claim (race-free owner-restart healing). Owner death: a graceful shutdown releases
+  the claim, then tells the participants on other pods, who rejoin ([real-time.md](real-time.md#a-pod-that-stops-gives-its-calls-away-5325));
+  a crash leaves the ≤30 s TTL and tells nobody. The next join claims on a live pod. Claim
   CONFLICT (possible only after a Redis outage window) ⇒ the claim-loser
   folds its island and pushes a rejoin. The old belt is retained SOLELY as
   the Redis-down fallback, logged + counted.
@@ -199,7 +199,7 @@ bounded passive staleness; (4) pod-alive → advisory only.
 | Agent WS | socket breaks ⇒ agent redials; LWW re-register | that pod's rc sessions end (P2P media freezes → controller reconnect), except those FR-138 keeps: a live session on `direct` or `turn` whose device is in the resume scope with its switch on goes on peer to peer and is claimed back on the pod the redial reaches, about 3 s later in the field ([below](#a-live-rc-session-through-its-pods-death-fr-138)); listing stale ≤90 s |
 | Tunnel session | **data plane survives outright** (P2P); new opens rehome | bookkeeping blip only |
 | DERP peer | reconnect loop; the tenant pin answers 502 until the replacement listens, with no failover to the survivor. `ws_flat_redial` (default OFF) redials that 502 flat instead of climbing the ladder (FR-28) | ~3.4 s of WG loss since the image pre-pull (p50 over eight promotes to 2026-11-16, FR-28), and ~2.1 s with `ws_flat_redial` on (p50 over 8 sockets on two hosts, two promotes of 2026-11-21, FR-28's AC3), against ~7.6 s over 14 rolls in October: a replacement starts 2 s after its SIGTERM instead of 5–6 s, and a whole roll takes 25 s instead of 33.9 s; corp pairs re-handshake |
-| Media room | claim gone (graceful: zero window; crash: ≤30 s TTL) ⇒ rejoin claims a live pod | one conference, ≤30 s gap on crash |
+| Media room | claim gone (graceful: zero window, and the people on other pods are told; crash: ≤30 s TTL, and they are not) ⇒ rejoin claims a live pod | one conference, ≤30 s gap on crash |
 
 **Redis-down degradation (hard requirement)**: directory ops fail soft to
 "no record" ⇒ rc/tunnel answer pod-local (= today), rehome/nudge
@@ -440,7 +440,7 @@ Why 3 s, for both:
   Redis that does not answer, not on one that is busy.
 - The callers that keep a shorter bound of their own keep it, and it fires first: the bus deadline
   (`RPC_DEADLINE`, 2 s, `crates/core/src/cluster/bus.rs:42`), `CLAIM_RELEASE_BOUND` (2 s,
-  `crates/modules/conference/src/media_cluster.rs:497`), the 200 ms and 250 ms reads of a listing
+  `crates/modules/conference/src/media_cluster.rs:521`), the 200 ms and 250 ms reads of a listing
   or a route, and the 2 s read of `close-dead`. What they do is as it was.
 - The room delete's `ROOM_REMOVED_BOUND` (5 s, `crates/modules/chat/src/room.rs:351`) bounds
   several commands in a row. One that gets no answer now fails inside it, at 3 s.
@@ -462,7 +462,7 @@ whatever its cause, and what heals a write applied behind a lost reply, or one t
 | OAuth attribution (`crates/core/src/attribution.rs:298`, `:313`) | SET EX 600; GET + DEL in MULTI | own 250 ms bound first; sign-in goes on without it | the take: **lasting**, that sign-up is not attributed |
 | Relay allowance (`crates/modules/network/src/relay_allowance.rs:260`, `:265`, `:282`) | DEL, SET EX 900, GET | a failed read is an empty set: throttles lift (fails open, as the code intends) | the previous set until the next job (300 s) |
 | Ownership directory (`crates/core/src/cluster/directory.rs`) | GET, SET (NX) EX, Lua refresh and release, SCAN | "no record": rc and tunnels answer pod-local, media serves the join here (the belt) | records are re-asserted within one beat or end by TTL |
-| Media claim-or-route (`crates/modules/conference/src/media_cluster.rs:62`, `:230`, `:640`) | GET, Lua claim and refresh, bus requests | a join whose claim cannot be read is served here (the belt), and the orphan pass folds it ≤ 10 s after Redis answers; a media command whose bus request Redis lost leaves the owner's record as it is, and the person is told that the conference server did not answer; only a deadline, with Redis answering, prunes it (#4062); a member's removal whose claim read fails counts the room as this pod's, closes nothing here and reports 0 seats, and the serving pod's seat check ends the seat once the room guard refuses it, within 40 s (`crates/modules/conference/src/revoke.rs:322`) | the claim's 30 s TTL |
+| Media claim-or-route (`crates/modules/conference/src/media_cluster.rs:65`, `:240`, `:674`) | GET, Lua claim and refresh, bus requests | a join whose claim cannot be read is served here (the belt), and the orphan pass folds it ≤ 10 s after Redis answers; a media command whose bus request Redis lost leaves the owner's record as it is, and the person is told that the conference server did not answer; only a deadline, with Redis answering, prunes it (#4062); a member's removal whose claim read fails counts the room as this pod's, closes nothing here and reports 0 seats, and the serving pod's seat check ends the seat once the room guard refuses it, within 40 s (`crates/modules/conference/src/revoke.rs:322`) | the claim's 30 s TTL |
 | DERP registration (`crates/modules/network/src/derp_cluster.rs:72`, `:380`) | Lua LWW claim, SADD, convergence reads | the registration keeps its token whatever the claim answered, and its socket goes on; `finish_registration` writes what the error left owed once Redis answers, 1 s apart doubling to 30 s: the record by `claim_if_newer`, which never takes it from a later registration, and which is released again by its token when the registration ended while the claim was in flight (`keep_late_claim`); the index member; a convergence sweep (measured: settled 9.2 s after Redis answered). After an outage longer than the records' 90 s, a sweep keeps the members this pod serves, and each heartbeat writes a registration's record and its member (`beat_registration`, #4062), which also brings back one the other pod's sweep dropped (≤ 30 s) | the record holds this registration's own token: the heartbeat refreshes it |
 | Tunnel ownership record (`crates/modules/network/src/tunnel.rs:1260-1275`) | Lua LWW claim | the session keeps its token whatever the claim answered; the 30 s heartbeat re-sets an absent record (`refresh_if_mine`, `crates/modules/network/src/lib.rs:442-453`); only the split-evidence probe reads it | the record holds the session's own token: the heartbeat refreshes it |
 | Pod bus (`bus.rs:233`, `:336`) | PUBLISH | a request fails before its deadline starts; a lost reply is a deadline at the requester | handlers are idempotent |
@@ -473,7 +473,7 @@ whatever its cause, and what heals a write applied behind a lost reply, or one t
 Paths that wait more than one bound, because they await Redis once per item: a call start (two
 commands per member, `notify.rs:270`), a post with mentions (two per mention), a member's removal
 (per call room), the agent hello's resume claims (per claimed session), the heartbeats and refresh
-passes (per record), and the shutdown release loops (per record, with no overall bound). Each step
+passes (per record), and the shutdown release loops (per record, with no overall bound; the media rooms', 2 s for all). Each step
 is bounded; the sum is k × 3 s.
 
 #### The subscriptions (#3952)
