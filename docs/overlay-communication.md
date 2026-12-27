@@ -1902,7 +1902,7 @@ name, and waited on it.
 
 Now the kernel puts it back itself. At the bring-up the daemon sets
 `keep_addr_on_down` (Linux 4.6) for its own interface (`keep_v6_over_a_down`,
-`crates/tunnel-core/src/overlay/tun.rs:13146`). There is no event to hear and no
+`crates/tunnel-core/src/overlay/tun.rs:13280`). There is no event to hear and no
 timer, so two quick downs and ups are not missed either.
 
 | Gone while the link is down | Put back when it is up again by |
@@ -1915,7 +1915,7 @@ The IPv4 address and the MTU stay through it.
 
 | | On the host |
 |---|---|
-| Written | `/proc/sys/net/ipv6/conf/<interface>/keep_addr_on_down`, from 0 to 1, once a device. The name is the kernel's answer for the daemon's own TUN descriptor (`ask_to_keep_v6`, `tun.rs:13162`) |
+| Written | `/proc/sys/net/ipv6/conf/<interface>/keep_addr_on_down`, from 0 to 1, once a device. The name is the kernel's answer for the daemon's own TUN descriptor (`ask_to_keep_v6`, `tun.rs:13296`) |
 | Taken back at a stop | nothing is left to take back: the value goes with the interface, and the interface with the daemon, after a crash too |
 | Never touched | `all`, `default`, and any other interface. A value that is not 0, which is an administrator's |
 
