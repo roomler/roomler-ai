@@ -142,6 +142,8 @@ struct Connection {
     cancel: Arc<Notify>,
     /// An end fired its cancel.
     ended: bool,
+    /// When it registered.
+    since: Instant,
 }
 
 /// One agent's floor and DERP connections on this pod.
@@ -228,6 +230,7 @@ impl DerpGenerations {
             tx,
             cancel,
             ended: false,
+            since: now,
         });
         Ok(Admitted { id, replaced })
     }
@@ -302,6 +305,26 @@ impl DerpGenerations {
         }
         self.agents
             .remove_if(&(tenant_id, agent_id), |_, agent| agent.idle_at(now));
+    }
+
+    /// #5321 — whether one of the agent's connections that are here at `now`
+    /// registered less than `within` ago. A half-open one, which stands here
+    /// after the agent has lost it, is older than any report about it.
+    pub fn registered_within(
+        &self,
+        agent_id: ObjectId,
+        tenant_id: ObjectId,
+        within: Duration,
+        now: Instant,
+    ) -> bool {
+        self.agents
+            .get(&(tenant_id, agent_id))
+            .is_some_and(|agent| {
+                agent
+                    .connections
+                    .iter()
+                    .any(|connection| now.saturating_duration_since(connection.since) < within)
+            })
     }
 
     /// Whether an end closed the connection `id` (its close line says why).
@@ -552,6 +575,30 @@ mod tests {
             last.in_place(&registry, &cancels),
             "with the rotation off, last-writer-wins as before"
         );
+    }
+
+    /// #5321 — a registration counts as a recent one for its time alone, for its
+    /// own agent, and only while its connection is there.
+    #[test]
+    fn a_registration_is_a_recent_one_for_its_time() {
+        let (agent, tenant) = (ObjectId::new(), ObjectId::new());
+        let (registry, cancels) = maps();
+        let generations = DerpGenerations::new();
+        let within = Duration::from_secs(45);
+        let now = Instant::now();
+        assert!(!generations.registered_within(agent, tenant, within, now));
+        let held = Probe::new(agent, tenant, 1, (ObjectId::new(), [7; 32]));
+        let admitted = generations
+            .admit(&registry, &cancels, held.registration(), true)
+            .expect("the registration");
+        assert!(generations.registered_within(agent, tenant, within, Instant::now()));
+        assert!(!generations.registered_within(ObjectId::new(), tenant, within, now));
+        assert!(
+            !generations.registered_within(agent, tenant, within, Instant::now() + within),
+            "still in place, and no recent one"
+        );
+        generations.release(agent, tenant, admitted.id);
+        assert!(!generations.registered_within(agent, tenant, within, Instant::now()));
     }
 
     /// T23 (FR-155 P1d): in either order, the end of an agent's DERP

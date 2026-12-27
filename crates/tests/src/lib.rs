@@ -324,6 +324,11 @@ mod magic_dns_permission_tests;
 /// take-away is `MANAGE_AGENTS`', through the real route, roles and audit.
 #[cfg(test)]
 mod media_canary_push_tests;
+/// #5325 — a pod that stops in good order gives its calls away: the claim
+/// first, then the word to the people on the other pods, each once, and no
+/// room taken back while it ends.
+#[cfg(test)]
+mod media_handover_tests;
 /// FR-115 P5 — the meeting-length cap: warned at 55, ended at 60, once.
 #[cfg(test)]
 mod meeting_cap_tests;
@@ -475,6 +480,8 @@ mod redis_error_tests;
 mod redis_subscriber_tests;
 #[cfg(test)]
 mod relay_allowance_tests;
+#[cfg(test)]
+mod relay_pin_tests;
 #[cfg(test)]
 mod relay_region_tests;
 #[cfg(test)]
