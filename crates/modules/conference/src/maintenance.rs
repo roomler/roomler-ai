@@ -66,12 +66,20 @@ pub async fn stale_call_reset(state: &ConferenceState) -> anyhow::Result<()> {
 /// with the close time — bounded error ≤ one cycle. Returns
 /// `(calls_closed, member_docs_touched)`.
 pub async fn close_orphaned_call_state(state: &ConferenceState) -> (u64, u64) {
-    let in_progress: Vec<Bson> = state
+    let in_progress = state
         .db
         .collection::<Document>("rooms")
         .distinct("_id", doc! { "conference_status": "in_progress" })
-        .await
-        .unwrap_or_default();
+        .await;
+    // #5332 — a failed read is no empty list: `$nin: []` is every room, and the
+    // two writes below would close every running call. The next cycle asks again.
+    let in_progress: Vec<Bson> = match in_progress {
+        Ok(rooms) => rooms,
+        Err(e) => {
+            warn!(%e, "orphan sweep: the rooms with a call could not be read, nothing is closed");
+            return (0, 0);
+        }
+    };
     let now = DateTime::now();
     let calls = state
         .db
