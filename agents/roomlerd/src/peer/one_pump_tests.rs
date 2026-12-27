@@ -85,20 +85,26 @@ async fn connects() -> Session {
     }
 }
 
-/// Whether a viewer hears why there is no picture. If not: what it heard.
+/// Whether a viewer hears why there is no picture, within 2 s in all. What
+/// else it hears is passed over: the pump tells it from tasks of their own, in
+/// no fixed order. If it is not told: what it heard instead.
 async fn told_why(heard: &mut UnboundedReceiver<String>) -> Result<(), Vec<String>> {
-    match tokio::time::timeout(WHILE_STARTING, heard.recv()).await {
-        Ok(Some(first)) if first.starts_with(r#"{"t":"rc:media-unavailable","#) => Ok(()),
-        Ok(Some(first)) => Err(vec![first]),
-        _ => Err(Vec::new()),
+    let until = tokio::time::Instant::now() + WHILE_STARTING;
+    let mut others = Vec::new();
+    while let Ok(Some(message)) = tokio::time::timeout_at(until, heard.recv()).await {
+        if message.starts_with(r#"{"t":"rc:media-unavailable","#) {
+            return Ok(());
+        }
+        others.push(message);
     }
+    Err(others)
 }
 
 impl Session {
     /// Its viewer hears why there is no picture.
     async fn hears_why(&mut self, who: &str) {
         if let Err(heard) = told_why(&mut self.heard).await {
-            panic!("{who} did not hear why there is no picture, but {heard:?}");
+            panic!("{who} did not hear why there is no picture. It heard: {heard:?}");
         }
     }
 
