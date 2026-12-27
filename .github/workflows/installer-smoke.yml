@@ -3890,8 +3890,8 @@ jobs:
           # SAY so.
           test -x /Applications/Roomler.app/Contents/MacOS/roomler-desktop \
             || { echo "::error::the companion .app is missing"; exit 1; }
-          # LSUIElement is what keeps a menu-bar app out of the Dock; without it
-          # the user gets a Dock tile for something that has no main window.
+          # This reads the bundle's mark, not the running app. The mark counts at the launch only: once
+          # up, the app has a Dock icon (docs/desktop-companion.md §10.11; ci.yml's step of #5339 reads that).
           [ "$(plutil -extract LSUIElement raw /Applications/Roomler.app/Contents/Info.plist)" = "true" ] \
             || { echo "::error::the companion is not marked LSUIElement"; exit 1; }
           # A root daemon opens this app for a person with no LaunchAgent of it
