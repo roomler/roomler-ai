@@ -180,6 +180,10 @@ they copy or start with a call that answers at once, ask again for at most 5 s (
   `agents/roomlerd/src/updater.rs`; a test compares the list with both packages). One that is not there is passed
   over, and a program of the package that runs, as `roomler` and the launcher do, is not in use by that. The 5 s
   are for all of the files together.
+- Per user, an update is put off as well while a file cannot be replaced (`stays_held`, with the same question
+  that `held_files::hold` asks for the installer's steps). The question is part of the same 5 s. A file that was
+  found free once in that time is free, and so is one that the updater has no right to ask for. Per Machine, in
+  its usual folder, the installer's own steps see to such a file.
 - A check asks for them before it downloads anything (`unless_in_use`). The install asks again before it begins,
   and keeps them open until its installer has started (`spawn_update_with_watch`). An update begins with all of
   them, or not at all (`CheckOutcome::PutOff`), and the log names the file: no attempt is recorded then, and the
