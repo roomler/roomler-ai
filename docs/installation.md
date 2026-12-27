@@ -1607,7 +1607,10 @@ flowchart TD
   signature, `LICENSE.txt` and `README.txt` if they name Roomler, the four libraries if no program of somebody
   else's lies in the folder. A file the package did not put there stays, and the folder with it. That goes for
   the desktop app too (`roomler-desktop.exe` and its `.version`), which the daemon fetches beside itself: a folder
-  that a daemon has run from keeps those two files. The new daemon fetches its own.
+  that a daemon has run from keeps those two files. The new daemon fetches its own. Nothing starts the old one any
+  more: the entry that opens the app at sign-in, the shortcut in the Start menu and the task name the new folder, and
+  the daemon looks for the app only beside itself. An old app that is open during the update stays open until it is
+  closed or the person signs out.
 - **What it runs as.** The person, with the person's own rights and no elevation. A folder those rights do not
   reach stays, and so do its files.
 - **The old daemon.** On a self-update it has left before the installer starts. On an update by hand

@@ -240,12 +240,46 @@ function Start-OldDaemon([string]$label) {
   $up
 }
 $null = Start-OldDaemon 'old-3'
+# What the account starts Roomler by, each with the program it names: the app at sign-in,
+# the shortcut in the Start menu, the task, and whatever else of its registry names the
+# folder $other. Windows' own notes of what ran are left out: they start nothing.
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+function Get-SignInEntry { (Get-ItemProperty -LiteralPath $runKey -Name 'Roomler Desktop' -ErrorAction SilentlyContinue).'Roomler Desktop' }
+function Get-Starts([string]$other) {
+  "sign-in: $(Get-SignInEntry)"
+  $shell = New-Object -ComObject WScript.Shell
+  $menu = [Environment]::GetFolderPath('Programs')
+  Get-ChildItem -LiteralPath $menu, ([Environment]::GetFolderPath('Desktop')) -Recurse -Filter '*.lnk' -ErrorAction SilentlyContinue | ForEach-Object {
+    $link = $shell.CreateShortcut($_.FullName)
+    if ("$($_.Name) $($link.TargetPath)" -like '*Roomler*') { "shortcut $($_.Name): $($link.TargetPath) $($link.Arguments)" }
+  }
+  Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like 'Roomler*' } | ForEach-Object { "task $($_.TaskName): $($_.Actions.Execute)" }
+  $key = ''
+  foreach ($line in @(reg query HKCU /s /f $other /d 2>$null)) {
+    if ($line -like 'HKEY_*') { $key = $line; continue }
+    if (-not $line.Trim() -or $line -notlike "*$other*") { continue }
+    $windows = $key -match '\\Software\\(Microsoft|Classes\\Local Settings)\\' -and $key -notmatch '\\CurrentVersion\\(Run|RunOnce|App Paths|Uninstall)'
+    if (-not $windows) { "registry ${key}: $($line.Trim())" }
+  }
+}
 # The desktop app the daemon has fetched by now, running out of the old folder too.
-$app = if (Test-Path -LiteralPath "$f\roomler-desktop.exe") { Start-Process -FilePath "$f\roomler-desktop.exe" -PassThru }
+# The daemon may have opened it already; then this start ends by itself.
+if (Test-Path -LiteralPath "$f\roomler-desktop.exe") { Start-Process -FilePath "$f\roomler-desktop.exe" }
 Start-Sleep -Seconds 10
-function Get-AppState { if (-not $app) { 'was not fetched' } elseif ($app.HasExited) { "ended by itself, with $($app.ExitCode)" } else { "runs, pid $($app.Id)" } }
+function Get-AppState {
+  $runs = @(Get-CimInstance Win32_Process -Filter "Name='roomler-desktop.exe'" -OperationTimeoutSec 60 | Where-Object { $_.ExecutablePath -like "$f\*" })
+  if ($runs) { "runs out of $f, pid $($runs.ProcessId -join ' and ')" } elseif (Test-Path -LiteralPath "$f\roomler-desktop.exe") { 'does not run' } else { 'was not fetched' }
+}
 Write-Host "old-3: beside the package: $((Get-Others $f) -join ', '); the desktop app $(Get-AppState)"
 $others = Get-Others $f; $sums = Get-OthersSums $f
+# The old daemon registers the app at its start once it has fetched it. Without a network
+# it has not, and then this writes the same entry.
+if (-not (Get-SignInEntry)) { Set-ItemProperty -LiteralPath $runKey -Name 'Roomler Desktop' -Value "`"$f\roomler-desktop.exe`" --autostart" }
+$starts = @(Get-Starts $f)
+Write-Host "old-3: what starts Roomler: $($starts -join ' | ')"
+foreach ($kind in 'sign-in', 'shortcut', 'task') {
+  if (-not ($starts -like "$kind*$f\*")) { throw "old-3: no $kind names $f before the update, so this cell proves nothing" }
+}
 if (@($mine.Keys | Where-Object { $others -notcontains $_ })) { throw 'old-3: the files of the person are not there, so this cell proves nothing' }
 Update 'old-3-update' $new
 $up = @(Get-Daemon $f)
@@ -253,7 +287,23 @@ if ($up) { Add-Wrong "old-3-update: $($up.Name -join ' and ') still run out of $
 Test-Clean 'old-3-update' $f $others
 if ((Get-OthersSums $f) -ne $sums) { Add-Wrong "old-3-update: what is not the package's is not as it was: $((Get-Others $f) -join ', ')" }
 Write-Host "old-3-update: the desktop app $(Get-AppState)"
-if ($app -and -not $app.HasExited) { $app.Kill($true); $null = $app.WaitForExit(10000) }
+# Nothing the account starts Roomler by names the old folder, neither now nor once the new
+# daemon has started, which fetches its own app and registers that one.
+function Test-Starts([string]$label) {
+  $starts = @(Get-Starts $f)
+  Write-Host "${label}: what starts Roomler: $($starts -join ' | ')"
+  if ($starts -like "*$f*") { Add-Wrong "${label}: the old folder is still named by: $(@($starts -like "*$f*") -join ' | ')" }
+  foreach ($kind in 'shortcut', 'task') { if (-not ($starts -like "$kind*$own\*")) { Add-Wrong "${label}: no $kind names $own" } }
+}
+Test-Starts 'old-3-update'
+Start-Process -FilePath "$own\roomlerdw.exe" -ArgumentList 'run', '--supervisor', 'task'
+Start-Sleep -Seconds 60
+Test-Starts 'old-3-new-daemon'
+$fetched = Test-Path -LiteralPath "$own\roomler-desktop.exe"
+Write-Host "old-3-new-daemon: $(@(Get-Daemon $own).Count) processes of it; its own desktop app $(if ($fetched) { 'is there' } else { 'was not fetched' }); the old one $(Get-AppState)"
+if ($fetched -and (Get-SignInEntry) -ne "`"$own\roomler-desktop.exe`" --autostart") { Add-Wrong "old-3-new-daemon: at sign-in starts '$(Get-SignInEntry)'" }
+Get-Process -Name 'roomler-desktop' -ErrorAction SilentlyContinue | ForEach-Object { $_.Kill($true); $null = $_.WaitForExit(10000) }
+@(Get-Daemon '*') | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Uninstall 'old-3-uninstall' $new
 @(Get-Daemon '*') | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Remove-Item -LiteralPath $config -Recurse -Force
