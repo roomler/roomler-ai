@@ -838,14 +838,14 @@ side now lets go of the other within seconds:
 
 | The dead viewer is | What notices | After | What happens |
 |---|---|---|---|
-| the owner's | each follower, while it waits (`FollowerGuard::detached`, `agents/roomlerd/src/media_share.rs:1266`) | the owner fanned out nothing for 4 s (`OWNER_QUIET_RELEASE`, `:322`), read every 500 ms; before its first fan-out, 7 s (`OWNER_STARTUP_RELEASE`, `:334`, #5081) | `release_a_quiet_owner` (`:1360`): the pipeline closes to joins and leaves the registry, and every follower re-dispatches (`PipelineClosed`). One of them owns the next pipeline and the others join it ([below](#one-pump-after-a-release-and-one-for-viewers-who-connect-together-5081)), and the owner goes on alone. |
-| a follower's | the owner's gate (`Pipeline::followers_congested`, `agents/roomlerd/src/media_share.rs:670`) | that follower's queue was full at every read for 4 s (`FOLLOWER_STUCK_SPILL`, `:347`) | that follower is spilled to a pump of its own (`Spilled`), and the gate stops counting it. |
-| both, together, with a third viewer healthy (#5081: two tabs of one killed browser) | each follower's watch, as for the owner's (`release_a_quiet_owner`, `agents/roomlerd/src/media_share.rs:1397-1430`) | the owner fanned out nothing for 4 s, the dead follower's queue is still full, and some follower has room | that read spills the dead follower (`Spilled`) and lets nobody else go. The release then waits 500 ms from the spill at every follower's watch (`spilled_at_ms`, `:1431-1435`), so the owner has that long to send again. An owner that still sends nothing lets the rest go, as for the owner's, about 5 s after its last send at the latest. |
+| the owner's | each follower, while it waits (`FollowerGuard::detached`, `agents/roomlerd/src/media_share.rs:1283`) | the owner fanned out nothing for 4 s (`OWNER_QUIET_RELEASE`, `:323`), read every 500 ms; before its first fan-out, 7 s (`OWNER_STARTUP_RELEASE`, `:335`, #5081) | `release_a_quiet_owner` (`:1378`): the pipeline closes to joins and leaves the registry, and every follower re-dispatches (`PipelineClosed`). One of them owns the next pipeline and the others join it ([below](#one-pump-after-a-release-and-one-for-viewers-who-connect-together-5081)), and the owner goes on alone. |
+| a follower's | the owner's gate (`Pipeline::followers_congested`, `agents/roomlerd/src/media_share.rs:677`) | that follower's queue was full at every read for 4 s (`FOLLOWER_STUCK_SPILL`, `:348`) | that follower is spilled to a pump of its own (`Spilled`), and the gate stops counting it. |
+| both, together, with a third viewer healthy (#5081: two tabs of one killed browser) | each follower's watch, as for the owner's (`release_a_quiet_owner`, `agents/roomlerd/src/media_share.rs:1415-1448`) | the owner fanned out nothing for 4 s, the dead follower's queue is still full, and some follower has room | that read spills the dead follower (`Spilled`) and lets nobody else go. The release then waits 500 ms from the spill at every follower's watch (`spilled_at_ms`, `:1449-1453`), so the owner has that long to send again. An owner that still sends nothing lets the rest go, as for the owner's, about 5 s after its last send at the latest. |
 
 - A healthy owner fans out every ~60 ms even on a still screen, because each DC
   pump re-sends its last frame as a keepalive (`IDLE_KEEPALIVE` in
   `agents/roomlerd/src/peer.rs`). Every `fan_out` stamps the pipeline
-  (`agents/roomlerd/src/media_share.rs:801`).
+  (`agents/roomlerd/src/media_share.rs:808`).
 - A joiner's quiet is counted from its join, so the wait for its first key
   frame is never read as a quiet owner.
 - An owner that has not fanned out yet is starting, not quiet (#5081). Both DC
@@ -853,14 +853,14 @@ side now lets go of the other within seconds:
   polling), probe, and open their capture and encoder, and a slow path
   (TURN over 443 behind a corporate VPN) can hold the first frame past 4 s.
   Its followers let it go only at 7 s (`OWNER_STARTUP_RELEASE`,
-  `agents/roomlerd/src/media_share.rs:334`): the detection's 3 s, then the
+  `agents/roomlerd/src/media_share.rs:335`): the detection's 3 s, then the
   quiet release's 4 s, as an owner that has sent gets. Not at rc.443's 10 s
   (`PIPELINE_STALE`): that is the follower's viewer's own stall limit
   (`RC_STALL_FAIL_TICKS`), so a release there would come as that viewer gives
   up and re-dials, the gap the 4 s release was set below. At 7 s the
   follower's own pump has 3 s to paint. The mark is `PipelineInner::fanned_out`
-  (`:286`), set by every `fan_out` at `:803`, with or without a follower to
-  fan out to, and read by the watch at `:1389`.
+  (`:287`), set by every `fan_out` at `:810`, with or without a follower to
+  fan out to, and read by the watch at `:1407`.
 - An owner that told its followers why it has no picture (`rc:media-unavailable`,
   `rc:media-waiting`) keeps them while its own viewer may still see it: a pump
   of their own would open the same capture, and on a portal host ask its
@@ -868,10 +868,10 @@ side now lets go of the other within seconds:
   an owner never captures the frame that would clear its notice, so before
   #5081 it kept them until its session ended (the session watchdog's 20 s of
   `Disconnected`, or `Failed`). Both DC pumps hand the pipeline their own peer
-  connection (`Pipeline::watch_owner_peer`, `agents/roomlerd/src/media_share.rs:436`,
+  connection (`Pipeline::watch_owner_peer`, `agents/roomlerd/src/media_share.rs:443`,
   a `Weak`), and once it reads `Disconnected` (ICE's 5 s without an answer),
   `Failed` or `Closed`, the notice no longer holds them
-  (`a_notice_keeps_the_followers`, `:1485`, read at `:1368-1377`). A watched
+  (`a_notice_keeps_the_followers`, `:1503`, read at `:1386-1395`). A watched
   peer that is gone, its `Weak` no longer upgrading, reads `Closed`. An owner
   whose peer is still arriving or connected keeps them, as before. The
   trade-off: an owner whose viewer drops out for 5 s or more while it waits
@@ -919,13 +919,13 @@ side now lets go of the other within seconds:
 - A session that leaves its pipeline, spilled or let go when the pipeline
   closed, re-dispatches (joins a pipeline, or runs a pump of its own) only
   while its own viewer may be served (#5081). Both DC session dispatchers
-  await `FollowerGuard::detached_for` (`agents/roomlerd/src/media_share.rs:1293`;
+  await `FollowerGuard::detached_for` (`agents/roomlerd/src/media_share.rs:1310`;
   `agents/roomlerd/src/peer.rs:3914`, `:4030`), which after the detach reads
   the session's peer every 250 ms (`until_a_pump_may_start`,
-  `agents/roomlerd/src/media_share.rs:1566`). So the spill no longer opens a
+  `agents/roomlerd/src/media_share.rs:1584`). So the spill no longer opens a
   capture and an encoder (and on a portal host without a restore token a
   consent dialog) for a viewer that is gone:
-  - `Disconnected` or `Failed` holds the session (`a_pump_may_start`, `:1520`).
+  - `Disconnected` or `Failed` holds the session (`a_pump_may_start`, `:1538`).
     A `Disconnected` peer may come back, and the session then re-dispatches;
     if not, the session watchdog ends the session 20 to 25 s later
     (`DISCONNECTED_GRACE`, read on a 5 s tick), and its teardown aborts the
@@ -947,7 +947,7 @@ side now lets go of the other within seconds:
   - Not caught: a viewer that dies during the owner's 4 quiet seconds owes
     nothing, so its follower runs a pump until ICE reads it down.
   - A spilled follower whose peer still reads `Connected` reads it on for 2 s
-    (`SPILL_PEER_GRACE`, `:1553`) before its pump. A spill comes 4 s at the
+    (`SPILL_PEER_GRACE`, `:1571`) before its pump. A spill comes 4 s at the
     earliest after the viewer's last packet, its queue full at every read for
     4 s. With moving content the chunker parks within a second of the
     viewer's end, once SCTP's 128 KiB pending queue fills
@@ -966,8 +966,8 @@ side now lets go of the other within seconds:
     after the viewer's end, and `Disconnected` comes well before the spill,
     so a still screen never meets the race the grace is for.
 - A follower's chunker stops at its detach, between frames
-  (`spawn_follower_chunker`, `agents/roomlerd/src/media_share.rs:2113`, the
-  read at `:2136`): before #5081 it drained up to 12 queued frames of the
+  (`spawn_follower_chunker`, `agents/roomlerd/src/media_share.rs:2142`, the
+  read at `:2165`): before #5081 it drained up to 12 queued frames of the
   pipeline it left onto the same channel as the session's next stream.
 - rc.443's eviction: a joiner that finds the owner silent for 10 s evicts it,
   as before. Since #5081 the entry leaves the registry before the followers are
@@ -982,10 +982,10 @@ side now lets go of the other within seconds:
 #### One pump after a release, and one for viewers who connect together (#5081)
 
 Both DC session dispatchers enter a profile through `media_share::join_or_own`
-(`agents/roomlerd/src/media_share.rs:1916`): the session joins the pipeline that is there, or owns a
+(`agents/roomlerd/src/media_share.rs:1945`): the session joins the pipeline that is there, or owns a
 new one before its pump opens anything. Who owns it is decided under the
 registry's lock. A session that finds no pipeline and then loses the key to
-another one asks to join again, three times at the most (`CLAIM_TRIES`, `:1904`).
+another one asks to join again, three times at the most (`CLAIM_TRIES`, `:1933`).
 
 Before, the pump registered the pipeline, and libvpx's 4:4:4 pump only once its
 capture was open and its transport detected, up to 3 s after it started. Two
@@ -1010,7 +1010,7 @@ sequenceDiagram
 ```
 
 - **However the owner ends before its first frame**, who joined goes on at once:
-  the pump holds the `Pipeline`, and its `Drop` (`:1223`) detaches them, on a
+  the pump holds the `Pipeline`, and its `Drop` (`:1238`) detaches them, on a
   return, on its session's end during an open, and on a panic. Off Linux a
   capture opens inline, so there a session that ends during an open lets them go
   when that open returns.

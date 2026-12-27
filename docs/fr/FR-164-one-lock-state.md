@@ -97,7 +97,7 @@ Every caller that asks "is the console locked": what its own documentation says 
 | display match (FR-108) | through presence (`display_match.rs:1700`) | presence's | presence's | presence's | refuses as `locked`, and waits for the unlock |
 | consent's notice, `rc:consent.pending{host_locked}` (FR-34) | `signaling.rs:5857`, on a task of its own (`tell_if_locked`, `:10438`, P2a) | the console is locked | WTS about the console session, then the input desktop's name (FR-34 P3b) | `console_lock`, through its form for an async caller (`console_lock_soon`, `lock_state.rs:639`) | no notice: it is advisory |
 | the cross-adapter trigger (FR-135 R17) | `system_context/gpu_cross.rs:451` | the console is locked, then its own desktop question | WTS about the console session alone | `console_lock`, then its own desktop question, unchanged | waits, in its own words: `the console's lock cannot be read (source=none)` |
-| the capture path's monitor (M3's Z-path) | `lock_state.rs:1404`, started at `peer.rs:1207` | both questions, a row each (D1) | the input desktop's name | both readings, in `Observed` | a User worker holds on its desktop reading (a probe error stays locked); the SystemContext arm holds nothing and shows no chip |
+| the capture path's monitor (M3's Z-path) | `lock_state.rs:1404`, started at `peer.rs:1224` | both questions, a row each (D1) | the input desktop's name | both readings, in `Observed` | a User worker holds on its desktop reading (a probe error stays locked); the SystemContext arm holds nothing and shows no chip |
 
 Every caller that asks WTS now asks it about the session the device shows. Under the kill switch consent's notice and
 the cross-adapter trigger ask it about the console session again, as they did before FR-164 (`Reading::asks`,
@@ -112,11 +112,11 @@ the cross-adapter child's own bind, and the capture smoke test. Off Windows the 
 
 | Row | Reads | User worker | SystemContext arm | Where |
 |---|---|---|---|---|
-| 7a the "Host locked" overlay | `Observed::holds` (`lock_state.rs:904`) | the console locked, or input not on its desktop, a failed probe included | never: its capture follows the input desktop | `peer.rs:3182`, `:5021` |
+| 7a the "Host locked" overlay | `Observed::holds` (`lock_state.rs:904`) | the console locked, or input not on its desktop, a failed probe included | never: its capture follows the input desktop | `peer.rs:3163`, `:5015` |
 | 7b the input hold | `holds` for the session's own input, `host_holds` (`lock_state.rs:913`) for every other session's | the same; a failed probe holds the session whose read it was, and no other (#3316) | never: its input follows the input desktop | `input/arbiter.rs:1320` (`SessionInput::takes`), `input/held_back.rs:196`; its first line names `source=` (`input/arbiter.rs:1343`) |
-| 7c keyframe edges | `keyframe_edge` (`lock_state.rs:947`) | an edge of either reading | an edge of either reading | `peer.rs:3182`, `:5021`, `:9808` (`encode/kf_policy.rs:233`) |
-| 7d `rc:host_locked`, the viewer's chip | `chip` (`lock_state.rs:922`) | what holds it | the console's lock alone | `peer.rs:1500`, `:1504` |
-| 7e display match's re-decision | `presence_released_since` (`lock_state.rs:985`) | the falling edge of what presence reads: the console locked, or input not on this worker's desktop | the same | `peer.rs:1512`, `display_match.rs:1619` |
+| 7c keyframe edges | `keyframe_edge` (`lock_state.rs:947`) | an edge of either reading | an edge of either reading | `peer.rs:3163`, `:5015`, `:9889` (`encode/kf_policy.rs:233`) |
+| 7d `rc:host_locked`, the viewer's chip | `chip` (`lock_state.rs:922`) | what holds it | the console's lock alone | `peer.rs:1464`, `:1468` |
+| 7e display match's re-decision | `presence_released_since` (`lock_state.rs:985`) | the falling edge of what presence reads: the console locked, or input not on this worker's desktop | the same | `peer.rs:1476`, `display_match.rs:1619` |
 
 The arm is read inside `lock_state` (`system_arm`, `lock_state.rs:1002`), as `peer.rs` reads it. The
 monitor's lines keep their words and fields, and add `console=` and `source=` (`lock_state: monitor starting`,
@@ -499,7 +499,7 @@ The reads a WTS that does not answer leaves parked, for P2 (AC8). Before P2a not
 starts: while WTS did not answer, each session's start could leave up to three threads of the blocking pool parked
 (the monitor's first read past its bound, the poll's read after it, which the session's end left in flight, and
 `auto`'s read past its bound), and display match's presence reads (`display_match.rs:1701`) parked threads the same
-way, each through `spawn_blocking`: the 250 ms watcher's (`peer.rs:1620`) and a viewer's request's (`peer.rs:12037`,
+way, each through `spawn_blocking`: the 250 ms watcher's (`peer.rs:1584`) and a viewer's request's (`peer.rs:12120`,
 `:12040`). P2a gives each kind of lock read one read in flight in the process, which every caller of that kind joins
 and waits for its own bound at most, with a ceiling for a read that never returns and a cap on the parked ones (the
 design's bound paragraph, D6). A WTS that never answers so leaves at most 1 + `STALE_CAP` reads in flight per kind,
