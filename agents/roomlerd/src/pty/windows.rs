@@ -247,6 +247,7 @@ impl PtyProcess {
             None => format!("\"{shell}\" -NoLogo"),
         };
 
+        let console_user = person.is_some();
         let pi = match person {
             Some((session, token)) => {
                 spawn_attached_as_console_user(&pc, &cmdline, session, &token)?
@@ -397,7 +398,7 @@ impl PtyProcess {
 
         debug!(
             %shell, cols = size.cols, rows = size.rows,
-            console_user = as_console_user,
+            console_user,
             "ssh: conpty session started"
         );
         Ok(Self {
