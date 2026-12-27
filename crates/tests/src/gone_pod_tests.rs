@@ -1101,6 +1101,91 @@ async fn a_call_whose_media_a_living_pod_serves_is_left_alone() {
     assert_eq!(room_call(&alive, mine).await.0, "ended", "this pod before");
 }
 
+/// Nothing says that the pod serving a call's media is gone, so the call stays.
+/// One pod's beats stopped four minutes ago, as a slow database makes them, and
+/// nobody has asked it yet. The other claim names a process that is not on
+/// record at all.
+#[tokio::test]
+async fn a_call_stays_while_the_pod_of_its_media_is_only_silent() {
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("bootquiet").await;
+    let directory = app.state.cluster_directory.clone().expect("Redis");
+    let quiet = (ago(5 * HOUR), ago(4 * MINUTE));
+    process(&app, &a_pod("pod-quiet"), SLOW, quiet.0, quiet.1).await;
+    app.db
+        .collection::<Document>("pod_processes")
+        .update_one(doc! { "_id": SLOW }, doc! { "$unset": { "asked_at": "" } })
+        .await
+        .unwrap();
+    let mut rooms = Vec::new();
+    for holder in [format!("pod-quiet/{SLOW}"), "pod-new/0ff0ec04".to_string()] {
+        let rid = crate::cluster_tests::start_call_in_new_room(&app, &tenant, &holder).await;
+        call_began(&app, &rid, HOUR).await;
+        nobody_serves(&app, &rid).await;
+        let key = roomler_ai_api::cluster::directory::media_key(&rid);
+        let token = format!("{holder}/media/{}", ago(0).timestamp_millis());
+        directory.claim_lww(&key, &token).await.unwrap();
+        rooms.push((rid, holder));
+    }
+
+    app.state.modules.run_startup_jobs(true).await;
+
+    for (rid, holder) in &rooms {
+        assert_eq!(room_call(&app, rid).await.0, "in_progress", "{holder}");
+    }
+}
+
+/// The room hears that a call nobody carries ended, once however often the
+/// sweep runs: a page with the call on it takes it off.
+#[tokio::test]
+async fn the_room_hears_once_that_a_call_nobody_carries_ended() {
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("boothears").await;
+    let (tid, rid) = (&tenant.tenant_id, &tenant.rooms[0].id);
+    room_join(&app, tid, rid, &tenant.member.access_token).await;
+    let (mut page, _) = connect(&app, &tenant.member.access_token).await;
+    call(&app, tid, rid, &tenant.admin.access_token, "start", None).await;
+    call_began(&app, rid, HOUR).await;
+    nobody_serves(&app, rid).await;
+    assert_eq!(room_frames(&mut page, 500).await, ["room:call_started"]);
+
+    for _ in 0..2 {
+        app.state.modules.run_startup_jobs(true).await;
+    }
+    assert_eq!(room_call(&app, rid).await.0, "ended");
+    assert_eq!(room_frames(&mut page, 1_000).await, ["room:call_ended"]);
+}
+
+/// A person is back on a new socket after the sweep read who holds the call and
+/// before it ends it: Redis takes its time to say who serves the media. The old
+/// session, which names no process, still counts them, so the count is as it
+/// was read. The call stays.
+#[tokio::test]
+async fn a_person_who_is_back_while_the_sweep_waits_for_redis_keeps_the_call() {
+    let fwd = RedisBlackout::start(&crate::fixtures::redis_blackout::test_redis_url()).await;
+    let app = TestApp::spawn_with_settings(|s| s.redis.url = fwd.url_for(&s.redis.url)).await;
+    let tenant = app.seed_tenant("bootback").await;
+    let (tid, rid) = (&tenant.tenant_id, &tenant.rooms[0].id);
+    let admin = &tenant.admin.access_token;
+    call(&app, tid, rid, admin, "start", None).await;
+    call(&app, tid, rid, admin, "join", None).await;
+    call_began(&app, rid, HOUR).await;
+    nobody_serves(&app, rid).await;
+    let (_page, id) = connect(&app, admin).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    fwd.delay_next_reply(std::time::Duration::from_millis(1_500));
+    let state = conf(&app).clone();
+    let sweep = tokio::spawn(async move { maintenance::end_calls_nobody_carries(&state).await });
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(room_call(&app, rid).await.0, "in_progress", "no wait");
+    let back = call(&app, tid, rid, admin, "join", Some(&id));
+    let (ended, ()) = tokio::join!(sweep, back);
+
+    assert_eq!(ended.unwrap().unwrap(), 0, "ended under the person");
+    assert_eq!(room_call(&app, rid).await, ("in_progress".to_string(), 1));
+}
+
 /// Redis does not answer, so nothing says who serves a call: a start ends
 /// none that may be alive. It is not left there for good: each minute's run
 /// asks again, and ends the call once Redis answers. By then this pod may
