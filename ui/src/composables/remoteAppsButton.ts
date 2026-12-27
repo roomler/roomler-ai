@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 G ROX EOOD
 /** The Remote apps button, from the words of the hello (`AgentCaps.apps`): shown for `list` or
  *  `status`, and what a click does. Without `list` the device could not list when it announced
  *  itself, or it was not asked, because on a Wayland desktop the question would start an X server
