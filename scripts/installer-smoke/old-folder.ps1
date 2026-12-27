@@ -25,7 +25,8 @@ $wrong = @()
 function Add-Wrong([string]$what) { $script:wrong += $what; Write-Host "::error title=#5330, a folder chosen by hand::$what" }
 . "$PSScriptRoot\account.ps1"
 
-# Pinned: the last two releases whose package takes a folder. Newer ones do not.
+# Pinned: the last two releases whose package takes a folder, and the one after them, which
+# takes none and does not have this step either.
 function Save-Published([string]$version, [string]$sha256) {
   $path = Join-Path $share "$version.msi"
   $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/agent-v$version/roomlerd-$version-x86_64-pc-windows-msvc.msi"
@@ -154,6 +155,7 @@ if (Test-Path -LiteralPath $own) { throw "$own is there before the first run" }
 if (@(Get-OurEntries)) { throw "PATH names Roomler before the first run: $(Get-OurEntries)" }
 $p260 = Save-Published '0.4.260' '14803259e9de7b6ee19c5a74510e341b38f1f5b8cb8ff5e1aaa32acc0232b1f7'
 $p261 = Save-Published '0.4.261' 'fa3466107632027da1b4b9c7c280b446a06a96e7292322876ae92f56b39fd19f'
+$p262 = Save-Published '0.4.262' '8ca0683a657baac21f8b47c99c4bb57239bac009e82580430ecff13ef01113f3'
 $new = New-Build '0.4.9401' 'new.msi' @()
 $next = New-Build '0.4.9402' 'next.msi' @()
 $kept = 3..6 | ForEach-Object { New-Build "0.4.940$_" "kept-$_.msi" @() }
@@ -192,14 +194,18 @@ $says = & "$own\roomler.exe" --version | Select-Object -First 1
 if ($says -notlike 'roomler *') { throw "this build's roomler --version says '$says'" }
 Write-Host "old-1: this build says '$says'"
 
-# 2. The next update puts such a remainder right, and one that two published releases left.
+# 2. The next update puts such a remainder right, and one that two published releases left:
+#    0.4.260 in the folder and 0.4.262 over it, the control, and then the update from 0.4.262.
 Update 'old-2-a-remainder' $next
 Test-Clean 'old-2-a-remainder' $f @()
 Uninstall 'old-2-uninstall' $next
 $f = "$base\2\Roomler"
 Install-Old 'old-2-published' $p260 $f
-Update 'old-2-published-update' $p261
+Update 'old-2-published-update' $p262
 $window = Get-InNewWindow
+$left = Get-Files $f
+Write-Host "old-2: over the published 0.4.262, $f holds $($left.Count) files, PATH, ours: $((Get-OurEntries) -join ';'), and a new window starts '$window'"
+if ($left.Count -ne $package.Count) { throw "CONTROL FAILED: the published update left $($left -join ', ')" }
 if ($window -notlike "$f\roomler.exe *0.4.260*") { throw "CONTROL FAILED: the published update leaves a new window with '$window'" }
 Update 'old-2-published-remainder' $new
 Test-Clean 'old-2-published-remainder' $f @()

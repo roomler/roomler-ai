@@ -1583,6 +1583,8 @@ window started the old version. That the removal runs late (#3292, above) has no
 The new package puts it right after its commit (`CleanOldFolder` in `agents/roomlerd/wix/main.wxs`,
 `roomlerd clean-old-folder`, `agents/roomlerd/src/old_folder.rs`). It runs on every per-user install and
 update, so it also takes what an earlier update left. An update that fails never gets to it.
+**It counts from the first update TO a release that has it**, from 0.4.262 as from an older one, because the new
+package carries it and not the one being replaced.
 
 ```mermaid
 flowchart TD

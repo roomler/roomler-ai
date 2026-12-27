@@ -848,8 +848,8 @@ in the other folder. The per-user package is not run with the property. `neither
 **An older per-user package in a folder chosen by hand (#5330).** The job `windows-old-folder` runs after the
 main Windows job, on the per-user MSI that job built, and its cells are in `scripts/installer-smoke/old-folder.ps1`.
 The old packages are the published 0.4.260 and 0.4.261, the last two that take a folder, pinned by their digest,
-because the step asks for our publisher's signature and a CI build has none. The control is this build without
-the step: nine files stay and a new window starts the old version. The cells after it: a remainder of an earlier
+because the step asks for our publisher's signature and a CI build has none. The controls are this build without
+the step, and the published 0.4.262 over 0.4.260: nine files stay and a new window starts the old version. The cells after it: a remainder of an earlier
 update, an update made to fail just before its commit, a folder with files of the person's own and the old
 daemon running out of it, an open file and the update after it, an account that is no administrator, and one
 folder for two accounts. Each reads the files, the `PATH` and what `roomler` starts in a new window. The unit
