@@ -216,6 +216,8 @@ pub mod update_push;
 )]
 pub(crate) mod media_share;
 pub mod notify;
+#[cfg(target_os = "windows")]
+pub mod old_folder;
 /// #3796 — one blocking lookup of a kind in flight at a time, its answer shared
 /// by whoever asks while it runs: seat0's, accounts', the tray's start (#3858).
 #[cfg(any(unix, target_os = "windows", test))]
@@ -712,6 +714,9 @@ pub mod daemon_error;
 /// FR-133 P2c — the viewer's sentences, the CLI and LocalAPI output, `--help`.
 #[cfg(test)]
 mod daemon_text_tests;
+/// #5364 — a stop does not wait for a lookup that the system's resolver does not answer.
+#[cfg(all(test, feature = "overlay-l3", target_os = "linux"))]
+mod dns_check_stop_tests;
 /// FR-151 — the Mac's root update helper waits for live work: the pure
 /// decision its macOS arm (`updater::run_update_helper`) runs.
 pub mod helper_gate;

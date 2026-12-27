@@ -40,9 +40,10 @@ async fn require_manage_roles(
 /// precisely so that running a root shell on a fleet device stays an explicit
 /// grant, and a bit anyone can hand themselves is not a grant.
 ///
-/// Only bits being **added** are checked. Renaming, recolouring, or narrowing a
-/// role that already carries a permission the caller lacks keeps working —
-/// widening is the privileged operation, not touching. `ADMINISTRATOR` holders
+/// Only bits being **added** are checked. Recolouring or narrowing a role that
+/// already carries a permission the caller lacks keeps working — widening is
+/// the privileged operation, not touching. (Renaming a managed role is refused
+/// for everyone, in `RoleDao::update`.) `ADMINISTRATOR` holders
 /// pass everything, mirroring the bypass in `permissions::has`.
 ///
 /// Pure and synchronous on purpose: the interesting behaviour is bit algebra,
@@ -95,6 +96,37 @@ pub(crate) async fn check_grant_roles(
         requested |= role.permissions;
     }
     check_grant(held, 0, requested)
+}
+
+/// The same rule for the org's default role, which an invite that names no
+/// role gives. What every member is seeded with takes no more than the invite
+/// bit; a bit the org ADDED to the role is a grant like any other.
+///
+/// ⚠️ The reserved bits count as seeded: they grant nothing, and the reconcile
+/// left one of them on the default role of orgs that existed at the time.
+pub(crate) fn check_grant_default(
+    held: u64,
+    default_role: &roomler_ai_db::models::Role,
+) -> Result<(), ApiError> {
+    check_grant(
+        held,
+        permissions::DEFAULT_MEMBER | permissions::RESERVED,
+        default_role.permissions,
+    )
+}
+
+/// The same rule for an invite, asked when it is made.
+pub(crate) async fn check_grant_invite(
+    state: &Core,
+    tenant_id: ObjectId,
+    held: u64,
+    role_ids: &[ObjectId],
+) -> Result<(), ApiError> {
+    if role_ids.is_empty() {
+        let role = state.tenants.default_role(tenant_id).await?;
+        return check_grant_default(held, &role);
+    }
+    check_grant_roles(state, tenant_id, held, role_ids).await
 }
 
 #[derive(Debug, Serialize)]
@@ -365,8 +397,8 @@ mod tests {
 
     #[test]
     fn touching_a_role_that_already_outranks_you_still_works() {
-        // Only the delta is gated. An admin must still be able to rename or
-        // recolour the Owner role, or narrow it — otherwise the guard turns
+        // Only the delta is gated. An admin must still be able to recolour
+        // the Owner role, or narrow it — otherwise the guard turns
         // into "roles above you are frozen", which is a different feature.
         check_grant(DEFAULT_ADMIN, ALL, ALL).unwrap();
         check_grant(DEFAULT_ADMIN, ALL, DEFAULT_MEMBER).unwrap();

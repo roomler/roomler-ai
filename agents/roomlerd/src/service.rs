@@ -725,10 +725,10 @@ pub fn stop_system() -> Result<String> {
 #[cfg(target_os = "windows")]
 pub(crate) mod user_task;
 #[cfg(target_os = "windows")]
-pub(crate) use windows::Schtasks;
+pub(crate) use windows::{Schtasks, autostart_runs};
 
 #[cfg(target_os = "windows")]
-mod windows {
+pub(crate) mod windows {
     use super::user_task;
     use super::*;
     use std::path::PathBuf;
@@ -771,16 +771,7 @@ mod windows {
         /// one. A query this process is refused, a document that does not
         /// parse and a name the system cannot resolve are `None`: not its own.
         fn principal(&self, name: &str) -> Option<String> {
-            let out = schtasks(&["/Query", "/TN", name, "/XML"]).ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let user = user_task::principal_user_id(&user_task::console_text(&out.stdout))?;
-            if user_task::is_sid(&user) {
-                Some(user)
-            } else {
-                account_sid(&user)
-            }
+            principal_of(name).ok().flatten()
         }
 
         fn names(&self) -> Option<Vec<String>> {
@@ -806,6 +797,45 @@ mod windows {
         fn may_replace(&self, name: &str) -> Option<bool> {
             task_file_may_be_replaced(name)
         }
+    }
+
+    /// [`Schtasks`]' `principal`. An error: `schtasks` was not run, so the question
+    /// was not asked.
+    fn principal_of(name: &str) -> std::io::Result<Option<String>> {
+        let out = schtasks(&["/Query", "/TN", name, "/XML"])?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let user = user_task::principal_user_id(&user_task::console_text(&out.stdout));
+        Ok(user.and_then(|user| {
+            if user_task::is_sid(&user) {
+                Some(user)
+            } else {
+                account_sid(&user)
+            }
+        }))
+    }
+
+    /// #5330 — the programs this account's autostart task runs, from the task's
+    /// own file under `System32\Tasks`: that is UTF-16, while `schtasks` writes
+    /// a definition in the console's code page, which has no letters for many a
+    /// folder's name. `Ok` and empty: the account has no such task.
+    pub(crate) fn autostart_runs() -> Result<Vec<String>> {
+        use roomler_node_core::no_wait::{self, Deadline};
+        let account = own_account()?;
+        let Some(name) = user_task::own_autostart(&Schtasks, &account) else {
+            user_task::none_is_own(principal_of, &account)?;
+            return Ok(Vec::new());
+        };
+        let file = crate::appdirs::system32_tool(&format!(r"Tasks\{name}"));
+        let xml = no_wait::read(&file, Deadline::for_a_start())
+            .context("reading the task's definition")?;
+        let commands = user_task::commands(&user_task::console_text(&xml));
+        anyhow::ensure!(
+            !commands.is_empty(),
+            "the task's definition names no program"
+        );
+        Ok(commands)
     }
 
     /// FR-150 P1a — may this account, from a medium token, replace and delete
@@ -1023,7 +1053,7 @@ mod windows {
     /// asked: the SCM host's budget for its worker is 8 s, and this stop has
     /// the same work to do (an ephemeral device's unenroll among it), with
     /// margin.
-    const USER_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+    pub(crate) const USER_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
     /// FR-97 P4d — ask the per-user daemon of `config_path` to leave through
     /// its own stop event (`win_service::stop_event`), wait for it to go, and
@@ -1375,8 +1405,8 @@ mod windows {
         let _ = std::fs::remove_file(&path);
         let mut result = None;
         if created.is_some() && ok(&["/Run", "/TN", task]).is_some() {
-            for _ in 0..20 {
-                std::thread::sleep(std::time::Duration::from_millis(500));
+            for _ in 0..user_task::LAUNCHER_CHECK_LOOKS {
+                std::thread::sleep(user_task::LAUNCHER_CHECK_EVERY);
                 result = ok(&["/Query", "/TN", task, "/V", "/FO", "CSV", "/NH"])
                     .and_then(|o| last_result(&String::from_utf8_lossy(&o.stdout)));
                 if result.is_some_and(|r| r != TASK_HAS_NOT_RUN) {

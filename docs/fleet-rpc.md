@@ -973,7 +973,7 @@ beside their `force`.
 
 No permission bit is added. The right is `MANAGE_AGENTS`, the one the web
 route asks, so `no_managed_role_below_administrator_seeds_a_root_shell`
-(`crates/db/src/models/role.rs:422`) is untouched
+(`crates/db/src/models/role.rs:440`) is untouched
 ([permissions.md §6](permissions.md#6--permission-bits-that-are-deliberately-not-implied)).
 
 ### The origin flag

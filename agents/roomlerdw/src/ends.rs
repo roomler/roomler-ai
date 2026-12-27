@@ -106,6 +106,24 @@ pub fn supervise_wanted(value: Option<&OsStr>) -> bool {
     value != Some(OsStr::new("0"))
 }
 
+/// #5330 — the per-user MSI's last step, `roomlerd clean-old-folder`, compared by
+/// equality like the daemon's run.
+pub const OLD_FOLDER_STEP: &str = "clean-old-folder";
+
+/// How long the launcher waits for [`OLD_FOLDER_STEP`], the one verb with a bound.
+/// Our program never waits long for another program that has a file open: the step
+/// has 60 s (`old_folder::BOUND` in `roomlerd`).
+///
+/// The 30 s on top are for what the step's own clock does not see: the start of a
+/// freshly written `roomlerd.exe`, which a scanner reads first, and its end. A test
+/// there holds the two numbers together.
+pub const OLD_FOLDER_BOUND: Duration = Duration::from_secs(90);
+
+/// Is this [`OLD_FOLDER_STEP`], and nothing else?
+pub fn is_the_old_folder_step<S: AsRef<OsStr>>(args: &[S]) -> bool {
+    matches!(args, [only] if only.as_ref() == OLD_FOLDER_STEP)
+}
+
 /// What the loop needs from the OS, so the tests can stand in for it.
 pub trait Seam {
     /// A started daemon.
@@ -114,6 +132,9 @@ pub trait Seam {
     fn spawn(&mut self) -> std::io::Result<Self::Daemon>;
     /// Wait for it to end, and its exit code.
     fn wait(&mut self, daemon: Self::Daemon) -> i32;
+    /// The same for at most `bound`. `None`: it had not ended by then, and is
+    /// told to.
+    fn wait_within(&mut self, daemon: Self::Daemon, bound: Duration) -> Option<i32>;
     /// `SM_SHUTTINGDOWN`: the session is ending.
     fn session_ending(&self) -> bool;
     /// Wait before the next start.
@@ -125,12 +146,24 @@ pub trait Seam {
 /// The launcher, given its arguments and [`SUPERVISE_ENV`]'s value: the
 /// daemon's own run is supervised ([`supervise`]) unless the switch is off;
 /// every other verb, and the daemon's run with the switch off, is waited for
-/// once ([`wait_once`]).
+/// once ([`wait_once`]), and [`OLD_FOLDER_STEP`] for its bound.
 pub fn launch<S: Seam, A: AsRef<OsStr>>(args: &[A], switch: Option<&OsStr>, seam: &mut S) -> i32 {
     if is_the_daemons_run(args) && supervise_wanted(switch) {
         supervise(seam)
+    } else if is_the_old_folder_step(args) {
+        clean_old_folder(seam)
     } else {
         wait_once(seam)
+    }
+}
+
+/// #5330 — [`OLD_FOLDER_STEP`], for at most [`OLD_FOLDER_BOUND`]. The launcher
+/// answers 0 when that is up: the new version is in, and the next update looks at
+/// the old folder again.
+pub fn clean_old_folder<S: Seam>(seam: &mut S) -> i32 {
+    match seam.spawn() {
+        Ok(step) => seam.wait_within(step, OLD_FOLDER_BOUND).unwrap_or(0),
+        Err(error) => no_daemon(&error),
     }
 }
 

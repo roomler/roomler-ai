@@ -152,6 +152,8 @@ use anyhow::Result;
 #[cfg(target_os = "windows")]
 use crate::win_service::companion_procs::{Ended, Seen};
 #[cfg(target_os = "windows")]
+use roomler_node_core::machine_tree::{HeldPath, held::Refusal};
+#[cfg(target_os = "windows")]
 use std::path::Path;
 
 /// Which MSI flavour is being INSTALLED. The helper cleans the
@@ -347,29 +349,17 @@ fn per_user_install(profile: &Path, folder: &str) -> std::path::PathBuf {
 /// link leads to.
 #[cfg(target_os = "windows")]
 fn sweep_vacated_dir(base: &Path, dir: &Path, report: &mut CleanupReport, dry_run: bool) {
-    use roomler_node_core::machine_tree::{HeldPath, Why};
+    use roomler_node_core::machine_tree::Why;
     let left = |report: &mut CleanupReport, why: &dyn std::fmt::Display| {
         report.skipped.push(format!(
             "vacated dir {} left in place: {why}",
             dir.display()
         ));
     };
-    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str()))
-    else {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
         return left(report, &"it names no folder");
     };
-    // The folder above it, held by handle from `base`.
-    let above = if parent == base {
-        HeldPath::base(base).map(Some)
-    } else {
-        HeldPath::below(base, parent)
-    };
-    let held = match above.and_then(|above| match above {
-        Some(above) => above
-            .open_dir(name)
-            .map(|held| held.map(|held| (above, held))),
-        None => Ok(None),
-    }) {
+    let held = match hold_with_parent(base, dir) {
         Ok(Some(held)) => held,
         Ok(None) => {
             report
@@ -424,12 +414,32 @@ fn sweep_vacated_dir(base: &Path, dir: &Path, report: &mut CleanupReport, dry_ru
     }
 }
 
+/// The folder above `dir` and `dir` itself, each held by handle from `base`
+/// down and never reached through a link. `Ok(None)`: `dir` is not there.
+#[cfg(target_os = "windows")]
+pub(crate) fn hold_with_parent(
+    base: &Path,
+    dir: &Path,
+) -> Result<Option<(HeldPath, HeldPath)>, Refusal> {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str()))
+    else {
+        return Ok(None);
+    };
+    let above = if parent == base {
+        Some(HeldPath::base(base)?)
+    } else {
+        HeldPath::below(base, parent)?
+    };
+    let Some(above) = above else { return Ok(None) };
+    Ok(above.open_dir(name)?.map(|held| (above, held)))
+}
+
 /// Case-insensitive same-directory check (Windows path semantics).
 /// Falls back to lossy-string comparison when canonicalize fails —
 /// the caller uses this as a skip-guard, so a false POSITIVE (skip
 /// the sweep) is the safe failure mode.
 #[cfg(target_os = "windows")]
-fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+pub(crate) fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => a

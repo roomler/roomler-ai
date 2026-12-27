@@ -21,12 +21,13 @@
 //! Linux / macOS callers get `ExistingInstall::Clean` unconditionally
 //! — the installer wizard is Windows-only for v1.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub mod msi_guid;
 pub mod upgrade_codes;
 
 pub use msi_guid::{MsiGuidError, pack_msi_guid, unpack_msi_guid};
+use upgrade_codes::{PERMACHINE_DAEMON_COMPONENT, PERUSER_DAEMON_COMPONENT};
 pub use upgrade_codes::{PERMACHINE_UPGRADE_CODE, PERUSER_UPGRADE_CODE};
 
 /// Best-effort metadata about a detected install. Fields are
@@ -182,6 +183,11 @@ pub(crate) trait Registry {
     fn value_names(&self, hive: Hive, key: &str) -> Option<Vec<String>>;
     /// A string value of `key`. `None` when there is none.
     fn string(&self, hive: Hive, key: &str, value: &str) -> Option<String>;
+    /// The names of the keys below `key`. `None` when they cannot be read.
+    fn key_names(&self, hive: Hive, key: &str) -> Option<Vec<String>>;
+    /// #5330 — the names of the values of `key`, and none when there is no such key.
+    /// `None` when it is there and cannot be read to its end.
+    fn all_value_names(&self, hive: Hive, key: &str) -> Option<Vec<String>>;
 }
 
 /// Where Windows Installer keeps what it knows of each installed product, by the
@@ -267,6 +273,114 @@ fn probe_in(registry: &impl Registry, own_sid: Option<&str>) -> InstallProbe {
     }
 }
 
+/// #5330 — the first release whose per-user package has one folder, which
+/// nobody chooses (#5306). An older one can be in any folder.
+const ONE_FOLDER_SINCE: [u64; 3] = [0, 4, 262];
+
+/// #5330 — who else on this device can run from a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) enum Other {
+    /// The per-machine package is in it.
+    Machine,
+    /// Another account's per-user package can be in it.
+    Account,
+}
+
+/// #5330 — who else on this device can run from the folder `folder`. `Ok(None)`:
+/// nobody. `Err`: one of Windows Installer's records could not be read, which must
+/// not read as none.
+///
+/// Windows Installer names the per-machine package's folder in its record. Of a
+/// per-user package it has no folder at all, which is why this step exists, so
+/// one of another account counts for any folder outside `own_profile`, unless it
+/// is of a release that has one folder.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn others_in(
+    registry: &impl Registry,
+    own_sid: &str,
+    own_profile: Option<&Path>,
+    folder: &Path,
+) -> Result<Option<Other>, &'static str> {
+    const UNREAD: &str = "Windows Installer's records could not be read";
+    let component = |sid: &str, component| {
+        pack_msi_guid(component)
+            .map(|packed| format!(r"{INSTALLER_USER_DATA}\{sid}\Components\{packed}"))
+            .map_err(|_| UNREAD)
+    };
+    let key = component(LOCAL_SYSTEM_SID, PERMACHINE_DAEMON_COMPONENT)?;
+    for product in registry
+        .all_value_names(Hive::Machine, &key)
+        .ok_or(UNREAD)?
+    {
+        // A file whose uses Windows counts is written with `?` for its colon.
+        let file = registry
+            .string(Hive::Machine, &key, &product)
+            .ok_or(UNREAD)?
+            .replacen('?', ":", 1);
+        if crate::appdirs::in_folder(Path::new(&file), folder) {
+            return Ok(Some(Other::Machine));
+        }
+    }
+    if own_profile.is_some_and(|profile| crate::appdirs::in_folder(folder, profile)) {
+        return Ok(None);
+    }
+    for sid in registry
+        .key_names(Hive::Machine, INSTALLER_USER_DATA)
+        .ok_or(UNREAD)?
+    {
+        if sid == LOCAL_SYSTEM_SID || sid.eq_ignore_ascii_case(own_sid) {
+            continue;
+        }
+        // Closed as a whole, it says nothing of the component either.
+        let account = format!(r"{INSTALLER_USER_DATA}\{sid}");
+        registry.key_names(Hive::Machine, &account).ok_or(UNREAD)?;
+        let key = component(&sid, PERUSER_DAEMON_COMPONENT)?;
+        for product in registry
+            .all_value_names(Hive::Machine, &key)
+            .ok_or(UNREAD)?
+        {
+            let record =
+                format!(r"{INSTALLER_USER_DATA}\{sid}\Products\{product}\InstallProperties");
+            let version = registry.string(Hive::Machine, &record, "DisplayVersion");
+            if !version.as_deref().is_some_and(has_one_folder) {
+                return Ok(Some(Other::Account));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The first three numbers of `version`, which can have a fourth.
+fn release(version: &str) -> Option<[u64; 3]> {
+    let mut parts = version.split('.').map(|part| part.parse().ok());
+    Some([parts.next()??, parts.next()??, parts.next()??])
+}
+
+/// Is `version`, as Windows Installer has it, a release whose package has one
+/// folder?
+fn has_one_folder(version: &str) -> bool {
+    release(version).is_some_and(|release| release >= ONE_FOLDER_SINCE)
+}
+
+/// #5330 — is `version`, as a program states its own (`0.4.261`, `0.3.0-rc.460`), a
+/// release whose package took a folder? `None`: it is no version.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn took_a_folder(version: &str) -> Option<bool> {
+    let numbers = version.split_once("-rc.").map_or(version, |(core, _)| core);
+    Some(release(numbers)? < ONE_FOLDER_SINCE)
+}
+
+/// [`others_in`] on this device.
+#[cfg(target_os = "windows")]
+pub(crate) fn others_in_folder(
+    own_sid: &str,
+    own_profile: Option<&Path>,
+    folder: &Path,
+) -> Result<Option<Other>, &'static str> {
+    others_in(&windows::Live, own_sid, own_profile, folder)
+}
+
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn enumerate_in(registry: &impl Registry, own_sid: Option<&str>) -> Vec<InstalledProduct> {
     [Flavour::PerUser, Flavour::PerMachine]
@@ -288,10 +402,12 @@ fn enumerate_in(registry: &impl Registry, own_sid: Option<&str>) -> Vec<Installe
 mod windows {
     use super::{Hive, Registry};
     use std::ptr;
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
+    };
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, REG_EXPAND_SZ,
-        REG_SZ, RegCloseKey, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW,
+        REG_SZ, RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW,
     };
 
     /// Convert a Rust `&str` into a NUL-terminated UTF-16 buffer
@@ -311,7 +427,8 @@ mod windows {
         }
     }
 
-    fn open_subkey_read(hkey: HKEY, path: &str) -> Option<OpenKey> {
+    /// `Err`: Windows' own number for why it does not open.
+    fn open_subkey_read(hkey: HKEY, path: &str) -> Result<OpenKey, u32> {
         let wpath = wide(path);
         let mut out: HKEY = ptr::null_mut();
         // SAFETY: wpath is NUL-terminated and lives through the call.
@@ -325,9 +442,9 @@ mod windows {
             )
         };
         if rc == ERROR_SUCCESS && !out.is_null() {
-            Some(OpenKey(out))
+            Ok(OpenKey(out))
         } else {
-            None
+            Err(rc)
         }
     }
 
@@ -383,8 +500,9 @@ mod windows {
     /// ProductCode (the value NAME is the packed ProductCode); when
     /// `MajorUpgrade` fails to remove prior versions, several pile up
     /// here. Iterates `RegEnumValueW` from index 0 until it stops
-    /// returning `ERROR_SUCCESS` (i.e. `ERROR_NO_MORE_ITEMS`).
-    fn all_value_names(key: &OpenKey) -> Vec<String> {
+    /// returning `ERROR_SUCCESS`, and says whether that was the last one
+    /// (`ERROR_NO_MORE_ITEMS`).
+    fn all_value_names(key: &OpenKey) -> (Vec<String>, bool) {
         let mut names = Vec::new();
         let mut idx: u32 = 0;
         loop {
@@ -406,19 +524,48 @@ mod windows {
                 )
             };
             if rc != ERROR_SUCCESS {
-                break;
+                return (names, rc == ERROR_NO_MORE_ITEMS);
             }
             names.push(String::from_utf16_lossy(&name_buf[..name_len as usize]));
             idx += 1;
         }
-        names
+    }
+
+    /// The names of the keys below an open key, or `None` when the reading ends
+    /// before the last one.
+    fn all_key_names(key: &OpenKey) -> Option<Vec<String>> {
+        let mut names = Vec::new();
+        loop {
+            // The longest name a key can have, and its NUL.
+            let mut name = [0u16; 256];
+            let mut len = name.len() as u32;
+            // SAFETY: `len` is the capacity of `name` in characters; every
+            // other out-parameter is null, as nothing else is asked for.
+            let rc = unsafe {
+                RegEnumKeyExW(
+                    key.0,
+                    names.len() as u32,
+                    name.as_mut_ptr(),
+                    &mut len,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            match rc {
+                ERROR_SUCCESS => names.push(String::from_utf16_lossy(&name[..len as usize])),
+                ERROR_NO_MORE_ITEMS => return Some(names),
+                _ => return None,
+            }
+        }
     }
 
     /// This device's registry.
     pub(super) struct Live;
 
     impl Live {
-        fn open(hive: Hive, key: &str) -> Option<OpenKey> {
+        fn open(hive: Hive, key: &str) -> Result<OpenKey, u32> {
             let root = match hive {
                 Hive::User => HKEY_CURRENT_USER,
                 Hive::Machine => HKEY_LOCAL_MACHINE,
@@ -429,11 +576,26 @@ mod windows {
 
     impl Registry for Live {
         fn value_names(&self, hive: Hive, key: &str) -> Option<Vec<String>> {
-            Self::open(hive, key).map(|key| all_value_names(&key))
+            Some(all_value_names(&Self::open(hive, key).ok()?).0)
         }
 
         fn string(&self, hive: Hive, key: &str, value: &str) -> Option<String> {
-            Self::open(hive, key).and_then(|key| read_string_value(&key, value))
+            read_string_value(&Self::open(hive, key).ok()?, value)
+        }
+
+        fn key_names(&self, hive: Hive, key: &str) -> Option<Vec<String>> {
+            all_key_names(&Self::open(hive, key).ok()?)
+        }
+
+        fn all_value_names(&self, hive: Hive, key: &str) -> Option<Vec<String>> {
+            match Self::open(hive, key) {
+                Ok(key) => {
+                    let (names, to_the_end) = all_value_names(&key);
+                    to_the_end.then_some(names)
+                }
+                Err(ERROR_FILE_NOT_FOUND) => Some(Vec::new()),
+                Err(_) => None,
+            }
         }
     }
 }
@@ -508,9 +670,13 @@ mod tests {
     const THEIRS: &str = "{74ACDA13-44E3-4349-89CF-0486299EF751}";
     const MACHINES: &str = "{2748FC27-5CBA-4AD1-BB5A-C2FB70A52894}";
 
-    /// A device's registry as Windows Installer leaves it.
+    /// A device's registry as Windows Installer leaves it, and the keys of it that
+    /// do not open.
     #[derive(Default)]
-    struct Device(std::collections::HashMap<(Hive, String), Vec<(String, String)>>);
+    struct Device(
+        std::collections::HashMap<(Hive, String), Vec<(String, String)>>,
+        Vec<String>,
+    );
 
     impl Device {
         fn set(&mut self, hive: Hive, key: String, value: &str, data: &str) {
@@ -569,16 +735,45 @@ mod tests {
         }
     }
 
+    impl Device {
+        fn values(&self, hive: Hive, key: &str) -> Option<&Vec<(String, String)>> {
+            let closed = self.1.iter().any(|closed| closed == key);
+            (!closed).then(|| self.0.get(&(hive, key.to_string())))?
+        }
+    }
+
     impl Registry for Device {
         fn value_names(&self, hive: Hive, key: &str) -> Option<Vec<String>> {
-            let values = self.0.get(&(hive, key.to_string()))?;
+            let values = self.values(hive, key)?;
             Some(values.iter().map(|(name, _)| name.clone()).collect())
         }
 
+        fn all_value_names(&self, hive: Hive, key: &str) -> Option<Vec<String>> {
+            let there = self.0.contains_key(&(hive, key.to_string()));
+            self.value_names(hive, key).or((!there).then(Vec::new))
+        }
+
         fn string(&self, hive: Hive, key: &str, value: &str) -> Option<String> {
-            let values = self.0.get(&(hive, key.to_string()))?;
+            let values = self.values(hive, key)?;
             let (_, data) = values.iter().find(|(name, _)| name == value)?;
             Some(data.clone())
+        }
+
+        fn key_names(&self, hive: Hive, key: &str) -> Option<Vec<String>> {
+            if self.1.iter().any(|closed| closed == key) {
+                return None;
+            }
+            let below = format!("{key}\\");
+            let mut names: Vec<String> = self
+                .0
+                .keys()
+                .filter(|(of, _)| *of == hive)
+                .filter_map(|(_, path)| path.strip_prefix(&below))
+                .map(|rest| rest.split('\\').next().unwrap_or(rest).to_string())
+                .collect();
+            names.sort();
+            names.dedup();
+            (!names.is_empty()).then_some(names)
         }
     }
 
@@ -652,6 +847,170 @@ mod tests {
                 product(Flavour::PerMachine, MACHINES, None),
             ]
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    fn component_key(sid: &str, component: &str) -> String {
+        let component = pack_msi_guid(component).unwrap();
+        format!(r"{INSTALLER_USER_DATA}\{sid}\Components\{component}")
+    }
+
+    #[cfg(target_os = "windows")]
+    /// The Installer's record of `roomlerd.exe` for the account `sid`.
+    fn component(device: &mut Device, sid: &str, component: &str, code: &str, path: &str) {
+        let key = component_key(sid, component);
+        device.set(Hive::Machine, key, &pack_msi_guid(code).unwrap(), path);
+    }
+
+    #[cfg(target_os = "windows")]
+    /// A per-user package names no folder: its record is a registry value.
+    fn per_user_at(device: Device, sid: &str, code: &str, version: &str) -> Device {
+        let mut device = device.per_user(sid, code, version);
+        let value = r"21:\Software\Roomler\Agent\installed_exe";
+        component(&mut device, sid, PERUSER_DAEMON_COMPONENT, code, value);
+        device
+    }
+
+    #[cfg(target_os = "windows")]
+    fn used_by(device: &Device, folder: &str) -> Result<Option<Other>, &'static str> {
+        let profile = Path::new(r"C:\Users\me");
+        others_in(device, THIS_ACCOUNT, Some(profile), Path::new(folder))
+    }
+
+    /// #5330 — this account's own package is nobody else's use of a folder.
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_folder_of_this_accounts_alone_is_used_by_nobody() {
+        let device = per_user_at(Device::default(), THIS_ACCOUNT, OURS, "0.4.262");
+        assert_eq!(used_by(&device, r"D:\Tools\Roomler"), Ok(None));
+    }
+
+    /// #5330 — another account's package can be in any folder outside this
+    /// profile, as long as it is of a release that took one.
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn another_accounts_package_keeps_a_folder_outside_the_profile() {
+        let theirs = |version| {
+            let device = per_user_at(Device::default(), THIS_ACCOUNT, OURS, "0.4.262");
+            per_user_at(device, ANOTHER, THEIRS, version)
+        };
+        for older in ["0.4.261", "0.4.100", "0.3.900", "", "next"] {
+            let device = theirs(older);
+            let found = used_by(&device, r"D:\Tools\Roomler");
+            assert_eq!(found, Ok(Some(Other::Account)), "{older}");
+            assert_eq!(
+                used_by(&device, r"C:\Users\me\Roomler"),
+                Ok(None),
+                "{older}"
+            );
+        }
+        for newer in ["0.4.262", "0.4.262.1", "0.4.300", "0.5.0", "1.0.0"] {
+            assert_eq!(
+                used_by(&theirs(newer), r"D:\Tools\Roomler"),
+                Ok(None),
+                "{newer}"
+            );
+        }
+    }
+
+    /// #5330 — the per-machine package's folder is in its record, in either
+    /// spelling, and counts wherever it is.
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn the_per_machine_packages_folder_is_its_own() {
+        for file in [
+            r"D:\Tools\Roomler\roomlerd.exe",
+            r"D?\Tools\Roomler\roomlerd.exe",
+        ] {
+            let mut device = per_user_at(Device::default(), THIS_ACCOUNT, OURS, "0.4.262")
+                .per_machine(MACHINES, "0.4.261");
+            component(
+                &mut device,
+                SYSTEM,
+                PERMACHINE_DAEMON_COMPONENT,
+                MACHINES,
+                file,
+            );
+            let found = used_by(&device, r"D:\Tools\Roomler");
+            assert_eq!(found, Ok(Some(Other::Machine)), "{file}");
+            assert_eq!(used_by(&device, r"D:\Tools\Roomler2"), Ok(None), "{file}");
+        }
+    }
+
+    /// #5330 — records that cannot be read are no "nobody".
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn records_that_cannot_be_read_are_said() {
+        let unread = Err("Windows Installer's records could not be read");
+        assert_eq!(used_by(&Device::default(), r"D:\Tools\Roomler"), unread);
+
+        // The machine's record of its own package: that one can be in any folder.
+        let machines = component_key(SYSTEM, PERMACHINE_DAEMON_COMPONENT);
+        // Another account's, and all of that account's.
+        let theirs = component_key(ANOTHER, PERUSER_DAEMON_COMPONENT);
+        let all_theirs = format!(r"{INSTALLER_USER_DATA}\{ANOTHER}");
+        let both = [r"D:\Tools\Roomler", r"C:\Users\me\Roomler"];
+        for (closed, folders) in [
+            (machines, &both[..]),
+            (theirs, &both[..1]),
+            (all_theirs, &both[..1]),
+        ] {
+            let mut device = per_user_at(Device::default(), THIS_ACCOUNT, OURS, "0.4.262");
+            device = per_user_at(device, ANOTHER, THEIRS, "0.4.262");
+            device = device.per_machine(MACHINES, "0.4.261");
+            let (daemon, elsewhere) = (PERMACHINE_DAEMON_COMPONENT, r"D:\Other\roomlerd.exe");
+            component(&mut device, SYSTEM, daemon, MACHINES, elsewhere);
+            for folder in &both {
+                assert_eq!(used_by(&device, folder), Ok(None), "{folder}");
+            }
+            device.1.push(closed.clone());
+            for folder in folders {
+                assert_eq!(used_by(&device, folder), unread, "{closed}: {folder}");
+            }
+        }
+    }
+
+    /// #5330 — the same on this device's own registry: a key that is not there has
+    /// no values, and one that is closed to everybody but the system is not read.
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn a_closed_key_is_not_an_absent_one() {
+        let read = |key| windows::Live.all_value_names(Hive::Machine, key);
+        assert_eq!(read(r"SOFTWARE\no such key, #5330"), Some(Vec::new()));
+        let version = read(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion").unwrap();
+        assert!(
+            version.iter().any(|name| name == "CurrentBuild"),
+            "{version:?}"
+        );
+        // What Windows keeps of the network adapters' drivers.
+        let closed = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}\Properties";
+        assert_eq!(read(closed), None);
+        assert_eq!(windows::Live.value_names(Hive::Machine, closed), None);
+    }
+
+    /// #5330 — a program's own version, in the forms our releases have had.
+    #[test]
+    fn a_program_tells_whether_its_package_took_a_folder() {
+        for (version, took) in [
+            ("0.3.0-rc.453", Some(true)),
+            ("0.4.1", Some(true)),
+            ("0.4.261", Some(true)),
+            ("0.4.262", Some(false)),
+            ("0.4.262-rc.1", Some(false)),
+            ("0.5.0", Some(false)),
+            ("1.0.0", Some(false)),
+            ("", None),
+            ("0.4", None),
+            ("0.4.x", None),
+            ("v0.4.1", None),
+            ("0.4.1-local", None),
+        ] {
+            assert_eq!(took_a_folder(version), took, "{version:?}");
+            // The version of the file itself has a fourth number.
+            if took.is_some() && !version.contains("-rc.") {
+                assert_eq!(took_a_folder(&format!("{version}.0")), took, "{version}");
+            }
+        }
     }
 
     /// A build that cannot read its own SID reads the versions where it did.
