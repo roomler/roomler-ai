@@ -1293,7 +1293,7 @@ jobs:
           grep -q "x11-real: XTest motion reset the idle counter" /tmp/x11-tests.log
           grep -q "x11-real: ran with idle" /tmp/x11-tests.log
           grep -q "x11-real: Xvfb does not advertise XWAYLAND" /tmp/x11-tests.log
-          grep -q "x11-real: an XWAYLAND monitor reads as Xwayland" /tmp/x11-tests.log
+          grep -q "x11-real: an XWAYLAND monitor reads as Xwayland" /tmp/x11-tests.log; grep -q "x11-real: keep busy let go of a server that says it is an Xwayland" /tmp/x11-tests.log
           grep -q "x11-real: a dismissed prompt left the screen" /tmp/x11-tests.log; grep -q "x11-real: a click on the panel said what its button says" /tmp/x11-tests.log; grep -q "x11-real: a start connected to nothing" /tmp/x11-tests.log; grep -q "x11-real: the kill switch gave back the connection at the start" /tmp/x11-tests.log; grep -q "x11-real: a Wayland question left a display with no Xwayland alone" /tmp/x11-tests.log; grep -q "x11-real: a panel the X server never put up was not said to be up" /tmp/x11-tests.log
           grep -q "x11-real: the panel came up on the display's file" /tmp/x11-tests.log
           grep -q "x11-real: a second server that is not the display's got no panel" /tmp/x11-tests.log

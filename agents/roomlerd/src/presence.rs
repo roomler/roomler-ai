@@ -721,7 +721,10 @@ mod tests {
                 assert!(samples());
                 let seen = os_tick().wrapping_sub(long_ago);
                 TRACKER.lock().unwrap().observe(seen, &[]);
-                x11_idle::follow(&mut None);
+                // Two samples: the second waits for its turn.
+                let mut tried = None;
+                x11_idle::follow(&mut tried);
+                x11_idle::follow(&mut tried);
                 println!("presence: {:?}.", reading_of(sample()).presence);
             },
             |session| {

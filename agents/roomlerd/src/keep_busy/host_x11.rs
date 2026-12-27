@@ -577,20 +577,32 @@ mod tests {
         assert!(!is_xwayland_monitor_name(b"eDP-1"));
     }
 
+    /// How long `host` leaves the display alone from here on, in fives: up to
+    /// five seconds may have gone by since it said so.
+    fn next_try(host: &X11Host) -> u64 {
+        let left = host.next_connect.expect("it waits") - Instant::now();
+        left.as_secs_f64().div_euclid(5.0) as u64 * 5 + 5
+    }
+
     /// #2029 — keep busy refuses an Xwayland, so on a Wayland desktop it says so
     /// and connects to none, whether one runs or its connect would start one. A
     /// real X server is asked as before; the table's do not answer, which reads
-    /// as a server that is not there yet.
+    /// as a server that is not there yet. A tick soon after asks nothing.
     #[test]
     fn keep_busy_starts_no_x_server_and_holds_no_xwayland() {
         crate::xwayland::stand_in::sessions(
             "keep_busy::host_x11::tests::keep_busy_starts_no_x_server_and_holds_no_xwayland",
-            || println!("keep busy: {:?}.", X11Host::new().session()),
+            || {
+                let mut host = X11Host::new();
+                let says = host.session();
+                assert_eq!(host.session(), says);
+                println!("keep busy: {says:?}, again in {} s.", next_try(&host));
+            },
             |session| {
                 Some(if session.wayland() {
-                    (0, "keep busy: Unsupported(Wayland).")
+                    (0, "keep busy: Unsupported(Wayland), again in 30 s.")
                 } else {
-                    (1, "keep busy: Absent.")
+                    (1, "keep busy: Absent, again in 5 s.")
                 })
             },
         );
@@ -624,6 +636,25 @@ mod tests {
     /// they take turns (and CI runs the X step with `--test-threads=1`, for
     /// the capture tests on the same display).
     static ONE_DISPLAY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// #2029 — an Xwayland that nothing told of (it runs outside this `/proc`,
+    /// or this connect started it): the server says it itself. Keep busy lets it
+    /// go, and leaves the display alone for ten minutes, so that a compositor
+    /// that ends an idle Xwayland is not made to start one again and again.
+    #[test]
+    fn a_server_that_says_it_is_an_xwayland_is_let_go() {
+        if std::env::var_os("ROOMLERD_TEST_X11").is_none() {
+            return;
+        }
+        let _turn = ONE_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        let display = std::env::var("DISPLAY").expect("an X display (xvfb-run)");
+        let mut host = X11Host::new();
+        let says = crate::xwayland::stand_in::as_an_old_xwayland(&display, || host.session());
+        assert_eq!(says, SessionState::Unsupported(Reason::Wayland));
+        assert!(host.conn.is_none(), "it holds the connection");
+        assert_eq!(next_try(&host), 600);
+        println!("x11-real: keep busy let go of a server that says it is an Xwayland");
+    }
 
     /// Against a REAL X server: `ROOMLERD_TEST_X11=1 xvfb-run -a cargo test
     /// -p roomlerd --features enigo-input --lib keep_busy::host_x11 --

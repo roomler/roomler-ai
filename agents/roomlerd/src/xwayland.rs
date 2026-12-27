@@ -214,9 +214,9 @@ pub(crate) mod stand_in {
         logind: Option<(&'static str, &'static str)>,
         /// A compositor listens in the account's runtime folder.
         compositor: bool,
-        /// The X server that runs, and how far its display is from the
-        /// daemon's.
-        runs: Option<(&'static str, u32)>,
+        /// The X server that runs, and what its display's number has behind the
+        /// daemon's: nothing, or a digit, for another that begins like it.
+        runs: Option<(&'static str, &'static str)>,
         /// How many connections one read makes.
         connects: usize,
     }
@@ -225,7 +225,7 @@ pub(crate) mod stand_in {
         /// The person's desktop is a Wayland one: a connect starts no X server
         /// only where an Xwayland runs.
         pub(crate) fn wayland(&self) -> bool {
-            self.connects == 0 || self.runs == Some(("Xwayland", 0))
+            self.connects == 0 || self.runs == Some(("Xwayland", ""))
         }
     }
 
@@ -239,7 +239,7 @@ pub(crate) mod stand_in {
 
     /// The upper half is Wayland, where a connect starts an Xwayland unless one
     /// runs. In the lower half the display has a real X server.
-    const SESSIONS: [Session; 15] = [
+    const SESSIONS: [Session; 16] = [
         Session {
             what: "Wayland",
             env: WAYLAND,
@@ -253,7 +253,7 @@ pub(crate) mod stand_in {
             env: WAYLAND,
             logind: ON_WAYLAND,
             compositor: true,
-            runs: Some(("Xwayland", 0)),
+            runs: Some(("Xwayland", "")),
             connects: 1,
         },
         Session {
@@ -261,7 +261,7 @@ pub(crate) mod stand_in {
             env: WAYLAND,
             logind: ON_WAYLAND,
             compositor: true,
-            runs: Some(("Xwayland", 1)),
+            runs: Some(("Xwayland", "5")),
             connects: 0,
         },
         Session {
@@ -293,7 +293,7 @@ pub(crate) mod stand_in {
             env: SILENT,
             logind: ON_WAYLAND,
             compositor: false,
-            runs: Some(("Xwayland", 0)),
+            runs: Some(("Xwayland", "")),
             connects: 1,
         },
         Session {
@@ -307,6 +307,14 @@ pub(crate) mod stand_in {
         Session {
             what: "Wayland by its compositor's socket alone",
             env: SILENT,
+            logind: None,
+            compositor: true,
+            runs: None,
+            connects: 0,
+        },
+        Session {
+            what: "a compositor started from a tty, which left the daemon DISPLAY alone",
+            env: &[("XDG_SESSION_TYPE", "tty")],
             logind: None,
             compositor: true,
             runs: None,
@@ -341,7 +349,7 @@ pub(crate) mod stand_in {
             env: &[("XDG_SESSION_TYPE", "tty")],
             logind: Some(("yes", "tty")),
             compositor: false,
-            runs: Some(("Xorg", 0)),
+            runs: Some(("Xorg", "")),
             connects: 1,
         },
         Session {
@@ -357,7 +365,7 @@ pub(crate) mod stand_in {
             env: SILENT,
             logind: ON_WAYLAND,
             compositor: false,
-            runs: Some(("Xvfb", 0)),
+            runs: Some(("Xvfb", "")),
             connects: 1,
         },
     ];
@@ -388,12 +396,14 @@ pub(crate) mod stand_in {
             };
             let dir = tempfile::tempdir().unwrap();
             let (number, display) = display();
+            // Every real session has this one beside its compositor's.
+            let _bus = UnixListener::bind(dir.path().join("bus")).unwrap();
             let _compositor = session
                 .compositor
                 .then(|| UnixListener::bind(dir.path().join("wayland-0")).unwrap());
             let _server = session
                 .runs
-                .map(|(name, beside)| Server::start(dir.path(), name, number + beside));
+                .map(|(name, more)| Server::start(dir.path(), name, format!("{number}{more}")));
             let reads = reads(test, &session, dir.path(), number);
             let (made, said) = connections(&display, reads);
             if made != connects {
@@ -418,10 +428,9 @@ pub(crate) mod stand_in {
     /// An X display that has no server: its number, and the socket.
     fn display() -> (u32, UnixListener) {
         // An abstract name, which an X client tries first: it needs no file in
-        // `/tmp/.X11-unix`, and it ends with the process. An even number: the
-        // one after it is this session's other display, and no other test's.
+        // `/tmp/.X11-unix`, and it ends with the process. Five digits: this
+        // session's other display has six, so it is no other test's.
         (20_000..60_000)
-            .step_by(2)
             .find_map(|number| {
                 let name = format!("/tmp/.X11-unix/X{number}");
                 let name = SocketAddr::from_abstract_name(name).unwrap();
@@ -491,12 +500,45 @@ pub(crate) mod stand_in {
             .unwrap()
     }
 
+    /// `read`, while the X server of `display` names a monitor as an Xwayland
+    /// before 23.1 does. RandR 1.5 lets any client define one, and Xvfb has no
+    /// `XWAYLAND` extension, so this monitor alone says it.
+    pub(crate) fn as_an_old_xwayland<T>(display: &str, read: impl FnOnce() -> T) -> T {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::randr::{ConnectionExt as _, MonitorInfo};
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        use x11rb::wrapper::ConnectionExt as _;
+        let (conn, screen) = x11rb::connect(Some(display)).expect("the Xvfb");
+        let root = conn.setup().roots[screen].root;
+        conn.randr_query_version(1, 5).unwrap().reply().unwrap();
+        let name = conn.intern_atom(false, b"XWAYLAND0").unwrap();
+        let name = name.reply().unwrap().atom;
+        let monitor = MonitorInfo {
+            name,
+            primary: false,
+            automatic: false,
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 64,
+            width_in_millimeters: 10,
+            height_in_millimeters: 10,
+            outputs: Vec::new(),
+        };
+        conn.randr_set_monitor(root, monitor).unwrap();
+        conn.sync().unwrap();
+        let read = read();
+        conn.randr_delete_monitor(root, name).unwrap();
+        conn.sync().unwrap();
+        read
+    }
+
     /// A process that `/proc` shows as the X server `name` of a display, until
     /// it is dropped.
     struct Server(Child);
 
     impl Server {
-        fn start(dir: &Path, name: &str, number: u32) -> Self {
+        fn start(dir: &Path, name: &str, number: String) -> Self {
             // A shell under that name, which waits for its standard input.
             let program = dir.join(name);
             std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
