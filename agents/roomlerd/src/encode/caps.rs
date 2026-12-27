@@ -10517,8 +10517,8 @@ mod tests {
         use std::os::windows::process::CommandExt as _;
         let dir = tempfile::tempdir().expect("tempdir");
         let exe = dir.path().join("child.exe");
-        let system = std::env::var("SystemRoot").expect("the Windows folder");
-        std::fs::copy(format!(r"{system}\System32\cmd.exe"), &exe).expect("copy");
+        let cmd = roomler_node_core::appdirs::system32_tool("cmd.exe");
+        std::fs::copy(cmd, &exe).expect("copy");
         let run = move |asked: bool| {
             let exe = exe.clone();
             within(secs(60), move || {
