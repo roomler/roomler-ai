@@ -774,7 +774,8 @@ pub(crate) async fn relay_request_reporting(ws: &mut Ws, peer: ObjectId, derp_mu
 /// capability verdict. The server remembers the report per node, so the
 /// other end, whose own `/derp` works, is granted TURN too. A later request
 /// from the reporting end with `/derp` up takes the report back, and the pair
-/// is stamped DERP again.
+/// is stamped DERP again. So does its `/derp` once it registers (#5321), with
+/// no request.
 #[tokio::test]
 async fn the_allowance_pin_lets_go_of_a_pair_whose_end_cannot_hold_derp() {
     use std::time::Duration;
@@ -790,9 +791,11 @@ async fn the_allowance_pin_lets_go_of_a_pair_whose_end_cannot_hold_derp() {
     let seeded = app.seed_tenant("i2992").await;
     let tid = oid(&seeded.tenant_id);
     let mut ws: Vec<Ws> = Vec::new();
+    let mut tokens = Vec::new();
     for m in ["i2992-a", "i2992-b"] {
         let (_, token) = enroll(&app, &seeded, m).await;
         ws.push(connect_agent(&app, &token).await);
+        tokens.push(token);
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     let [a, b] = &mut ws[..] else { unreachable!() };
@@ -875,5 +878,22 @@ async fn the_allowance_pin_lets_go_of_a_pair_whose_end_cannot_hold_derp() {
             .await
             .is_none(),
         "and granted no TURN"
+    );
+
+    // Reported once more, and this time A's /derp registers and A asks nothing.
+    recv_t(b, "drain", drain).await;
+    relay_request_reporting(a, b_id, true).await;
+    assert!(single_relay(
+        &verdict_for(b, a_id, Duration::from_secs(5)).await
+    ));
+    recv_t(b, "drain", drain).await;
+    let mut derp = crate::token_rotation_tests::open_derp(&app, &tokens[0]).await;
+    crate::token_rotation_tests::send_registration(&mut derp, [4; 32]).await;
+    assert_eq!(
+        verdict_for(b, a_id, Duration::from_secs(5))
+            .await
+            .as_deref(),
+        Some("derp"),
+        "the registration re-stamps the pair, as the request did"
     );
 }
