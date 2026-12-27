@@ -728,7 +728,7 @@ pub(crate) mod user_task;
 pub(crate) use windows::Schtasks;
 
 #[cfg(target_os = "windows")]
-mod windows {
+pub(crate) mod windows {
     use super::user_task;
     use super::*;
     use std::path::PathBuf;
@@ -1023,7 +1023,7 @@ mod windows {
     /// asked: the SCM host's budget for its worker is 8 s, and this stop has
     /// the same work to do (an ephemeral device's unenroll among it), with
     /// margin.
-    const USER_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+    pub(crate) const USER_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
     /// FR-97 P4d — ask the per-user daemon of `config_path` to leave through
     /// its own stop event (`win_service::stop_event`), wait for it to go, and
@@ -1375,8 +1375,8 @@ mod windows {
         let _ = std::fs::remove_file(&path);
         let mut result = None;
         if created.is_some() && ok(&["/Run", "/TN", task]).is_some() {
-            for _ in 0..20 {
-                std::thread::sleep(std::time::Duration::from_millis(500));
+            for _ in 0..user_task::LAUNCHER_CHECK_LOOKS {
+                std::thread::sleep(user_task::LAUNCHER_CHECK_EVERY);
                 result = ok(&["/Query", "/TN", task, "/V", "/FO", "CSV", "/NH"])
                     .and_then(|o| last_result(&String::from_utf8_lossy(&o.stdout)));
                 if result.is_some_and(|r| r != TASK_HAS_NOT_RUN) {
