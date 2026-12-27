@@ -4193,15 +4193,15 @@ mod system {
         }
     }
 
-    /// rc.288 — prefix length of an IPv4 netmask, e.g. `255.192.0.0` yields
-    /// `Some(10)`. Pure. `None` for a non-contiguous mask (never produced by
-    /// the server's CIDR, but a wrong guess would mis-target a defended
-    /// route, so it is rejected rather than approximated).
+    #[cfg(target_os = "linux")]
+    mod v6_back;
+
+    /// rc.288 — prefix length of an IPv4 netmask, e.g. `255.192.0.0` yields `Some(10)`. Pure.
+    /// `None` for a non-contiguous mask (never produced by the server's CIDR, but a wrong guess
+    /// would mis-target a defended route, so it is rejected rather than approximated).
     ///
-    /// `cfg(windows)`: the only caller is the Windows connected-route
-    /// defense, so an ungated definition is dead code on Linux — which the
-    /// Linux-only clippy lane rejects and a Windows-only local gate can never
-    /// see (the inverse of the usual "CI never compiles cfg(windows)" trap).
+    /// `cfg(windows)`: the only caller is the Windows connected-route defense, so an ungated
+    /// definition is dead code on Linux, which the Linux-only clippy lane rejects.
     #[cfg(windows)]
     fn prefix_len_of_mask(mask: Ipv4Addr) -> Option<u8> {
         let m = u32::from_be_bytes(mask.octets());
@@ -4340,16 +4340,16 @@ mod system {
         /// `None` with the kill switch off or a mask that is not a prefix.
         #[cfg(target_os = "macos")]
         utun_block: Option<(Ipv4Addr, u8)>,
-        /// #4117 — the last decision per block (`true` = routed, `false` =
-        /// withheld), so a wave logs only a flip, as `floor_state` does on
-        /// Windows. Seeded with the bring-up's decision, which logged its own.
+        /// #4117 — the last decision per block (`true` = routed), so a wave logs only a
+        /// flip, as `floor_state` on Windows. Seeded with the bring-up's, which logged its own.
         #[cfg(target_os = "macos")]
         utun_block_state: std::sync::Mutex<Vec<((Ipv4Addr, u8), bool)>>,
-        /// #4279 — the subnet prefixes another route holds on this host right
-        /// now ([`super::note_subnet_holder`]), so the route guard names a
-        /// holder once instead of on every wave.
+        /// #4279 — the subnet prefixes another route holds on this host right now
+        /// ([`super::note_subnet_holder`]), so a holder is named once, not on every wave.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         subnet_held: std::sync::Mutex<Vec<String>>,
+        #[cfg(target_os = "linux")]
+        v6_seen: v6_back::Seen,
         /// #4125 — the read path's hand-back of a packet for this utun's own
         /// address, and its count ([`Self::self_delivered`]).
         #[cfg(target_os = "macos")]
@@ -6279,11 +6279,9 @@ mod system {
             // helpers and the block-floor gate never mistake a sibling org
             // adapter for a foreign product. `Drop` removes it. (`tun_luid`
             // is `0` off-Windows, where the registry is unconsumed.)
-            // FR-68 C2(b) — computed BEFORE registering so the registry can
-            // compare this adapter's block against its siblings' and warn on
-            // an overlap. Off-Windows there is no mask helper, so it is
-            // honestly `None`; the macOS block route (#4117) is decided from
-            // the interfaces, never from this registry's blocks.
+            // FR-68 C2(b) — computed BEFORE registering so the registry can compare this
+            // adapter's block against its siblings' and warn on an overlap. Off-Windows it is
+            // `None`; the macOS block route (#4117) is decided from the interfaces, not from it.
             #[cfg(windows)]
             let connected_v4_block = prefix_len_of_mask(opts.netmask).map(|plen| {
                 let net = u32::from_be_bytes(opts.ip.octets())
@@ -6304,6 +6302,8 @@ mod system {
             let dns_hand_over = utun_dns_hand_over(opts.ip, &if_name, self_delivery.own.is_some());
 
             Ok(Self {
+                #[cfg(target_os = "linux")]
+                v6_seen: v6_back::Seen::at_bring_up(&if_name, opts.ip),
                 dev,
                 if_name,
                 v6_onlink_plen: opts.v6_onlink_plen,
@@ -6621,11 +6621,9 @@ mod system {
             }
         }
 
-        /// rc.278 — see [`TunIo::defend_self_route`]. Windows-only: a VPN's
-        /// metric-1 `/32` for OUR OWN overlay address out-ranks the metric-256
-        /// on-link route Windows derives from the interface address, diverting
-        /// every packet meant for us into the corp tunnel. Same eviction the
-        /// peer path has used since rc.208, now applied to our own address.
+        /// rc.278 — see [`TunIo::defend_self_route`]. Windows: a VPN's metric-1 `/32` for OUR
+        /// OWN overlay address out-ranks the metric-256 on-link route, diverting every packet
+        /// meant for us into the corp tunnel. Same eviction as the peer path's (rc.208).
         async fn defend_self_route(&self, self_ip: Ipv4Addr) {
             #[cfg(target_os = "windows")]
             {
@@ -6680,7 +6678,9 @@ mod system {
                     winroute::ensure(luid, std::net::IpAddr::V4(net), plen, ula_metric).ok();
                 }
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "linux")]
+            self.look_at_v6(self_ip).await;
+            #[cfg(target_os = "macos")]
             let _ = self_ip;
         }
 
@@ -13136,8 +13136,8 @@ mod subnet_held_line_tests {
 /// left the device with no overlay IPv6 until the daemon's next start, while
 /// its name went on giving that address to every peer. With
 /// `keep_addr_on_down` (Linux 4.6) the kernel puts the address and its
-/// connected route, the peers' road, back itself. An address somebody takes
-/// away while the link is up stays away.
+/// connected route, the peers' road, back itself, before anything of ours looks
+/// (`system::v6_back`). An address somebody takes away stays away.
 ///
 /// Best-effort, once a device: where the kernel cannot be told, one line says
 /// what a down will do, on the target the packaged log keeps, and the bring-up
@@ -13149,7 +13149,7 @@ fn keep_v6_over_a_down(tun: std::os::fd::RawFd) {
             target: crate::overlay::ROUTE_GUARD_LOG,
             %why,
             "overlay: the kernel was not told to keep the IPv6 address: a down of this link takes \
-             it until the daemon's next start"
+             it until the route guard's next look"
         );
     }
 }

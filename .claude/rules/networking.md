@@ -60,6 +60,7 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
   - `SystemTun::is_alive` says no for such a device, or the process-lifetime cache gives it to the next runtime.
 - ⚠️ **The kernel puts the IPv6 address back after a down, not the daemon** (#5318): the bring-up sets `keep_addr_on_down` for our own interface.
   - Never for `all` or `default`, and not on a TUN another program made: that one outlives the daemon, with the value and the address.
+  - Over `disable_ipv6` or an MTU below 1280 the kernel keeps nothing: the route guard's look writes the address again, once for each kernel stamp (#5371, `tun/system/v6_back.rs`). ⚠️ Under the SAME stamp a person took it away, and it stays away.
 - A refused WRITE is one lost packet, never the device's end: a Linux TUN refuses every one while its link is down.
 
 #### Overlay exit nodes (`docs/overlay-exit-nodes.md`, default-OFF)

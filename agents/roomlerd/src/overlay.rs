@@ -2297,16 +2297,18 @@ mod down_up_tun_kernel_tests {
                     assert_eq!(addresses(IF_NAME), both(own), "{case}");
                     down_and_up(IF_NAME);
                     waves(&tun, own, Ipv4Addr::new(100, 64, 20, 77)).await;
-                    // As before #5318, and said once.
-                    assert_eq!(addresses(IF_NAME), [format!("{own}/22")], "{case}");
+                    // Not by the kernel: the next look of ours puts it back (#5371).
+                    assert_eq!(addresses(IF_NAME), both(own), "{case}");
                     let text = said.saw("derived IPv6 assigned");
-                    let lines = about_ipv6(&text);
+                    let mut lines = about_ipv6(&text);
+                    assert!(lines.iter().all(|l| l.contains(KEPT_LOG)), "{case}: {text}");
+                    let back = lines.pop().expect("the line that it is back");
+                    assert!(back.contains("IPv6 address is back"), "{case}: {text}");
                     // With no IPv6 at all the address's own line is the one.
                     let due = usize::from(case != "no IPv6 folder");
                     assert_eq!(lines.len(), due, "{case}: {text}");
                     for line in lines {
                         assert!(line.contains(NOT_KEPT), "{case}: {text}");
-                        assert!(line.contains(KEPT_LOG), "{case}: {text}");
                     }
                     let made = std::path::Path::new(CONF).join(IF_NAME);
                     let made = made.join("keep_addr_on_down").exists();
@@ -2340,6 +2342,358 @@ mod down_up_tun_kernel_tests {
                 // It is still there, and a down cleans it as it always did.
                 sh(&format!("ip link set {IF_NAME} down"));
                 assert_eq!(addresses(IF_NAME), [format!("{own}/22")]);
+            },
+        );
+    }
+
+    /// The two that switch IPv6 off for a host, and the MTU that leaves none, each
+    /// with what brings IPv6 back.
+    const OFF_AND_ON: [(&str, &str, &str); 3] = [
+        ("all/disable_ipv6", "1", "0"),
+        ("roomler0/disable_ipv6", "1", "0"),
+        ("mtu", "1000", "1280"),
+    ];
+
+    fn set(what: &str, value: &str) {
+        // The kernel's stamp counts hundredths of a second. No two of these, nor one
+        // and the bring-up, are to fall into the same one.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        if what == "mtu" {
+            sh(&format!("ip link set {IF_NAME} mtu {value}"));
+        } else {
+            let path = format!("{CONF}/{what}");
+            std::fs::write(&path, value).unwrap_or_else(|e| panic!("{path}: {e}"));
+        }
+    }
+
+    /// Every `ip` of the daemon and of the cell goes through a script that writes
+    /// it down, and refuses an address while `/run/refuses` is there.
+    fn write_down_every_ip() {
+        let ip = sh("which ip").trim().to_string();
+        sh("mount -t tmpfs none /run");
+        std::fs::copy(&ip, "/run/ip").unwrap();
+        let script = "#!/bin/sh\n\
+                      echo \"$*\" >> /run/said\n\
+                      case \"$*\" in *'addr replace'*) [ -e /run/refuses ] && exit 2 ;; esac\n\
+                      exec /run/ip \"$@\"\n";
+        std::fs::write("/run/script", script).unwrap();
+        sh("chmod 755 /run/ip /run/script");
+        sh(&format!("mount --bind /run/script {ip}"));
+    }
+
+    /// How often the daemon wrote an address so far.
+    fn writes() -> usize {
+        let said = std::fs::read_to_string("/run/said").unwrap();
+        said.lines().filter(|l| l.contains("addr replace")).count()
+    }
+
+    /// #5371 — IPv6 is switched off and on again, or the MTU was too small for it:
+    /// the address and the peers' road are there again, and the next down keeps
+    /// them as before. The second time nothing looked while it was off. What
+    /// another program's link lost stays its own matter.
+    #[test]
+    fn ipv6_that_was_off_brings_the_address_and_the_road_back() {
+        alone(
+            "ipv6_that_was_off_brings_the_address_and_the_road_back",
+            async || {
+                let own = Ipv4Addr::new(100, 64, 32, 9);
+                let peer = Ipv4Addr::new(100, 64, 32, 77);
+                let tun = bring_up(&org("t5371a00", true), own);
+                let sibling = Ipv4Addr::new(100, 80, 32, 9);
+                let other = bring_up(&org("t5371b11", false), sibling);
+                let dev = other.os_name().unwrap();
+                sh("ip link add nic9 type dummy");
+                sh("ip link set nic9 up");
+                sh("ip addr add fd00:a::1/64 dev nic9 nodad");
+                for (what, off, on) in OFF_AND_ON {
+                    for looks in [true, false] {
+                        set(what, off);
+                        assert_eq!(addresses(IF_NAME), [format!("{own}/22")], "{what}");
+                        if looks {
+                            waves(&tun, own, peer).await;
+                            waves(&other, sibling, peer).await;
+                            assert_eq!(addresses(IF_NAME), [format!("{own}/22")], "{what}");
+                        }
+                        set(what, on);
+                        waves(&tun, own, peer).await;
+                        waves(&other, sibling, peer).await;
+                        let when = format!("{what}, a look while it was off: {looks}");
+                        assert_eq!(addresses(IF_NAME), both(own), "{when}");
+                        assert_eq!(addresses(&dev), both(sibling), "{when}");
+                        assert_eq!(road(peer), IF_NAME, "{when}");
+                        assert_eq!(keep(IF_NAME), "1", "{when}");
+                        down_and_up(IF_NAME);
+                        assert_eq!(addresses(IF_NAME), both(own), "{when}, down and up");
+                    }
+                }
+                assert!(addresses("nic9").is_empty(), "nic9 is not ours");
+                drop((tun, other));
+                release_org("t5371a00");
+                release_org("t5371b11");
+            },
+        );
+    }
+
+    /// #5371 — while IPv6 is off, however many waves come, one line says so and
+    /// nothing is written. Then one write, and one line that it is back.
+    #[test]
+    fn while_ipv6_is_off_one_line_and_no_write() {
+        alone("while_ipv6_is_off_one_line_and_no_write", async || {
+            write_down_every_ip();
+            let own = Ipv4Addr::new(100, 64, 36, 9);
+            let peer = Ipv4Addr::new(100, 64, 36, 77);
+            let (said, _scope) = listen();
+            let tun = bring_up(&org("t5371c22", true), own);
+            let (mut lines, mut written) = (0, writes());
+            assert_eq!((about_ipv6(&said.text()).len(), written), (0, 1));
+            for (what, off, on) in OFF_AND_ON {
+                set(what, off);
+                for _ in 0..5 {
+                    waves(&tun, own, peer).await;
+                }
+                let text = said.text();
+                let new = &about_ipv6(&text)[lines..];
+                assert_eq!(new.len(), 1, "{what}: {text}");
+                assert!(new[0].contains("IPv6 is off on"), "{what}: {text}");
+                assert!(new[0].contains(KEPT_LOG), "{what}: {text}");
+                assert_eq!(writes(), written, "{what}");
+
+                set(what, on);
+                for _ in 0..5 {
+                    waves(&tun, own, peer).await;
+                }
+                written += 1;
+                assert_eq!(writes(), written, "{what}");
+                let text = said.text();
+                let new = &about_ipv6(&text)[lines + 1..];
+                assert_eq!(new.len(), 1, "{what}: {text}");
+                assert!(new[0].contains("IPv6 address is back"), "{what}: {text}");
+                assert!(new[0].contains(KEPT_LOG), "{what}: {text}");
+                lines += 2;
+            }
+            drop(tun);
+            release_org("t5371c22");
+        });
+    }
+
+    /// #5371 — an address an administrator took away is not one that went with
+    /// IPv6: it stays away over all of these too. Put back by hand, it is ours to
+    /// keep again.
+    #[test]
+    fn an_address_taken_away_by_hand_stays_away_when_ipv6_was_off() {
+        alone(
+            "an_address_taken_away_by_hand_stays_away_when_ipv6_was_off",
+            async || {
+                let own = Ipv4Addr::new(100, 64, 40, 9);
+                let peer = Ipv4Addr::new(100, 64, 40, 77);
+                let tun = bring_up(&org("t5371d33", true), own);
+                let v6 = format!("{}/118", derive_overlay_v6(own));
+                sh(&format!("ip -6 addr del {v6} dev {IF_NAME}"));
+                let (said, _scope) = listen();
+                waves(&tun, own, peer).await;
+                for (what, off, on) in OFF_AND_ON {
+                    set(what, off);
+                    waves(&tun, own, peer).await;
+                    set(what, on);
+                    waves(&tun, own, peer).await;
+                    assert_eq!(addresses(IF_NAME), [format!("{own}/22")], "{what}");
+                }
+                assert!(about_ipv6(&said.text()).is_empty(), "{}", said.text());
+
+                sh(&format!("ip -6 addr add {v6} dev {IF_NAME} nodad"));
+                waves(&tun, own, peer).await;
+                set("all/disable_ipv6", "1");
+                set("all/disable_ipv6", "0");
+                waves(&tun, own, peer).await;
+                assert_eq!(addresses(IF_NAME), both(own));
+                drop(tun);
+                release_org("t5371d33");
+            },
+        );
+    }
+
+    /// #5371 — a daemon that starts while IPv6 is off has its address once IPv6 is
+    /// on, and until then the bring-up's own line is the only one.
+    #[test]
+    fn ipv6_that_comes_after_the_bring_up_brings_the_address() {
+        alone(
+            "ipv6_that_comes_after_the_bring_up_brings_the_address",
+            async || {
+                write_down_every_ip();
+                set("default/disable_ipv6", "1");
+                let own = Ipv4Addr::new(100, 64, 44, 9);
+                let peer = Ipv4Addr::new(100, 64, 44, 77);
+                let (said, _scope) = listen();
+                let tun = bring_up(&org("t5371e44", true), own);
+                for _ in 0..20 {
+                    waves(&tun, own, peer).await;
+                }
+                assert_eq!(writes(), 1, "the bring-up's");
+                assert_eq!(addresses(IF_NAME), [format!("{own}/22")]);
+                assert_eq!(about_ipv6(&said.text()).len(), 1, "{}", said.text());
+                set("roomler0/disable_ipv6", "0");
+                waves(&tun, own, peer).await;
+                assert_eq!(addresses(IF_NAME), both(own));
+                assert_eq!(road(peer), IF_NAME);
+                drop(tun);
+                release_org("t5371e44");
+            },
+        );
+    }
+
+    /// #5371 — what takes no IPv6 away is no reason to write: an address taken away
+    /// by hand is left alone behind each of these, also with no look in between.
+    #[test]
+    fn what_leaves_ipv6_alone_brings_no_address_back() {
+        alone(
+            "what_leaves_ipv6_alone_brings_no_address_back",
+            async || {
+                let own = Ipv4Addr::new(100, 64, 56, 9);
+                let peer = Ipv4Addr::new(100, 64, 56, 77);
+                let v6 = format!("{}/118", derive_overlay_v6(own));
+                for what in [
+                    "ip link set roomler0 mtu 1400",
+                    "sysctl -qw net.ipv6.conf.all.forwarding=1",
+                    "sysctl -qw net.ipv6.conf.roomler0.disable_ipv6=0",
+                    "ip link set roomler0 carrier off",
+                    "ip link set roomler0 carrier on",
+                    "ip addr add fd00:b::1/64 dev roomler0 nodad",
+                    "ip link set roomler0 txqueuelen 700",
+                    "ip link set roomler0 up",
+                ] {
+                    let tun = bring_up(&org("t5371b77", true), own);
+                    assert_eq!(addresses(IF_NAME), both(own), "{what}");
+                    let (said, _scope) = listen();
+                    sh(&format!("ip -6 addr del {v6} dev {IF_NAME}"));
+                    sh(what);
+                    waves(&tun, own, peer).await;
+                    assert!(!addresses(IF_NAME).contains(&v6), "{what}");
+                    assert!(
+                        about_ipv6(&said.text()).is_empty(),
+                        "{what}: {}",
+                        said.text()
+                    );
+                    drop(tun);
+                    release_org("t5371b77");
+                }
+            },
+        );
+    }
+
+    /// #5371 — the two IPv6 halves an exit's client routes into the interface go with
+    /// its IPv6 too. The route guard's next wave writes them, as the runtime does it.
+    #[test]
+    fn an_exits_ipv6_halves_are_there_again() {
+        alone("an_exits_ipv6_halves_are_there_again", async || {
+            let own = Ipv4Addr::new(100, 64, 60, 9);
+            let peer = Ipv4Addr::new(100, 64, 60, 77);
+            let tun = bring_up(&org("t5371c88", true), own);
+            let routes = || sh(&format!("ip -6 route show dev {IF_NAME}"));
+            let halves = ["::/1", "8000::/1"];
+            let there = |of: &str| {
+                let has = |half: &&str| of.lines().any(|l| l.starts_with(*half));
+                halves.iter().filter(|half| has(half)).count()
+            };
+            let wave = async || {
+                waves(&tun, own, peer).await;
+                for half in halves {
+                    tun.add_cidr_route(half).await.ok();
+                }
+            };
+            wave().await;
+            assert_eq!(there(&routes()), 2, "{}", routes());
+            for (what, off, on) in OFF_AND_ON {
+                set(what, off);
+                set(what, on);
+                assert_eq!(there(&routes()), 0, "{what}: {}", routes());
+                wave().await;
+                assert_eq!(there(&routes()), 2, "{what}: {}", routes());
+                assert_eq!(road(peer), IF_NAME, "{what}");
+            }
+            drop(tun);
+            release_org("t5371c88");
+        });
+    }
+
+    /// #5371 — where the kernel does not tell why the address is gone, nothing is
+    /// written, and one line says so.
+    #[test]
+    fn a_kernel_that_does_not_tell_is_one_line_and_no_write() {
+        alone(
+            "a_kernel_that_does_not_tell_is_one_line_and_no_write",
+            async || {
+                write_down_every_ip();
+                let own = Ipv4Addr::new(100, 64, 64, 9);
+                let peer = Ipv4Addr::new(100, 64, 64, 77);
+                let tun = bring_up(&org("t5371d99", true), own);
+                let (said, _scope) = listen();
+                sh("mount -t tmpfs none /proc");
+                set("mtu", "1000");
+                set("mtu", "1280");
+                for _ in 0..5 {
+                    waves(&tun, own, peer).await;
+                }
+                assert_eq!(addresses(IF_NAME), [format!("{own}/22")]);
+                assert_eq!(writes(), 1, "the bring-up's");
+                let text = said.text();
+                let lines = about_ipv6(&text);
+                assert_eq!(lines.len(), 1, "{text}");
+                assert!(lines[0].contains("the kernel does not tell"), "{text}");
+                assert!(lines[0].contains(KEPT_LOG), "{text}");
+                drop(tun);
+                release_org("t5371d99");
+            },
+        );
+    }
+
+    /// #5371 — a write that fails while IPv6 is on is not tried on every wave: once,
+    /// with its own line, and again only after IPv6 was off once more.
+    #[test]
+    fn a_refused_address_is_not_tried_on_every_wave() {
+        alone("a_refused_address_is_not_tried_on_every_wave", async || {
+            write_down_every_ip();
+            let own = Ipv4Addr::new(100, 64, 48, 9);
+            let peer = Ipv4Addr::new(100, 64, 48, 77);
+            let tun = bring_up(&org("t5371f55", true), own);
+            let (said, _scope) = listen();
+            std::fs::write("/run/refuses", "").unwrap();
+            for round in 1..=2 {
+                set("all/disable_ipv6", "1");
+                set("all/disable_ipv6", "0");
+                for _ in 0..5 {
+                    waves(&tun, own, peer).await;
+                }
+                assert_eq!(writes(), 1 + round);
+                let text = said.text();
+                let failed = text.matches("derived-IPv6 assign failed").count();
+                assert_eq!((failed, about_ipv6(&text).len()), (round, round), "{text}");
+            }
+            std::fs::remove_file("/run/refuses").unwrap();
+            set("all/disable_ipv6", "1");
+            set("all/disable_ipv6", "0");
+            waves(&tun, own, peer).await;
+            assert_eq!(addresses(IF_NAME), both(own));
+            drop(tun);
+            release_org("t5371f55");
+        });
+    }
+
+    /// #5371 — our interface is deleted, and somebody makes one with its name: that
+    /// one has no address of ours to miss.
+    #[test]
+    fn an_interface_that_took_our_name_gets_no_address() {
+        alone(
+            "an_interface_that_took_our_name_gets_no_address",
+            async || {
+                let own = Ipv4Addr::new(100, 64, 52, 9);
+                let tun = bring_up(&org("t5371a66", true), own);
+                sh(&format!("ip link del {IF_NAME}"));
+                sh(&format!("ip link add {IF_NAME} type dummy"));
+                sh(&format!("ip link set {IF_NAME} up"));
+                waves(&tun, own, Ipv4Addr::new(100, 64, 52, 77)).await;
+                assert!(addresses(IF_NAME).is_empty(), "{:?}", addresses(IF_NAME));
+                drop(tun);
+                release_org("t5371a66");
             },
         );
     }

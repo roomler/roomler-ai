@@ -1604,8 +1604,8 @@ match this node`), and an org-relay grant that needs them is refused.
     package's LaunchAgent set `RUST_LOG=roomlerd=info,warn`, which drops every
     other `tunnel_core` INFO and, until #4380, dropped these two as well; the
     Windows service sets no `RUST_LOG` (the default keeps `tunnel_core` at
-    INFO), and the macOS root daemon sets `info`. Only #5318's line (below) uses
-    the target too, so nothing else of `tunnel_core` comes with them. The kill
+    INFO), and the macOS root daemon sets `info`. Only the lines of #5318 and
+    #5371 (below) use the target too, so nothing else of `tunnel_core` comes with them. The kill
     switch's line is said on every OS, the holder's on Linux and macOS only.
 
   How each OS restores one:
@@ -1921,18 +1921,53 @@ The IPv4 address and the MTU stay through it.
 
 | Where, or when | What happens |
 |---|---|
-| A container with `/proc/sys` read-only (Docker's default) | the kernel cannot be told. One INFO line at the bring-up, `overlay: the kernel was not told to keep the IPv6 address …` with the reason, on the route guard's target, which the packaged log keeps, and a down takes the address until the daemon's next start |
+| A container with `/proc/sys` read-only (Docker's default) | the kernel cannot be told. One INFO line at the bring-up, `overlay: the kernel was not told to keep the IPv6 address …` with the reason, on the route guard's target, which the packaged log keeps, and a down takes the address until the route guard's next look ([below](#ipv6-that-was-off-brings-the-address-back-5371)) |
 | The daemon without root | it makes no TUN, so nothing is written. `CAP_NET_ADMIN`, which a TUN needs, is enough for the value too |
 | A kernel before 4.6 | as in the container |
 | Another program made the TUN beforehand (`ip tuntap add`) | the same line. That interface outlives the daemon, and so would the value and a kept address |
 | `keep_addr_on_down` is -1 for `all` or `default` | the administrator's word stands, and nothing is said |
 | The device's overlay address changes, or an organization leaves, while the link is down | the old interface goes, and its address with it |
-| IPv6 is off on the host at the bring-up | the bring-up's WARN `derived-IPv6 assign failed`, once, and the mesh runs on IPv4 |
+| IPv6 is off on the host at the bring-up | the bring-up's WARN `derived-IPv6 assign failed`, once, and the mesh runs on IPv4 until IPv6 is on |
 | Somebody takes the address away while the link is up | it stays away, also after a later down and up |
 
-⚠️ **What is left.** `disable_ipv6` set to 1 and back to 0 takes the address too,
-and so does an MTU set below 1280 and back. The kernel keeps nothing over either
-one, and the address is back only with the daemon's next start.
+### IPv6 that was off brings the address back (#5371)
+
+`disable_ipv6` set to 1, for `all` or for the interface alone, takes every IPv6
+address of an interface, and so does an MTU below 1280. The kernel puts none back
+when IPv6 is on again, `keep_addr_on_down` or not. Some VPN set-ups switch IPv6
+off while they are connected. Through 0.4.262 the overlay's address was gone after
+that until the daemon's next start.
+
+The daemon puts it back itself, by a look in each wave of the route guard
+(`SystemTun::look_at_v6`, `crates/tunnel-core/src/overlay/tun/system/v6_back.rs`).
+A wave follows a change of the host's addresses, links or routes within about 3 s,
+and comes every 30 s without one.
+
+🔑 **The look reads why the address is gone, not only that it is.** The kernel
+stamps an interface's IPv6 each time it goes or comes (`IFLA_INET6_CACHEINFO`), and
+a removal by hand leaves the stamp as it is. So nothing is missed when IPv6 was off
+and on again between two looks:
+
+| The address is gone, and | What it means | What the daemon does |
+|---|---|---|
+| IPv6 is off on the interface | nothing can hold it now | writes nothing. One INFO line, `overlay: IPv6 is off on this interface …`, each time it goes off |
+| IPv6 is on, under another stamp than the one the address last stood under | it went with the interface's IPv6 | sets `keep_addr_on_down` again, which an MTU below 1280 resets, writes the address **once for that stamp**, and says `overlay: the IPv6 address is back …` |
+| IPv6 is on, under the same stamp | somebody took it away | leaves it away, also when IPv6 goes off and on later, until the address stands there again or the daemon starts anew |
+
+| | |
+|---|---|
+| The cost of a look | two questions to the kernel for our own interface, before and behind one read of `/proc/thread-self/net/if_inet6`, no program |
+| The routes | the kernel writes the block's own route with the address. The two halves of an exit in use come from the same wave of the route guard, as after any other loss |
+| A write the kernel or `ip` refuses | the WARN `derived-IPv6 assign failed`, and no second try until IPv6 goes and comes again |
+| The kernel does not tell (no `/proc`, no netlink) | nothing is written. One INFO line, `overlay: the kernel does not tell …` |
+| A daemon that starts while IPv6 is off | gets the address when IPv6 is on |
+| A link that was down where the kernel cannot be told to keep the address (a container, a kernel before 4.6, a TUN another program made) | the same look puts it back |
+| Never touched | another interface, also one that took our name after ours was deleted, and the IPv6 switches themselves |
+
+An administrator who wants no overlay IPv6 on a host takes the address away while
+IPv6 is on (`ip -6 addr del`). ⚠️ When IPv6 goes off and on, or the link down, in the same
+moments and before a look, it comes back: the two cannot be told apart then. An MTU
+of 1280 or more, forwarding, the carrier and other addresses leave the stamp alone.
 
 `down_up_tun_kernel_tests` (`agents/roomlerd/src/overlay.rs`) checks the tables
 against a real kernel in CI, as root, each cell in a network namespace of its own.
