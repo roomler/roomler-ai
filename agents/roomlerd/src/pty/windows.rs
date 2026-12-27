@@ -57,6 +57,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::WinSize;
+use crate::win_service::console_token::{self, NoToken};
 use crate::win_service::supervisor::OwnedHandle;
 
 /// An owned Win32 handle. Closing is the only thing we need from it, but we
@@ -191,6 +192,18 @@ impl PtyProcess {
         size: WinSize,
         run_as: &crate::exec::RunAs,
     ) -> Result<Self, String> {
+        let who = console_token::of_the_person_at_the_console();
+        Self::spawn_as(command, size, run_as, who).await
+    }
+
+    /// [`Self::spawn`], with the question who is at the console handed in: only
+    /// `console_user` asks it, and no shell opens without a token for an answer.
+    async fn spawn_as(
+        command: Option<&str>,
+        size: WinSize,
+        run_as: &crate::exec::RunAs,
+        who: impl Future<Output = Result<(u32, Arc<OwnedHandle>), NoToken>>,
+    ) -> Result<Self, String> {
         // Which identity — decided BEFORE anything is allocated, so a session
         // that will be refused never gets a pseudoconsole or a process.
         //
@@ -201,7 +214,7 @@ impl PtyProcess {
         // precisely the lie P5c/P5d exist to prevent.
         let person = match run_as {
             crate::exec::RunAs::Daemon => None,
-            crate::exec::RunAs::ConsoleUser => Some(the_person_at_the_console().await?),
+            crate::exec::RunAs::ConsoleUser => Some(who.await.map_err(why_no_shell)?),
             other => {
                 return Err(format!(
                     "cannot open an interactive session as {}: becoming an arbitrary local \
@@ -701,29 +714,25 @@ fn spawn_attached(pc: &PseudoConsole, cmdline: &str) -> Result<PROCESS_INFORMATI
     Ok(pi)
 }
 
-/// The console session and the token of the person signed in to it, or why no
-/// shell can run as them.
-async fn the_person_at_the_console() -> Result<(u32, Arc<OwnedHandle>), String> {
-    use crate::win_service::console_token::{self, NoToken};
-    console_token::of_the_person_at_the_console()
-        .await
-        .map_err(|why| match why {
-            NoToken::NoConsole => {
-                "no user is signed in at the console, so there is no session to open a shell in. \
-                 Set this device's SSH policy to `daemon` if a SYSTEM shell is intended."
-                    .to_string()
-            }
-            NoToken::Nobody { session } => format!(
-                "console session {session} has no user token (nobody is signed in at the \
-                 console); there is no identity to open a shell as"
-            ),
-            NoToken::Refused(e) => format!(
-                "cannot obtain the console user's token ({e}): only a daemon running as SYSTEM \
-                 may, and on an attended Windows install the worker that serves SSH runs as the \
-                 signed-in user. Its `daemon` mode already opens shells as that user."
-            ),
-            NoToken::NotTold(why) => why,
-        })
+/// Why no shell can run as the person at the console, for whoever asked for one.
+fn why_no_shell(why: NoToken) -> String {
+    match why {
+        NoToken::NoConsole => {
+            "no user is signed in at the console, so there is no session to open a shell in. \
+             Set this device's SSH policy to `daemon` if a SYSTEM shell is intended."
+                .to_string()
+        }
+        NoToken::Nobody { session } => format!(
+            "console session {session} has no user token (nobody is signed in at the \
+             console); there is no identity to open a shell as"
+        ),
+        NoToken::Refused(e) => format!(
+            "cannot obtain the console user's token ({e}): only a daemon running as SYSTEM \
+             may, and on an attended Windows install the worker that serves SSH runs as the \
+             signed-in user. Its `daemon` mode already opens shells as that user."
+        ),
+        NoToken::NotTold(why) => why,
+    }
 }
 
 /// `CreateProcessAsUserW` with the pseudoconsole attached — an interactive
@@ -892,10 +901,42 @@ mod tests {
                 e.contains("SYSTEM") || e.contains("signed in"),
                 "the failure must explain what console_user needs, got {e:?}"
             ),
-            // Only reachable if the suite is run AS SYSTEM with a user signed
-            // in — then the session is genuinely the console user's, which is
-            // the feature working.
-            Ok(p) => p.kill_group(),
+            // Only a suite run AS SYSTEM with a user signed in gets a shell, and it
+            // is genuinely the console user's: the feature working. Under any other
+            // account it could only be this account's own.
+            Ok(p) => {
+                p.kill_group();
+                assert!(
+                    crate::win_identity::process_is_local_system(),
+                    "a shell opened, and it is not the console user's"
+                );
+            }
+        }
+    }
+
+    /// Whatever the reason there is no token of the person at the console, no
+    /// shell opens: one that did would be the daemon's own account, which on an
+    /// installed device is SYSTEM.
+    #[tokio::test]
+    async fn without_the_persons_token_no_shell_opens() {
+        let again = "Windows gave no answer. Try again.";
+        for (why, says) in [
+            (NoToken::NoConsole, "no user is signed in"),
+            (NoToken::Nobody { session: 7 }, "console session 7"),
+            (NoToken::Refused("err 1314".into()), "err 1314"),
+            (NoToken::NotTold(again.into()), again),
+        ] {
+            let reason = format!("{why:?}");
+            let size = WinSize { cols: 80, rows: 24 };
+            let who = std::future::ready(Err(why));
+            let run_as = crate::exec::RunAs::ConsoleUser;
+            match PtyProcess::spawn_as(None, size, &run_as, who).await {
+                Err(words) => assert!(words.contains(says), "{reason}: {words}"),
+                Ok(shell) => {
+                    shell.kill_group();
+                    panic!("{reason}: a shell opened, as the daemon's own account");
+                }
+            }
         }
     }
 

@@ -1006,7 +1006,7 @@ its own: on a computer whose processors belonged to other work it took 12.7 s. A
 command (`exec::win_console`) and a shell (`pty::windows`) ask for it on a thread
 of its own (`console-token`), one question out for a console session, and wait 3 s
 for it at most (`win_service::console_token`,
-[`console_token.rs:291`](../agents/roomlerd/src/win_service/console_token.rs#L291)):
+[`console_token.rs:70`](../agents/roomlerd/src/win_service/console_token.rs#L70)):
 
 | The question ends with | The command or session |
 |---|---|

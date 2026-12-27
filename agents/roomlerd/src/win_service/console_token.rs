@@ -215,6 +215,26 @@ mod tests {
         }
     }
 
+    /// Two sessions asked about at the same moment: each caller gets the token of
+    /// the person at the session it asked for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_sessions_at_once_never_share_a_token() {
+        static QUESTIONS: Questions<u32> = Questions::new("console-token-t");
+        let of = |session| {
+            ask(&QUESTIONS, LONG, at(session), |session| {
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(Some(session))
+            })
+        };
+        for _ in 0..20 {
+            let (a, b, c) = tokio::join!(of(1), of(2), of(1));
+            for (got, want) in [(a, 1), (b, 2), (c, 1)] {
+                let (session, token) = got.expect("a token");
+                assert_eq!((session, *token), (want, want), "somebody else's token");
+            }
+        }
+    }
+
     /// What Windows answers at once keeps its meaning, which each caller has its
     /// own words for.
     #[tokio::test]
