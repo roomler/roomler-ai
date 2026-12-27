@@ -56,7 +56,8 @@
 //!
 //! - never over TCP, so a display that names a host has no panel;
 //! - the server runs as this daemon's account or as root, as the kernel says
-//!   of the connection ([`Server`]).
+//!   of the connection ([`Server`]). Where the unit's user namespace has no
+//!   number for root, that is read outside it ([`super::x11_server`]).
 //!
 //! `ROOMLERD_CONSENT_PANEL_PER_QUESTION=0` is the kill switch, the behaviour
 //! before #2029: the panel connects when the daemon starts and holds that
@@ -81,6 +82,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use super::x11_ask::{Asking, Panel, Question, Surface, may_connect};
+use super::x11_server::{Answer, Outside, WITHIN};
 use super::{ConsentSender, PromptView};
 use crate::capture::NoXServer;
 
@@ -234,11 +236,18 @@ pub(super) struct Display {
 struct Server {
     uid: fn(&UnixStream) -> std::io::Result<u32>,
     own: u32,
+    /// How the account is read where this user namespace has no number for it.
+    outside: Outside,
 }
 
-/// The kernel's word for every account that this user namespace has no number
-/// for (`/proc/sys/kernel/overflowuid`), so it is no account's own.
-const OVERFLOW_UID: u32 = 65534;
+/// Why a server is not taken for the session's own.
+#[derive(Debug, PartialEq, Eq)]
+enum NotOurs {
+    /// It runs as this account.
+    Another(u32),
+    /// Whom it runs as is not known, and why.
+    NotKnown(String),
+}
 
 impl Server {
     fn ours() -> Self {
@@ -246,19 +255,35 @@ impl Server {
             uid: server_uid,
             // SAFETY: geteuid reads our own credentials; it cannot fail.
             own: unsafe { libc::geteuid() },
+            outside: Outside::ours(),
         }
     }
 
     /// Whether the server behind `connection` is the session's own: it runs
     /// as this daemon's account (an Xwayland, or an Xorg that the person's own
     /// login started) or as root (an Xorg that the login screen started). One
-    /// whose account cannot be read is not.
-    fn is_ours(&self, connection: &UnixStream) -> Result<(), String> {
-        match (self.uid)(connection) {
-            Ok(uid) if uid == 0 || (uid == self.own && uid != OVERFLOW_UID) => Ok(()),
-            Ok(uid) => Err(format!("the server of this X display runs as uid {uid}")),
-            Err(e) => Err(format!(
-                "whom the server of this X display runs as could not be read: {e}"
+    /// whose account cannot be read is not. By `by`.
+    fn is_ours(&self, connection: &UnixStream, by: Instant) -> Result<(), NotOurs> {
+        let not_known = |why: &str| {
+            NotOurs::NotKnown(format!(
+                "whom the server of this X display runs as is not known: {why}"
+            ))
+        };
+        let here = (self.uid)(connection).map_err(|e| not_known(&e.to_string()))?;
+        if here == 0 || (here == self.own && here != self.outside.overflow_uid) {
+            return Ok(());
+        }
+        // The overflow uid stands for every account this user namespace has no
+        // number for, so it is no account's own.
+        match self.outside.uid(connection, here, by) {
+            Answer::Uid(0) => Ok(()),
+            Answer::Uid(uid) => Err(NotOurs::Another(uid)),
+            Answer::NotAsked => Err(NotOurs::Another(here)),
+            Answer::Late => Err(not_known(
+                "the service manager's unit that reads it did not answer in time",
+            )),
+            Answer::NotStarted => Err(not_known(
+                "the service manager's unit that reads it did not start, or it failed",
             )),
         }
     }
@@ -266,7 +291,7 @@ impl Server {
 
 /// The account that the server of `connection` ran as when it began to listen,
 /// from the kernel (`SO_PEERCRED`).
-fn server_uid(connection: &UnixStream) -> std::io::Result<u32> {
+pub(super) fn server_uid(connection: &UnixStream) -> std::io::Result<u32> {
     let mut cred = libc::ucred {
         pid: 0,
         uid: 0,
@@ -311,12 +336,16 @@ impl Display {
 
     /// Connect to the session's own X server, over the local socket of the
     /// display (the module docs' "Whose X server"). One warning where there is
-    /// a server and it is not the session's own.
+    /// a server and it is known not to be the session's own.
     fn connect(&self) -> Result<(RustConnection, usize), String> {
         let name = self.name().ok_or("this process has no DISPLAY")?;
-        let is_ours = |connection: &UnixStream| self.server.is_ours(connection);
+        // One time for both of its sockets.
+        let by = Instant::now() + WITHIN;
+        let is_ours = |connection: &UnixStream| self.server.is_ours(connection, by);
         crate::capture::x_connect_local(&name, is_ours).map_err(|none| match none {
-            NoXServer::NotTaken(why) => {
+            NoXServer::NotTaken(NotOurs::NotKnown(why)) => why,
+            NoXServer::NotTaken(NotOurs::Another(uid)) => {
+                let why = format!("the server of this X display runs as uid {uid}");
                 tracing::warn!(
                     display = %name, %why,
                     "x11 consent panel: the server of this X display is not the session's own, \
@@ -880,9 +909,12 @@ fn paint<C: Connection>(
 #[cfg(test)]
 mod tests {
     use super::{
-        Display, Inner, Server, Surface as _, display_is_our_own_virtual_desktop, server_uid,
+        Display, Inner, NotOurs, Server, Surface as _, WITHIN, display_is_our_own_virtual_desktop,
+        server_uid,
     };
     use crate::indicator::NotShown;
+    use crate::indicator::x11_server::Outside;
+    use crate::indicator::x11_server::stand_in::{ALL, StandIn};
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
     use std::os::linux::net::SocketAddrExt as _;
@@ -1204,10 +1236,33 @@ mod tests {
     }
 
     /// A server of another number than this daemon's and root's.
-    const ANOTHER_NUMBER: Server = Server {
-        uid: |_| Ok(4321),
-        own: 1000,
-    };
+    fn another_number() -> Server {
+        Server {
+            uid: |_| Ok(4321),
+            own: 1000,
+            outside: no_namespace(),
+        }
+    }
+
+    /// A daemon in no user namespace of its own, which asks nothing outside.
+    fn no_namespace() -> Outside {
+        Outside {
+            overflow_uid: 65534,
+            uid_map: ALL.into(),
+            systemd_run: "/nowhere/systemd-run".into(),
+            exe: "/nowhere/roomlerd".into(),
+        }
+    }
+
+    /// A person's daemon in a user namespace that maps that person alone, a
+    /// server that has no number there, and `run` for what is asked outside.
+    fn without_a_number(run: &StandIn) -> Server {
+        Server {
+            uid: |_| Ok(65534),
+            own: 1000,
+            outside: run.outside(),
+        }
+    }
 
     fn lanes_display() -> String {
         std::env::var("DISPLAY").expect("the lane's DISPLAY")
@@ -1496,7 +1551,7 @@ mod tests {
     fn a_server_of_another_number_gets_no_panel() {
         let socket = Socket::new(Behind::Nobody);
         let display = || Display {
-            server: ANOTHER_NUMBER,
+            server: another_number(),
             ..socket.display("x11")
         };
         let asked = Instant::now();
@@ -1532,9 +1587,146 @@ mod tests {
             ),
         ];
         for (whose, uid, own, ours) in rows {
-            let is_ours = Server { uid, own }.is_ours(&connection);
+            let outside = no_namespace();
+            let is_ours = Server { uid, own, outside }.is_ours(&connection, Instant::now());
             assert_eq!(is_ours.is_ok(), ours, "{whose}: {is_ours:?}");
         }
+    }
+
+    /// #2029 — a server whose account this process's user namespace has no
+    /// number for is known from outside it: root's is the session's own. An
+    /// account that has a number here is never asked about.
+    #[test]
+    fn a_server_with_no_number_here_is_known_from_outside() {
+        let (connection, _server) = UnixStream::pair().unwrap();
+        let by = || Instant::now() + WITHIN;
+        for (script, ours) in [
+            ("echo 0", Ok(())),
+            ("echo 1001", Err(NotOurs::Another(1001))),
+            ("echo 1000", Err(NotOurs::Another(1000))),
+        ] {
+            let run = StandIn::new("panel", script);
+            let server = without_a_number(&run);
+            assert_eq!(server.is_ours(&connection, by()), ours, "{script}");
+        }
+        for (script, words) in [
+            ("exit 1", "did not start, or it failed"),
+            ("exec sleep 30", "did not answer in time"),
+        ] {
+            let run = StandIn::new("panel", script);
+            match without_a_number(&run).is_ours(&connection, by()) {
+                Err(NotOurs::NotKnown(why)) if why.contains(words) => {}
+                other => panic!("{script}: {other:?}"),
+            }
+        }
+        let run = StandIn::new("panel", "echo 0");
+        let known: [fn(&UnixStream) -> std::io::Result<u32>; 4] = [
+            |_| Ok(1000),
+            |_| Ok(0),
+            |_| Ok(4321),
+            |_| Err(std::io::ErrorKind::Other.into()),
+        ];
+        for uid in known {
+            let server = Server {
+                uid,
+                ..without_a_number(&run)
+            };
+            let _ = server.is_ours(&connection, by());
+        }
+        assert_eq!(run.started(), 0, "one of them was asked about");
+    }
+
+    /// #2029 — what the daemon asks with is this host's own
+    /// ([`Outside::ours`]).
+    #[test]
+    fn the_daemon_asks_outside_with_this_hosts_own() {
+        assert_eq!(Display::ours().server.outside, Outside::ours());
+    }
+
+    /// #2029 — the log's warning is for a server that is known to be another.
+    /// Without an answer the question's own line says why there is no panel.
+    #[test]
+    fn a_question_outside_with_no_answer_is_no_warning() {
+        let socket = Socket::new(Behind::Nobody);
+        for (script, words, warnings) in [
+            ("exit 1", "did not start, or it failed", 0),
+            ("exec sleep 30", "did not answer in time", 0),
+            ("echo 1001", "runs as uid 1001", 1),
+        ] {
+            let run = StandIn::new("words", script);
+            let display = Display {
+                server: without_a_number(&run),
+                ..socket.display("x11")
+            };
+            let (opened, log) = logged(|| display.open());
+            let why = opened.map(|_| ()).unwrap_err();
+            assert!(why.contains(words), "{script}: {why}");
+            assert_eq!(log.matches("WARN").count(), warnings, "{script}: {log}");
+        }
+    }
+
+    /// #2029 — the panel comes up on a real X server that is known from
+    /// outside, over the connection that was asked about, however that left
+    /// it: a service manager hands its unit a blocking socket.
+    #[test]
+    fn the_panel_uses_the_connection_that_was_asked_about() {
+        if !on_the_x11_lane() {
+            return;
+        }
+        let admitted = Admitted::new();
+        let socket = Socket::new(Behind::TheLane);
+        let run = StandIn::new(
+            "connection",
+            "readlink /proc/$$/fd/0 > \"$d/stdin\"; echo 0",
+        );
+        let display = Display {
+            server: Server {
+                uid: |connection| {
+                    connection.set_nonblocking(false)?;
+                    Ok(65534)
+                },
+                ..without_a_number(&run)
+            },
+            ..socket.display("x11")
+        };
+        let panel = started(display, true).expect("the panel starts");
+        assert_eq!(ask(&panel, question("a")), Ok(()));
+        assert!(admitted.0.sees_the_panel());
+        assert_eq!((socket.count(), run.started()), ((1, 1), 1));
+        let ours = std::fs::read_dir("/proc/self/fd").unwrap();
+        let ours = ours.filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok());
+        let asked_about = run.wrote("stdin");
+        assert!(
+            ours.into_iter()
+                .any(|fd| fd.as_os_str() == asked_about.trim()),
+            "{asked_about:?} is not this process's"
+        );
+        panel.dismiss("a");
+        assert!(soon(|| !admitted.0.sees_the_panel()));
+        println!("x11-real: the panel used the connection that was asked about");
+    }
+
+    /// #2029 — a display's two sockets are asked about in one time between
+    /// them, no longer than a question may wait for its panel.
+    #[test]
+    fn a_display_is_asked_about_in_one_time() {
+        if !on_the_x11_lane() {
+            return;
+        }
+        let name = Socket::new(Behind::Nobody);
+        let file = Socket::file(name.number, Behind::Nobody);
+        let run = StandIn::new("one-time", "exec sleep 30");
+        let display = Display {
+            server: without_a_number(&run),
+            ..name.display("x11")
+        };
+        let asked = Instant::now();
+        assert!(display.open().is_err());
+        let took = asked.elapsed();
+        assert!(took < WITHIN + Duration::from_millis(500), "{took:?}");
+        assert!(WITHIN < crate::indicator::x11_ask::UP_WITHIN);
+        assert!(soon(|| file.count().0 == 1), "the file was not tried");
+        assert_eq!(run.started(), 1, "a unit was started after its time");
     }
 
     /// #2029 — that account is the kernel's word for the server of the
@@ -1577,7 +1769,7 @@ mod tests {
                     let abstract_name = server.peer_addr()?.as_abstract_name().is_some();
                     Ok(if abstract_name { 4321 } else { 1000 })
                 },
-                own: 1000,
+                ..another_number()
             },
             ..name.display("x11")
         };
@@ -1595,7 +1787,7 @@ mod tests {
         drop(opened);
 
         let neither_is = Display {
-            server: ANOTHER_NUMBER,
+            server: another_number(),
             ..name.display("x11")
         };
         let (opened, log) = logged(|| neither_is.open());

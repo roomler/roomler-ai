@@ -3237,7 +3237,7 @@ fn install_path_before_rename(exe: &std::path::Path) -> Option<PathBuf> {
 /// Returns `None` when there is no marker to strip — the caller then keeps the
 /// path it already had.
 #[cfg(not(target_os = "windows"))]
-fn strip_deleted_suffix(exe: &std::path::Path) -> Option<PathBuf> {
+pub(crate) fn strip_deleted_suffix(exe: &std::path::Path) -> Option<PathBuf> {
     const MARKER: &str = " (deleted)";
     let s = exe.to_str()?;
     let stripped = s.strip_suffix(MARKER)?;

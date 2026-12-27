@@ -3189,12 +3189,12 @@ pub(crate) fn x_server_query(
     ask: impl FnOnce(&x11rb::rust_connection::RustConnection, x11rb::protocol::xproto::Window) -> bool,
 ) -> Option<bool> {
     use x11rb::connection::Connection as _;
-    let (conn, screen) = x_connect_local(display, |_| Ok(())).ok()?;
+    let (conn, screen) = x_connect_local(display, |_| Ok::<_, ()>(())).ok()?;
     let root = conn.setup().roots.get(screen)?.root;
     Some(ask(&conn, root))
 }
 
-/// Why [`x_connect_local`] has no connection, in the words of what refused.
+/// Why [`x_connect_local`] has no connection.
 #[cfg(all(
     target_os = "linux",
     any(
@@ -3205,9 +3205,9 @@ pub(crate) fn x_server_query(
 ))]
 #[cfg_attr(not(feature = "viewer-indicator-x11"), allow(dead_code))]
 #[derive(Debug)]
-pub(crate) enum NoXServer {
+pub(crate) enum NoXServer<Why> {
     /// A server was reached, and the caller does not take it.
-    NotTaken(String),
+    NotTaken(Why),
     /// None was reached, or it refused this client.
     Failed(String),
 }
@@ -3232,10 +3232,10 @@ pub(crate) enum NoXServer {
         feature = "viewer-indicator-x11"
     )
 ))]
-pub(crate) fn x_connect_local(
+pub(crate) fn x_connect_local<Why>(
     display: &str,
-    takes: impl Fn(&std::os::unix::net::UnixStream) -> Result<(), String>,
-) -> Result<(x11rb::rust_connection::RustConnection, usize), NoXServer> {
+    takes: impl Fn(&std::os::unix::net::UnixStream) -> Result<(), Why>,
+) -> Result<(x11rb::rust_connection::RustConnection, usize), NoXServer<Why>> {
     use std::os::linux::net::SocketAddrExt as _;
     use std::os::unix::net::{SocketAddr, UnixStream};
     use x11rb::reexports::x11rb_protocol::parse_display::{ConnectAddress, parse_display};

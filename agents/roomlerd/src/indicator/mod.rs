@@ -655,6 +655,21 @@ use win::Inner;
 #[cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
 mod x11;
 
+/// #2029 — the account an X server runs as, read outside this process's user
+/// namespace.
+#[cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
+mod x11_server;
+
+/// Answers `socket-peer-uid` when that is this process's command line, and
+/// says whether it was ([`x11_server`]). `daemon_main` asks before it does
+/// anything of a daemon's. Never so in a build without the X11 panel.
+pub fn answer_peer_uid_query() -> bool {
+    #[cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
+    return x11_server::answer_query();
+    #[cfg(not(all(target_os = "linux", feature = "viewer-indicator-x11")))]
+    false
+}
+
 /// #2029 — the X11 panel's connection, opened for a question and closed after
 /// it. Its cells run on every lane.
 #[cfg(any(test, all(target_os = "linux", feature = "viewer-indicator-x11")))]
