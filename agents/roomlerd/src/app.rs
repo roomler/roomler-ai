@@ -764,6 +764,11 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// (internal) Delete what an older per-user package left in a folder
+    /// chosen by hand, and take that folder out of the account's PATH
+    /// (#5330). The per-user MSI's last step, once the install is committed.
+    #[command(hide = true, name = "clean-old-folder")]
+    CleanOldFolder,
     // RETIRED-NAME-ANCHOR: names the OLD MSI product this sweep exists to remove.
     // docs/fr/FR-21
     /// Uninstall older roomler-agent MSI versions left behind on this
@@ -1549,6 +1554,7 @@ fn is_per_user_step(command: &Command) -> bool {
         Command::CleanupLegacyInstall { target_flavour, .. } => {
             TargetFlavour::parse(target_flavour) == Some(TargetFlavour::PerUser)
         }
+        Command::CleanOldFolder => true,
         _ => false,
     }
 }
@@ -2319,6 +2325,11 @@ async fn daemon_main() -> Result<()> {
             target_flavour,
             dry_run,
         } => cleanup_legacy_install_cmd(&target_flavour, dry_run),
+        Command::CleanOldFolder => {
+            #[cfg(target_os = "windows")]
+            logging::answer(roomlerd::old_folder::run());
+            Ok(())
+        }
         Command::SweepOldVersions { dry_run, flavour } => {
             sweep_old_versions_cmd(dry_run, flavour.as_deref())
         }

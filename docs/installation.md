@@ -988,6 +988,8 @@ Details worth knowing:
   install the per-machine MSI once by hand. Two things stay after it, because no package takes them:
   the per-user package that the updates had fetched, so remove **Roomler** (without "(per-Machine)") in
   Apps if it is listed there, and the old folder with the desktop companion in it, so delete that by hand.
+  A per-user package that is in another folder is brought back by its next update, which takes the old
+  folder with it: [what goes and what stays](#an-older-per-user-package-in-a-folder-chosen-by-hand-5330).
 - **What Apps & Features lists** (FR-133 P1): the per-user MSI as **Roomler**
   and the per-machine one as **Roomler (per-Machine)**; the Start-menu entry of
   the per-user MSI is **Roomler** too, and a signed MSI's UAC prompt reads
@@ -1567,6 +1569,60 @@ What it does not do:
   update onto a release with that start, the device stays down until the next sign-in.
 
 The per-machine table has no such attribute, and none of this was read on it.
+
+#### An older per-user package in a folder chosen by hand (#5330)
+
+Up to 0.4.261 the per-user MSI took a folder on `msiexec`'s command line, and its removal never found that
+folder again. Each component of the package has a registry value for its key path (ICE38 asks for that below a
+profile), and Windows Installer records a component's folder only through a key path that is a file. So the
+removal works out the default folder, deletes there, and exits 0. All nine files stayed in the other folder
+after every update, and so did its entry in the person's `PATH`, ahead of the new one: `roomler` in a new
+window started the old version. That the removal runs late (#3292, above) has no part in it: with
+`RemoveExistingProducts` first of all, the same nine files stay.
+
+The new package puts it right after its commit (`CleanOldFolder` in `agents/roomlerd/wix/main.wxs`,
+`roomlerd clean-old-folder`, `agents/roomlerd/src/old_folder.rs`). It runs on every per-user install and
+update, so it also takes what an earlier update left. An update that fails never gets to it.
+
+```mermaid
+flowchart TD
+    P["the account's own PATH: an entry in the form<br/>Windows Installer writes, X:\\…\\"] --> F{"a roomlerd.exe there,<br/>signed by our publisher?"}
+    F -->|no| L["nothing is touched"]
+    F -->|yes| T{"does the account's task still start Roomler<br/>from it, or is the per-machine package in it?"}
+    T -->|"yes, or it cannot be read"| L
+    T -->|no| O{"can another account's<br/>Roomler be in it?"}
+    O -->|yes| E["the entry goes, the files stay"]
+    O -->|no| H{"is one of our files in use?"}
+    H -->|yes| B["the files stay, the entry goes behind the new one;<br/>the next update looks again"]
+    H -->|no| D["our files go, then the entry,<br/>then the folder if it is empty"]
+```
+
+- **Where the folder is learnt from.** From the entry the old package wrote into this account's `PATH`
+  (`HKCU\Environment`): a full path with a `\` at its end. It is the one record of the folder that outlives
+  the update. An entry a person typed, without the `\` or with a variable in it, is not looked at.
+- **What proves the folder.** Its `roomlerd.exe`, and its `roomler.exe` if it has one, carry our publisher's
+  signature, checked as the updater checks a download. It lies on a fixed disk, and no link or junction is on
+  the way: each folder is opened by handle from the drive down.
+- **What goes.** The nine files of the package by name, and each only with its own proof: a program with our
+  signature, `LICENSE.txt` and `README.txt` if they name Roomler, the four libraries if no program of somebody
+  else's lies in the folder. A file the package did not put there stays, and the folder with it.
+- **What it runs as.** The person, with the person's own rights and no elevation. A folder those rights do not
+  reach stays, and so do its files.
+- **The old daemon.** On a self-update it has left before the installer starts. On an update by hand
+  `StopOldDaemon` ends it, whatever folder it runs from, and the step comes after that. What still runs from the
+  folder then, a `roomler` in an open terminal for example, keeps all nine files until the next update, and a new
+  window starts the new version already.
+- **Its trace.** One line in the person's log, from `clean-old-folder: ` on, with the folder and what became of it.
+
+**An uninstall of 0.4.261 or older from such a folder leaves everything**: the same nine files and the `PATH`
+entry, with exit 0. The packages are out, so no release can change that. Installing the current per-user
+package and uninstalling it again clears it. By hand: delete the nine files (`roomlerd.exe`, `roomlerdw.exe`,
+`roomler.exe`, `wintun.dll`, `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`, `LICENSE.txt`,
+`README.txt`) from the folder, and take its entry out of *Edit environment variables for your account* → *Path*.
+
+What it does not do: it does not find a folder that `PATH` does not name any more, and it leaves a
+`LICENSE.txt` from the five days of releases before 2026-08-28, whose text does not name Roomler.
+`installer-smoke` holds all of this on published packages ([testing.md](testing.md)).
 
 ### Two accounts on one machine: a task each (#3801)
 

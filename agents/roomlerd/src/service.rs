@@ -725,7 +725,7 @@ pub fn stop_system() -> Result<String> {
 #[cfg(target_os = "windows")]
 pub(crate) mod user_task;
 #[cfg(target_os = "windows")]
-pub(crate) use windows::Schtasks;
+pub(crate) use windows::{Schtasks, autostart_runs};
 
 #[cfg(target_os = "windows")]
 mod windows {
@@ -804,6 +804,24 @@ mod windows {
         fn may_replace(&self, name: &str) -> Option<bool> {
             task_file_may_be_replaced(name)
         }
+    }
+
+    /// #5330 — the programs this account's autostart task runs, from the task's
+    /// own file under `System32\Tasks`: that is UTF-16, while `schtasks` writes
+    /// a definition in the console's code page, which has no letters for many a
+    /// folder's name. `Ok` and empty: the account has no such task.
+    pub(crate) fn autostart_runs() -> Result<Vec<String>> {
+        let Some(name) = user_task::own_autostart(&Schtasks, &own_account()?) else {
+            return Ok(Vec::new());
+        };
+        let file = crate::appdirs::system32_tool(&format!(r"Tasks\{name}"));
+        let xml = std::fs::read(&file).context("reading the task's definition")?;
+        let commands = user_task::commands(&user_task::console_text(&xml));
+        anyhow::ensure!(
+            !commands.is_empty(),
+            "the task's definition names no program"
+        );
+        Ok(commands)
     }
 
     /// FR-150 P1a — may this account, from a medium token, replace and delete

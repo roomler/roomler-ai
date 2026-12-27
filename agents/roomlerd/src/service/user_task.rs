@@ -496,13 +496,25 @@ pub(crate) fn principal_user_id(xml: &str) -> Option<String> {
         .split_once("</UserId>")?
         .0
         .trim();
-    (!user.is_empty()).then(|| {
-        user.replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&apos;", "'")
-            .replace("&amp;", "&")
-    })
+    (!user.is_empty()).then(|| read_entities(user))
+}
+
+/// The text of an XML element, its entities read.
+fn read_entities(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// #5330 — the programs a task's definition runs: the `<Command>` of each of its
+/// actions, as written, with the document's entities read.
+pub(crate) fn commands(xml: &str) -> Vec<String> {
+    xml.split("<Command>")
+        .skip(1)
+        .filter_map(|rest| Some(read_entities(rest.split_once("</Command>")?.0.trim())))
+        .collect()
 }
 
 /// The tasks of the library's top folder, by name, from a
@@ -754,6 +766,25 @@ mod tests {
     /// An account's own autostart task, spelled out.
     fn named(sid: &str) -> String {
         format!("Roomler-{sid}")
+    }
+
+    /// #5330 — every program a definition runs, and nothing of its arguments.
+    #[test]
+    fn a_definitions_programs_are_read() {
+        let xml = "<Task><Actions Context=\"Author\"><Exec>\
+                   <Command> C:\\Моите &amp; други\\roomlerdw.exe </Command>\
+                   <Arguments>run --supervisor task</Arguments></Exec>\
+                   <Exec><Command>\"D:\\x y\\b.exe\"</Command></Exec></Actions></Task>";
+        let wide: Vec<u8> = [0xFEFF]
+            .into_iter()
+            .chain(xml.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for text in [xml.to_string(), console_text(&wide)] {
+            let want = [r"C:\Моите & други\roomlerdw.exe", r#""D:\x y\b.exe""#];
+            assert_eq!(commands(&text), want);
+        }
+        assert!(commands("<Task><Command>C:\\open").is_empty());
     }
 
     /// FR-150 P1a's registration, with no config (no start task).

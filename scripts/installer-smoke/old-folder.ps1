@@ -1,0 +1,282 @@
+# #5330 - what a per-user package up to 0.4.261 left in a folder chosen by hand.
+# Windows Installer has no record of that folder (no component of the package has a file
+# for its key path), so the old product's removal deletes in the default folder. The old
+# programs stayed, and their folder stayed first in the account's PATH: `roomler` in a
+# new window started the old version.
+#
+# Published packages in another folder, then this build over them. Runs on a throwaway
+# Windows runner, as an administrator, with no Roomler product installed, on the per-user
+# MSI of the main job's FR-133 step, and leaves none.
+. $env:INSTALLER_RUN
+. $env:PM_CELLS
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$own = "$env:LOCALAPPDATA\Programs\Roomler"
+$base = "$env:SystemDrive\smoke-5330"
+$share = "$base\share"
+$package = 'LICENSE.txt', 'README.txt', 'msvcp140.dll', 'roomler.exe', 'roomlerd.exe', 'roomlerdw.exe', 'vcruntime140.dll', 'vcruntime140_1.dll', 'wintun.dll'
+$wrong = @()
+function Add-Wrong([string]$what) { $script:wrong += $what; Write-Host "::error title=#5330, a folder chosen by hand::$what" }
+. "$PSScriptRoot\account.ps1"
+
+# Pinned: the last two releases whose package takes a folder. Newer ones do not.
+function Save-Published([string]$version, [string]$sha256) {
+  $path = Join-Path $share "$version.msi"
+  $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/agent-v$version/roomlerd-$version-x86_64-pc-windows-msvc.msi"
+  Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -MaximumRetryCount 3 -RetryIntervalSec 5 -Uri $url -OutFile $path
+  $got = (Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()
+  if ($got -ne $sha256) { throw "agent-v${version}: sha256 $got, want $sha256" }
+  $path
+}
+
+# This branch's per-user MSI as a later release, with $more changed in it.
+function New-Build([string]$version, [string]$name, [string[]]$more) {
+  $path = Join-Path $share $name
+  Copy-Item -LiteralPath $script:branch -Destination $path -Force
+  $code = '1F2D7B1C-8B2F-4D2E-B1A3-6B1E2C7E4D91'
+  $programs = foreach ($file in 'roomler_agent_exe', 'roomlerdw_exe', 'roomler_tunnel_cli_exe') {
+    if (-not (Get-MsiValue $path "SELECT ``FileName`` FROM ``File`` WHERE ``File``='$file'")) { throw "no $file in the File table" }
+    "UPDATE ``File`` SET ``Version``='$version.0' WHERE ``File``='$file'"
+  }
+  Edit-Msi $path (@(
+      "UPDATE ``Property`` SET ``Value``='$version' WHERE ``Property``='ProductVersion'",
+      "UPDATE ``Property`` SET ``Value``='{$([guid]::NewGuid().ToString().ToUpperInvariant())}' WHERE ``Property``='ProductCode'",
+      "DELETE FROM ``Upgrade``",
+      "INSERT INTO ``Upgrade`` (``UpgradeCode``, ``VersionMax``, ``Attributes``, ``ActionProperty``) VALUES ('{$code}', '$version', 5, 'WIX_UPGRADE_DETECTED')",
+      "INSERT INTO ``Upgrade`` (``UpgradeCode``, ``VersionMin``, ``Attributes``, ``ActionProperty``) VALUES ('{$code}', '$version', 2, 'WIX_DOWNGRADE_DETECTED')"
+    ) + $programs + $more)
+  $wi = New-Object -ComObject WindowsInstaller.Installer
+  $info = $wi.GetType().InvokeMember('SummaryInformation', 'GetProperty', $null, $wi, @([string]$path, 1))
+  [void]$info.GetType().InvokeMember('Property', 'SetProperty', $null, $info, @(9, "{$([guid]::NewGuid().ToString().ToUpperInvariant())}"))
+  [void]$info.GetType().InvokeMember('Persist', 'InvokeMethod', $null, $info, $null)
+  foreach ($o in $info, $wi) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
+  [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+  $path
+}
+
+# --- what an account has: this script's own, or $who's ---
+function Get-UserPath($who) {
+  $sid = if ($who) { $who.Sid } else { [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+  $key = [Microsoft.Win32.Registry]::Users.OpenSubKey("$sid\Environment")
+  if (-not $key) { throw 'an account''s PATH cannot be read: its hive is not loaded' }
+  try { "$($key.GetValue('Path', '', 'DoNotExpandEnvironmentNames'))" } finally { $key.Close() }
+}
+function Get-OurEntries { @((Get-UserPath) -split ';' | Where-Object { $_ -like '*Roomler*' }) }
+function Get-Files([string]$folder) {
+  @(Get-ChildItem -LiteralPath $folder -Recurse -Force -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName.Substring($folder.Length + 1) } | Sort-Object)
+}
+function Get-Sums([string]$folder) {
+  (Get-Files $folder | ForEach-Object { "$_ $((Get-FileHash -LiteralPath (Join-Path $folder $_)).Hash)" }) -join "`n"
+}
+# What `roomler` is in a window opened now, and what it says of its version.
+function Get-InNewWindow {
+  $was = $env:PATH
+  try {
+    $env:PATH = [Environment]::ExpandEnvironmentVariables("$([Environment]::GetEnvironmentVariable('PATH', 'Machine'));$(Get-UserPath)")
+    $first = @(cmd /d /c where roomler 2>$null)[0]
+    if ($first) { "$first $(& $first --version 2>$null | Select-Object -First 1)" } else { 'nothing' }
+  } finally { $env:PATH = $was }
+}
+
+function Test-New([string]$label) {
+  $missing = @($package | Where-Object { -not (Test-Path -LiteralPath (Join-Path $own $_)) })
+  if ($missing) { Add-Wrong "${label}: the new package lacks $($missing -join ', ')" }
+  $window = Get-InNewWindow
+  Write-Host "${label}: in a new window: $window"
+  if ($window -ne "$own\roomler.exe $says") { Add-Wrong "${label}: a new window starts '$window', want $own\roomler.exe $says" }
+}
+# The end of an update: the new package in its own folder, one entry of ours, and in the
+# other folder only $stays.
+function Test-Clean([string]$label, [string]$other, [string[]]$stays) {
+  $entries = @(Get-OurEntries) -join ';'; $left = @(Get-Files $other); $there = Test-Path -LiteralPath $other
+  Write-Host "${label}: PATH, ours: $entries; ${other}: $(if ($left) { $left -join ', ' } elseif ($there) { 'empty' } else { 'gone' })"
+  if ($entries -ne "$own\") { Add-Wrong "${label}: PATH has '$entries', want one entry of ours, $own\" }
+  if (($left -join '|') -ne (@($stays | Sort-Object) -join '|')) { Add-Wrong "${label}: $other holds '$($left -join ', ')', want '$($stays -join ', ')'" }
+  if (-not $stays -and $there) { Add-Wrong "${label}: the folder $other is still there" }
+  Test-New $label
+}
+# The old package in $folder, whole, and that folder in PATH: what each cell starts from.
+function Install-Old([string]$label, [string]$msi, [string]$folder) {
+  Invoke-Msi '/i' $msi (Join-Path $logDir "$label.log") "APPLICATIONFOLDER=$folder"
+  $files = Get-Files $folder
+  if (@($package | Where-Object { $files -notcontains $_ }) -or (Get-OurEntries) -notcontains "$folder\") {
+    throw "${label}: the published package is not in the folder it was given, so this cell proves nothing: $($files -join ', '); PATH $(Get-OurEntries)"
+  }
+}
+$lineOf = 'clean-old-folder: '
+function Update([string]$label, [string]$msi) {
+  Invoke-Msi '/i' $msi (Join-Path $logDir "$label.log") ''
+  $log = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'roomler\roomler\data\logs') -Filter 'roomlerd.log*' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+  $said = if ($log) { Select-String -LiteralPath $log.FullName -SimpleMatch $lineOf | Select-Object -Last 1 }
+  Write-Host "${label}: the step's last line: $(if ($said) { $said.Line } else { 'none' })"
+}
+function Uninstall([string]$label, [string]$msi) {
+  Invoke-Msi '/x' $msi (Join-Path $logDir "$label.log") ''
+  if (@(Get-OurEntries)) { Add-Wrong "${label}: PATH still has $(Get-OurEntries)" }
+}
+function Get-Daemon([string]$folder) {
+  @(Get-CimInstance Win32_Process -Filter "Name='roomlerd.exe' OR Name='roomlerdw.exe'" -OperationTimeoutSec 60 | Where-Object { $_.ExecutablePath -like "$folder\*" })
+}
+
+# --- the packages ---
+New-Item -ItemType Directory -Path $share -Force | Out-Null
+$branch = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP 'fr133\branch-*-peruser.msi'))
+if ($branch.Count -ne 1) { throw 'want the per-user MSI of the FR-133 step' }
+$branch = $branch[0].FullName
+if (Test-Path -LiteralPath $own) { throw "$own is there before the first run" }
+if (@(Get-OurEntries)) { throw "PATH names Roomler before the first run: $(Get-OurEntries)" }
+$p260 = Save-Published '0.4.260' '14803259e9de7b6ee19c5a74510e341b38f1f5b8cb8ff5e1aaa32acc0232b1f7'
+$p261 = Save-Published '0.4.261' 'fa3466107632027da1b4b9c7c280b446a06a96e7292322876ae92f56b39fd19f'
+$new = New-Build '0.4.9401' 'new.msi' @()
+$next = New-Build '0.4.9402' 'next.msi' @()
+# The task's registration, the last step ahead of the commit, asks for a verb there is
+# not, and its failure counts (64 is "continue").
+$type = [int](Get-MsiValue $branch "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action``='RegisterAutostart'")
+$fails = New-Build '0.4.9401' 'fails.msi' @("UPDATE ``CustomAction`` SET ``Type``=$($type -band -bnot 64), ``Target``='no-such-verb' WHERE ``Action``='RegisterAutostart'")
+# This build without the step.
+$without = New-Build '0.4.9401' 'without.msi' @("DELETE FROM ``InstallExecuteSequence`` WHERE ``Action``='CleanOldFolder'")
+
+# 1. The control: without the step the old folder stays, whole and first in PATH.
+$f = "$base\1\Roomler"
+Install-Old 'old-1-published' $p261 $f
+Update 'old-1-without-the-step' $without
+$entries = (Get-OurEntries) -join ';'
+if ((Get-Files $f).Count -ne $package.Count -or $entries -ne "$f\;$own\") { throw "CONTROL FAILED: without the step $f holds $(Get-Files $f), and PATH has $entries" }
+$window = Get-InNewWindow
+if ($window -notlike "$f\roomler.exe *0.4.261*") { throw "CONTROL FAILED: without the step a new window starts '$window'" }
+Write-Host "old-1: without the step a new window starts '$window'"
+$says = & "$own\roomler.exe" --version | Select-Object -First 1
+if ($says -notlike 'roomler *') { throw "this build's roomler --version says '$says'" }
+Write-Host "old-1: this build says '$says'"
+
+# 2. The next update puts such a remainder right, and one that two published releases left.
+Update 'old-2-a-remainder' $next
+Test-Clean 'old-2-a-remainder' $f @()
+Uninstall 'old-2-uninstall' $next
+$f = "$base\2\Roomler"
+Install-Old 'old-2-published' $p260 $f
+Update 'old-2-published-update' $p261
+$window = Get-InNewWindow
+if ($window -notlike "$f\roomler.exe *0.4.260*") { throw "CONTROL FAILED: the published update leaves a new window with '$window'" }
+Update 'old-2-published-remainder' $new
+Test-Clean 'old-2-published-remainder' $f @()
+Uninstall 'old-2-published-uninstall' $new
+
+# 3. A failed update leaves the old version whole: every byte, PATH, and what a new window
+#    starts. Then the update that does not fail, with files of the person's own in the
+#    folder and the old daemon running out of it.
+$f = "$base\3\Roomler"
+Install-Old 'old-3-published' $p261 $f
+$before = Get-Sums $f; $path = Get-UserPath
+$failed = $null
+try { Invoke-Msi '/i' $fails (Join-Path $logDir 'old-3-fails.log') '' -NoAnnotation } catch { $failed = $_.Exception.Message }
+if ($failed -notlike '*exited 1603*') { throw "CONTROL FAILED: the update that has to fail ended with '$failed'" }
+if ((Get-Sums $f) -ne $before) { Add-Wrong "old-3-fails: the old version is not whole: $(Get-Files $f)" }
+if ((Get-UserPath) -ne $path) { Add-Wrong "old-3-fails: PATH was changed: $(Get-OurEntries)" }
+$window = Get-InNewWindow
+Write-Host "old-3-fails: in a new window: $window"
+if ($window -notlike "$f\roomler.exe *0.4.261*") { Add-Wrong "old-3-fails: a new window starts '$window'" }
+
+$mine = [ordered]@{ 'notes.txt' = 'mine'; 'sub\roomler.exe' = 'mine too' }
+New-Item -ItemType Directory -Path "$f\sub" | Out-Null
+foreach ($name in $mine.Keys) { Set-Content -LiteralPath (Join-Path $f $name) -Value $mine[$name] -NoNewline }
+# Nothing answers on this port, so the daemon retries and stays up, and it looks for no
+# release.
+$config = Join-Path $env:APPDATA 'roomler\roomler\config'
+New-Item -ItemType Directory -Force -Path $config | Out-Null
+@('server_url = "http://127.0.0.1:9"', 'agent_token = "smoke"', 'agent_id = "000000000000000000000000"', 'tenant_id = "000000000000000000000000"',
+  'machine_id = "smoke"', 'machine_name = "smoke"') | Set-Content -Encoding ascii -Path (Join-Path $config 'config.toml')
+$env:ROOMLERD_AUTO_UPDATE = '0'
+Start-Process -FilePath "$f\roomlerdw.exe" -ArgumentList 'run', '--supervisor', 'task'
+Start-Sleep -Seconds 45
+$up = @(Get-Daemon $f)
+if ($up.Count -lt 2) { throw "old-3: want the old launcher and its daemon running out of $f, found $($up.Count)" }
+Update 'old-3-update' $new
+$up = @(Get-Daemon $f)
+if ($up) { Add-Wrong "old-3-update: $($up.Name -join ' and ') still run out of $f" }
+Test-Clean 'old-3-update' $f @($mine.Keys)
+foreach ($name in $mine.Keys) {
+  if ((Get-Content -LiteralPath (Join-Path $f $name) -Raw -ErrorAction SilentlyContinue) -ne $mine[$name]) { Add-Wrong "old-3-update: $name is not as it was" }
+}
+Uninstall 'old-3-uninstall' $new
+@(Get-Daemon '*') | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Remove-Item -LiteralPath $config -Recurse -Force
+
+# 4. A file of the old folder is open: all of it stays, behind the new one, and the next
+#    update takes it.
+$f = "$base\4\Roomler"
+Install-Old 'old-4-published' $p261 $f
+$before = Get-Sums $f
+$open = [IO.File]::Open("$f\wintun.dll", 'Open', 'Read', 'Read')
+try { Update 'old-4-open' $new; $during = Get-Sums $f } finally { $open.Close() }
+if ($during -ne $before) { Add-Wrong "old-4-open: a file was open, and the folder is not whole: $(Get-Files $f)" }
+$entries = (Get-OurEntries) -join ';'
+if ($entries -ne "$own\;$f\") { Add-Wrong "old-4-open: PATH has '$entries', want the new folder and then $f\" }
+Test-New 'old-4-open'
+Update 'old-4-next' $next
+Test-Clean 'old-4-next' $f @()
+Uninstall 'old-4-uninstall' $next
+
+# 5. Another account, no administrator, with a folder of its own choosing in its profile.
+$two = New-Person 'smoke-5330'
+$own2 = "$env:SystemDrive\Users\$($two.Name)\AppData\Local\Programs\Roomler"
+# As that account: one run of msiexec, and then what the account has: its PATH, a new
+# window of its own, and the step's last line.
+function Start-Theirs([string]$label, [string]$verb, [string]$msi, [string]$props) {
+  $run = if ($verb) { "`$p = Start-Process msiexec.exe -ArgumentList '$verb `"$msi`" /qn /norestart $props' -Wait -PassThru; if (`$p.ExitCode) { exit `$p.ExitCode }" }
+  Invoke-As $two $label "$run`n$see"
+}
+$see = @'
+$mine = [Environment]::GetEnvironmentVariable('PATH', 'User')
+Write-Output ('PATH ' + (@($mine -split ';' | Where-Object { $_ -like '*Roomler*' }) -join ';'))
+$env:PATH = [Environment]::GetEnvironmentVariable('PATH', 'Machine') + ';' + $mine
+$first = @(cmd /d /c where roomler)[0]
+Write-Output ('WINDOW ' + $first + ' ' + $(if ($first) { & $first --version | Select-Object -First 1 }))
+Get-ChildItem "$env:LOCALAPPDATA\roomler\roomler\data\logs" -Filter 'roomlerd.log*' -ErrorAction SilentlyContinue |
+  Get-Content | Where-Object { $_ -like '*clean-old-folder: *' } | Select-Object -Last 1
+exit 0
+'@
+function Test-Theirs([string]$label, $r, [string]$path, [string]$window) {
+  if ($r.Exit -ne 0) { Add-Wrong "${label}: exited $($r.Exit)" }
+  foreach ($line in "PATH $path", "WINDOW $window") {
+    if ($r.Text -notmatch "(?m)^$([regex]::Escape($line))\r?$") { Add-Wrong "${label}: the other account has no line '$line'" }
+  }
+}
+$policyWas = Enable-UserInstalls
+try {
+  $f = "$env:SystemDrive\Users\$($two.Name)\tools\Roomler"
+  $r = Start-Theirs 'old-5-published' '/i' $p261 "APPLICATIONFOLDER=$f"
+  if ($r.Exit -ne 0 -or $r.Text -notlike "*PATH $f\*" -or (Get-Files $f).Count -ne $package.Count) { throw 'old-5-published: the package is not in the folder it was given, so this cell proves nothing' }
+  $r = Start-Theirs 'old-5-update' '/i' $new ''
+  Test-Theirs 'old-5-update' $r "$own2\" "$own2\roomler.exe $says"
+  if (Test-Path -LiteralPath $f) { Add-Wrong "old-5-update: $f is still there, with '$(Get-Files $f)'" }
+  $null = Start-Theirs 'old-5-uninstall' '/x' $new ''
+
+  # 6. One folder for two accounts, where each may change what the other wrote. The update
+  #    of one takes its entry and leaves the files: the other's Roomler can be the one
+  #    there. The other's own update then finds nobody else's, and takes them.
+  $f = "$base\6\Roomler"
+  New-Item -ItemType Directory -Path "$base\6" | Out-Null
+  icacls "$base\6" /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+  $r = Start-Theirs 'old-6-theirs' '/i' $p261 "APPLICATIONFOLDER=$f"
+  Install-Old 'old-6-ours' $p261 $f
+  $before = Get-Sums $f
+  Update 'old-6-update' $new
+  if ((Get-Sums $f) -ne $before) { Add-Wrong "old-6-update: $f can be another account's, and it is not whole: '$(Get-Files $f)'" }
+  if (((Get-OurEntries) -join ';') -ne "$own\") { Add-Wrong "old-6-update: PATH has '$(Get-OurEntries)', want one entry of ours" }
+  Test-New 'old-6-update'
+  $r = Start-Theirs 'old-6-still-theirs' '' '' ''
+  Test-Theirs 'old-6-still-theirs' $r "$f\" "$f\roomler.exe roomler 0.4.261"
+  $r = Start-Theirs 'old-6-theirs-update' '/i' $new ''
+  Test-Theirs 'old-6-theirs-update' $r "$own2\" "$own2\roomler.exe $says"
+  if (Test-Path -LiteralPath $f) { Add-Wrong "old-6-theirs-update: $f is still there, with '$(Get-Files $f)'" }
+  Test-New 'old-6-theirs-update'
+  $null = Start-Theirs 'old-6-theirs-uninstall' '/x' $new ''
+  Uninstall 'old-6-uninstall' $new
+} finally {
+  Restore-UserInstalls $policyWas
+}
+Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue
+
+if ($wrong) { throw "#5330: $($wrong -join ' | ')" }
+Write-Host 'OK: an update takes the older package out of a folder chosen by hand, a failed one touches nothing, and what is somebody else''s stays'

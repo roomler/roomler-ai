@@ -216,6 +216,8 @@ pub mod update_push;
 )]
 pub(crate) mod media_share;
 pub mod notify;
+#[cfg(target_os = "windows")]
+pub mod old_folder;
 /// #3796 — one blocking lookup of a kind in flight at a time, its answer shared
 /// by whoever asks while it runs: seat0's, accounts', the tray's start (#3858).
 #[cfg(any(unix, target_os = "windows", test))]

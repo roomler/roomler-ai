@@ -1,0 +1,456 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 G ROX EOOD
+//! #5330 — the older package's folder: which one is ours, what goes and what
+//! stays. The folders are real ones below a temporary folder; the account's
+//! `PATH`, the signatures, the task and Windows Installer's records are a list.
+
+use super::*;
+use std::cell::RefCell;
+
+const SZ: u32 = 1;
+const EXPAND_SZ: u32 = 2;
+const PACKAGE: [&str; 9] = [
+    "roomlerd.exe",
+    "roomlerdw.exe",
+    "roomler.exe",
+    "LICENSE.txt",
+    "README.txt",
+    "wintun.dll",
+    "msvcp140.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+];
+
+struct Device {
+    path: UserPath,
+    /// `Some`: PATH cannot be written, and why.
+    path_closed: Option<String>,
+    unsigned: Vec<PathBuf>,
+    task: Result<Vec<String>, String>,
+    others: Result<Option<Other>, &'static str>,
+    writes: RefCell<usize>,
+}
+
+impl Machine for Device {
+    fn user_path(&self) -> Result<UserPath, String> {
+        Ok(self.path.clone())
+    }
+    fn write_user_path(&mut self, path: &UserPath) -> Result<(), String> {
+        if let Some(why) = &self.path_closed {
+            return Err(why.clone());
+        }
+        *self.writes.borrow_mut() += 1;
+        self.path = path.clone();
+        Ok(())
+    }
+    /// Ours is what is written as ours, but for the files listed.
+    fn signed_by_us(&self, file: &Path) -> bool {
+        !self.unsigned.iter().any(|f| f == file)
+            && std::fs::read(file).is_ok_and(|bytes| bytes.starts_with(b"MZ ours"))
+    }
+    fn task_runs(&self) -> Result<Vec<String>, String> {
+        self.task.clone()
+    }
+    fn others_in(&self, _: &Path) -> Result<Option<Other>, &'static str> {
+        self.others
+    }
+}
+
+fn path(text: &str) -> UserPath {
+    UserPath {
+        kind: EXPAND_SZ,
+        text: text.encode_utf16().collect(),
+    }
+}
+
+fn text(path: &UserPath) -> String {
+    String::from_utf16(&path.text).unwrap()
+}
+
+/// A temporary folder by its long name: `%TEMP%` can have a short one in it.
+fn temp() -> (tempfile::TempDir, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let long = root.path().canonicalize().unwrap();
+    let long = PathBuf::from(long.to_str().unwrap().trim_start_matches(r"\\?\"));
+    (root, long)
+}
+
+/// The package's files in `folder`.
+fn install(folder: &Path) {
+    std::fs::create_dir_all(folder).unwrap();
+    for name in PACKAGE {
+        let body: &[u8] = match name.rsplit_once('.').unwrap().1 {
+            "exe" => b"MZ ours",
+            "dll" => b"MZ theirs",
+            _ => b"Roomler is distributed under a split licence.",
+        };
+        std::fs::write(folder.join(name), body).unwrap();
+    }
+}
+
+fn entry(folder: &Path) -> String {
+    format!("{}\\", folder.display())
+}
+
+/// The new package in its own folder, the old one in another, and both in PATH,
+/// the old one first.
+struct Case {
+    _root: tempfile::TempDir,
+    root: PathBuf,
+    own: PathBuf,
+    old: PathBuf,
+    device: Device,
+}
+
+fn case() -> Case {
+    let (guard, root) = temp();
+    let (own, old) = (
+        root.join(r"Programs\Roomler"),
+        root.join(r"chosen\Стара Roomler"),
+    );
+    install(&own);
+    install(&old);
+    let device = Device {
+        path: path(&format!(
+            r"%USERPROFILE%\bin;{};C:\Tools\;{}",
+            entry(&old),
+            entry(&own)
+        )),
+        path_closed: None,
+        unsigned: Vec::new(),
+        task: Ok(vec![own.join("roomlerdw.exe").display().to_string()]),
+        others: Ok(None),
+        writes: RefCell::new(0),
+    };
+    Case {
+        _root: guard,
+        root,
+        own,
+        old,
+        device,
+    }
+}
+
+impl Case {
+    fn run(&mut self) -> String {
+        clean_older_folders(&mut self.device, &self.own).join("; ")
+    }
+    fn left(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.old)
+            .map(|dir| {
+                dir.map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+    fn path_is(&self, want: &[&str], line: &str) {
+        assert_eq!(text(&self.device.path), want.join(";"), "{line}");
+    }
+    /// The new package is whole, whatever else happened.
+    fn own_is_whole(&self) {
+        for name in PACKAGE {
+            assert!(self.own.join(name).is_file(), "{name}");
+        }
+    }
+    /// Nothing at all changed.
+    fn untouched(&mut self, why: &str) {
+        let before = (self.left(), self.device.path.clone());
+        let line = self.run();
+        assert!(line.contains(why), "{line}");
+        assert_eq!((self.left(), self.device.path.clone()), before, "{line}");
+        assert_eq!(*self.device.writes.borrow(), 0, "{line}");
+        self.own_is_whole();
+    }
+}
+
+#[test]
+fn the_older_package_and_its_entry_go() {
+    let mut case = case();
+    let line = case.run();
+    assert!(!case.old.exists(), "{line}");
+    assert!(line.contains("and the folder"), "{line}");
+    let own = entry(&case.own);
+    case.path_is(&[r"%USERPROFILE%\bin", r"C:\Tools\", &own], &line);
+    assert_eq!(case.device.path.kind, EXPAND_SZ);
+    case.own_is_whole();
+    // The next update finds nothing, and writes nothing.
+    assert_eq!(case.run(), "");
+    assert_eq!(*case.device.writes.borrow(), 1);
+}
+
+#[test]
+fn two_older_folders_go_in_one_update_and_a_type_stays() {
+    let mut case = case();
+    let second = case.root.join("second");
+    install(&second);
+    case.device.path = UserPath {
+        kind: SZ,
+        ..path(&format!(
+            "{};{};{}",
+            entry(&second),
+            entry(&case.own),
+            entry(&case.old).to_uppercase()
+        ))
+    };
+    let line = case.run();
+    assert!(!case.old.exists() && !second.exists(), "{line}");
+    let own = entry(&case.own);
+    case.path_is(&[&own], &line);
+    assert_eq!(case.device.path.kind, SZ);
+}
+
+#[test]
+fn what_the_package_did_not_put_there_stays() {
+    let mut case = case();
+    std::fs::write(case.old.join("notes.txt"), "mine").unwrap();
+    std::fs::write(case.old.join("roomler-desktop.exe"), "MZ ours too").unwrap();
+    std::fs::create_dir(case.old.join("sub")).unwrap();
+    std::fs::write(case.old.join(r"sub\roomlerd.exe"), "MZ ours").unwrap();
+    let line = case.run();
+    assert_eq!(case.left(), ["notes.txt", "roomler-desktop.exe", "sub"]);
+    assert!(case.old.join(r"sub\roomlerd.exe").is_file());
+    assert!(line.contains("what else is in the folder stays"), "{line}");
+    let own = entry(&case.own);
+    case.path_is(&[r"%USERPROFILE%\bin", r"C:\Tools\", &own], &line);
+}
+
+/// A name of ours is not enough: another maker's program, which the libraries
+/// then stay for, or a person's own text.
+#[test]
+fn a_file_with_one_of_our_names_that_is_not_ours_stays() {
+    let mut case = case();
+    std::fs::write(case.old.join("README.txt"), "how my tools work").unwrap();
+    std::fs::write(case.old.join("roomlerdw.exe"), "MZ somebody else's").unwrap();
+    let line = case.run();
+    let mut want: Vec<&str> = LIBRARIES.to_vec();
+    want.extend(["README.txt", "roomlerdw.exe"]);
+    want.sort_unstable();
+    assert_eq!(case.left(), want, "{line}");
+}
+
+/// A program of somebody else's in the folder can be what loads the libraries.
+#[test]
+fn the_libraries_stay_beside_somebody_elses_program() {
+    let mut case = case();
+    std::fs::write(case.old.join("tool.exe"), "MZ somebody else's").unwrap();
+    let line = case.run();
+    let mut want: Vec<&str> = LIBRARIES.to_vec();
+    want.push("tool.exe");
+    want.sort_unstable();
+    assert_eq!(case.left(), want, "{line}");
+}
+
+#[test]
+fn a_folder_that_does_not_prove_itself_is_left_whole() {
+    for name in ["roomlerd.exe", "roomler.exe"] {
+        let mut case = case();
+        case.device.unsigned.push(case.old.join(name));
+        case.untouched("do not carry our signature");
+    }
+}
+
+/// `roomler.exe` deleted by hand is the first thing a person tries.
+#[test]
+fn a_folder_without_its_cli_is_still_the_packages() {
+    let mut case = case();
+    std::fs::remove_file(case.old.join("roomler.exe")).unwrap();
+    let line = case.run();
+    assert!(!case.old.exists(), "{line}");
+}
+
+#[test]
+fn an_entry_a_person_typed_is_not_the_packages() {
+    let mut case = case();
+    let own = entry(&case.own);
+    case.device.path = path(&format!("{};{own}", case.old.display()));
+    let line = case.run();
+    assert_eq!((line.as_str(), case.left().len()), ("", PACKAGE.len()));
+}
+
+#[test]
+fn nothing_goes_while_path_does_not_name_the_new_package() {
+    let mut case = case();
+    case.device.path = path(&entry(&case.old));
+    case.untouched("does not name this package yet");
+}
+
+/// A refused registration leaves the old task, and with it the old daemon, which
+/// is then the only one the device has.
+#[test]
+fn the_folder_the_task_runs_from_is_left_whole() {
+    let mut case = case();
+    let quoted = format!("\"{}\"", case.old.join("roomlerdw.exe").display());
+    case.device.task = Ok(vec![quoted.to_uppercase()]);
+    case.untouched("the account's task still starts Roomler from it");
+    case.device.task = Err("refused".into());
+    case.untouched("the account's task could not be read");
+    // No task at all, or one of a folder with a longer name: neither is it.
+    let longer = format!("{}2\\roomlerdw.exe", case.old.display());
+    case.device.task = Ok(vec![longer]);
+    let line = case.run();
+    assert!(!case.old.exists(), "{line}");
+}
+
+#[test]
+fn the_per_machine_packages_folder_is_left_whole() {
+    let mut case = case();
+    case.device.others = Ok(Some(Other::Machine));
+    case.untouched("the per-machine package is in it");
+    case.device.others = Err("no records");
+    case.untouched("no records");
+}
+
+#[test]
+fn a_folder_another_account_may_use_keeps_its_files() {
+    let mut case = case();
+    case.device.others = Ok(Some(Other::Account));
+    let line = case.run();
+    assert_eq!(case.left().len(), PACKAGE.len(), "{line}");
+    let own = entry(&case.own);
+    case.path_is(&[r"%USERPROFILE%\bin", r"C:\Tools\", &own], &line);
+}
+
+/// A file that is open keeps the whole folder, behind the new one, and the next
+/// update finishes it.
+#[test]
+fn an_open_file_keeps_the_folder_for_the_next_update() {
+    let mut case = case();
+    let own = entry(&case.own);
+    let old = entry(&case.old);
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 1;
+        let _open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(case.old.join("vcruntime140.dll"))
+            .unwrap();
+        for _ in 0..2 {
+            let line = case.run();
+            assert!(line.contains("vcruntime140.dll in it cannot"), "{line}");
+            assert_eq!(case.left().len(), PACKAGE.len(), "{line}");
+            case.path_is(&[r"%USERPROFILE%\bin", r"C:\Tools\", &own, &old], &line);
+        }
+    }
+    assert_eq!(*case.device.writes.borrow(), 1);
+    let line = case.run();
+    assert!(!case.old.exists(), "{line}");
+    case.path_is(&[r"%USERPROFILE%\bin", r"C:\Tools\", &own], &line);
+}
+
+#[test]
+fn a_path_that_cannot_be_written_is_said() {
+    let mut case = case();
+    case.device.path_closed = Some("Access is denied".into());
+    let line = case.run();
+    assert!(line.contains("PATH keeps"), "{line}");
+    assert!(line.contains("Access is denied"), "{line}");
+}
+
+/// Through a junction the folder is somebody else's to choose.
+#[test]
+fn a_folder_behind_a_link_is_left_whole() {
+    let mut case = case();
+    let link = case.root.join("link");
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(case.old.parent().unwrap())
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let through = link.join(case.old.file_name().unwrap());
+    case.device.path = path(&format!("{};{}", entry(&through), entry(&case.own)));
+    case.untouched("is a link");
+}
+
+#[test]
+fn only_the_installers_form_names_a_folder() {
+    let named = |text: &str| written_by_the_installer(&path(text).text);
+    for text in [r"C:\Tools\Roomler\", r"d:\x\"] {
+        assert_eq!(named(text), Some(PathBuf::from(text)), "{text}");
+    }
+    for text in [
+        "",
+        r"C:\",
+        r"C:\Tools\Roomler",
+        r"C:Tools\",
+        r"C:\Tools\\",
+        r"C:\Tools\..\Roomler\",
+        r"C:\.\Roomler\",
+        r"C:/Tools/",
+        r"%LOCALAPPDATA%\Roomler\",
+        r"C:\%X%\Roomler\",
+        r"\\server\share\Roomler\",
+        r"\\?\C:\Roomler\",
+        "\"C:\\Tools\\\"",
+        r"C:\Tools:x\",
+        "Я:\\Roomler\\",
+        "€",
+    ] {
+        assert_eq!(named(text), None, "{text}");
+    }
+}
+
+/// Every other entry stays where it is and as it is, an empty one and one that is
+/// no text too.
+#[test]
+fn the_rest_of_path_stays_byte_for_byte() {
+    let mut odd = path(r";C:\a;;c:\X\;D:\b\;C:\x;C:\x\;").text;
+    odd.push(0xD800);
+    let before = UserPath {
+        kind: SZ,
+        text: odd,
+    };
+    let mut want = path(r";C:\a;;D:\b\;C:\x;").text;
+    want.push(0xD800);
+    let gone = without(&before, Path::new(r"C:\x\"), false);
+    assert_eq!((gone.kind, &gone.text), (SZ, &want));
+    let last = without(&before, Path::new(r"C:\x\"), true);
+    want.extend(r";c:\X\".encode_utf16());
+    assert_eq!(last.text, want);
+}
+
+/// The names here are the package's own, no more and no fewer.
+#[test]
+fn the_files_are_those_of_the_per_user_package() {
+    let wxs = include_str!("../wix/main.wxs");
+    let mut shipped: Vec<&str> = wxs
+        .split("<File")
+        .skip(1)
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .map(|rest| {
+            let rest = rest.split_once("Name='").unwrap().1;
+            rest.split_once('\'').unwrap().0
+        })
+        .collect();
+    let mut known: Vec<&str> = PROGRAMS.into_iter().chain(LIBRARIES).chain(TEXTS).collect();
+    shipped.sort_unstable();
+    known.sort_unstable();
+    assert_eq!(known, shipped);
+    for text in [
+        include_str!("../../../LICENSE"),
+        include_str!("../packaging/windows/README.txt"),
+    ] {
+        assert!(text.contains("Roomler"));
+    }
+}
+
+/// The step is the MSI's last word: after the commit, as the person, and its
+/// failure is nobody's.
+#[test]
+fn the_msi_runs_the_step_after_its_commit() {
+    let wxs = include_str!("../wix/main.wxs");
+    let action = wxs.split_once("Id='CleanOldFolder'").unwrap().1;
+    let action = action.split_once("/>").unwrap().0;
+    for want in [
+        "ExeCommand='clean-old-folder'",
+        "Execute='commit'",
+        "Impersonate='yes'",
+        "Return='ignore'",
+    ] {
+        assert!(action.contains(want), "{want}: {action}");
+    }
+}
