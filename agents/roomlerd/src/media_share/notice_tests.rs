@@ -135,6 +135,18 @@ impl Viewer {
         answers
     }
 
+    /// Whether its page hears a message of this type within a second.
+    async fn hears(&mut self, wanted: &str) -> bool {
+        let (_, heard) = self.heard.as_mut().expect("it listens");
+        let until = tokio::time::Instant::now() + Duration::from_secs(1);
+        while let Ok(Some(message)) = tokio::time::timeout_at(until, heard.recv()).await {
+            if message.contains(&format!(r#""t":"{wanted}""#)) {
+                return true;
+            }
+        }
+        false
+    }
+
     async fn hangs_up(&mut self) {
         if let Some((pcs, _)) = self.heard.take() {
             for pc in pcs {
@@ -522,4 +534,215 @@ async fn each_session_hears_once_how_far_its_input_reaches() {
     drop((follower, owner));
     second.hangs_up().await;
     third.hangs_up().await;
+}
+
+/// The dialog has been open for longer than the 10 s after which a silent owner
+/// reads as dead (rc.443): the first viewer's open holds their pump, so it does
+/// not beat. The person at the screen has two minutes to answer, and a second
+/// viewer who comes in that time joins and waits with the first. A pump of
+/// their own would take the desktop's one request over: the first viewer's open
+/// ends with nothing, and the banner comes up over the dialog.
+#[tokio::test]
+async fn a_viewer_who_comes_late_to_the_dialog_joins_it() {
+    let _s = test_serial();
+    let key = PipelineKey::FfmpegDc("TEST-5345-LATE");
+    let device = Device::new();
+    let (first, second) = (device.connects("first"), device.connects("second"));
+    let owner = Pipeline::register(key, first.id);
+    let open = first.opens(&owner);
+    open(DIALOG);
+    owner.force_stale();
+    let follower = try_join(key, sink(second.id), 60);
+    assert!(
+        follower.is_some(),
+        "the owner waits for a person, it is not dead"
+    );
+    assert_eq!(device.asking(), ["first", "second"]);
+    drop((follower, open, owner));
+}
+
+/// The dialog's own deadline bounds that: a moment after it, a silent owner is
+/// evicted as it always was. A joiner does not put it off.
+#[tokio::test]
+async fn past_the_dialogs_deadline_a_silent_owner_is_evicted_as_before() {
+    let _s = test_serial();
+    let key = PipelineKey::FfmpegDc("TEST-5345-DEADLINE");
+    let device = Device::new();
+    let first = device.connects("first");
+    let owner = Pipeline::register(key, first.id);
+    owner.tell_waiting(OpenWait {
+        gives_up_in: Duration::from_millis(400),
+        ..DIALOG
+    });
+    owner.force_stale();
+    let second = device.connects("second").joins(key);
+    let (_, left) = owner.kept_wait().expect("the wait");
+    assert!(left <= Duration::from_millis(400), "{left:?}");
+    tokio::time::sleep(left + Duration::from_millis(50)).await;
+    let third = device.connects("third");
+    assert!(try_join(key, sink(third.id), 60).is_none(), "it is evicted");
+    assert!(registry().lock().unwrap().get(&key).is_none());
+    assert_eq!(second.detached().await, DetachReason::PipelineClosed);
+    drop((second, owner));
+}
+
+/// Any other wait, and no word at all, leave a silent owner to its eviction.
+/// So does a dialog whose owner's viewer is gone.
+#[tokio::test]
+async fn only_an_open_dialog_with_its_viewer_there_holds_off_the_eviction() {
+    let _s = test_serial();
+    let key = PipelineKey::FfmpegDc("TEST-5345-ONLY");
+    let device = Device::new();
+    let gone = tests::lone_peer().await;
+    for how in ["nothing told", "a locked screen", "its viewer is gone"] {
+        let first = device.connects("first");
+        let owner = Pipeline::register(key, first.id);
+        match how {
+            "a locked screen" => owner.tell_waiting(OpenWait {
+                why: WaitFor::Unlock,
+                ..DIALOG
+            }),
+            "its viewer is gone" => {
+                owner.watch_owner_peer(&gone);
+                let _ = gone.close().await;
+                owner.tell_waiting(DIALOG);
+            }
+            _ => {}
+        }
+        owner.force_stale();
+        let second = device.connects("second");
+        assert!(try_join(key, sink(second.id), 60).is_none(), "{how}");
+    }
+}
+
+/// An owner that is gone while the dialog is open holds nobody until the
+/// deadline: its pipeline goes with its pump's task, whether its session ended
+/// or the pump panicked, and the next viewer owns one at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_that_is_gone_during_the_dialog_holds_nobody() {
+    let _s = test_serial();
+    let key = PipelineKey::FfmpegDc("TEST-5345-GONE");
+    let device = Device::new();
+    for panics in [false, true] {
+        let first = device.connects("first");
+        let owner = Pipeline::register(key, first.id);
+        owner.tell_waiting(DIALOG);
+        owner.force_stale();
+        let pump = tokio::spawn(async move {
+            let _pipeline = owner;
+            if panics {
+                panic!("the pump fails");
+            }
+            std::future::pending::<()>().await
+        });
+        if !panics {
+            pump.abort();
+        }
+        assert!(pump.await.is_err());
+        let second = device.connects("second").id;
+        assert!(
+            matches!(
+                join_or_own(key, second, || sink(second), 60),
+                Entered::Owner(_)
+            ),
+            "panics: {panics}"
+        );
+    }
+}
+
+/// The person answers while both viewers wait, the second of them since after
+/// the 10 s. There is one request and one open.
+/// - Yes: the open's one capture is the picture of both.
+/// - No: both are told so at once, and so is a viewer who comes right then.
+///   Nobody is let go into an open of their own, which would ask the person
+///   again.
+///
+/// The desktop's request is the real one here (`capture::portal::pending`); only
+/// the dialog behind it is stood in for. Its deadline is the request's own: who
+/// is told of it later is told the time it has left.
+#[cfg(all(target_os = "linux", feature = "portal-capture"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn the_persons_answer_reaches_both_viewers_from_one_open() {
+    use crate::capture::portal::pending::Broker;
+    let _s = test_serial();
+    let key = PipelineKey::FfmpegDc("TEST-5345-ANSWER");
+    const GIVES_UP: Duration = Duration::from_secs(20);
+    for yes in [true, false] {
+        let device = Device::new();
+        let (first, mut second) = (device.connects("first"), device.connects("second"));
+        second.listens().await;
+        let owner = Pipeline::register(key, first.id);
+        let broker: Arc<Broker<&'static str>> = Arc::new(Broker::new());
+        let asked = Arc::new(AtomicU8::new(0));
+        let (answer, answers) = std::sync::mpsc::channel::<Result<&'static str, String>>();
+        let answers = Arc::new(Mutex::new(answers));
+        let waits = Arc::new(tokio::sync::Notify::new());
+        // As a pump opens: the hook goes with the open, and tells the time that
+        // the request has left (`pending::open_with`).
+        let open = tokio::task::spawn_blocking({
+            let (hook, waits) = (first.opens(&owner), waits.clone());
+            let (broker, asked) = (broker.clone(), asked.clone());
+            move || {
+                let start = move || {
+                    asked.fetch_add(1, Relaxed);
+                    answers.lock().unwrap().recv().expect("an answer")
+                };
+                let got = broker.open(GIVES_UP, Duration::from_millis(50), start, |started| {
+                    hook(OpenWait {
+                        gives_up_in: (started + GIVES_UP)
+                            .saturating_duration_since(std::time::Instant::now()),
+                        ..DIALOG
+                    });
+                    waits.notify_one();
+                });
+                drop(hook);
+                got
+            }
+        });
+        waits.notified().await;
+        owner.force_stale();
+        let follower = second.joins(key);
+        assert_eq!(device.asking(), ["first", "second"], "{yes}");
+
+        let said = if yes {
+            Ok("the screen")
+        } else {
+            Err("refused".to_owned())
+        };
+        answer.send(said).expect("the dialog is open");
+        let got = open.await.expect("the open");
+        if yes {
+            assert_eq!(got, Ok("the screen"));
+            owner.opened(Some(CaptureArm::Portal));
+            owner.on_frame();
+            owner.fan_out(&bytes::Bytes::from_static(b"key"), true, 0, 0);
+            let inner = owner.inner.lock().unwrap();
+            assert!(
+                inner.followers[0].synced,
+                "the second viewer's first picture"
+            );
+        } else {
+            owner.tell_unavailable(&crate::capture::CaptureUnavailable::new(
+                crate::capture::CaptureUnavailableCode::BackendError,
+                got.expect_err("refused").to_string(),
+            ));
+            owner.opened(None);
+            assert!(second.hears("rc:media-unavailable").await);
+        }
+        assert_eq!(device.asking(), NOBODY, "{yes}");
+        // Its loop has not come round yet: it is not taken for dead.
+        let mut third = device.connects("third");
+        third.listens().await;
+        let late = third.joins(key);
+        assert_eq!(third.hears("rc:media-unavailable").await, !yes);
+        let stays = tokio::time::timeout(Duration::from_millis(700), follower.detached()).await;
+        assert!(
+            stays.is_err(),
+            "{yes}: the second viewer was let go: {stays:?}"
+        );
+        assert_eq!(asked.load(Relaxed), 1, "{yes}: the person is asked once");
+        drop((late, follower, owner));
+        second.hangs_up().await;
+        third.hangs_up().await;
+    }
 }

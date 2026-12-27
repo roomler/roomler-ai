@@ -321,6 +321,26 @@ impl PipelineInner {
         matches!(&self.notice, Some(OwnerNotice::Waiting { why, .. }) if is_dialog(*why))
     }
 
+    /// #5345 — the owner's open waits for the person at the screen: it holds the
+    /// pump, which does not beat meanwhile, and it is no corpse for that. Only
+    /// until the dialog gives up by itself, counted from when the desktop was
+    /// asked (`capture::portal::pending`), and only while the owner's own viewer
+    /// may still see what it waits for ([`a_notice_keeps_the_followers`]).
+    fn waits_for_the_person(&self) -> bool {
+        let asked = matches!(&self.notice, Some(OwnerNotice::Waiting { why, until })
+            if is_dialog(*why) && std::time::Instant::now() < *until);
+        asked && a_notice_keeps_the_followers(self.owner_peer_state())
+    }
+
+    /// #5081 — the state of the owner's own peer connection. `None`: none is
+    /// watched. #5087 r1 — one that is gone (its session dropped it) is `Closed`.
+    fn owner_peer_state(&self) -> Option<RTCPeerConnectionState> {
+        self.owner_peer.as_ref().map(|peer| {
+            peer.upgrade()
+                .map_or(RTCPeerConnectionState::Closed, |pc| pc.connection_state())
+        })
+    }
+
     /// #5345 — no session of the pipeline waits for a dialog any more.
     fn nobody_asks(&self) {
         for session in self.sessions() {
@@ -994,6 +1014,9 @@ impl Pipeline {
     pub fn opened(&self, arm: Option<crate::capture::CaptureArm>) {
         let mut inner = self.inner.lock().unwrap();
         inner.opened = Some(arm);
+        // #5345 — the owner is back from an open that may have held it for
+        // minutes. Its loop beats only once it runs.
+        inner.last_beat_ms.store(now_ms(), Relaxed);
         if !inner.dialog_asks() {
             inner.nobody_asks();
         } else if let Some(owner) = inner.owner {
@@ -1475,14 +1498,10 @@ fn release_a_quiet_owner(inner: &Arc<Mutex<PipelineInner>>, watcher: bson::oid::
     if guard.closed {
         return;
     }
-    // #5081 — where the owner told a notice, the state of its own peer. #5087
-    // r1 — a watched peer that is gone (its session dropped it) is `Closed`.
+    // #5081 — where the owner told a notice, the state of its own peer.
     let mut told: Option<Option<RTCPeerConnectionState>> = None;
     if guard.notice.is_some() {
-        let owner_peer = guard.owner_peer.as_ref().map(|peer| {
-            peer.upgrade()
-                .map_or(RTCPeerConnectionState::Closed, |pc| pc.connection_state())
-        });
+        let owner_peer = guard.owner_peer_state();
         if a_notice_keeps_the_followers(owner_peer) {
             return;
         }
@@ -1870,7 +1889,7 @@ pub fn try_join(
     // two locks are taken one after the other, neither inside the other (their
     // order: `registry`).
     let silent_ms = now_ms().saturating_sub(guard.last_beat_ms.load(Relaxed));
-    if silent_ms > PIPELINE_STALE.as_millis() as u64 {
+    if silent_ms > PIPELINE_STALE.as_millis() as u64 && !guard.waits_for_the_person() {
         guard.closed = true;
         let left: Vec<Follower> = guard.followers.drain(..).collect();
         drop(guard);
