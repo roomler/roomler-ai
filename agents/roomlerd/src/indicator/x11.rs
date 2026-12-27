@@ -305,9 +305,15 @@ impl Server {
                 }
             }
         }
-        // Root runs it. Whose session is on its display is not asked yet.
-        let _ = (display, &self.logind);
-        Ok(())
+        // Root runs it. A root daemon asks the same for root's own account.
+        match self.logind.has_session(self.own, display, by) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(NotOurs::NoSession),
+            Err(why) => Err(NotOurs::NotKnown(format!(
+                "root runs the server of this X display, and whose session is on it is not \
+                 known: {why}"
+            ))),
+        }
     }
 }
 

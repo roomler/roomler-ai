@@ -4923,29 +4923,41 @@ daemon had last started. Now the display is looked at when a question is asked
 
 - The panel uses the session's own X server, over its local socket: the abstract
   name of the display that `DISPLAY` names, then its file, and never TCP
-  (`x_connect_local`, `agents/roomlerd/src/capture/mod.rs`). The server is the
-  session's own when it runs as the daemon's account or as root, as the kernel says
-  of the connection (`Server`, `agents/roomlerd/src/indicator/x11.rs`). Where a
-  question then is:
+  (`x_connect_local`, `agents/roomlerd/src/capture/mod.rs`). Which server is the
+  session's own (`Server`, `agents/roomlerd/src/indicator/x11.rs`):
+
+  | The X server runs as, by the kernel's word for the connection | The panel uses it |
+  |---|---|
+  | the daemon's own account | yes, with or without logind |
+  | root, for a root daemon too | where logind names an active X11 session of the daemon's account on exactly the display that `DISPLAY` names (`Logind`, `agents/roomlerd/src/indicator/x11_session.rs`) |
+  | any other account | no |
+  | not known, or logind does not say, in time | no |
+
+  Where a question then is:
 
   | The daemon's `DISPLAY` | A question is on |
   |---|---|
   | Per-user daemon, Wayland (GNOME, Plasma) with an Xwayland running | the panel |
   | Per-user daemon, Wayland with none running | the companion |
   | Per-user daemon, X11, the X server started by the person's own login (GNOME) | the panel |
-  | Per-user daemon, X11, a login screen that runs the X server as root | the panel |
+  | Per-user daemon, X11, a login screen that runs the X server as root | the panel, while that person's session on the display is the active one; else the next surface that is there |
+  | Per-user daemon, X11, a server that root runs and logind knows no X11 session on (`startx` in a text console's login, with an X server that keeps root's rights) | the next surface that is there |
   | One that names a host (`ssh -X`) | where that person is also signed in at this machine's own screen: the companion there, then the notification. Else `roomlerd consent` alone answers, because neither of the two comes up |
-  | A container that is given the host's X socket, its daemon root and the X server a person's | `roomlerd consent` alone: a container has neither the companion nor the notification |
-  | A root daemon with a `DISPLAY` set by hand, on a person's X server | the companion, as for every root daemon |
+  | A container with a root daemon, on the host's X socket or on an X server of its own | `roomlerd consent` alone: a container has no login session, and without one there is no companion and no notification either |
+  | A root daemon with a `DISPLAY` set by hand | the companion, as for every root daemon |
 
   Where the per-user unit runs in a user namespace of its own
   ([`installation.md`](installation.md), "The sandbox is best-effort for a user
   unit"), root's account has no number there. The daemon then has the person's
   service manager start one short-lived unit outside it, this same program, which
   reads the connection's account (`Outside`,
-  `agents/roomlerd/src/indicator/x11_server.rs`). That takes about 0.1 s and 1 s at
-  most, inside the panel's 2 s. Without an answer there is no panel for that
-  question, and the log says whether the answer was late or the unit did not start.
+  `agents/roomlerd/src/indicator/x11_server.rs`). That takes about 0.1 s.
+
+  logind is asked with `loginctl`, for root's server alone: a session counts by its
+  account, its type `x11`, its state `active` and its display's number. The two reads
+  have 1 s between them, inside the panel's 2 s. A logind that hangs holds one
+  thread and no question. Without an answer there is no panel for that question, and
+  the log says which read gave none, and why.
 
   A display that nothing serves is refused at once. Where there is no panel, the log
   says why. Where the companion is not up, the notification and `roomlerd consent`
@@ -4975,9 +4987,9 @@ daemon had last started. Now the display is looked at when a question is asked
 - `ROOMLERD_CONSENT_PANEL_PER_QUESTION=0` is the kill switch, the behaviour before
   this change: the panel connects when the daemon starts and holds that connection.
   The panel is built once, at that start, so a change of the switch takes a restart.
-  The account of root's X server is then read once too: an answer that is late at
-  the start leaves the daemon without the panel until it restarts, and its questions
-  go to the companion.
+  The account of root's X server and the session on its display are then read once
+  too: where an answer is late at the start, or that session is not active yet, the
+  daemon has no panel until it restarts, and its questions go to the companion.
 - An Xwayland that runs later need not be this panel's. The companion runs under
   Xwayland itself on GNOME (`prefer_x11`), and a session with the clipboard starts
   the daemon's clipboard worker (`Clipboard::shared`), which connects to X11 and
@@ -5008,9 +5020,9 @@ scale. Drawn at 1×, the panel came out at about 9-px text on a 4K desktop at
 KDE's 2.7×, with its buttons a third of their size (measured on real hardware,
 Plasma 6.6). It now reads `Xft.dpi` from the resources the desktop publishes
 for X11 clients and shows the same drawing at `round(dpi / 96)`, between 1 and
-4 (`scale`, `agents/roomlerd/src/indicator/x11.rs:107`). The drawing is painted
+4 (`scale`, `agents/roomlerd/src/indicator/x11.rs:114`). The drawing is painted
 at 1× into a pixmap, scaled up nearest-neighbour, and written in requests the
-server takes (`blit`, `:790`); a click maps back to the 1× layout. Measured:
+server takes (`blit`, `:821`); a click maps back to the 1× layout. Measured:
 KDE at `Xft.dpi` 259 draws at 3× and GNOME at 192 at 2×, the size of the
 companion's own prompt, and **Approve** on the scaled panel granted the
 session. At 1× nothing changes. `ROOMLERD_CONSENT_PANEL_SCALE` overrides the

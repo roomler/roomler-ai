@@ -113,6 +113,8 @@ Moved from CLAUDE.md's Known Issues; the full field log is in `docs/fr/FR-27-con
   - `native=true` is said only once the X server answered that the window is on the screen, within 2 s; those 2 s are never spent on the signalling loop.
   - A per-user daemon shows it there, with no guarantee of stacking above native windows (mutter offers no `wlr-layer-shell` at all; KWin offers `zwlr_layer_shell_v1`, but only to a native Wayland client, #2286).
   - A root daemon has no `DISPLAY` and falls through to the companion by design, not by omission.
+- ⚠️ The X11 panel uses the session's own X server over its local socket, and no other (`indicator::x11`, "Whose X server"): one that runs as the daemon's account, or one of root's where logind names an active X11 session of that account on exactly that display (`docs/remote-control.md` §11.2).
+  - An answer that does not come in time is no panel, and the next surface is asked. Never read it as a yes.
 - ⚠️ An agent-side prompt timeout must not come back as a bare `granted:false`: "nobody was at the machine" reaching the controller as "a human refused you".
   - The hub waits 5 s longer than the window it announces: with equal timers its own fallback fired ~130 ms before the agent's reasoned verdict.
   - ⚠️ So an RC prompt's window runs from the request, its surfaces beside it (#4000): never make it wait for them again. On a Linux root daemon they take up to 11 s, and the hub's timer then answers a bare timeout first.
