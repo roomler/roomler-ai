@@ -9,15 +9,16 @@
 //! it. GNOME's own programs connect with it too and hold it until the person
 //! signs out, so one read that lets go at once is enough.
 //!
-//! Three readers ask here first: the hello's look at the screens
+//! Four readers ask here first: the hello's look at the screens
 //! (`displays::enumerate`) and the desktop brief's prediction
-//! (`input::reach::predicted`) through [`connect_starts_none`], and the X11
-//! consent panel at each question (`indicator::x11`).
+//! (`input::reach::predicted`) through [`connect_starts_none`], keep busy's X11
+//! host through [`is_xwayland`], and the X11 consent panel at each question
+//! (`indicator::x11`).
 
 /// Whether a connect to this process's own X display (`DISPLAY`) starts no X
 /// server (#2029). For a read that can go without its answer. `kind` is
 /// logind's type for the session a controller would see
-/// (`desktop_brief::seen_kind`), asked for only when it decides.
+/// (`desktop_brief::kind_now`), asked for only when it decides.
 ///
 /// - An X server that `/proc` shows for this display runs already: an Xwayland,
 ///   Xorg, or the virtual desktop's Xvfb, whatever session is beside it.
@@ -42,6 +43,15 @@ pub(crate) fn connect_starts_none(kind: impl FnOnce() -> String) -> bool {
             var("WAYLAND_DISPLAY").as_deref(),
             compositor_listens,
         )
+}
+
+/// Whether this process's own X display is an Xwayland, or a connect to it would
+/// start one (#2029). For keep busy, which refuses an Xwayland, so that it need
+/// not connect to learn that. `kind` as in [`connect_starts_none`].
+#[cfg(all(target_os = "linux", feature = "enigo-input"))]
+pub(crate) fn is_xwayland(kind: impl FnOnce() -> String) -> bool {
+    let display = std::env::var("DISPLAY").unwrap_or_default();
+    display_number(&display).is_some_and(xwayland_serves) || !connect_starts_none(kind)
 }
 
 /// Whether the desktop behind this process's display is a Wayland one: by
@@ -145,7 +155,10 @@ pub(crate) fn cmdline_serves(cmdline: &[u8], number: &str) -> bool {
 /// Is an Xwayland process serving display `:number`? Read from `/proc` (its
 /// `comm` and command line, which a sandboxed daemon may read), never by
 /// connecting. A `/proc` that cannot be read counts as none running.
-#[cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "enigo-input", feature = "viewer-indicator-x11")
+))]
 pub(crate) fn xwayland_serves(number: &str) -> bool {
     serves(number, |program| program == "Xwayland")
 }

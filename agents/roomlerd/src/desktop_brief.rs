@@ -91,20 +91,20 @@ pub fn seen_is_x11() -> bool {
     seen_kind() == "x11"
 }
 
-/// The type of the session a controller would see, as the brief's `kind` says
-/// it: `wayland`, `x11`, or `none`, which stands for nobody at a desktop, for a
-/// session in the background, and for a logind that does not answer. Read as
-/// [`seen_is_wayland`] says: the cached brief's, else logind asked now, which
-/// can hang ([`seen_now`]).
-///
-/// ⚠️ So `none` is not X11: whoever asks in order to connect to the X display
-/// asks `xwayland::connect_starts_none`, which knows the environment's word too.
 #[cfg(target_os = "linux")]
-pub(crate) fn seen_kind() -> String {
-    current()
-        .map(|brief| brief.kind)
-        .or_else(|| seen_now().map(|(_, kind)| kind))
-        .unwrap_or_else(|| "none".into())
+fn seen_kind() -> String {
+    current().map_or_else(kind_now, |brief| brief.kind)
+}
+
+/// The type of the session a controller would see, asked of logind now: a brief
+/// can be from before a sign-in. It can hang ([`seen_now`]). `none` stands for
+/// nobody at a desktop, for a session in the background, and for a logind that
+/// does not answer.
+/// ⚠️ So it is not X11: whoever asks in order to connect to the X display asks
+/// `xwayland::connect_starts_none`, which knows the environment's word too.
+#[cfg(target_os = "linux")]
+pub(crate) fn kind_now() -> String {
+    seen_now().map_or_else(|| "none".into(), |(_, kind)| kind)
 }
 
 /// #3787 — who is at the screen now, as the brief would carry it: logind's

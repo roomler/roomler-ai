@@ -47,7 +47,7 @@ pub fn enumerate() -> Vec<DisplayInfo> {
     #[cfg(feature = "scrap-capture")]
     {
         #[cfg(target_os = "linux")]
-        if !crate::xwayland::connect_starts_none(crate::desktop_brief::seen_kind) {
+        if !crate::xwayland::connect_starts_none(crate::desktop_brief::kind_now) {
             tracing::debug!("displays: no X server runs, and asking would start one; using stub");
             return vec![stub_primary()];
         }

@@ -21,6 +21,9 @@
 //! could PASS while nothing on the real screen moves. The question is what
 //! THIS connection drives, so it is asked of the server (the `XWAYLAND`
 //! extension, or RandR monitors named `XWAYLAND*`), not of the environment.
+//! Where it can be told without a connection, none is made
+//! (`xwayland::is_xwayland`, #2029): GNOME starts an Xwayland for whoever
+//! connects first.
 
 use std::time::{Duration, Instant};
 
@@ -105,6 +108,8 @@ pub enum NoDisplay {
     /// display's `XAUTHORITY` — or the `DISPLAY` names nothing usable. Not
     /// something waiting fixes.
     Refused,
+    /// It is an Xwayland, or a connect would start one.
+    Xwayland,
 }
 
 /// Which connect failures are a refusal rather than an absence.
@@ -326,10 +331,21 @@ impl X11Host {
             if self.next_connect.is_some_and(|t| now < t) {
                 return Err(self.no_display);
             }
-            match Conn::open() {
+            // Asked at every try: the session behind the display can change.
+            let xwayland = crate::xwayland::is_xwayland(crate::desktop_brief::kind_now);
+            let refused = (
+                NoDisplay::Xwayland,
+                "keep busy connects to no Xwayland".to_string(),
+            );
+            let opened = if xwayland {
+                Err(refused)
+            } else {
+                // One that nothing told of is let go at once.
+                Conn::open().and_then(|c| if c.xwayland { Err(refused) } else { Ok(c) })
+            };
+            match opened {
                 Ok(c) => {
                     tracing::info!(
-                        xwayland = c.xwayland,
                         idle_clock = c.has_idle,
                         randr_monitors = c.randr_monitors,
                         "keep-busy: X display opened"
@@ -400,10 +416,8 @@ impl Host for X11Host {
             // The X server is not up yet, or is restarting for a login.
             Err(NoDisplay::Unreachable) => return SessionState::Absent,
             Err(NoDisplay::Refused) => return SessionState::Unsupported(Reason::Unsupported),
+            Err(NoDisplay::Xwayland) => return SessionState::Unsupported(Reason::Wayland),
         };
-        if c.xwayland {
-            return SessionState::Unsupported(Reason::Wayland);
-        }
         if !c.has_idle {
             return SessionState::Unsupported(Reason::NoIdleClock);
         }
