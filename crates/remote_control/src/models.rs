@@ -8142,6 +8142,13 @@ pub struct OverlayNode {
     /// trickle from the relay coordinator.
     #[serde(default)]
     pub endpoints: Vec<String>,
+    /// #5309 — whom the relay addresses among [`Self::endpoints`] were
+    /// allocated for. Written with them in one update and cleared with them at
+    /// a re-join. A peer's netmap leaves out an address that is for others
+    /// only; empty (an older node) shows every address to every peer. Never
+    /// sent to anybody.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relay_for: Vec<crate::signaling::RelayFor>,
     /// rc.135 — DIRECT LAN candidates, set from the agent's JOIN (kept in a
     /// SEPARATE bucket so the relay-endpoint trickle — which REPLACES
     /// `endpoints` — can't clobber them). The netmap a peer receives unions

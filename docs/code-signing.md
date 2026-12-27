@@ -248,6 +248,16 @@ with **no warning**, which Gatekeeper rejects just as hard as unsigned).
 release-setup additionally re-extracts its own tarball and re-validates, so
 "the ticket didn't survive tar" can never ship.
 
+**A signature is tried again when Apple's timestamp service does not answer (#5340).**
+`codesign --timestamp` asks it once for each file, about ten times a release, and one silence
+ended a release run. Every timestamped call here and in `release-agent.yml` goes through
+[`scripts/signing/codesign-retry.sh`](../scripts/signing/codesign-retry.sh): five tries, none
+started more than 300 s after the first, and only after codesign's words for a missing answer.
+Any other failure ends the step at once. CI runs its test against a stand-in for `codesign`, and
+fails a workflow that calls a timestamped `codesign` by itself. `stapler` has a helper of its own
+(`stapler-retry.sh`). `productbuild`'s timestamp, `notarytool submit` and the Windows signer still
+ask once.
+
 ## 6. Rehearsal — prove everything without spending a cent
 
 ```powershell
