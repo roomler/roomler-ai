@@ -16,10 +16,15 @@
 //! of every direct carrier and a new STUN gather. Container hosts, cluster
 //! nodes and VPN clients would pay that all day.
 //!
-//! So this asks one question after each change, and only the answer yes binds
-//! the sockets anew ([`unbound`]): *is there an address worth a direct socket
-//! ([`addresses`]) that the last bind did not read?*
+//! So this asks one question after each change, and only the answer no binds
+//! the sockets anew ([`Left`]): *of the addresses worth a direct socket
+//! ([`addresses`]), is there one left that has its socket?*
 //!
+//! * A rebuild cuts every direct carrier of every organisation for a moment.
+//!   Asked this way, it cuts none on a LAN address that is still there. A host
+//!   that only gains an address (a cable beside the Wi-Fi, a pod's network
+//!   card, a failover address) keeps its sockets, and the new one is bound with
+//!   the next control connection (`CarrierPlane::follow_lan`).
 //! * An address that only WENT is no reason. Its socket is dead while it is
 //!   gone and works again when it is back, because Linux compares a bound
 //!   address by its value. A link that flaps costs nothing.
@@ -27,8 +32,11 @@
 //!   change seen half (the address is there, its route is not yet) is asked
 //!   about again with the next one.
 //!
-//! A rebuild cuts every direct carrier of every organisation for a moment, so
-//! there is a [`Pace`], and what it holds back is looked at again when it is
+//! ⚠️ So the filter cuts both ways. An address that wrongly counts as worth a
+//! socket is "one left", and keeps a host whose own address changed off its LAN
+//! until the control connection comes back.
+//!
+//! There is a [`Pace`], and what it holds back is looked at again when it is
 //! due (`CarrierPlane::follow_change`).
 
 use std::net::Ipv4Addr;
@@ -48,6 +56,9 @@ pub(crate) struct Kind {
     /// A device stands behind it: a network card or a hypervisor's. A bridge,
     /// a bond, a VLAN, a veth, a dummy and a VXLAN have none.
     pub(crate) device: bool,
+    /// The kernel does not say that its link is dead. One that was given its
+    /// address by hand keeps it when the cable is pulled.
+    pub(crate) up: bool,
 }
 
 /// [`Kind`] of an interface of this host, from sysfs. Where that cannot be
@@ -56,20 +67,40 @@ pub(crate) struct Kind {
 pub(crate) fn kind(name: &str) -> Kind {
     // ARPHRD_ETHER (Wi-Fi too) and ARPHRD_INFINIBAND.
     const LAN: [&str; 2] = ["1", "32"];
+    // "unknown" is what a dummy or a driver without the notion says.
+    const DEAD: [&str; 3] = ["down", "lowerlayerdown", "notpresent"];
     let of = std::path::Path::new("/sys/class/net").join(name);
+    let is = |what: &str, one_of: &[&str]| {
+        let says = std::fs::read_to_string(of.join(what)).ok()?;
+        Some(one_of.contains(&says.trim()))
+    };
     Kind {
-        lan: std::fs::read_to_string(of.join("type")).map_or(true, |t| LAN.contains(&t.trim())),
+        // A TAP says that it is Ethernet, and is a VPN's or a guest's.
+        lan: is("type", &LAN).unwrap_or(true) && !of.join("tun_flags").exists(),
         device: of.join("device").exists(),
+        up: !is("operstate", &DEAD).unwrap_or(false),
     }
 }
 
-/// The addresses worth a direct socket, sorted: those of `seen` (interface,
+/// The addresses of this host that a bind would read
+/// (`direct::gather_lan_ips`), each list sorted.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Lan {
+    /// Those worth a direct socket ([`addresses`]).
+    pub worth: Vec<Ipv4Addr>,
+    /// The others. One of them may be worth a socket after the next change: a
+    /// `/32` that is left alone, a bridge that gets the route, a cable that is
+    /// plugged in.
+    pub other: Vec<Ipv4Addr>,
+}
+
+/// Which addresses are worth a direct socket: those of `seen` (interface,
 /// index, address, prefix length) that a computer on the LAN can reach this
 /// host on. Always some of `direct::gather_lan_ips`'s, or a rebuild would not
 /// bring what it was made for.
 ///
 /// * The interface is no container's, VPN's or other virtual one by its name
-///   ([`direct::lan_iface_denied`]) or by its [`Kind`].
+///   ([`direct::lan_iface_denied`]) or by its [`Kind`], and its link is not dead.
 /// * It has a device behind it, or the host's traffic leaves by it (`path`, the
 ///   interfaces of the default route, the uplink and the route to the server):
 ///   the bridge, bond or VLAN a host is connected by, and a container's `eth0`.
@@ -84,7 +115,7 @@ pub(crate) fn addresses(
     seen: &[(String, Option<u32>, Ipv4Addr, u8)],
     path: &[&str],
     kind: impl Fn(&str) -> Kind,
-) -> Vec<Ipv4Addr> {
+) -> Lan {
     let usable: Vec<(&str, Ipv4Addr, u8)> = seen
         .iter()
         .filter(|(name, _, ip, _)| {
@@ -92,21 +123,24 @@ pub(crate) fn addresses(
         })
         .map(|(name, _, ip, prefix)| (device_of(name), *ip, *prefix))
         .collect();
-    let mut worth: Vec<Ipv4Addr> = usable
-        .iter()
-        .filter(|(name, ip, prefix)| {
-            let beside_another = usable.iter().any(|(n, other, _)| n == name && other != ip);
-            if *prefix == 32 && beside_another {
-                return false;
-            }
-            let kind = kind(name);
-            kind.lan && (kind.device || path.iter().any(|p| device_of(p) == *name))
-        })
-        .map(|(_, ip, _)| *ip)
-        .collect();
-    worth.sort_unstable();
-    worth.dedup();
-    worth
+    let (worth, other): (Vec<_>, Vec<_>) = usable.iter().partition(|(name, ip, prefix)| {
+        let beside_another = usable.iter().any(|(n, other, _)| n == name && other != ip);
+        if *prefix == 32 && beside_another {
+            return false;
+        }
+        let kind = kind(name);
+        kind.lan && kind.up && (kind.device || path.iter().any(|p| device_of(p) == *name))
+    });
+    let sorted = |of: Vec<&(&str, Ipv4Addr, u8)>| {
+        let mut ips: Vec<Ipv4Addr> = of.into_iter().map(|(_, ip, _)| *ip).collect();
+        ips.sort_unstable();
+        ips.dedup();
+        ips
+    };
+    Lan {
+        worth: sorted(worth),
+        other: sorted(other),
+    }
 }
 
 /// The interface behind the name an address is listed under: an address's
@@ -115,12 +149,76 @@ fn device_of(label: &str) -> &str {
     label.split(':').next().unwrap_or(label)
 }
 
-/// Those of `lan` ([`addresses`]) that the last bind did not read.
-pub(crate) fn unbound(bound_to: &[Ipv4Addr], lan: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
-    lan.iter()
-        .filter(|ip| !bound_to.contains(ip))
-        .copied()
-        .collect()
+/// What a look at the host's addresses asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// Nothing, and nothing to say.
+    Stay,
+    /// Nothing: one address is left that has its socket. Said once for these,
+    /// which have none.
+    StayBeside(Vec<Ipv4Addr>),
+    /// Nothing: no address is left that is worth a socket. Said once.
+    Gone,
+    /// To bind the sockets anew after this wait, if a look then finds the same.
+    Bind(Duration),
+}
+
+/// Is there an address left that has its socket? What it keeps between two
+/// looks is for the wait of [`Left::GAP`] only.
+#[derive(Debug, Default)]
+pub(crate) struct Left {
+    /// All addresses without a socket while one beside them had its own: those
+    /// worth one, and the others. `None` before the first such look.
+    beside: Option<Lan>,
+    /// Since when none has one.
+    since: Option<Instant>,
+}
+
+impl Left {
+    /// How long an address may be gone (a lease that ran out, `netplan apply`)
+    /// before one that stood unbound beside it takes over. A bind in that gap
+    /// would leave out the one that comes back, and that would be a mere gain.
+    pub(crate) const GAP: Duration = Duration::from_secs(10);
+
+    /// The look at `now`: the host has `lan`, and sockets on `has_socket`.
+    pub(crate) fn look(&mut self, has_socket: &[Ipv4Addr], lan: &Lan, now: Instant) -> Look {
+        if lan.worth.iter().any(|ip| has_socket.contains(ip)) {
+            self.since = None;
+            let without = |of: &[Ipv4Addr]| -> Vec<Ipv4Addr> {
+                let of = of.iter().filter(|ip| !has_socket.contains(ip));
+                of.copied().collect()
+            };
+            let (worth, other) = (without(&lan.worth), without(&lan.other));
+            let beside = Lan {
+                worth: worth.clone(),
+                other,
+            };
+            let before = self.beside.replace(beside).unwrap_or_default();
+            return if worth.is_empty() || worth == before.worth {
+                Look::Stay
+            } else {
+                Look::StayBeside(worth)
+            };
+        }
+        let first = self.since.is_none();
+        let since = *self.since.get_or_insert(now);
+        if lan.worth.is_empty() {
+            return if first && self.beside.is_some() {
+                Look::Gone
+            } else {
+                Look::Stay
+            };
+        }
+        let stood_beside = |ip| {
+            let beside = self.beside.as_ref();
+            beside.is_some_and(|b| b.worth.contains(ip) || b.other.contains(ip))
+        };
+        Look::Bind(if lan.worth.iter().all(stood_beside) {
+            Self::GAP.saturating_sub(now.saturating_duration_since(since))
+        } else {
+            Duration::ZERO // one that is new here, or one that had a socket
+        })
+    }
 }
 
 /// How often a changed address may bind the sockets anew: at once, then not
@@ -182,16 +280,19 @@ mod tests {
     const CARD: Kind = Kind {
         lan: true,
         device: true,
+        up: true,
     };
+    /// A card whose cable is pulled, or that is switched off.
+    const DEAD: Kind = Kind { up: false, ..CARD };
     /// A bridge, a bond, a VLAN, a veth, a dummy, a VXLAN.
     const VIRTUAL: Kind = Kind {
-        lan: true,
         device: false,
+        ..CARD
     };
-    /// A TUN, WireGuard, PPP, the loopback.
+    /// A TUN, a TAP, WireGuard, PPP, the loopback.
     const TUNNEL: Kind = Kind {
         lan: false,
-        device: false,
+        ..VIRTUAL
     };
 
     /// An interface of a host: its name, its kind, its addresses.
@@ -206,7 +307,7 @@ mod tests {
     type Host<'a> = (&'a str, Vec<Nic<'a>>, Vec<&'a str>, Vec<&'a str>);
 
     /// [`addresses`] on a host with `nics` whose traffic leaves by `path`.
-    fn worth(nics: &[Nic], path: &[&str]) -> Vec<String> {
+    fn seen_on(nics: &[Nic], path: &[&str]) -> Lan {
         let mut seen = Vec::new();
         for (name, _, addrs) in nics {
             for a in *addrs {
@@ -220,7 +321,12 @@ mod tests {
             nic.unwrap_or_else(|| panic!("{name} is asked about, and it is no interface"))
                 .1
         };
-        let found = addresses(&seen, path, kind);
+        addresses(&seen, path, kind)
+    }
+
+    /// Those worth a socket.
+    fn worth(nics: &[Nic], path: &[&str]) -> Vec<String> {
+        let found = seen_on(nics, path).worth;
         found.iter().map(|ip| ip.to_string()).collect()
     }
 
@@ -317,6 +423,12 @@ mod tests {
                 vec!["172.17.0.2"],
             ),
             (
+                "a router's bridge, which the bind leaves out by its name",
+                vec![nic("br-lan", VIRTUAL, &["192.0.2.5/24"])],
+                vec!["br-lan"],
+                vec![],
+            ),
+            (
                 "an address on the loopback, and no network",
                 vec![nic("lo", TUNNEL, &["127.0.0.1/8", "203.0.113.1/32"])],
                 vec![],
@@ -339,22 +451,123 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// #5336 — an address that came is asked for, one that went is not, nor
-    /// one that is back.
+    /// #5336 — the other way round: whatever stays on a host whose own address
+    /// changes does not count as an address that is left, with its socket or
+    /// without. Each of these would keep the host off its LAN until the control
+    /// connection is back.
     #[test]
-    fn only_an_address_the_last_bind_did_not_read_is_asked_for() {
-        let [a, b] = [[192, 0, 2, 5], [192, 0, 2, 6]].map(Ipv4Addr::from);
-        for (what, bound_to, lan, asked) in [
-            ("nothing changed", vec![a], vec![a], vec![]),
-            ("another one", vec![a], vec![b], vec![b]),
-            ("one more", vec![a], vec![a, b], vec![b]),
-            ("one went", vec![a, b], vec![a], vec![]),
-            ("all went", vec![a], vec![], vec![]),
-            ("it is back", vec![a], vec![a], vec![]),
-            ("the first one", vec![], vec![a], vec![a]),
-        ] {
-            assert_eq!(unbound(&bound_to, &lan), asked, "{what}");
+    fn nothing_but_a_lan_address_keeps_the_sockets_where_they_are() {
+        let stays: Vec<(&str, Nic)> = vec![
+            ("a pod bridge", nic("cni0", VIRTUAL, &["10.42.3.1/24"])),
+            ("Docker's", nic("docker0", VIRTUAL, &["172.17.0.1/16"])),
+            ("LXD's", nic("lxdbr0", VIRTUAL, &["10.11.12.1/24"])),
+            (
+                "services",
+                nic("kube-ipvs0", VIRTUAL, &["10.96.0.1/32", "10.96.0.10/32"]),
+            ),
+            ("a VXLAN", nic("flannel.1", VIRTUAL, &["10.42.3.0/32"])),
+            ("our own TUN", nic("roomler0", TUNNEL, &["100.64.0.7/32"])),
+            ("a VPN", nic("cscotun0", TUNNEL, &["10.20.30.40/32"])),
+            (
+                "a VPN on a TAP",
+                nic("vpn_corp", TUNNEL, &["10.20.30.41/24"]),
+            ),
+            (
+                "a pulled cable's, given by hand",
+                nic("eth1", DEAD, &["198.51.100.4/24"]),
+            ),
+            ("the loopback's", nic("lo", TUNNEL, &["203.0.113.1/32"])),
+        ];
+        let now = Instant::now();
+        let mut wrong = Vec::new();
+        for (what, inside) in stays {
+            // The traffic leaves by the card, and by that one too: a VPN has
+            // the default route, a dead link keeps its own. (A bridge that has
+            // it is what the host is connected by.)
+            let mut paths = vec![vec!["eth0"]];
+            if inside.1 != VIRTUAL {
+                paths.push(vec![inside.0, "eth0"]);
+            }
+            for path in paths {
+                let own = |last: &'static [&'static str]| nic("eth0", CARD, last);
+                let theirs = inside.2.iter().map(|a| a.split('/').next().unwrap());
+                let mut has_socket: Vec<Ipv4Addr> = theirs.map(|a| a.parse().unwrap()).collect();
+                has_socket.push([192, 0, 2, 5].into());
+                let mut left = Left::default();
+                let mut look = |nics: &[Nic]| left.look(&has_socket, &seen_on(nics, &path), now);
+                let found = [
+                    look(&[own(&["192.0.2.5/24"]), inside]),
+                    look(&[inside]),
+                    look(&[own(&["192.0.2.6/24"]), inside]),
+                ];
+                if found != [Look::Stay, Look::Gone, Look::Bind(Duration::ZERO)] {
+                    wrong.push(format!("{what}, traffic by {path:?}: {found:?}"));
+                }
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #5336 — what the log is told, and when: once for each address without a
+    /// socket, and once as the last one goes.
+    #[test]
+    fn what_keeps_the_sockets_is_said_once() {
+        let [a, b, c] = [5, 6, 7].map(|n| Ipv4Addr::new(192, 0, 2, n));
+        let now = Instant::now();
+        let mut left = Left::default();
+        for (step, (lan, says)) in [
+            (vec![], Look::Stay), // a computer that never had one, or no Linux
+            (vec![a], Look::Stay),
+            (vec![a, b], Look::StayBeside(vec![b])),
+            (vec![a, b], Look::Stay),
+            (vec![], Look::Gone),
+            (vec![], Look::Stay),
+            (vec![a, b], Look::Stay),
+            (vec![a, b, c], Look::StayBeside(vec![b, c])),
+            (vec![a], Look::Stay),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let lan = Lan {
+                worth: lan,
+                ..Lan::default()
+            };
+            assert_eq!(left.look(&[a], &lan, now), says, "step {step}: {lan:?}");
+        }
+    }
+
+    /// #5336 — an address that stood there and was not worth a socket is no new
+    /// one when it is all that is left: a failover `/32` beside the host's own,
+    /// which is gone for a moment.
+    #[test]
+    fn an_address_that_only_fills_the_gap_waits() {
+        let own = nic("eth0", CARD, &["192.0.2.5/24", "192.0.2.100/32"]);
+        let gap = nic("eth0", CARD, &["192.0.2.100/32"]);
+        let (path, socket) = (["eth0"], [Ipv4Addr::new(192, 0, 2, 5)]);
+        let now = Instant::now();
+        let later = now + Duration::from_secs(4);
+        let mut left = Left::default();
+        assert_eq!(left.look(&socket, &seen_on(&[own], &path), now), Look::Stay);
+        let gap = seen_on(&[gap], &path);
+        assert_eq!(gap.worth, [Ipv4Addr::new(192, 0, 2, 100)]);
+        assert_eq!(left.look(&socket, &gap, now), Look::Bind(Left::GAP));
+        let rest = Duration::from_secs(6);
+        assert_eq!(left.look(&socket, &gap, later), Look::Bind(rest));
+        assert_eq!(
+            left.look(&socket, &seen_on(&[own], &path), later),
+            Look::Stay
+        );
+    }
+
+    /// #5336 — the kernel's words of an interface that is not there: the route
+    /// decides then. The loopback is no LAN.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_interface_that_cannot_be_read_is_left_to_the_route() {
+        let unknown = kind("no-such-nic0");
+        assert_eq!(unknown, VIRTUAL);
+        assert!(!kind("lo").lan);
     }
 
     /// The rebuilds of `hours` on a host that gets a new address every

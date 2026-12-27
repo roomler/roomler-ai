@@ -217,10 +217,10 @@ pub struct NetSnapshot {
     pub server_routes: ServerRoutes,
     /// FR-33 — captured LAN prefixes, empty when none (or the probe is off).
     pub lan_captures: Vec<LanCapture>,
-    /// #5336 — Linux: the addresses worth a direct socket
-    /// ([`lan_follow::addresses`](super::lan_follow::addresses)), sorted.
-    /// Empty elsewhere, where the backend classes an address's change.
-    pub lan: Vec<std::net::Ipv4Addr>,
+    /// #5336 — Linux: the host's addresses, those worth a direct socket apart
+    /// ([`lan_follow::addresses`](super::lan_follow::addresses)). Empty
+    /// elsewhere, where the backend classes an address's change.
+    pub lan: super::lan_follow::Lan,
 }
 
 /// FR-156 P2b1b — a route lookup toward each server address, by address
@@ -286,7 +286,7 @@ pub struct NetDelta {
     pub server_route_moved: bool,
     /// #5336 — [`NetSnapshot::lan`] after the change, whether it moved or not:
     /// the direct plane compares it with what its sockets are bound to.
-    pub lan: Vec<std::net::Ipv4Addr>,
+    pub lan: super::lan_follow::Lan,
     pub summary: String,
 }
 
@@ -1188,7 +1188,7 @@ pub fn sample_snapshot() -> NetSnapshot {
         default_v6,
         server_routes: sample_server_routes(),
         lan_captures,
-        lan: Vec::new(),
+        lan: Default::default(),
     };
     // #5336 — as in the gather, a WSL guest that mirrors the PC's network has
     // no address of its own.
@@ -1979,7 +1979,7 @@ mod tests {
             uplink_v6: None,
             server_routes: ServerRoutes::new(),
             lan_captures: vec![],
-            lan: vec![],
+            lan: Default::default(),
         }
     }
 
@@ -2499,7 +2499,10 @@ Deleted 3: br-test    inet 172.18.0.1/16 scope global br-test\       valid_lft f
             nics.push(("vethab", 5, &[], 1));
         }
         NetSnapshot {
-            lan: vec![Ipv4Addr::new(192, 0, 2, last)],
+            lan: super::super::lan_follow::Lan {
+                worth: vec![Ipv4Addr::new(192, 0, 2, last)],
+                other: vec![],
+            },
             ..host(&nics, ("eth0", 2))
         }
     }
@@ -2510,18 +2513,12 @@ Deleted 3: br-test    inet 172.18.0.1/16 scope global br-test\       valid_lft f
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_linux_address_change_is_read_from_the_monitors_real_output() {
-        let bound_to = linux_host(5, false).lan;
         let d = after_these_lines(LINUX_ADDRESS_REPLACED, linux_host(5, false), || {
             linux_host(6, false)
         })
         .await;
         assert_eq!((d.addrs_added, d.addrs_removed), (1, 1), "{}", d.summary);
-        assert_eq!(
-            super::super::lan_follow::unbound(&bound_to, &d.lan),
-            [Ipv4Addr::new(192, 0, 2, 6)],
-            "{}",
-            d.summary
-        );
+        assert_eq!(d.lan, linux_host(6, false).lan, "{}", d.summary);
     }
 
     /// #5336 — the other half: a container that comes and one that goes are a
@@ -2532,20 +2529,42 @@ Deleted 3: br-test    inet 172.18.0.1/16 scope global br-test\       valid_lft f
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_linux_container_that_comes_and_goes_moves_no_socket() {
-        let bound_to = linux_host(5, false).lan;
+        let before = linux_host(5, false).lan;
         let lines = LINUX_CONTAINER_CAME_AND_WENT;
         let came = after_these_lines(lines, linux_host(5, false), || linux_host(5, true)).await;
         let went = after_these_lines(lines, linux_host(5, true), || linux_host(5, false)).await;
         for (d, severity) in [(came, Severity::Minor), (went, Severity::Major)] {
             assert!(d.material && d.severity == severity, "{}", d.summary);
-            let unbound = super::super::lan_follow::unbound(&bound_to, &d.lan);
-            assert!(unbound.is_empty(), "{unbound:?}: {}", d.summary);
+            assert_eq!(d.lan, before, "{}", d.summary);
             assert!(
                 !d.saw_addr_signal && !d.saw_iface_signal,
                 "it opens the arm of the forced pokes: {}",
                 d.summary
             );
         }
+    }
+
+    /// #5336 — lines behind which a snapshot shows no difference still bring the
+    /// addresses: a pulled cable takes one off the list, though the interface
+    /// keeps it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_linux_change_the_snapshot_does_not_show_names_the_addresses() {
+        let cable_pulled = || NetSnapshot {
+            lan: Default::default(),
+            ..linux_host(5, false)
+        };
+        let lines = LINUX_CONTAINER_CAME_AND_WENT;
+        let d = after_these_lines(lines, linux_host(5, false), cable_pulled).await;
+        assert!(
+            !d.material && d.lan == Default::default(),
+            "{:?}: {}",
+            d.lan,
+            d.summary
+        );
+        let same = after_these_lines(lines, linux_host(5, false), || linux_host(5, false)).await;
+        assert!(!same.material, "{}", same.summary);
+        assert_eq!(same.lan, linux_host(5, false).lan, "{}", same.summary);
     }
 
     /// #1867 — a monitor child that dies is respawned, and every respawn wakes
@@ -3236,7 +3255,7 @@ Deleted 3: br-test    inet 172.18.0.1/16 scope global br-test\       valid_lft f
             uplink_v6: None,
             server_routes: ServerRoutes::new(),
             lan_captures: vec![],
-            lan: vec![],
+            lan: Default::default(),
         }
     }
 
