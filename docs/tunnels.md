@@ -1065,7 +1065,7 @@ crate's in-memory bridge, with a queue of a few KiB, and close the pair at the e
 | `test_pending_queue_a_pop_split_around_a_drop_frees_at_most_its_chunk` (`:820`) | the race that is left: a `pop` on another thread, held between what it pays and the room it gives back while a drop records its debt and reads the room, leaves at most its own chunk free while the rest is owed; a large message that begins on it and is cut adds one rest, within (1 + races) times the largest message; every later `pop` pays first; the queue drains whole, in order, to rest | uses the fix's accessors |
 
 **CI** runs these in the check "Vendored webrtc-sctp tests", the `webrtc-sctp` entry
-(`.github/workflows/ci.yml:3438`) of the `vendored-tests` job (`:3368`), one of the
+(`.github/workflows/ci.yml:3448`) of the `vendored-tests` job (`:3378`), one of the
 checks the `rust` aggregator needs. The fork is not a workspace member, so no other
 `cargo test` builds it. The entry seeds the fork's standalone build with the workspace's
 `Cargo.lock`, so the tests run against the tokio the agent ships, and skips the two
@@ -1366,7 +1366,7 @@ refused for it.
 | The end of the session it replaces | Where |
 |---|---|
 | its exit is told `rc:tunnel.terminate` with reason `client_shutdown` (a close relays the client's own reason), and `close_connection: false` unless the server is ending the socket ([below](#a-session-the-server-ends-itself-closes-its-quic-connection-at-the-exit-4542)) | `Held::terminate` (`crates/modules/network/src/tunnel.rs:819`) |
-| it leaves the session map and the by-exit index, so the directory heartbeat drops its token and its record ends with its TTL | `end_session` (`crates/modules/network/src/tunnel.rs:2219`), the heartbeat (`crates/modules/network/src/lib.rs:417-433`) |
+| it leaves the session map and the by-exit index, so the directory heartbeat drops its token and its record ends with its TTL | `end_session` (`crates/modules/network/src/tunnel.rs:2219`), the heartbeat (`crates/modules/network/src/lib.rs:418-434`) |
 | its close is audited, `peer_close` | `audit_peer_close` (`crates/modules/network/src/tunnel.rs:2184`) |
 
 An open the admission rule refuses ([below](#one-rule-admits-a-tunnel-client-4574))
@@ -1653,7 +1653,7 @@ exit's QUIC peers (#4721). A terminate the other half sends does not (FR-158 kee
 sessions).
 
 The server says which it is on the frame. `rc:tunnel.terminate` carries an additive
-flag (`crates/remote_control/src/signaling.rs:3353`):
+flag (`crates/remote_control/src/signaling.rs:3362`):
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -2205,7 +2205,7 @@ Locked by lib tests in `agents/roomlerd/src/tunnel/client_mgr.rs`:
 `every_way_out_of_the_clients_kept_table_ends_its_session`, beside P1b's three, which hold the path with the switch
 off; in `crates/tunnel-core/src/driver.rs`: `a_request_lost_with_its_socket_does_not_count_toward_the_backstop` and
 `a_timeout_on_the_socket_it_went_out_on_still_counts`. A macOS CI step runs the hub's cells
-(`.github/workflows/ci.yml:1775`). And the integration cells in `crates/tests/src/tunnel_survival_tests.rs`, with both
+(`.github/workflows/ci.yml:1785`). And the integration cells in `crates/tests/src/tunnel_survival_tests.rs`, with both
 switches on (`Switches::On`, `:172`): cell A, `an_in_flight_tunnel_connection_survives_a_rolled_pod` (`:401`), a roll
 with three connections opening as the pod goes down, and cell C,
 `an_in_flight_tunnel_connection_survives_its_clients_control_socket_cycling` (`:495`), in each of which the forward
@@ -2850,8 +2850,8 @@ The device ends the flow when the frame arrives.
 `crates/modules/fleet/src/hub/access.rs:296`):
 
 1. `rc:tunnel.tcp.end` or `rc:tunnel.udp.end` `{session_id, flow_id}`
-   (`ServerMsg::TcpFlowEnd`, `UdpFlowEnd`, `crates/remote_control/src/signaling.rs:3684`,
-   `:3693`) is sent to the flow's exit, and to its origin when the origin is another
+   (`ServerMsg::TcpFlowEnd`, `UdpFlowEnd`, `crates/remote_control/src/signaling.rs:3693`,
+   `:3702`) is sent to the flow's exit, and to its origin when the origin is another
    device, each through its connection, to this pod or to another (below).
 2. It goes only to a device of the org whose policies decide the flow, on a connection
    that advertises `tunnel-flow-end` (`RpcCap::TunnelFlowEnd`,
@@ -2976,7 +2976,7 @@ verb answers a claim it settles, and a repeated answer, with `rc:tunnel.flows
 {session_id, flows}`: the flows of that session it carries as its exit and that are
 not ended, each with its flow id, protocol and destination, at most 4096
 (`report_tunnel_flows`, `agents/roomlerd/src/signaling.rs:8506`; `ClientMsg::TunnelFlows`,
-`crates/remote_control/src/signaling.rs:1988`). The server takes the report only to end
+`crates/remote_control/src/signaling.rs:1997`). The server takes the report only to end
 flows (`take_report`, `crates/modules/network/src/flows.rs:1113`, from the device
 socket's arm, `crates/modules/network/src/agent_socket.rs:171`):
 
@@ -3707,7 +3707,7 @@ live client nor its trail.
 | connect | `last_seen_at` is touched (the check's first run is a full period away); the socket takes a seat on this pod; a client new to this pod gets its token there; the record is claimed with `claim_if_newer`, newest wins by the time each pod minted its token | `handle_tunnel_client_socket` (`crates/modules/network/src/tunnel.rs:197-204`), `PresenceRecord::open` (`:2921`) |
 | every 60 s | the check that re-reads the row and its owner's membership and applies the upgrade's rule to them, `tunnel_admission::admission` (`crates/modules/network/src/tunnel_admission.rs:91`), the rule each `rc:tunnel.open` and the client's HTTP routes ask too ([above](#one-rule-admits-a-tunnel-client-4574)), with the generation the socket was admitted at: a socket the rule refuses is told `rc:tunnel.revoked` with the rule's reason, once its exit is told, and closed; a socket it admits touches `last_seen_at` and refreshes the record with `refresh_if_mine`, the token read live: ours or gone is set again, another pod's is left alone | `spawn_revocation_check` (`crates/modules/network/src/tunnel.rs:2808`), its refresh at `:2852` and, when the row or the membership could not be read, `:2881` |
 | close, 90 s with no frame, or a write past its deadline ([below](#a-socket-that-goes-silent-is-ended-4571)) | the check is aborted and awaited, then the seat leaves; the client's LAST socket on this pod releases the record, compare-and-delete, so an old pod's late close never takes a newer socket's record | `:592-598`, `PresenceRecord::close` (`:2345`) |
-| pod shutdown | every token this pod holds is taken, so no refresh writes it back, then released | `NetworkState::shutdown` (`crates/modules/network/src/lib.rs:1047`) |
+| pod shutdown | every token this pod holds is taken, so no refresh writes it back, then released | `NetworkState::shutdown` (`crates/modules/network/src/lib.rs:1048`) |
 
 - ⚠️ **The client's sockets on one pod share one token**, as an agent's hub slot holds
   one (`TunnelClientSockets::sit`, `agent.rs:2893`). Two `roomler` processes on one
@@ -3845,11 +3845,11 @@ socket as a lost link, and the client dials again, as after any lost link.
 |---|---|---|
 | The queue | 4,096 frames, and 16 MiB of them, for each socket. tokio allocates its slots 32 at a time as it fills | `OUTBOUND_CAP`, `OUTBOUND_BYTES`, `channel` (`crates/modules/network/src/tunnel/queue.rs:49`, `:60`, `:69`) |
 | The handle | one type for both registries: the overlay's `overlay_nodes_by_id` holds a tunnel client's own, by its id, and the session map `tunnel_clients_by_session` a session's originator's, by the session's id. Its two constructors, one for each kind of connection, set what a full queue does. A push puts its frame on the queue and returns at once, queued, full or closed | `OriginQueue` (`crates/modules/network/src/tunnel/queue.rs:96`), `tunnel_client` (`:227`), `device_origin` (`:247`), `send` (`:279`) |
-| Who pushes | what the session's exit relays; an overlay push to a tunnel-client node; the terminate for each session of an exit whose socket drops | `relay_into` (`crates/modules/network/src/agent_arms.rs:745`), `push_to_client_node` (`crates/modules/network/src/overlay.rs:2373`), `terminate_agent_sessions_now` (`crates/modules/network/src/tunnel.rs:3372`) |
+| Who pushes | what the session's exit relays; an overlay push to a tunnel-client node; the terminate for each session of an exit whose socket drops | `relay_into` (`crates/modules/network/src/agent_arms.rs:745`), `push_to_client_node` (`crates/modules/network/src/overlay.rs:2418`), `terminate_agent_sessions_now` (`crates/modules/network/src/tunnel.rs:3372`) |
 | A tunnel client's full queue | the first push that finds it full (4,096 frames, or a frame past 16 MiB on a queue that holds anything) ends the socket, once: the write side is ended, and the read loop leaves through the teardown a lost link takes. Every later push finds the socket ended. One INFO line names the client, the session when the frame is a session's, and the bound (`full`, `frames` or `bytes`): `a frame for the tunnel-client WS found its queue full; ending it as a lost link` | `ClientEnd::send` (`crates/modules/network/src/tunnel/queue.rs:326`), `ClientEnd::end` (`:357`), the loop's arm for the write side (`crates/modules/network/src/tunnel.rs:363`) |
 | A device origin's full queue | a session a device originates (`Principal::Agent`) has the device's own agent socket's queue, the Hub's (64 frames). A full one drops the frame, as the Hub's own sends to a device do, and the device's socket stays. One WARN line a second at most for each session, with the count since the last: `a frame for a session the device originates found its socket's queue full; dropped` | `DropLine::dropped` (`crates/modules/network/src/tunnel/queue.rs:380`), the handle the agent socket builds (`crates/modules/network/src/agent_socket.rs:301`), `send_to_agent` (`crates/modules/fleet/src/hub.rs:3528-3536`) |
 | A closed queue | the connection has ended or is ending: nothing is queued, and nothing more ends. The relay's line is at DEBUG | `Pushed::Closed` (`crates/modules/network/src/tunnel/queue.rs:127`) |
-| The overlay's count | a push that found a tunnel-client node's queue full counts as `queue_full` in its pass's line, one that found it closed as `not_here` | `Delivery::QueueFull` (`crates/modules/network/src/overlay.rs:2269`) |
+| The overlay's count | a push that found a tunnel-client node's queue full counts as `queue_full` in its pass's line, one that found it closed as `not_here` | `Delivery::QueueFull` (`crates/modules/network/src/overlay.rs:2314`) |
 
 Why these numbers. The largest burst queued for one tunnel client at once: `roomler` holds at most 256 frames for the server (`WS_OUT_CHANNEL_DEPTH`,
 `agents/roomler-cli/src/forward.rs:62`), so at most 256 forward requests go out

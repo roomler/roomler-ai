@@ -703,6 +703,8 @@ sequenceDiagram
 - **A relay carrier is not asked.** A pair on TURN or an org relay is probed at once
   and moves on the latch: a relay-to-relay move splits no pair and books no strike.
   Until the latch the old relay keeps the traffic, where it used to be dropped first.
+  One that took a `/derp` link's place less than 15 s ago **is** asked (#5312): the peer
+  goes over a moment later than this end, and its `/derp` frames until then are no move.
 - **A follow is about one carrier**, the one installed when the frame came
   (`Installed::since`). If another replaced it, the follow ends with no verdict. A
   direct initiation from the peer takes the probe slot from a follow.
@@ -1040,7 +1042,7 @@ when the stamp turns again (the org back under, the pin lapsed) the pair stays o
 DERP, the floor every fleet pair is born on, until its next re-establishment reads
 the stamp afresh. Measured both ways (field 2026-10-26): in every run one end
 probed and the other, on an older agent or not, followed the nudge. So the
-DERP→TURN regrade (`derp_regrade_due`, break-before-make) fired on the prober
+DERP→TURN regrade (`derp_regrade_due`, break-before-make until #5312) fired on the prober
 alone. That left the follower with no carrier for 18 s, and the pair back on DERP
 by demote-follow anyway.
 ⚠️ The forget also clears a slot the move would otherwise leave behind. A peer that

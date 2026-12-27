@@ -759,6 +759,14 @@ pub fn follow_mbb_enabled() -> bool {
     on_unless_switched_off("OVERLAY_FOLLOW_MBB")
 }
 
+/// #5312 — a relay link is tried beside a `/derp` link that carries, and takes its place
+/// when the peer answers on it (`ROOMLERD_OVERLAY_RELAY_MBB`, default ON;
+/// `runtime/relay_try.rs`). `=0` ⇒ it takes the place at once, when it is ready at this
+/// end, as before. It acts on this node only.
+pub fn relay_mbb_enabled() -> bool {
+    on_unless_switched_off("OVERLAY_RELAY_MBB")
+}
+
 /// #3618 — an address of a peer's whose path passes handshakes and loses data is passed
 /// by (`ROOMLERD_OVERLAY_DATA_PROOF`, default ON; `follow::only_handshakes_pass`,
 /// `PathMonitor::held_until`), and a Major net change voids what was asked before it. `=0` ⇒

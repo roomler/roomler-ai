@@ -103,7 +103,7 @@ roomler config set display_match auto     # auto (default) | always | never
 
 - **Device-owned:** set over the LocalAPI only by the person at the console
   ([`lib.rs:3781`](../crates/localapi/src/lib.rs#L3781), the `CONSOLE_PERSON_KEYS` entry since #2871), and absent from `DesiredConfig`, so a server cannot
-  push it ([`models.rs:11090`](../crates/remote_control/src/models.rs#L11090)). A server that could set it could
+  push it ([`models.rs:11097`](../crates/remote_control/src/models.rs#L11097)). A server that could set it could
   take every screen it reaches.
 - **Read live** at every request ([`display_match.rs:1259`](../agents/roomlerd/src/display_match.rs#L1259)
   `set_device_policy`).
@@ -219,10 +219,10 @@ sequenceDiagram
 
 | When | What happens | Code |
 |---|---|---|
-| a recorder is about to launch: the person's `RecordStart`, or a remote controller's start | the hold is taken after the one-at-a-time check and before the launch. A mode a session switched goes back first, logged `the screen is handed back … why="recording"`, and that session's request then waits for the recording's end | [`manager.rs:651`](../agents/roomlerd/src/recording/manager.rs#L651) (in `start_inner`), [`display_match.rs:1503`](../agents/roomlerd/src/display_match.rs#L1503) `hold_for_recording` |
+| a recorder is about to launch: the person's `RecordStart`, or a remote controller's start | the hold is taken after the one-at-a-time check and before the launch. A mode a session switched goes back first, logged `the screen is handed back … why="recording"`, and that session's request then waits for the recording's end | [`manager.rs:655`](../agents/roomlerd/src/recording/manager.rs#L655) (in `start_inner`), [`display_match.rs:1503`](../agents/roomlerd/src/display_match.rs#L1503) `hold_for_recording` |
 | a request while the recording runs: a viewer that connects, a second viewer, an unlock | `refused: recording`, and the request waits | [`display_match.rs:1336`](../agents/roomlerd/src/display_match.rs#L1336) `may_switch`, [`display_match.rs:1394`](../agents/roomlerd/src/display_match.rs#L1394) `waits_for` |
 | the session whose mode went back | its watcher tells its viewer once, within a quarter second | [`display_match.rs:1593`](../agents/roomlerd/src/display_match.rs#L1593) `recording_turn`, [`peer.rs:1616`](../agents/roomlerd/src/peer.rs#L1616) |
-| the recorder stopped: it reported `stopped`, `refused` or `error`, or its output closed | the hold is let go, and each waiting request is decided again within a quarter second through the whole guard, so an attended screen still refuses | [`manager.rs:776`](../agents/roomlerd/src/recording/manager.rs#L776), [`display_match.rs:1669`](../agents/roomlerd/src/display_match.rs#L1669) `on_tick` |
+| the recorder stopped: it reported `stopped`, `refused` or `error`, or its output closed | the hold is let go, and each waiting request is decided again within a quarter second through the whole guard, so an attended screen still refuses | [`manager.rs:780`](../agents/roomlerd/src/recording/manager.rs#L780), [`display_match.rs:1669`](../agents/roomlerd/src/display_match.rs#L1669) `on_tick` |
 | a session that ends during the recording | what it waited for is dropped, and its close restores nothing, since the mode went back already | [`display_match.rs:1715`](../agents/roomlerd/src/display_match.rs#L1715) `forget` |
 | the viewer turns display match off | what it waited for is dropped. Before this a `locked` wait survived it, and the unlock switched a screen whose viewer had turned the match off | [`display_match.rs:1723`](../agents/roomlerd/src/display_match.rs#L1723) `turn_off` |
 
