@@ -579,34 +579,56 @@ async fn a_roll_that_left_the_sessions_open_tells_no_one() {
     drop((old_a, old_m));
 }
 
-/// AC2 — a pod roll once a new pod has booted. Its startup reset ended every
-/// call in progress and closed their sessions (`maintenance::
-/// stale_call_reset`). The first page back starts the call again and tells
-/// the room, as since #5047. The second page's start finds that call just
-/// begun, nobody joined yet: no orphan, so it tells no one. One "call
-/// started" for the whole roll. A window of 0 would end the call there and
-/// tell the room twice.
+/// AC2 — a pod roll once a new pod has booted. Its start leaves a call whose
+/// people are on a living pod (#5328; it used to end every call in progress).
+/// Both pages come back and join again: no one hears a call start.
 #[tokio::test]
-async fn a_roll_after_the_boot_reset_tells_the_room_once() {
+async fn a_roll_after_a_pods_start_tells_no_one() {
     let app = TestApp::spawn().await;
     let tenant = app.seed_tenant("orphan4").await;
     let tid = &tenant.tenant_id;
     let rid = &tenant.rooms[0].id;
     let (admin, member) = (&tenant.admin.access_token, &tenant.member.access_token);
     let (old_a, old_m) = an_hour_long_call(&app, tid, rid, admin, member).await;
-    roomler_ai_mod_conference::maintenance::stale_call_reset(conference(&app))
+    roomler_ai_mod_conference::maintenance::sweep_calls(conference(&app))
         .await
         .unwrap();
-    assert_eq!(
-        room_doc(&app, rid)
-            .await
-            .get_str("conference_status")
-            .unwrap(),
-        "ended"
-    );
 
     let heard = both_pages_rejoin(&app, tid, rid, admin, member).await;
-    assert_eq!(heard, (1, 1), "the roll told the room other than once");
+    assert_eq!(
+        heard,
+        (0, 0),
+        "a roll's rejoin told the room a call started"
+    );
+    assert_eq!(call_bells(&app, member).await, 1, "the member's call bells");
+    assert_eq!(call_bells(&app, admin).await, 0, "the admin's call bells");
+    drop((old_a, old_m));
+}
+
+/// AC2 — the call ended while its pages were away: every pod was gone for
+/// over a minute, and the sweep ended it. The first page back starts the call
+/// again and tells the room, as since #5047. The second page's start finds
+/// that call just begun, nobody joined yet: no orphan, so it tells no one. A
+/// window of 0 would end the call there and tell the room twice.
+#[tokio::test]
+async fn a_rejoin_of_a_call_that_ended_meanwhile_tells_the_room_once() {
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("orphan4b").await;
+    let tid = &tenant.tenant_id;
+    let rid = &tenant.rooms[0].id;
+    let (admin, member) = (&tenant.admin.access_token, &tenant.member.access_token);
+    let ((old_a, ca), (old_m, cm)) = an_hour_long_call(&app, tid, rid, admin, member).await;
+    let rooms = &conference(&app).rooms;
+    for (person, connection) in [(&tenant.admin.id, &ca), (&tenant.member.id, &cm)] {
+        rooms
+            .leave_participant(oid(rid), oid(person), Some(connection))
+            .await
+            .unwrap();
+    }
+    rooms.end_call(oid(rid)).await.unwrap();
+
+    let heard = both_pages_rejoin(&app, tid, rid, admin, member).await;
+    assert_eq!(heard, (1, 1), "the room was told other than once");
     assert_eq!(call_bells(&app, member).await, 2, "the member's call bells");
     assert_eq!(call_bells(&app, admin).await, 0, "the admin's call bells");
     drop((old_a, old_m));

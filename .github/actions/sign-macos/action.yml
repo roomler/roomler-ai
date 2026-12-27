@@ -181,6 +181,8 @@ runs:
         ENTITLEMENTS: ${{ inputs.entitlements }}
       run: |
         set -euo pipefail
+        # It tries again when the timestamp service does not answer (#5340).
+        sign="$GITHUB_ACTION_PATH/../../../scripts/signing/codesign-retry.sh"
         args=(--sign "Developer ID Application" --options runtime --timestamp --force)
         if [[ -n "$ENTITLEMENTS" ]]; then args+=(--entitlements "$ENTITLEMENTS"); fi
 
@@ -190,14 +192,14 @@ runs:
           if [[ -d "$TARGET/Contents/Frameworks" ]]; then
             find "$TARGET/Contents/Frameworks" -type f \( -name '*.dylib' -o -name '*.so' \) -print0 \
               | while IFS= read -r -d '' lib; do
-                  codesign --sign "Developer ID Application" --options runtime --timestamp --force "$lib"
+                  bash "$sign" --sign "Developer ID Application" --options runtime --timestamp --force "$lib"
                 done
           fi
           exe="$TARGET/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$TARGET/Contents/Info.plist")"
-          codesign "${args[@]}" "$exe"
-          codesign --sign "Developer ID Application" --options runtime --timestamp --force "$TARGET"
+          bash "$sign" "${args[@]}" "$exe"
+          bash "$sign" --sign "Developer ID Application" --options runtime --timestamp --force "$TARGET"
         else
-          codesign "${args[@]}" "$TARGET"
+          bash "$sign" "${args[@]}" "$TARGET"
         fi
 
         codesign --verify --strict --verbose=2 "$TARGET"

@@ -67,6 +67,7 @@ pub mod membership;
 pub mod org_relay;
 pub mod overlay;
 pub mod relay_allowance;
+mod relay_marks;
 mod socket_wait;
 pub mod ssh_grant_acks;
 pub mod tunnel;
