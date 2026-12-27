@@ -21,7 +21,11 @@ fail() {
   echo "::error::$*"
   tail -n 5 /tmp/x70??.log 2>/dev/null || true
   loginctl list-sessions --no-pager || true
+  for id in $(loginctl list-sessions --no-legend --no-pager | awk '{ print $1 }'); do
+    loginctl show-session "$id" --no-pager || true
+  done
   sudo systemctl --no-pager status 'x11-lane-*' || true
+  sudo journalctl --no-pager --lines=20 --unit='x11-lane-*' || true
   exit 1
 }
 
@@ -42,11 +46,31 @@ has_session() {
   return 1
 }
 
-# A login session of the account $2 on `:$1`, through PAM as a login screen's.
+# Opens a login session as a login screen does: through PAM, whose PAM_TTY and
+# PAM_XDISPLAY name the display. It stands until this program is told to end.
+SESSION='
+import ctypes as C, signal, sys
+signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM])
+CONV = C.CFUNCTYPE(C.c_int, C.c_int, C.c_void_p, C.c_void_p, C.c_void_p)
+class Conv(C.Structure):
+    _fields_ = [("conv", CONV), ("data", C.c_void_p)]
+def must(what, rc):
+    if rc != 0:
+        sys.exit(f"{what}: PAM says {rc}")
+pam, handle = C.CDLL("libpam.so.0"), C.c_void_p()
+conv, display = Conv(CONV(lambda *_: 19), None), C.create_string_buffer(sys.argv[2].encode())
+must("start", pam.pam_start(b"login", sys.argv[1].encode(), C.byref(conv), C.byref(handle)))
+for item in (3, 11):
+    must("the display", pam.pam_set_item(handle, item, display))
+must("the type", pam.pam_putenv(handle, b"XDG_SESSION_TYPE=x11"))
+must("the session", pam.pam_open_session(handle, 0))
+signal.sigwait([signal.SIGTERM])
+pam.pam_close_session(handle, 0)
+'
+
+# An active X11 session of the account $2 on `:$1`.
 login() {
-  sudo systemd-run --quiet --collect --unit="x11-lane-$1" --uid="$2" --property=PAMName=login \
-    --setenv=DISPLAY=":$1" --setenv=XDG_SESSION_TYPE=x11 --setenv=XDG_SESSION_CLASS=user \
-    sleep infinity
+  sudo systemd-run --quiet --collect --unit="x11-lane-$1" python3 -c "$SESSION" "$2" ":$1"
   for _ in $(seq 100); do has_session "$1" "$2" && return 0; sleep 0.1; done
   fail "logind names no active X11 session of $2 on :$1"
 }
