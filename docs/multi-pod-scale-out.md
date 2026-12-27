@@ -440,7 +440,7 @@ Why 3 s, for both:
   Redis that does not answer, not on one that is busy.
 - The callers that keep a shorter bound of their own keep it, and it fires first: the bus deadline
   (`RPC_DEADLINE`, 2 s, `crates/core/src/cluster/bus.rs:42`), `CLAIM_RELEASE_BOUND` (2 s,
-  `crates/modules/conference/src/media_cluster.rs:521`), the 200 ms and 250 ms reads of a listing
+  `crates/modules/conference/src/media_cluster.rs:526`), the 200 ms and 250 ms reads of a listing
   or a route, and the 2 s read of `close-dead`. What they do is as it was.
 - The room delete's `ROOM_REMOVED_BOUND` (5 s, `crates/modules/chat/src/room.rs:351`) bounds
   several commands in a row. One that gets no answer now fails inside it, at 3 s.
