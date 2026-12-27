@@ -7104,7 +7104,7 @@ pub(crate) struct GraphicalSession {
 /// ⚠️ Ids are NOT numeric — logind hands out `c1`, `c2` for greeter sessions —
 /// so they stay strings.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn session_ids(list_output: &str) -> Vec<&str> {
+pub(crate) fn session_ids(list_output: &str) -> Vec<&str> {
     list_output
         .lines()
         .filter_map(|l| l.split_whitespace().next())
@@ -7226,7 +7226,7 @@ pub(crate) fn is_login_screen(answer: &Result<GraphicalSession>) -> bool {
 /// line and stable across systemd releases (see [`session_ids`]). `None`
 /// when absent or empty.
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
-fn show_field(text: &str, key: &str) -> Option<String> {
+pub(crate) fn show_field(text: &str, key: &str) -> Option<String> {
     text.lines()
         .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
         .map(|v| v.trim().to_string())
@@ -7270,7 +7270,7 @@ pub(crate) fn seat0_uid() -> Result<u32> {
 
 /// `loginctl <args> --no-pager`'s output, or why there is none.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn loginctl_show(args: &[&str]) -> Result<String> {
+pub(crate) fn loginctl_show(args: &[&str]) -> Result<String> {
     let out = std::process::Command::new("loginctl")
         .args(args)
         .arg("--no-pager")

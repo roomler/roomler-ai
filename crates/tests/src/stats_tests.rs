@@ -397,41 +397,29 @@ async fn call_lifecycle_books_call_session_and_fills_dead_fields() {
     );
 }
 
-#[tokio::test]
-async fn orphan_sweep_closes_stale_call_state() {
-    let app = TestApp::spawn().await;
+/// An open call in `room` since `began`, and one person's open session in it.
+async fn an_open_call(app: &TestApp, room: ObjectId, call: ObjectId, began: bson::DateTime) {
     let tenant = ObjectId::new();
-    let room = ObjectId::new();
-    let call = ObjectId::new();
-    let hour_ago =
-        bson::DateTime::from_millis(bson::DateTime::now().timestamp_millis() - 3_600_000);
-
-    // A call doc + an open member session for a room that is NOT
-    // in_progress (no room doc at all — same class as a crashed pod's
-    // leftovers).
-    app.state
-        .db
-        .collection::<Document>("call_sessions")
+    let db = &app.state.db;
+    db.collection::<Document>("call_sessions")
         .insert_one(doc! {
             "_id": call,
             "tenant_id": tenant,
             "room_id": room,
             "started_by": tenant,
-            "started_at": hour_ago,
+            "started_at": began,
             "ended_at": bson::Bson::Null,
             "peak_participants": 2_i32,
             "participant_seconds": 0_i64,
         })
         .await
         .unwrap();
-    app.state
-        .db
-        .collection::<Document>("room_members")
+    db.collection::<Document>("room_members")
         .insert_one(doc! {
             "tenant_id": tenant,
             "room_id": room,
             "sessions": [ {
-                "joined_at": hour_ago,
+                "joined_at": began,
                 "left_at": bson::Bson::Null,
                 "duration": bson::Bson::Null,
                 "device_type": "web",
@@ -441,17 +429,27 @@ async fn orphan_sweep_closes_stale_call_state() {
         })
         .await
         .unwrap();
+}
 
-    let (calls, sessions) = close_orphaned_call_state(
-        app.state
-            .modules
-            .conference
-            .as_ref()
-            .expect("the conference module is mounted in tests"),
-    )
-    .await;
-    assert_eq!(calls, 1);
-    assert_eq!(sessions, 1);
+/// One pass of the sweep: the calls and the member documents it closed.
+async fn orphan_sweep(app: &TestApp) -> (u64, u64) {
+    let conference = app.state.modules.conference.as_ref();
+    close_orphaned_call_state(conference.expect("the conference module is mounted in tests")).await
+}
+
+#[tokio::test]
+async fn orphan_sweep_closes_stale_call_state() {
+    let app = TestApp::spawn().await;
+    let (room, call) = (ObjectId::new(), ObjectId::new());
+    let hour_ago =
+        bson::DateTime::from_millis(bson::DateTime::now().timestamp_millis() - 3_600_000);
+
+    // A call doc + an open member session for a room that is NOT
+    // in_progress (no room doc at all — same class as a crashed pod's
+    // leftovers).
+    an_open_call(&app, room, call, hour_ago).await;
+
+    assert_eq!(orphan_sweep(&app).await, (1, 1));
 
     let call_doc = find_one(&app, "call_sessions", doc! { "_id": call })
         .await
@@ -471,6 +469,59 @@ async fn orphan_sweep_closes_stale_call_state() {
         other => panic!("duration not filled: {other:?}"),
     };
     assert!((3500..3700).contains(&d), "duration ≈1h, got {d}");
+}
+
+/// #5332 — the sweep closes what is open in every room it did not read as one with a
+/// call. A read that fails says nothing about any room, so it closes nothing, and a
+/// later pass does the work. The read fails here because `rooms` is a view for a
+/// while whose pipeline cannot be computed; every other collection answers.
+#[tokio::test]
+async fn orphan_sweep_that_cannot_read_the_rooms_closes_nothing() {
+    let app = TestApp::spawn().await;
+    let db = &app.state.db;
+    let rooms = db.collection::<Document>("rooms");
+    let in_a_call = doc! { "conference_status": "in_progress" };
+    let rename = async |from: &str, to: &str| {
+        let ns = |name: &str| format!("{}.{name}", db.name());
+        let command = doc! { "renameCollection": ns(from), "to": ns(to) };
+        let admin = db.client().database("admin");
+        admin.run_command(command).await.unwrap();
+    };
+
+    let (room, call) = (ObjectId::new(), ObjectId::new());
+    rooms
+        .insert_one(doc! {
+            "_id": room,
+            "conference_status": "in_progress",
+            "current_call_id": call,
+        })
+        .await
+        .unwrap();
+    an_open_call(&app, room, call, bson::DateTime::now()).await;
+
+    rename("rooms", "rooms_kept").await;
+    db.create_collection("rooms")
+        .view_on("rooms_kept")
+        .pipeline(vec![doc! { "$match": {
+            "$expr": { "$gt": [ { "$toInt": "$conference_status" }, 0 ] },
+        } }])
+        .await
+        .unwrap();
+    let read = rooms.distinct("_id", in_a_call.clone()).await;
+    assert!(read.is_err(), "the read must fail: {read:?}");
+
+    assert_eq!(orphan_sweep(&app).await, (0, 0));
+    let open_call = doc! { "_id": call, "ended_at": bson::Bson::Null };
+    assert_eq!(count(&app, "call_sessions", open_call).await, 1);
+    let in_it = doc! { "room_id": room, "sessions.left_at": bson::Bson::Null };
+    assert_eq!(count(&app, "room_members", in_it).await, 1);
+
+    // The database answers again, and the call has ended meanwhile.
+    rooms.drop().await.unwrap();
+    rename("rooms_kept", "rooms").await;
+    let ended = doc! { "$set": { "conference_status": "ended" } };
+    rooms.update_one(in_a_call, ended).await.unwrap();
+    assert_eq!(orphan_sweep(&app).await, (1, 1));
 }
 
 // ── Stats PR-3 — platform admin + query APIs ────────────────────────────

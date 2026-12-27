@@ -158,10 +158,10 @@ prompt surfaces are FR-27's chain ([`remote-control.md`](remote-control.md)
 A per-user daemon whose own panel cannot open (no Xwayland) starts the
 companion for the prompt from P6b, through the user's own systemd manager. On
 0.4.135 that launch waited on polkit and failed after 25 s. Since #2029 the daemon's
-start no longer starts an Xwayland for its panel: the panel connects for a
+start no longer starts an Xwayland, neither for its panel nor for the list of
+screens in its hello ([`linux-capture.md`](linux-capture.md) §1.4): the panel connects for a
 question alone, and on Wayland only to an Xwayland that runs already
-([`remote-control.md`](remote-control.md#112-consent) §11.2, "The X11 panel
-connects only while it asks").
+([`remote-control.md`](remote-control.md#112-consent) §11.2).
 
 Where neither a panel nor the companion can show the question, the daemon posts
 it as the desktop's own notification (P6f), from inside the person's session, at
