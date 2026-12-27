@@ -1823,9 +1823,7 @@ pub(crate) async fn resume_pins(
         let Some([node, peer]) = live_pair(state, node, peer_id).await else {
             continue;
         };
-        if !registered() {
-            return;
-        }
+        let _ = registered();
         let now = Instant::now();
         if state.org_relay.active_session(&pair_key).is_some()
             || [self_id, peer_id]
