@@ -85,17 +85,27 @@ async fn connects() -> Session {
     }
 }
 
+/// Whether a viewer hears why there is no picture, within 2 s in all. What
+/// else it hears is passed over: the pump tells it from tasks of their own, in
+/// no fixed order. If it is not told: what it heard instead.
+async fn told_why(heard: &mut UnboundedReceiver<String>) -> Result<(), Vec<String>> {
+    let until = tokio::time::Instant::now() + WHILE_STARTING;
+    let mut others = Vec::new();
+    while let Ok(Some(message)) = tokio::time::timeout_at(until, heard.recv()).await {
+        if message.starts_with(r#"{"t":"rc:media-unavailable","#) {
+            return Ok(());
+        }
+        others.push(message);
+    }
+    Err(others)
+}
+
 impl Session {
     /// Its viewer hears why there is no picture.
     async fn hears_why(&mut self, who: &str) {
-        let first = tokio::time::timeout(WHILE_STARTING, self.heard.recv()).await;
-        let Ok(Some(first)) = first else {
-            panic!("{who} heard nothing while the owner was starting");
-        };
-        assert!(
-            first.starts_with(r#"{"t":"rc:media-unavailable","#),
-            "{who} heard {first}"
-        );
+        if let Err(heard) = told_why(&mut self.heard).await {
+            panic!("{who} did not hear why there is no picture. It heard: {heard:?}");
+        }
     }
 
     async fn ends(self) {
@@ -189,4 +199,63 @@ async fn a_session_that_ends_while_its_pump_starts_hands_over_at_once() {
         from.elapsed()
     );
     second.ends().await;
+}
+
+/// The two things a viewer is told as a pump opens on a host with no screen:
+/// that its input reaches nothing, and why there is no picture.
+fn what_an_open_tells() -> (String, String) {
+    let reach = crate::input::reach::payload(&crate::input::reach::InputReach {
+        reach: crate::input::reach::Reach::None,
+        reason: "no X display".to_owned(),
+    });
+    let why = super::capture_unavailable_payload(&crate::capture::CaptureUnavailable::new(
+        crate::capture::CaptureUnavailableCode::NoDisplay,
+        "no desktop session",
+    ));
+    (reach, why)
+}
+
+/// The pump sends each of the two from a task of its own, so either can be
+/// there first. They are two facts, and the page keeps each in its own place:
+/// both orders are right.
+#[tokio::test(start_paused = true)]
+async fn the_reason_is_heard_whichever_message_comes_first() {
+    let (reach, why) = what_an_open_tells();
+    for order in [[&why, &reach], [&reach, &why]] {
+        let (viewer, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        for message in order {
+            viewer.send(message.clone()).unwrap();
+        }
+        assert_eq!(told_why(&mut heard).await, Ok(()), "sent: {order:?}");
+    }
+}
+
+/// A viewer that is not told why is waited for 2 s in all, however much else
+/// it hears meanwhile, and the failure names what that was.
+#[tokio::test(start_paused = true)]
+async fn a_viewer_who_is_not_told_why_says_what_it_heard() {
+    let (reach, _) = what_an_open_tells();
+    let (viewer, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    let says = tokio::spawn({
+        let reach = reach.clone();
+        async move {
+            viewer.send(reach.clone()).unwrap();
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            viewer.send(reach).unwrap();
+            // The channel stays open: silence, not an end.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
+    let from = tokio::time::Instant::now();
+    assert_eq!(
+        told_why(&mut heard).await,
+        Err(vec![reach.clone(), reach]),
+        "what it heard"
+    );
+    let took = from.elapsed();
+    assert!(
+        (WHILE_STARTING..WHILE_STARTING + Duration::from_millis(100)).contains(&took),
+        "waited {took:?}"
+    );
+    says.abort();
 }
