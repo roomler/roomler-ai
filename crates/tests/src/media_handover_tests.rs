@@ -24,7 +24,8 @@ use crate::cluster_tests::{
 use crate::fixtures::redis_blackout::{RedisBlackout, test_redis_url};
 use crate::fixtures::test_app::TestApp;
 
-/// How long a stopping pod gives to its rooms, all of them together.
+/// How long a stopping pod gives to its rooms, all of them together, in
+/// numbers and not by `media_cluster::HANDOVER_BOUND`: the docs name it.
 const BOUND: Duration = Duration::from_secs(2);
 
 /// What SIGTERM runs before the process ends. The app of a cell goes on
@@ -375,7 +376,9 @@ async fn two_hundred_rooms_are_given_away_within_the_bound() {
     let rooms: Vec<ObjectId> = (0..ROOMS).map(|_| ObjectId::new()).collect();
     app1.db
         .collection::<bson::Document>("rooms")
-        .insert_many(rooms.iter().map(|rid| bson::doc! { "_id": rid }))
+        .insert_many(rooms.iter().map(|rid| {
+            bson::doc! { "_id": rid, "tenant_id": oid_of(&tenant.tenant_id), "path": rid.to_hex() }
+        }))
         .await
         .unwrap();
     for rid in &rooms {
