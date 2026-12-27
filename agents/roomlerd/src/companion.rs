@@ -2748,16 +2748,29 @@ type SystemdRunStep =
 impl TraySteps {
     /// The daemon's own steps.
     fn real() -> Self {
+        // SAFETY: `geteuid` reads the caller's own credentials; it cannot fail.
+        let euid = unsafe { libc::geteuid() };
         Self {
             path: std::sync::Arc::new(linux_companion_path),
-            session: std::sync::Arc::new(graphical_session),
+            session: std::sync::Arc::new(move || tray_session(euid, &loginctl_stdout)),
             running: std::sync::Arc::new(companion_running_for_uid),
             environment: std::sync::Arc::new(user_manager_environment),
             systemd_run: std::sync::Arc::new(|mut cmd: std::process::Command| cmd.output()),
-            // SAFETY: `geteuid` reads the caller's own credentials; it cannot fail.
-            user_manager: unsafe { libc::geteuid() } != 0,
+            user_manager: euid != 0,
         }
     }
+}
+
+/// The session that a start by a daemon of `euid` is for: a per-user install
+/// asks its own person, and a root one whoever is at the screen, a login
+/// screen's greeter among them.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn tray_session(
+    euid: u32,
+    loginctl: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result<GraphicalSession> {
+    let _ = euid;
+    graphical_session_via(None, false, loginctl)
 }
 
 /// The Linux tray's start, blocking, on the start in flight's thread: its
@@ -4603,6 +4616,136 @@ mod tray_start_tests {
             "no notification was started for a question that is over"
         );
         assert!(!ind.notification_is_up("g7"), "nothing is up for it");
+    }
+
+    /// What `loginctl` says where these uids have a graphical session, each
+    /// active or not, listed in this order.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn signed_in(sessions: &'static [(u32, bool)]) -> impl Fn(&[&str]) -> Result<String> {
+        move |args| {
+            Ok(match args {
+                ["list-sessions", ..] => sessions
+                    .iter()
+                    .map(|(uid, _)| format!("s{uid} {uid} u{uid} seat0\n"))
+                    .collect(),
+                ["show-session", id] => {
+                    let (uid, active) = sessions
+                        .iter()
+                        .find(|(uid, _)| *id == format!("s{uid}"))
+                        .expect("a session that is listed");
+                    let active = if *active { "yes" } else { "no" };
+                    format!(
+                        "Id={id}\nUser={uid}\nName=u{uid}\nType=x11\nClass=user\nActive={active}\n"
+                    )
+                }
+                other => panic!("unexpected loginctl {other:?}"),
+            })
+        }
+    }
+
+    /// A per-user install asks its own person: its start is for that person's
+    /// active session, wherever logind lists it. Where they have none the start
+    /// says so, and starts nothing. A root daemon's is for whoever is at the
+    /// screen, as before.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_per_user_install_asks_its_own_person() {
+        let rt = runtime();
+        let held = Held::default();
+        // The daemon's uid, the sessions, whose tray runs, and whom the start is
+        // for: `Err` where it is for nobody.
+        type Row = (
+            u32,
+            &'static [(u32, bool)],
+            u32,
+            Result<(u32, EnsureOutcome), ()>,
+        );
+        let rows: [Row; 8] = [
+            (1000, &[(1000, true)], 0, Ok((1000, EnsureOutcome::Started))),
+            (
+                1000,
+                &[(1001, true), (1000, true)],
+                0,
+                Ok((1000, EnsureOutcome::Started)),
+            ),
+            (
+                1000,
+                &[(1001, true), (1000, true)],
+                1001,
+                Ok((1000, EnsureOutcome::Started)),
+            ),
+            (
+                1000,
+                &[(1001, true), (1000, true)],
+                1000,
+                Ok((1000, EnsureOutcome::AlreadyRunning)),
+            ),
+            (1000, &[(1001, true)], 1001, Err(())),
+            (1000, &[(1001, true), (1000, false)], 1001, Err(())),
+            (
+                0,
+                &[(1000, false), (1001, true)],
+                0,
+                Ok((1001, EnsureOutcome::Started)),
+            ),
+            (
+                0,
+                &[(1000, false), (1001, true)],
+                1001,
+                Ok((1001, EnsureOutcome::AlreadyRunning)),
+            ),
+        ];
+        for (euid, sessions, runs, wanted) in rows {
+            let what = format!("uid {euid}, {sessions:?}, {runs}'s runs");
+            let ran = Ran::default();
+            let mut taken = steps(None, &held, &ran);
+            taken.session = Arc::new(move || tray_session(euid, &signed_in(sessions)));
+            taken.running = Arc::new(move |uid| uid == runs);
+            taken.user_manager = euid != 0;
+            let answer = start_on_a_worker(&rt, &StandIn::new(taken), RUNS_WITHIN)
+                .expect("a start in time is answered")
+                .0;
+            let argvs = ran.argvs();
+            match wanted {
+                Ok((uid, outcome)) => {
+                    assert_eq!(answer, Ok(outcome), "{what}");
+                    let started = outcome == EnsureOutcome::Started;
+                    assert_eq!(argvs.len(), usize::from(started), "{what}: {argvs:?}");
+                    let theirs = format!("--setenv=XDG_RUNTIME_DIR=/run/user/{uid}");
+                    assert!(
+                        argvs.iter().all(|argv| argv.contains(&theirs)),
+                        "{what}: {argvs:?}"
+                    );
+                }
+                Err(()) => {
+                    let why = answer.expect_err(&what);
+                    assert!(argvs.is_empty(), "{what}: {argvs:?}");
+                    let says = "uid 1000 has no active graphical session";
+                    assert!(why.contains(says), "{what}: {why}");
+                }
+            }
+        }
+    }
+
+    /// #3962 — a per-user install whose person has no active session can show
+    /// their question nowhere, and that is known at once: the companion is not
+    /// up, and not late.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_question_whose_person_has_no_session_is_said_at_once() {
+        let rt = runtime();
+        let mut taken = steps(None, &Held::default(), &Ran::default());
+        taken.session = Arc::new(|| tray_session(1000, &signed_in(&[(1001, true)])));
+        taken.running = Arc::new(|_: u32| true);
+        taken.user_manager = true;
+        let begun = Instant::now();
+        let (said, shown) = said_by_the_surfaces(&rt, &StandIn::new(taken), true);
+        assert!(!shown, "the companion was said to show it");
+        assert_eq!(
+            said,
+            [serde_json::json!({ "t": "rc:consent.no_surface", "session_id": SID })]
+        );
+        assert!(begun.elapsed() < RUNS_WITHIN, "at once");
     }
 
     /// The control on Linux: a start in time does what it always did, and says it is for a
