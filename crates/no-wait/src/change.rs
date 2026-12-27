@@ -157,9 +157,10 @@ fn onto<R: Answer>(
 }
 
 /// What `file` has open, a file, a folder or a link, once more by its handle, for its
-/// rename: one whose calls do not wait for each other. ⚠️ For `DELETE` alone: that much
-/// the folder may allow where the file, sealed since it was made, allows nothing.
-fn to_be_ended(file: &File, until: Deadline) -> std::io::Result<File> {
+/// rename or its delete: one whose calls do not wait for each other. ⚠️ For `DELETE`
+/// alone: that much the folder may allow where the file, sealed since it was made,
+/// allows nothing.
+pub fn to_be_ended(file: &File, until: Deadline) -> std::io::Result<File> {
     open_named(
         file.as_raw_handle() as HANDLE,
         &mut [],

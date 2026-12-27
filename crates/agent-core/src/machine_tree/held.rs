@@ -2200,7 +2200,7 @@ fn rename_by_handle(
 /// #3743's `FileDispositionInfo` where the build or the file system does not
 /// know it. [`Held`] where another program has it past `until`; it is still
 /// there then.
-fn dispose(file: &File, until: Deadline) -> std::io::Result<()> {
+pub(super) fn dispose(file: &File, until: Deadline) -> std::io::Result<()> {
     dispose_while(file, || true, until).map(drop)
 }
 

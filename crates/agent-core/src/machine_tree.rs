@@ -600,7 +600,7 @@ fn open_by_walk_until(
     until: Deadline,
 ) -> Result<Option<win::Entry>, String> {
     let asks = if write { Asks::Write } else { Asks::Read };
-    open_walked(base, path, kind, asks, until)
+    Ok(open_walked(base, path, kind, asks, until)?)
 }
 
 /// FR-145 P3b-3 — the open of every take of the parent and of the machine
@@ -624,7 +624,8 @@ fn open_by_walk_until(
 /// take, and never ask it.
 #[cfg(windows)]
 fn open_to_take(base: &Path, path: &Path, kind: win::Kind) -> Result<Option<win::Entry>, String> {
-    open_walked(base, path, kind, Asks::Take, Deadline::for_a_start())
+    let until = Deadline::for_a_start();
+    Ok(open_walked(base, path, kind, Asks::Take, until)?)
 }
 
 /// What [`open_walked`] asks of the entry it opens.
@@ -648,16 +649,10 @@ fn open_walked(
     kind: win::Kind,
     asks: Asks,
     until: Deadline,
-) -> Result<Option<win::Entry>, String> {
+) -> Result<Option<win::Entry>, NotRead> {
     use held::Below;
     if !held_switch_on("machine tree") {
-        return Ok(win::open_until(
-            path,
-            kind,
-            false,
-            asks != Asks::Read,
-            until,
-        )?);
+        return win::open_until(path, kind, false, asks != Asks::Read, until);
     }
     // A name that is not valid Unicode refuses the path, as HeldPath's walks do.
     let names: Option<Vec<&str>> = crate::appdirs::names_below(path, base)
@@ -669,18 +664,19 @@ fn open_walked(
         return Err(match &names {
             None => format!("{} holds a name that is not valid Unicode", path.display()),
             Some(_) => format!("{} is not below {}", path.display(), base.display()),
-        });
+        }
+        .into());
     };
-    let base = HeldPath::base_until(base, until).map_err(|r| r.to_string())?;
+    let base = HeldPath::base_until(base, until)?;
     let folder = if way.is_empty() {
         base
     } else {
-        match base.walk_to(way).map_err(|r| r.to_string())? {
+        match base.walk_to(way)? {
             Some(folder) => folder,
             None => return Ok(None),
         }
     };
-    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    let failed = |e: std::io::Error| NotRead::of(path.display(), &e);
     let open = |access: u32| match folder.open_any_below(last, access) {
         Ok(found) => Ok(found),
         Err(Below::Failed(e)) => Err(failed(e)),
@@ -688,8 +684,9 @@ fn open_walked(
             "{} ends elsewhere ({})",
             path.display(),
             final_path.display()
-        )),
-        Err(Below::Link) => Err(win::a_link(path, kind)),
+        )
+        .into()),
+        Err(Below::Link) => Err(win::a_link(path, kind).into()),
     };
     const READ_CONTROL: u32 = 0x2_0000;
     const WRITE_DAC: u32 = 0x4_0000;
@@ -715,11 +712,7 @@ fn open_walked(
             None => return Ok(None),
         },
     };
-    win::judged_kind(path, &file, kind).map_err(|not| match not {
-        win::NotOpened::Held(why)
-        | win::NotOpened::Failed(_, why)
-        | win::NotOpened::NotPlain(why) => why,
-    })?;
+    win::judged_kind(path, &file, kind)?;
     Ok(Some(win::Entry { file, writable }))
 }
 
@@ -859,6 +852,26 @@ impl From<String> for NotRead {
 impl From<NotRead> for String {
     fn from(not: NotRead) -> Self {
         not.why
+    }
+}
+
+#[cfg(windows)]
+impl From<held::Refusal> for NotRead {
+    fn from(refusal: held::Refusal) -> Self {
+        Self {
+            why: refusal.to_string(),
+            held: matches!(refusal.why, held::Why::Held),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl From<win::NotOpened> for NotRead {
+    fn from(not: win::NotOpened) -> Self {
+        match not {
+            win::NotOpened::Held(why) => Self { why, held: true },
+            win::NotOpened::Failed(_, why) | win::NotOpened::NotPlain(why) => why.into(),
+        }
     }
 }
 
@@ -2535,10 +2548,7 @@ fn fold_on(judged: Result<(), Refusal>, check: bool, stage: Stage) -> Result<(),
 /// what it has to judge or to read (`why`, which names it).
 #[cfg(windows)]
 pub(crate) fn stopped_by_a_holder(why: &str) -> String {
-    format!(
-        "{why}. Nothing is changed: close what has it open, or wait until it is done, and run \
-         this again"
-    )
+    format!("{why}. Close what has it open, or wait until it is done, and run this again")
 }
 
 /// Log what a repair changed, once per change, and what it left, once until
@@ -3030,10 +3040,7 @@ mod win {
         write: bool,
         until: Deadline,
     ) -> Result<Option<Entry>, NotRead> {
-        open_as(path, kind, read_data, write, until).map_err(|not| match not {
-            NotOpened::Held(why) => NotRead { why, held: true },
-            NotOpened::Failed(_, why) | NotOpened::NotPlain(why) => why.into(),
-        })
+        Ok(open_as(path, kind, read_data, write, until)?)
     }
 
     /// Why [`open_as`] opened nothing. Each reason names the path, in the
@@ -5197,45 +5204,45 @@ impl Closed {
         closed
     }
 
-    /// Note each folder that is still to be written back: how many are noted,
-    /// and nothing where the note could not be made.
-    fn note_all(&self) -> usize {
+    /// Note each folder that is still to be written back. `None`: there is none,
+    /// or the note could not be made, which is said before one is written back.
+    fn note_all(&self) -> Option<owed::Note> {
         let wrote = self.wrote.get();
         let owes = self.held.iter().filter(|held| !wrote[held.which.at()]);
         let these: Vec<owed::Owed> = owes.filter_map(owed::Owed::of).collect();
         match &self.of {
             Some((base, folder)) if !these.is_empty() => match owed::note(base, folder, &these) {
-                Ok(()) => these.len(),
+                Ok(note) => Some(note),
                 Err(e) => {
-                    tracing::debug!(%e, "machine tree: the folders to write back are not noted");
-                    0
+                    tracing::warn!(%e, "machine tree: the folders to write back are not noted");
+                    None
                 }
             },
-            _ => 0,
+            _ => None,
         }
     }
 
     /// Each was tried, and `left` could not be written back: they alone stay
     /// noted, with one line for each. `noted` is what [`Self::note_all`] said.
-    fn keep_noted(&self, left: &[(PathBuf, owed::Owed)], noted: usize) {
+    fn keep_noted(&self, left: &[(PathBuf, owed::Owed)], noted: Option<owed::Note>) {
         let Some((base, folder)) = &self.of else {
             return;
         };
         if left.is_empty() {
             // One that stays says of a folder what is so no longer, and goes
             // with the next pass.
-            if noted > 0
-                && let Err(e) = owed::forget(base, folder)
-            {
-                tracing::debug!(%e, "machine tree: the note of the closed folders stays");
+            if let Some(Err(e)) = noted.map(owed::Note::forget) {
+                owed::stays(&folder.join(owed::NAME), &e);
             }
             return;
         }
+        // Closed, or no other could take its name.
+        let noted = noted.map_or(0, |note| note.names);
         let these: Vec<owed::Owed> = left.iter().map(|(_, one)| one.clone()).collect();
         let noted = if noted == left.len() {
             Ok(())
         } else {
-            match owed::note(base, folder, &these) {
+            match owed::note(base, folder, &these).map(drop) {
                 Err(e) if noted > 0 => {
                     // The first note stays, and it names each of them.
                     tracing::debug!(%e, "machine tree: more folders stay noted than are owed");

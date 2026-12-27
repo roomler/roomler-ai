@@ -377,7 +377,7 @@ fn a_folder_that_is_still_owed_counts_as_it_was_found() {
     let of = tree.clone();
     let save = ends(move || close_and_keep_aside(&of, Outgoing::Kept, Switches::ON).map(drop));
     let why = save.expect_err("a save goes on over a folder that is owed");
-    assert!(why.contains("Nothing is changed"), "{why}");
+    assert!(why.contains("Close what has it open"), "{why}");
     assert!(tree.config().exists(), "and it moves nothing");
     std::fs::rename(tree.config(), tree.prev()).expect("only the copy is there");
     let why = read_machine_copy(&tree).expect_err("the copy is taken");
@@ -579,7 +579,8 @@ fn a_folder_that_the_first_note_names_is_said_to_be_noted() {
     let found = own_sddl(tree.parent());
     let closed = close_and_keep_aside(&tree, Outgoing::Kept, Switches::ON).expect("closed");
     let noted = closed.note_all();
-    assert_eq!(noted, 2, "the parent and the folder");
+    let names = noted.as_ref().map(|note| note.names);
+    assert_eq!(names, Some(2), "the parent and the folder");
     let parent = closed.held.iter().find(|held| held.which == Closes::Parent);
     let parent = parent.expect("the parent is closed");
     let left = [(parent.path.clone(), owed::Owed::of(parent).unwrap())];
@@ -599,6 +600,202 @@ fn a_folder_that_the_first_note_names_is_said_to_be_noted() {
     std::mem::forget(closed);
     drop(repair(&tree, false));
     assert_eq!(own_sddl(tree.parent()), found, "the next pass");
+}
+
+/// What a folder's DACL gives this account and Administrators, where they may do
+/// nothing in it but give it another one: how a folder can be found.
+const CLOSED_TO_US: &str = "D:P(A;OICI;FA;;;BG)(A;;0x1e0080;;;SY)(A;;0x1e0080;;;BA)";
+
+/// The parent, the folder in it, or both, found as [`CLOSED_TO_US`].
+fn a_tree_closed_to_us(root: &Path, which: &str) -> MachineTree {
+    use super::test_support::{me, set_dacl_here_alone};
+    let tree = an_open_parent(root);
+    let ours = format!("{CLOSED_TO_US}(A;;0x1e0080;;;{})", me());
+    if which != "the parent" {
+        set_dacl_here_alone(tree.folder(), &ours);
+    }
+    if which != "the folder" {
+        set_dacl_here_alone(tree.parent(), &ours);
+    }
+    tree
+}
+
+fn close(tree: &MachineTree) -> Closed {
+    close_and_keep_aside_for_a_take(tree, Outgoing::Kept, Switches::ON).expect("it goes on")
+}
+
+/// A folder that is as it was found again may let nobody in, Administrators
+/// neither. The save's note is gone all the same, and the next save goes on.
+#[test]
+fn a_note_goes_from_a_folder_that_lets_nobody_in() {
+    use super::test_support::own_sddl;
+    for which in ["the folder", "the parent", "both"] {
+        let root = tempfile::tempdir().unwrap();
+        let tree = a_tree_closed_to_us(root.path(), which);
+        let found = [tree.parent(), tree.folder()].map(own_sddl);
+        drop(close(&tree));
+        assert_eq!([tree.parent(), tree.folder()].map(own_sddl), found);
+        assert!(!note_of(&tree).exists(), "{which}: the note stays");
+        drop(close(&tree));
+    }
+}
+
+fn note_of(tree: &MachineTree) -> std::path::PathBuf {
+    tree.folder().join("closed-by-a-save.json")
+}
+
+/// A save under `tree` whose process ended once each folder was as it was found
+/// again, with its note still there.
+fn a_save_that_ended(tree: &MachineTree) {
+    let closed = close(tree);
+    assert!(closed.note_all().is_some(), "noted");
+    for held in &closed.held {
+        let (file, was) = (&held.entry.file, held.found.protected);
+        win::set_own(file, &held.found_dacl, was, Deadline::for_a_start()).expect("as found");
+    }
+    std::mem::forget(closed);
+    assert!(note_of(tree).exists());
+}
+
+/// Such a note is owed nothing: whoever comes next deletes it and goes on.
+#[test]
+fn the_note_of_a_save_that_ended_stops_nobody() {
+    use super::test_support::own_sddl;
+    for which in ["the folder", "the parent", "both"] {
+        let root = tempfile::tempdir().unwrap();
+        let tree = a_tree_closed_to_us(root.path(), which);
+        let found = [tree.parent(), tree.folder()].map(own_sddl);
+        a_save_that_ended(&tree);
+        drop(close(&tree));
+        assert!(!note_of(&tree).exists(), "{which}: the note stays");
+        assert_eq!([tree.parent(), tree.folder()].map(own_sddl), found);
+    }
+}
+
+/// Nor does one that may not be deleted: that is said once, however many passes
+/// meet it, and it goes with the next save that may delete in the folder.
+#[test]
+fn a_note_that_cannot_be_deleted_stops_nobody() {
+    use super::test_support::{me, own_sddl, set_dacl};
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let tree = a_tree_closed_to_us(root.path(), "the folder");
+    let found = own_sddl(tree.folder());
+    a_save_that_ended(&tree);
+    let read = "0x120089";
+    let kept = format!("D:P(A;;{read};;;SY)(A;;{read};;;BA)(A;;{read};;;{})", me());
+    set_dacl(&note_of(&tree), &kept);
+    let said = roomler_log_capture::Captured::default();
+    let scope = roomler_log_capture::set_default(
+        tracing_subscriber::registry().with(roomler_log_capture::layer(said.clone())),
+    );
+    for _ in 0..3 {
+        assert_eq!(owed::settle(&tree), Ok(()));
+    }
+    let text = said.text();
+    assert!(note_of(&tree).exists(), "the case is another");
+    assert_eq!(text.matches("the note of the folders").count(), 1, "{text}");
+    drop(close(&tree));
+    drop(scope);
+    assert!(!note_of(&tree).exists(), "the note stays");
+    assert_eq!(own_sddl(tree.folder()), found);
+}
+
+/// A folder on the way that another program has for itself: what is owed below it
+/// stays owed, and is written back later.
+#[test]
+fn a_folder_in_use_on_the_way_gives_nothing_up() {
+    use super::test_support::{own_sddl, set_dacl};
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x200_0000;
+    let root = tempfile::tempdir().unwrap();
+    let tree = an_open_parent(root.path());
+    set_dacl(tree.folder(), OPEN);
+    let found = own_sddl(tree.folder());
+    let closed = close_and_keep_aside(&tree, Outgoing::Kept, Switches::ON).expect("closed");
+    let holder = who_lists(tree.folder());
+    ends(move || drop(closed));
+    drop(holder);
+    assert_ne!(own_sddl(tree.folder()), found, "owed");
+    let mut whole = std::fs::OpenOptions::new();
+    let whole = whole.read(true).share_mode(0);
+    let whole = whole.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    let whole = whole.open(tree.parent()).expect("the parent, for itself");
+    let of = tree.clone();
+    let save = ends(move || close_and_keep_aside(&of, Outgoing::Kept, Switches::ON).map(drop));
+    let why = save.expect_err("a save goes on over a folder that is owed");
+    assert!(why.contains("Close what has it open"), "{why}");
+    drop(whole);
+    drop(repair(&tree, false));
+    assert_eq!(own_sddl(tree.folder()), found);
+}
+
+/// What is refused is told as refused, and never as in use.
+#[test]
+fn what_is_refused_is_not_said_to_be_in_use() {
+    use super::test_support::set_dacl_here_alone;
+    for (code, in_use) in [(5, false), (32, true)] {
+        let not = NotRead::of("a file", &std::io::Error::from_raw_os_error(code));
+        let (NotFolded::Stopped(said) | NotFolded::Refused(said)) =
+            fold_on(Err(not.into()), true, Stage::AsFound).expect_err("it goes on");
+        assert_eq!(said.contains("Close what has it open"), in_use, "{said}");
+    }
+
+    // A folder that a save still owes its DACL, and that may not be looked at now.
+    let root = tempfile::tempdir().unwrap();
+    let tree = an_open_parent(root.path());
+    let closed = close_and_keep_aside(&tree, Outgoing::Kept, Switches::ON).expect("closed");
+    let holder = who_lists(tree.parent());
+    ends(move || drop(closed));
+    drop(holder);
+    assert!(note_of(&tree).exists(), "owed");
+    let again = win::open(tree.parent(), win::Kind::Dir, false, true);
+    let again = again.expect("the parent").expect("it is there");
+    set_dacl_here_alone(tree.parent(), "D:P(A;OICI;FA;;;BG)(A;;0x100000;;;OW)");
+    let looked = win::open(tree.parent(), win::Kind::Dir, false, false);
+    assert!(looked.is_err_and(|not| !not.held), "the case is another");
+    assert_eq!(owed::settle(&tree), Ok(()));
+    assert!(!note_of(&tree).exists(), "owed no longer");
+    win::set_own(&again.file, OPEN, true, Deadline::for_a_start()).expect("open again");
+}
+
+/// Setup's takes, where such a note is there and Administrators may do nothing in
+/// the machine folder, which another account owns: they go through, the note is
+/// gone, and the folder ends as a take leaves it. The same with a note that may not
+/// be deleted at first.
+#[test]
+fn a_take_goes_on_over_the_note_of_a_save_that_ended() {
+    use super::test_support::{GUESTS, icacls, names, owner, sddl};
+    use super::test_support::{set_dacl, waiting_tree};
+    if !elevated_or_skip("a take over the note of a save that ended") {
+        return;
+    }
+    super::tests::on_ntfs::disable_dacl_override_privileges();
+    for deletable in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let tree = waiting_tree(root.path());
+        let folder = tree.folder();
+        assert!(icacls(folder, &["/setowner", &format!("*{GUESTS}")]));
+        set_dacl(folder, "D:P(A;OICI;FA;;;BG)");
+        a_save_that_ended(&tree);
+        if !deletable {
+            let read = "D:P(A;;0x120089;;;SY)(A;;0x120089;;;BA)";
+            set_dacl(&note_of(&tree), read);
+        }
+        for again in [false, true] {
+            // The step before the take: it may not look into the folder.
+            assert_eq!(
+                close_and_keep_aside(&tree, Outgoing::Kept, Switches::ON).map(drop),
+                Ok(())
+            );
+            let took = adopt_foreign_machine_folder_under(&tree, &close(&tree));
+            assert_eq!(took.map_err(|e| e.to_string()), Ok(!again));
+        }
+        let taken = sddl(folder);
+        assert_eq!(owner(&taken), "BA", "{taken}");
+        assert!(!names(&taken, GUESTS), "{taken}");
+        assert!(!note_of(&tree).exists(), "the note stays");
+    }
 }
 
 /// A file that another account could have written gives no folder another DACL.

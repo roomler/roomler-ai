@@ -63,7 +63,7 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 mod change;
 pub use change::{
-    Answer, CHANGE_HAS, CHANGES_HAVE, change, change_onto, change_while, others_have,
+    Answer, CHANGE_HAS, CHANGES_HAVE, change, change_onto, change_while, others_have, to_be_ended,
 };
 mod files;
 pub use files::{

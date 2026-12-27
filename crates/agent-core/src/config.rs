@@ -13497,7 +13497,7 @@ mod in_use_tests {
             panic!("{got:?}");
         };
         assert!(reason.contains("config.toml"), "{reason}");
-        assert!(reason.contains("Nothing is changed"), "{reason}");
+        assert!(reason.contains("Close what has it open"), "{reason}");
         drop(holder);
 
         std::fs::write(tree.config(), "not toml [").unwrap();

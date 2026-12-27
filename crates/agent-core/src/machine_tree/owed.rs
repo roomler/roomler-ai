@@ -12,14 +12,21 @@
 //!
 //! Until then the folder counts as what it was found as ([`still_owed`]).
 //!
+//! ⚠️ A folder that is written back may keep this process out again, as it was
+//! found. So the note goes by a handle to the file itself that was there before,
+//! never by a new way to it, and one that stays all the same stops nobody.
+//!
 //! ⚠️ Whoever seals a folder settles what is owed first. A folder whose DACL is
 //! another by then is owed no longer.
 
+use std::collections::BTreeSet;
+use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use super::held::{HeldPath, Seal};
+use super::held::{HeldPath, Seal, dispose};
 use super::{
     Asks, Closes, Held, MachineTree, PLANT, Refusal, closed_as_found, open_walked, security,
     still_closed, win,
@@ -48,9 +55,12 @@ pub(super) struct Owed {
 /// What became of one that was owed.
 enum Tried {
     Done,
-    /// It is not there, or a write has set its DACL since.
+    /// It is not there, or its DACL is another by now: as found, or as a write
+    /// has set it since.
     Over,
     Held(String),
+    /// It cannot be looked at. The close lets SYSTEM and Administrators do that.
+    NotRead(String),
     Failed(String),
 }
 
@@ -80,11 +90,12 @@ impl Owed {
         let entry = match open_walked(base, &path, win::Kind::Dir, Asks::Write, until) {
             Ok(Some(entry)) => entry,
             Ok(None) => return Tried::Over,
-            Err(why) => return Tried::Failed(why),
+            Err(not) if not.held => return Tried::Held(not.why),
+            Err(not) => return Tried::NotRead(not.why),
         };
         let now = match win::read_found(&entry.file) {
             Ok((_, dacl)) => dacl,
-            Err(e) => return Tried::Failed(format!("{}: {e}", path.display())),
+            Err(e) => return Tried::NotRead(format!("{}: {e}", path.display())),
         };
         if !still_closed(self.to_its_owner, &self.closed, &now) {
             return Tried::Over;
@@ -101,7 +112,8 @@ impl Owed {
 enum Noted {
     /// It is not there, or it is no administrator's.
     Nothing,
-    These(Vec<Owed>),
+    /// With the file, open as it was read.
+    These(Vec<Owed>, File),
     /// Another program has it open.
     Held(String),
 }
@@ -125,7 +137,7 @@ fn read(tree: &MachineTree) -> Noted {
     }
     match win::read_to_end(&file.file, &path, MAX_LEN, until) {
         Ok(bytes) => match serde_json::from_slice::<Vec<Owed>>(&bytes) {
-            Ok(owed) if !owed.is_empty() => Noted::These(owed),
+            Ok(owed) if !owed.is_empty() => Noted::These(owed, file.file),
             _ => Noted::Nothing,
         },
         Err(not) if not.held => Noted::Held(not.why),
@@ -133,10 +145,25 @@ fn read(tree: &MachineTree) -> Noted {
     }
 }
 
+/// A note that was made.
+pub(super) struct Note {
+    /// How many folders it names.
+    pub(super) names: usize,
+    /// Its own handle, which may delete it.
+    file: File,
+}
+
+impl Note {
+    /// Take it out: nothing is owed.
+    pub(super) fn forget(self) -> std::io::Result<()> {
+        dispose(&self.file, Deadline::for_a_start())
+    }
+}
+
 /// Note `owed` in the machine folder of `base`'s tree at `folder`, whoever
 /// owns it: the close holds it as the keep-aside does. What is at the name and
 /// is nothing that [`read`] would believe is moved aside first.
-pub(super) fn note(base: &Path, folder: &Path, owed: &[Owed]) -> Result<(), String> {
+pub(super) fn note(base: &Path, folder: &Path, owed: &[Owed]) -> Result<Note, String> {
     let bytes = serde_json::to_vec(owed).map_err(|e| e.to_string())?;
     let held = HeldPath::machine_for_the_keep_aside(base, folder)
         .map_err(|refusal| refusal.to_string())?
@@ -148,26 +175,26 @@ pub(super) fn note(base: &Path, folder: &Path, owed: &[Owed]) -> Result<(), Stri
     .map_err(|refusal| refusal.to_string())?;
     #[cfg(test)]
     super::test_support::give_to_this_account(&folder.join(NAME));
-    Ok(())
-}
-
-/// Take the note out: nothing is owed.
-pub(super) fn forget(base: &Path, folder: &Path) -> Result<(), String> {
-    match HeldPath::machine_for_the_keep_aside(base, folder) {
-        Ok(Some(held)) => held.remove_file(NAME).map(drop).map_err(|e| e.to_string()),
-        Ok(None) => Ok(()),
-        Err(refusal) => Err(refusal.to_string()),
+    let below = &held.folder().entry.file;
+    match win::open_below(below, NAME, true, Deadline::for_a_start()) {
+        Ok(Some(file)) => Ok(Note {
+            names: owed.len(),
+            file,
+        }),
+        Ok(None) => Err(format!("{NAME} is gone")),
+        Err(why) => Err(format!("{NAME} {why}")),
     }
 }
 
-/// Write back what is owed under `tree`. `Err`: something still is, and why.
-/// One that fails for another reason than a program that has it open is given
-/// up, with a WARN, as a write-back that fails at the save's own end is.
+/// Write back what is owed under `tree`. `Err`: something still is, or the note
+/// itself is in use, and why: another program has it open, and nothing else is an
+/// `Err`. One that fails for another reason is given up, with a WARN, as a
+/// write-back that fails at the save's own end is.
 pub(super) fn settle(tree: &MachineTree) -> Result<(), String> {
-    let owed = match read(tree) {
+    let (owed, file) = match read(tree) {
         Noted::Nothing => return Ok(()),
         Noted::Held(why) => return Err(why),
-        Noted::These(owed) => owed,
+        Noted::These(owed, file) => (owed, file),
     };
     let before = owed.len();
     let mut why = Ok(());
@@ -187,18 +214,52 @@ pub(super) fn settle(tree: &MachineTree) -> Result<(), String> {
                 why = Err(e);
                 left.push(one);
             }
+            Tried::NotRead(e) => tracing::warn!(
+                path = %path.display(), %e,
+                "machine tree: a folder that a save closed cannot be looked at; it is left as it \
+                 is, and owed no longer"
+            ),
             Tried::Failed(e) => super::stays_closed(&path, &e),
         }
     }
-    let (base, folder) = (tree.program_data(), tree.folder());
+    let path = tree.folder().join(NAME);
     if left.is_empty() {
-        // Gone before anything is sealed: see the module's own words.
-        return forget(base, folder);
+        // Gone before anything is sealed: see the module's own words. It is the
+        // file that was read, and no other.
+        let until = tree.deadline();
+        let to_delete = no_wait::to_be_ended(&file, until);
+        drop(file);
+        return match to_delete.and_then(|file| dispose(&file, until)) {
+            Err(e) if no_wait::is_held(&e) => Err(format!("{}: {e}", path.display())),
+            Err(e) => {
+                stays(&path, &e);
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        };
     }
-    if left.len() != before {
-        note(base, folder, &left)?;
+    // Closed, or no other could take its name.
+    drop(file);
+    if left.len() != before
+        && let Err(e) = note(tree.program_data(), tree.folder(), &left)
+    {
+        // The note stays, and it names each of them.
+        tracing::debug!(%e, "machine tree: more folders stay noted than are owed");
     }
     why
+}
+
+/// Said once of the note at `path`, which every pass meets.
+pub(super) fn stays(path: &Path, e: &std::io::Error) {
+    static SAID: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+    if said.insert(path.to_path_buf()) {
+        tracing::warn!(
+            path = %path.display(), %e,
+            "machine tree: the note of the folders a save closed stays, though none is owed any \
+             more; every pass tries to delete it"
+        );
+    }
 }
 
 /// Whether something is owed under `tree`: then it is not the machine's, for
@@ -207,7 +268,7 @@ pub(super) fn still_owed(tree: &MachineTree) -> Result<(), Refusal> {
     match read(tree) {
         Noted::Nothing => Ok(()),
         Noted::Held(why) => Err(Refusal::Held(why)),
-        Noted::These(owed) => {
+        Noted::These(owed, _) => {
             let names: Vec<String> = owed
                 .iter()
                 .map(|one| one.path(tree).display().to_string())
