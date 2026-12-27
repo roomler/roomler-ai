@@ -1510,7 +1510,7 @@ Who asks, what each asks, and what each does when nothing answers:
 |---|---|---|---|
 | `lock_on_end`'s `auto` (FR-99) | locked, or a secure desktop; and nobody at the computer | `console_lock_or_secure_desktop` through presence ([`lock_on_end.rs:479`](../agents/roomlerd/src/lock_on_end.rs#L479); at a session's start, from its kind's read in flight, [`lock_on_end.rs:496`](../agents/roomlerd/src/lock_on_end.rs#L496)), and a person's idle time from presence's tracker, which leaves out the controller's input and keep busy's moves ([`lock_on_end.rs:444`](../agents/roomlerd/src/lock_on_end.rs#L444)) | locks when the session ends |
 | keep busy (FR-92) | the lock screen or a secure desktop | `console_lock_or_secure_desktop` ([`keep_busy/host_win.rs:88`](../agents/roomlerd/src/keep_busy/host_win.rs#L88)) | waits as `locked` |
-| presence, and through it display match (FR-108) | the secure desktop is up | `console_lock_or_secure_desktop` ([`presence.rs:369`](../agents/roomlerd/src/presence.rs#L369)) | `Locked`: display match refuses and waits for the unlock |
+| presence, and through it display match (FR-108) | the secure desktop is up | `console_lock_or_secure_desktop` ([`presence.rs:379`](../agents/roomlerd/src/presence.rs#L379)) | `Locked`: display match refuses and waits for the unlock |
 | consent's notice, `rc:consent.pending{host_locked}` (§11.2) | the console is locked | `console_lock` ([`signaling.rs:5857`](../agents/roomlerd/src/signaling.rs#L5857)), on a task of its own (`tell_if_locked`, [`signaling.rs:10438`](../agents/roomlerd/src/signaling.rs#L10438)) | no notice: it is advisory |
 | the cross-adapter trigger (FR-135 R17) | the console is locked, then its own desktop question | `console_lock` ([`gpu_cross.rs:451`](../agents/roomlerd/src/system_context/gpu_cross.rs#L451)) | waits: `the console's lock cannot be read (source=none)` |
 | the capture path's monitor | both, a row each (the next table) | each poll is an `Observed` ([`lock_state.rs:886`](../agents/roomlerd/src/lock_state.rs#L886)) | a User worker holds on its desktop reading; the SystemContext worker holds nothing |
@@ -11170,7 +11170,7 @@ another.
 
   | Look | What the hello says | Who reads it |
   |---|---|---|
-  | the displays | the stub every device without a list sends, one display of 1920×1080 | nothing: the server stores the list, and no route, page or viewer reads it |
+  | the displays | the stub every device without a list sends, one display of 1920×1080. Also on a Wayland desktop where no Xwayland runs: the look asks X, and would start one ([`linux-capture.md`](linux-capture.md) §1.4) | nothing: the server stores the list, and no route, page or viewer reads it |
   | the local subnets (`advertise_local_subnets`) | no `advertised_routes` at all, never an empty or a shorter list; the server then leaves the list of the hello before (`AgentDao::update_hello`) | an admin, as suggestions for the device's routes. What was approved is a list of its own (`Agent.routes`) and does not change |
 
 - The late answer goes with the next hello. The overlay's own routes are
