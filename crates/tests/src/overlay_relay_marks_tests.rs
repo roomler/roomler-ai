@@ -80,13 +80,16 @@ impl Device {
     }
 
     async fn ask_to_join(&mut self) {
-        self.send(json!({
+        self.send(self.join_message()).await;
+    }
+
+    fn join_message(&self) -> Value {
+        json!({
             "t": "rc:overlay.join",
             "wg_public_key": BASE64.encode([self.seed; 32]),
             "mtu": 1280,
             "endpoints": [self.lan()],
-        }))
-        .await;
+        })
     }
 
     fn lan(&self) -> String {
@@ -206,6 +209,28 @@ async fn a_peer_is_told_the_relay_address_that_is_for_it() {
         .await;
     b.is_told(&a, &[]).await;
     c.is_told(&a, &[FOR_B, FOR_C]).await;
+}
+
+/// What a device's own change brings it, every peer's row anew with the verdict for its link,
+/// keeps to whom an address is for as well.
+#[tokio::test]
+async fn a_devices_own_change_does_not_tell_it_another_peers_address() {
+    let app = TestApp::spawn().await;
+    let org = app.seed_tenant("marks-reverse").await;
+    let mut a = Device::new(&app, &org, 1).await;
+    let mut b = Device::new(&app, &org, 2).await;
+    let c = Device::new(&app, &org, 3).await;
+    let mut join = b.join_message();
+    join["supports_server_relay_strategy"] = json!(true);
+    b.send(join).await;
+    b.reads("rc:overlay.netmap", &c.node).await;
+
+    a.holds(&[FOR_B, FOR_C], &[(FOR_B, &b.node), (FOR_C, &c.node)])
+        .await;
+    b.is_told(&a, &[FOR_B]).await;
+    b.holds(&["203.0.113.8:50003"], &[]).await;
+    let own: Value = serde_json::from_str(&b.is_told(&a, &[FOR_B]).await).unwrap();
+    assert_eq!(own["upserts"].as_array().unwrap().len(), 2, "{own}");
 }
 
 /// A mark that names a node of another organization, or one that never was, counts for

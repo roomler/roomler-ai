@@ -104,6 +104,7 @@ mod tests {
 
     /// What a device sends is bounded by what it says about itself: only its own addresses,
     /// however they are written, never itself, no pair twice, no more marks than addresses.
+    /// The last of these marks is one too many, and its address loses the one before it too.
     #[test]
     fn a_message_keeps_only_marks_on_its_own_addresses() {
         let (me, b, c) = (ObjectId::new(), ObjectId::new(), ObjectId::new());
@@ -127,10 +128,21 @@ mod tests {
             kept(sent, &mine, me),
             vec![
                 mark("[::ffff:203.0.113.7]:50001", b),
-                mark("[2001:db8:0:0::7]:50002", b),
                 mark("203.0.113.7:50001", c),
             ]
         );
         assert!(kept(vec![mark("203.0.113.7:50001", b)], &[], me).is_empty());
+    }
+
+    /// One address for more peers than the message has addresses: it is everybody's then. Were
+    /// some of its marks kept, it would be hidden from the peers whose marks were not. The
+    /// other address keeps its own.
+    #[test]
+    fn an_address_with_too_many_marks_is_everybodys() {
+        let (me, peers) = (ObjectId::new(), [(); 3].map(|_| ObjectId::new()));
+        let mine = ["203.0.113.7:50001", "203.0.113.7:50002"].map(String::from);
+        let mut sent = vec![mark(&mine[1], peers[0])];
+        sent.extend(peers.iter().map(|p| mark(&mine[0], *p)));
+        assert_eq!(kept(sent, &mine, me), vec![mark(&mine[1], peers[0])]);
     }
 }
