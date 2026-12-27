@@ -1124,7 +1124,9 @@ sequenceDiagram
   `encoder_seq` the stage no longer runs, and the stage would refuse every rate and dims move
   for the rest of the session. The shell takes at most `EVENT_BATCH` (the channel's depth) events
   a wake before the plan's publish and the tick get their turn, so a stage that keeps the
-  channel full never starves them; the channel keeps its order across the cap.
+  channel full never starves them; the channel keeps its order across the cap. The tick's turn
+  goes by the clock: one that is due at a batch's end runs there (#5377). Left to `select!`'s
+  random order, a due tick got one turn in three, with no bound on its wait.
 
   rc.97's key frame does not hang on a sample. A pass that drops its frame because the sink's
   channel is not open sends `Dropped{NotOpen}`, which asks the controller for a key frame, and
@@ -1186,7 +1188,7 @@ sequenceDiagram
 | The FFmpeg loop's own code on the pass takes no lock and writes no line | `encode::stage::tests::ffmpegs_code_on_the_pass_takes_no_lock_and_writes_no_line`: its backend over M1's encoder and R4b's reader as its source |
 | FR-101's screen leg on the on arm, for every codec | `encode::stage::tests::the_screen_leg_is_sampled_on_the_pass_once_a_second_while_a_limit_runs`, `…::every_codec_on_the_stage_notes_the_screen_leg_through_the_shell`, and the two halves against `note_frame` (#5008 review P2-2): `session_idle::tests::the_stages_two_halves_read_the_screen_as_note_frame_does` |
 | FR-112 P1: the stage's thread asks for its clock | `encode::stage::tests::the_stage_thread_asks_for_its_clock_first_as_m1s_encoder_thread_does` |
-| The shell's tick: one beat after a slow one, never a burst and no spin; a full channel and a steady stream never starve it; a publish at least every `EVENT_BATCH` events (M6, P1) | `peer::encode_stage::m6_tests::a_slow_tick_is_followed_by_the_next_beat_not_a_burst_and_nothing_spins`, `…::a_full_channel_and_a_steady_stream_never_starve_the_tick`, `…::a_channel_kept_full_still_gets_a_publish_every_batch_and_the_tick` |
+| The shell's tick: one beat after a slow one, never a burst and no spin; a full channel and a steady stream never starve it; a publish, and a tick that is due, at least every `EVENT_BATCH` events (M6, P1; #5377) | `peer::encode_stage::m6_tests::a_slow_tick_is_followed_by_the_next_beat_not_a_burst_and_nothing_spins`, `…::a_full_channel_and_a_steady_stream_never_starve_the_tick`, `…::a_channel_kept_full_still_gets_a_publish_every_batch_and_the_tick` |
 | The stage's end reaches the plan with its reason; a stage that ends without a word is an encoder fault, `STAGE_UNWOUND` (M6, P2, m1) | `peer::encode_stage::m6_tests::the_stages_end_reaches_the_plan_with_its_reason`, `…::a_stage_that_ends_without_a_word_is_an_encoder_fault_in_the_plan` |
 | A hook that panics ends the shell and stops the stage (M6, P3) | `peer::encode_stage::m6_tests::a_hook_that_panics_ends_the_shell_and_stops_the_stage` |
 | Lost samples are counted, and the transitions held ahead of them land: the plan names its encoder, `rc:media-plan` its cell (M6, P5, M2) | `peer::encode_stage::m6_tests::lost_samples_are_counted_and_the_transitions_held_ahead_of_them_land` |
@@ -1228,7 +1230,7 @@ and again when the leader is refused after it, a follower whose keys named `enco
 from `new` and gains the leader's reason in `refused`: `encode_stage:<the leader's why>`, or
 `encode_stage:leader_off` for a leader whose plan never named the stage. The second road is
 `path_refused`, which reaches the leader's followers through `media_share::followers_of`, because
-FFmpeg's switch comes well after its pipeline's registration. A follower of a leader on the stage
+both pumps' switches come well after they own their pipeline. A follower of a leader on the stage
 keeps it, and so does one that joined a leader still before its switch, until that switch refuses
 it. The rule is the same on FFmpeg's pipelines. Its one named gap is the reverse case: a follower
 whose own keys left the stage out, of a leader that runs it, is left as it is. One daemon's

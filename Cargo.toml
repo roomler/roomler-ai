@@ -19,6 +19,10 @@ members = [
     # #5133 — the boot-time file operations, for the per-Machine MSI's custom
     # actions and the daemon's service host.
     "crates/boot-ops",
+    # Opens of a file that never wait for another program that has it open
+    # (Windows): the daemon and all it links, the launcher, the per-Machine MSI's
+    # custom actions.
+    "crates/no-wait",
     # Standalone regional DERP relay (one per relay PoP; ticket-authenticated,
     # DB-free — see crates/derp-relay/src/main.rs).
     "crates/derp-relay",
@@ -168,7 +172,7 @@ scrap = { path = "crates/vendored/scrap" }
 turn = { path = "crates/vendored/turn" }
 
 [workspace.package]
-version = "0.4.261"
+version = "0.4.262"
 edition = "2024"
 authors = ["Goran Jovanov <goran.jovanov@gmail.com>"]
 

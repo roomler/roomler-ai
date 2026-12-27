@@ -3021,6 +3021,60 @@ async fn the_orphan_detector_finds_a_vanished_tenant_and_spares_an_archived_one(
     );
 }
 
+/// #5332 — only a tenant row that is not there makes an orphan. A read of it that fails
+/// (here a row this server cannot decode) says nothing about the org: the run answers with
+/// an error, a dry one too, and releases nothing, not even the nodes of the real orphan,
+/// whose network is read first.
+#[tokio::test]
+async fn an_org_that_cannot_be_read_is_no_orphan_and_stops_the_run() {
+    let admin_id = ObjectId::new();
+    let app = TestApp::spawn_with_settings(move |s| {
+        s.stats.platform_admins = Some(admin_id.to_hex());
+    })
+    .await;
+    let auth = &app.state.auth;
+    let tokens = auth
+        .generate_tokens(admin_id, "padmin@test.io", "padmin")
+        .unwrap();
+    let mut orgs = Vec::new();
+    for name in ["orphgone", "orphunread"] {
+        let org = tid(&app.seed_tenant(name).await.tenant_id);
+        let ipam = Ipam::new(&app, org).await;
+        ipam.alloc().await.unwrap();
+        ipam.create_node("mach", name, "100.64.0.1").await.unwrap();
+        orgs.push((org, ipam));
+    }
+    let [(gone, gone_ipam), (unread, unread_ipam)] = &orgs[..] else {
+        unreachable!()
+    };
+    let tenants = app.db.collection::<bson::Document>("tenants");
+    tenants.delete_one(doc! { "_id": gone }).await.unwrap();
+    let row = doc! { "_id": unread };
+    let of = tenants.find_one(row.clone()).await.unwrap().unwrap();
+    let odd = doc! { "$set": { "name": 7 } };
+    tenants.update_one(row.clone(), odd).await.unwrap();
+
+    let run = async |dry_run: bool| {
+        app.auth_post("/api/admin/overlay-network/orphans", &tokens.access_token)
+            .json(&serde_json::json!({ "dry_run": dry_run }))
+            .send()
+            .await
+            .unwrap()
+    };
+    for dry_run in [true, false] {
+        assert_eq!(run(dry_run).await.status().as_u16(), 500, "dry {dry_run}");
+        assert_eq!(unread_ipam.nodes_alive().await, 1, "dry {dry_run}");
+        assert_eq!(gone_ipam.nodes_alive().await, 1, "dry {dry_run}");
+    }
+
+    // Its row can be read again: the orphan is released, and nothing else is.
+    tenants.replace_one(row, of).await.unwrap();
+    let applied: Value = run(false).await.json().await.unwrap();
+    assert_eq!(applied["orphans"].as_array().unwrap().len(), 1);
+    assert_eq!(gone_ipam.nodes_alive().await, 0);
+    assert_eq!(unread_ipam.nodes_alive().await, 1);
+}
+
 /// A non-platform-admin gets 404, not 403 — the route must not confirm it
 /// exists to someone who may not use it.
 #[tokio::test]

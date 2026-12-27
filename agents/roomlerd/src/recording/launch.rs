@@ -619,7 +619,22 @@ fn spawn_inherit(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    #[cfg(windows)]
+    let _kept = kept_for_the_start(exe)?;
     launch_piped(cmd)
+}
+
+/// `exe` kept open for the recorder's start, which then waits for no other
+/// program that has it open. One that has not let go of it in time is an
+/// error: no recorder is started, and the recording says so.
+#[cfg(windows)]
+fn kept_for_the_start(exe: &Path) -> std::io::Result<roomler_node_core::no_wait::Kept> {
+    use roomler_node_core::no_wait::{Deadline, Use, keep};
+    keep(
+        exe,
+        Use::Start,
+        Deadline::after(crate::post_install::HELD_WAIT),
+    )
 }
 
 /// FR-97 P2f-2 — `exe args` as its own responsible process, with the same
@@ -1603,6 +1618,7 @@ pub(crate) mod win {
             si.StartupInfo.lpDesktop = desktop.as_mut_ptr();
         }
 
+        let kept = super::kept_for_the_start(exe)?;
         let app: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
         let mut cmdline = command_line(exe, args);
         let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
@@ -1624,8 +1640,10 @@ pub(crate) mod win {
                 &mut pi,
             )
         };
+        let failed = std::io::Error::last_os_error();
+        drop(kept);
         if ok == 0 {
-            let e = std::io::Error::last_os_error();
+            let e = failed;
             return Err(std::io::Error::new(
                 e.kind(),
                 format!("CreateProcessAsUserW: {e}"),
@@ -2976,5 +2994,42 @@ mod tests {
         assert_eq!(ASKED.load(Ordering::SeqCst), 1, "one asked, and only it");
         // Read last: a lookup of its own would have begun by now.
         assert_eq!(ASKED_BY_ORDINARY.load(Ordering::SeqCst), 0, "asks nobody");
+    }
+
+    /// The recorder's file is open in another program that does not let go of
+    /// it: the launch ends and says so, whoever it is launched as.
+    #[cfg(windows)]
+    #[test]
+    fn a_launch_does_not_wait_for_another_program_that_has_the_file() {
+        use roomler_node_core::machine_tree::test_support::elevated_or_skip;
+        use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = dir.path().join("recorder.exe");
+        let system = std::env::var("SystemRoot").expect("the Windows folder");
+        std::fs::copy(format!(r"{system}\System32\cmd.exe"), &exe).expect("copy");
+        let launch = |identity: Identity| {
+            let exe = exe.clone();
+            within(std::time::Duration::from_secs(60), move || {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a runtime");
+                let _in_it = runtime.enter();
+                let args = ["/d", "/c", "exit 0"].map(OsString::from);
+                spawn(identity, &exe, &args, &[]).map(drop)
+            })
+            .expect("it waits for the other program")
+        };
+        let mut identities = vec![Identity::Inherit];
+        if elevated_or_skip("the launch of a restricted copy") {
+            identities.push(Identity::RestrictedCopy);
+        }
+        for identity in identities {
+            let holder = Holder::of(&exe, Kind::Batch);
+            let e = launch(identity).expect_err("held");
+            assert!(roomler_node_core::no_wait::is_held(&e), "{identity:?}: {e}");
+            drop(holder);
+            launch(identity).expect("control");
+        }
     }
 }

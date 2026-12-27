@@ -1198,6 +1198,7 @@ pub(crate) async fn run<H: ShellHooks>(
     );
     let mut tick = tokio::time::interval(SHELL_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ticked = Instant::now();
     // The stage reads a plan from its first pass on.
     st.publish(&hooks);
     // Review m1: the stage's last word is `Exited`, sent blocking. A channel
@@ -1205,7 +1206,7 @@ pub(crate) async fn run<H: ShellHooks>(
     // pass or in FFI under it): a fault the viewer is told, never a stop.
     let mut unwound = false;
     let why = 'run: loop {
-        tokio::select! {
+        let due = tokio::select! {
             ev = events.recv() => {
                 let Some(ev) = ev else {
                     unwound = true;
@@ -1224,8 +1225,20 @@ pub(crate) async fn run<H: ShellHooks>(
                         break 'run why;
                     }
                 }
+                // #5377 — by the clock: `select!` draws which branch it polls
+                // first, and an interval not polled since its last tick is not
+                // armed, so a full channel took two due turns in three.
+                let due = ticked.elapsed() >= SHELL_TICK;
+                if due {
+                    tick.reset();
+                }
+                due
             }
-            _ = tick.tick() => st.on_tick(&mut hooks).await,
+            _ = tick.tick() => true,
+        };
+        if due {
+            ticked = Instant::now();
+            st.on_tick(&mut hooks).await;
         }
         st.key_frame_sources();
         st.publish(&hooks);

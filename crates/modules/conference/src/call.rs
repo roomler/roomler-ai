@@ -97,7 +97,7 @@ pub async fn call_start(
     // (#5041). A start of a call already in progress, which a page rejoining
     // after its socket came back sends, and so does every person's own Join,
     // still claims or routes the media room above, which a roll needs: the
-    // room is pod-local, and a new pod's boot ends every call. But it is no
+    // room is pod-local, and goes with its pod. But it is no
     // call starting, and it must not give every member's page a "Call
     // started" snackbar, a bell row, and the offline ones a web push.
     let member_ids = if began.is_some() {
@@ -394,7 +394,7 @@ pub(crate) async fn settle_call_after_departure(
         }
     } else if status.as_deref() == Some("in_progress") {
         let ended_call = state.rooms.end_call(rid).await?;
-        after_the_last_left(state, rid, ended_call, &member_ids).await;
+        after_the_last_left(state, rid, ended_call, LAST_LEFT, &member_ids).await;
     }
 
     Ok(())
@@ -402,17 +402,18 @@ pub(crate) async fn settle_call_after_departure(
 
 /// The call of `rid` has just ended because nobody is left in it: close its
 /// stats record and its media, and tell the room's members.
-async fn after_the_last_left(
+pub(crate) async fn after_the_last_left(
     state: &ConferenceState,
     rid: ObjectId,
     ended_call: Option<ObjectId>,
+    reason: &str,
     member_ids: &[ObjectId],
 ) {
     if let Some(call_id) = ended_call
         && state.settings.stats.enabled
-        && let Err(e) = state.stats.close_call_session(call_id, "last_left").await
+        && let Err(e) = state.stats.close_call_session(call_id, reason).await
     {
-        tracing::debug!(room = %rid, %e, "call session close failed (last_left)");
+        tracing::debug!(room = %rid, %e, reason, "call session close failed");
     }
     // C-4 — the media island may live on another pod.
     crate::media_cluster::close_room_everywhere(
@@ -459,7 +460,7 @@ pub(crate) async fn finish_cut_leaves(state: &ConferenceState) -> Result<u64, Ap
             .find_member_user_ids(rid)
             .await
             .unwrap_or_default();
-        after_the_last_left(state, rid, call.call_id, &member_ids).await;
+        after_the_last_left(state, rid, call.call_id, LAST_LEFT, &member_ids).await;
         ended += 1;
     }
     Ok(ended)
@@ -603,11 +604,14 @@ pub async fn participants(
 /// taken for an orphan.
 pub const ORPHANED_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The `stats.call_sessions` end reason of a call its last person left.
+const LAST_LEFT: &str = "last_left";
+
 /// The `stats.call_sessions` end reason of a call a start ended as an orphan.
 pub const ORPHANED: &str = "orphaned";
 
 /// [`ORPHANED_AFTER`] ago.
-fn empty_since_now() -> bson::DateTime {
+pub(crate) fn empty_since_now() -> bson::DateTime {
     let window = i64::try_from(ORPHANED_AFTER.as_millis()).unwrap_or(i64::MAX);
     let now = bson::DateTime::now().timestamp_millis();
     bson::DateTime::from_millis(now.saturating_sub(window))

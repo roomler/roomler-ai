@@ -25,6 +25,8 @@ path = "src/main.rs"
 embed-resource = "3"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+# The daemon's file, opened ahead of its start without a wait for another program.
+roomler-no-wait = { path = "../../crates/no-wait" }
 # The job object, the shutdown order, (FR-150 P2) `SM_SHUTTINGDOWN` and the thread's error mode only.
 # Bindings-only, on the 0.59 line the agent already compiles in every Windows build.
 windows-sys = { version = "0.59", features = [
@@ -35,3 +37,6 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+roomler-no-wait = { path = "../../crates/no-wait", features = ["test-fixtures"] }

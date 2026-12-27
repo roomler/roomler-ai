@@ -579,8 +579,8 @@ pub struct AgentCaps {
     ///   `unavailable: {code, reason}` when there is no desktop to manage.
     ///   Advertised whenever the platform has a backend, so the viewer can
     ///   show WHY rather than hide the button. ⚠️ The hello is a boot-time
-    ///   snapshot: `status` without `list` can simply mean nobody had logged
-    ///   in yet when the daemon started; only the live reply can say.
+    ///   snapshot: `status` without `list` can mean nobody had logged in yet, or
+    ///   that the daemon did not ask (#5360); only the live reply can say.
     ///
     /// Empty / unset (older agents, macOS) → the browser hides the Apps menu.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -8142,6 +8142,13 @@ pub struct OverlayNode {
     /// trickle from the relay coordinator.
     #[serde(default)]
     pub endpoints: Vec<String>,
+    /// #5309 — whom the relay addresses among [`Self::endpoints`] were
+    /// allocated for. Written with them in one update and cleared with them at
+    /// a re-join. A peer's netmap leaves out an address that is for others
+    /// only; empty (an older node) shows every address to every peer. Never
+    /// sent to anybody.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relay_for: Vec<crate::signaling::RelayFor>,
     /// rc.135 — DIRECT LAN candidates, set from the agent's JOIN (kept in a
     /// SEPARATE bucket so the relay-endpoint trickle — which REPLACES
     /// `endpoints` — can't clobber them). The netmap a peer receives unions

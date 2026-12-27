@@ -34,6 +34,7 @@
 use std::io;
 use std::sync::Arc;
 
+use roomler_node_core::no_wait::{self, Deadline};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
@@ -169,12 +170,19 @@ fn last_error(what: &str) -> String {
 /// consulted: it describes the DAEMON's environment (SYSTEM's), not the
 /// session's.
 fn default_shell() -> String {
-    let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let pwsh = format!(r"{sysroot}\System32\WindowsPowerShell\v1.0\powershell.exe");
-    if std::path::Path::new(&pwsh).exists() {
-        return pwsh;
-    }
-    format!(r"{sysroot}\System32\cmd.exe")
+    let powershell = no_wait::windows_tool("powershell.exe");
+    let shell = if powershell.exists() {
+        powershell
+    } else {
+        no_wait::windows_tool("cmd.exe")
+    };
+    shell.display().to_string()
+}
+
+/// The file of the shell that `cmdline` starts, kept open for that.
+fn keep_the_shell(cmdline: &str) -> Result<no_wait::Kept, String> {
+    no_wait::keep_program_of(cmdline, Deadline::for_a_start())
+        .map_err(|e| format!("the shell was not started: {e}"))
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -689,6 +697,7 @@ fn spawn_attached(pc: &PseudoConsole, cmdline: &str) -> Result<PROCESS_INFORMATI
 
     let mut cmd = wide(cmdline);
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let _kept = keep_the_shell(cmdline)?;
     // SAFETY: `cmd` is a NUL-terminated mutable UTF-16 buffer, as
     // CreateProcessW requires (it may write to it).
     let ok = unsafe {
@@ -786,6 +795,7 @@ fn spawn_attached_as_console_user(
     };
     let mut cmd = wide(cmdline);
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let _kept = keep_the_shell(cmdline)?;
     // SAFETY: `token` is a live primary token for the console session; `cmd`
     // is a NUL-terminated mutable UTF-16 buffer; the env block, the attribute
     // list and the directory all outlive the call.
@@ -1069,6 +1079,35 @@ mod tests {
         said(PTY_UP);
         std::mem::forget(pty);
         exit_when_told(&dir);
+    }
+
+    /// A shell that another program has open is said to be, and not waited for.
+    #[test]
+    fn a_shell_in_use_is_not_waited_for() {
+        use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shell = dir.path().join("shell.exe");
+        std::fs::copy(no_wait::windows_tool("where.exe"), &shell).expect("copy a program");
+        let _holder = Holder::of(&shell, Kind::Batch);
+        let said = within(std::time::Duration::from_secs(5), move || {
+            let (in_read, _in_write) = pipe().expect("a pipe");
+            let (_out_read, out_write) = pipe().expect("a pipe");
+            let (mut hpc, size): (HPCON, _) = (0, COORD { X: 80, Y: 24 });
+            // SAFETY: both handles are live and owned; `hpc` is a valid out-param.
+            let hr = unsafe { CreatePseudoConsole(size, in_read.0, out_write.0, 0, &mut hpc) };
+            assert_eq!(hr, 0);
+            let pc = PseudoConsole(std::sync::atomic::AtomicIsize::new(hpc));
+            spawn_attached(&pc, &format!("\"{}\"", shell.display())).map(|started| {
+                let _thread = Owned(started.hThread);
+                let process = Owned(started.hProcess);
+                // SAFETY: a process handle this test owns.
+                unsafe { TerminateProcess(process.0, 1) };
+            })
+        });
+        let why = said
+            .expect("waited for the other program")
+            .expect_err("it is in use");
+        assert!(why.contains("another program has it open"), "{why}");
     }
 
     /// #3303 — the daemon goes, running no code of its own, and the shell and

@@ -52,9 +52,14 @@ pub struct JoinRuntime {
     /// FR-155 P3b — the run's one-row gate: a join takes the lock before its
     /// exchange, so its token is spent only with the lock in hand.
     pub gate: crate::one_row::write::Gate,
-    /// Spawns a supervised signaling loop for a freshly appended org.
-    pub spawn_org: Box<dyn Fn(OrgEntry) + Send + Sync>,
+    /// Starts a joined org's loop ([`SpawnOrg`]).
+    pub spawn_org: Box<SpawnOrg>,
 }
+
+/// Starts a supervised signaling loop for an org, in the place of the one that may run
+/// for it, on the config that is handed over: the org's own, made from the file as the
+/// join saved it. Returns whether a loop runs on it now.
+pub type SpawnOrg = dyn Fn(OrgEntry, AgentConfig) -> bool + Send + Sync;
 
 static JOIN_RUNTIME: std::sync::OnceLock<JoinRuntime> = std::sync::OnceLock::new();
 
@@ -104,7 +109,8 @@ pub enum JoinOutcome {
         /// The push turned ON `overlay_multi_org`. The config is written, but
         /// the mesh cannot come up until the DAEMON restarts: the primary
         /// loop still owns the TUN un-muxed, and Wintun refuses a second
-        /// session on one adapter.
+        /// session on one adapter. Or the org's loop had to be rebuilt and could
+        /// not be.
         restart_required: bool,
     },
     /// The enrollment resolved to the PRIMARY identity. Refused: a remote
@@ -123,6 +129,31 @@ pub async fn join_org(
     enrollment_token: &str,
     label: Option<&str>,
     overlay_mode: Option<&str>,
+) -> Result<JoinOutcome> {
+    let spawn_org = JOIN_RUNTIME.get().map(|rt| &*rt.spawn_org);
+    let locks = (write_lock, gate);
+    let mode = overlay_mode;
+    join_and_run(
+        cfg,
+        config_path,
+        locks,
+        enrollment_token,
+        label,
+        mode,
+        spawn_org,
+    )
+    .await
+}
+
+/// [`join_org`], with what starts the org's loop given, so that a test can be that.
+async fn join_and_run(
+    cfg: &AgentConfig,
+    config_path: &std::path::Path,
+    (write_lock, gate): (Arc<tokio::sync::Mutex<()>>, &crate::one_row::write::Gate),
+    enrollment_token: &str,
+    label: Option<&str>,
+    overlay_mode: Option<&str>,
+    spawn_org: Option<&SpawnOrg>,
 ) -> Result<JoinOutcome> {
     use crate::one_row::write::{JOIN_EVERY, JOIN_EXCHANGE, JOIN_WITHIN};
     // FR-155 P3b (W16) — the one-row lock before the exchange. The pushed
@@ -143,6 +174,13 @@ pub async fn join_org(
             JOIN_WITHIN.as_secs()
         );
     };
+    // The token is used up by the exchange, and what it gives has to be saved: a config
+    // that another program has open now stops the join before it.
+    if let Err(e) = crate::config::read_if_free(&config_path.to_path_buf()) {
+        return Err(e.context(
+            "the config is in use: the join is refused, and the pushed token was not used",
+        ));
+    }
     // The exchange runs inside the hold of the one-row lock, so a slow server
     // must not stretch that hold: while the lock is on, its bound is the
     // shorter JOIN_EXCHANGE. #4865 — either way the bound is the request's
@@ -178,7 +216,18 @@ pub async fn join_org(
     // route reconciler) — the P6 daemon-wide write lock.
     let _guard = write_lock.lock().await;
 
-    let existing = crate::config::load(&config_path.to_path_buf()).ok();
+    // One that another program has open is there: a config written without its rows would
+    // take the device out of its other orgs.
+    let existing = match crate::config::load(&config_path.to_path_buf()) {
+        Ok(cfg) => Some(cfg),
+        Err(e) if crate::config::is_in_use(&e) => {
+            return Err(e.context(
+                "the config is in use, and nothing was written: the pushed token was used, so \
+                 the join has to be sent again",
+            ));
+        }
+        Err(_) => None,
+    };
     let had_config = existing.is_some();
     let (mut merged, outcome) = match apply_enrollment(existing, fresh, label, false) {
         Ok(folded) => folded,
@@ -312,10 +361,20 @@ pub async fn join_org(
     // can work; restarting the org loop alone would just fail its TUN
     // bring-up in a retry cycle.
     let restart = (was_new || mode_changed) && !flag_flipped;
-    let supervised = match (JOIN_RUNTIME.get(), restart) {
-        (Some(rt), true) => {
-            (rt.spawn_org)(entry);
-            true
+    let supervised = match (spawn_org, restart) {
+        // The config that was just saved, not the file once more: another program can
+        // have that open again by now, and then the org would be down until the next start.
+        (Some(spawn_org), true) => {
+            let org_cfg = merged.for_org(&entry);
+            let runs = spawn_org(entry, org_cfg);
+            if !runs {
+                warn!(
+                    org = %joined_label,
+                    "join_org: the org's loop was not started; the change applies at the next \
+                     daemon start"
+                );
+            }
+            runs
         }
         (Some(_), false) => false,
         (None, _) => {
@@ -334,15 +393,16 @@ pub async fn join_org(
             supervised,
         })
     } else {
+        let restart_required = flag_flipped || (restart && !supervised);
         info!(
             org = %joined_label, restarted = supervised, mode_changed,
-            restart_required = flag_flipped,
+            restart_required,
             "rc:agent.join_org — refreshed an existing org"
         );
         Ok(JoinOutcome::Refreshed {
             label: joined_label,
             restarted: supervised,
-            restart_required: flag_flipped,
+            restart_required,
         })
     }
 }
@@ -506,6 +566,177 @@ mod tests {
             0,
             "let go after"
         );
+    }
+
+    /// A join starts its org's loop on the config it has just saved: another program has
+    /// the file open again from then on, and nothing reads it once more. What the join
+    /// answers is whether that loop runs.
+    #[cfg(windows)]
+    #[test]
+    fn a_joined_org_runs_on_the_config_that_was_saved() {
+        use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+        use roomler_node_core::pairing::test_http::scripted_server;
+        let work = async || {
+            let row = r#"{"agent_id":"aid-acme","tenant_id":"tid-acme","agent_token":"TOK"}"#;
+            let (server, _seen) = scripted_server(vec![("200 OK", row); 3]).await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let mut cfg = base();
+            cfg.server_url = server;
+            crate::config::save(&path, &cfg).unwrap();
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            let gate = crate::one_row::write::Gate::off();
+            let ran = std::sync::Mutex::new(Vec::new());
+            let join = async |mode: Option<&str>, runs: bool| {
+                let of = path.clone();
+                let given = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let told = given.clone();
+                let spawn: Box<SpawnOrg> = Box::new(move |org, cfg: AgentConfig| {
+                    let holder = Holder::of(&of, Kind::Batch);
+                    let net = cfg.derived_netstack;
+                    told.lock()
+                        .unwrap()
+                        .push((org.label, cfg.agent_token, net, holder));
+                    runs
+                });
+                let locks = (lock.clone(), &gate);
+                let outcome = join_and_run(
+                    &cfg,
+                    &path,
+                    locks,
+                    "a-token",
+                    Some("acme"),
+                    mode,
+                    Some(&*spawn),
+                )
+                .await
+                .expect("it was free until the loop was started");
+                for (label, token, net, _holder) in given.lock().unwrap().drain(..) {
+                    ran.lock().unwrap().push((label, token, net));
+                }
+                outcome
+            };
+            let label = || "acme".to_string();
+            let joined = |supervised| JoinOutcome::Joined {
+                label: label(),
+                supervised,
+            };
+            let refreshed = |restarted, restart_required| JoinOutcome::Refreshed {
+                label: label(),
+                restarted,
+                restart_required,
+            };
+            assert_eq!(join(None, true).await, joined(true));
+            assert_eq!(join(Some("netstack"), true).await, refreshed(true, false));
+            assert_eq!(join(Some("off"), false).await, refreshed(false, true));
+            let ran = ran.into_inner().unwrap();
+            let one = |net| (label(), "TOK".to_string(), net);
+            assert_eq!(ran, [one(false), one(true), one(false)]);
+        };
+        let run = move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(work());
+        };
+        within(std::time::Duration::from_secs(30), run).expect("nothing waits for the holder");
+    }
+
+    /// What starts the loop reads no config: it has the one that the join saved.
+    #[test]
+    fn the_loop_of_a_joined_org_is_started_with_no_second_read() {
+        let source = include_str!("app.rs").replace("\r\n", "\n");
+        let from = source.find("spawn_org: Box::new(").expect("it is there");
+        let to = from + source[from..].find("\n            }),\n").expect("its end");
+        let starts = &source[from..to];
+        assert!(starts.contains("signaling::run("), "the whole of it");
+        assert!(!starts.contains("config::load"), "{starts}");
+        assert!(!starts.contains("config_path"), "{starts}");
+    }
+
+    /// The config is in use while a join is pushed, and its copy is an older enrollment.
+    /// Before the exchange the join is refused with its token unused, and after it the
+    /// join says that nothing was written. No file changes either time, and once the
+    /// config is free the next join keeps the orgs that are in it.
+    #[cfg(windows)]
+    #[test]
+    fn a_join_writes_nothing_while_the_config_is_in_use() {
+        use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+        use roomler_node_core::pairing::test_http::scripted_server;
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+        let work = async || {
+            let answer = |org: &str| {
+                let row = serde_json::json!({
+                    "agent_id": format!("aid-{org}"), "tenant_id": format!("tid-{org}"),
+                    "agent_token": format!("TOK-{org}"),
+                });
+                &*Box::leak(row.to_string().into_boxed_str())
+            };
+            let answers = ["acme", "other", "other"].map(|org| ("200 OK", answer(org)));
+            let (server, seen) = scripted_server(answers.to_vec()).await;
+            let asked = || seen.lock().unwrap().len();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let prev = crate::config::prev_path(&path);
+            let mut cfg = base();
+            cfg.server_url = server;
+            crate::config::save(&path, &cfg).unwrap();
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            let gate = crate::one_row::write::Gate::off();
+            let join = |org: &'static str| {
+                join_org(&cfg, &path, lock.clone(), &gate, "a-token", Some(org), None)
+            };
+            join("acme").await.expect("nobody has it open");
+            // The copy is the enrollment before the join.
+            let mut old = cfg.clone();
+            old.agent_token = "OLD".into();
+            std::fs::write(&prev, toml::to_string(&old).unwrap()).unwrap();
+            let files = || [&path, &prev].map(|f| std::fs::read(f).unwrap());
+            let before = files();
+
+            let holder = Holder::of(&path, Kind::Batch);
+            let e = join("other").await.expect_err("the config is in use");
+            assert!(crate::config::is_in_use(&e), "{e:#}");
+            assert!(
+                format!("{e:#}").contains("the pushed token was not used"),
+                "{e:#}"
+            );
+            assert_eq!(asked(), 1, "the token was used");
+            drop(holder);
+            assert_eq!(files(), before);
+
+            // In use from the exchange on: the join waits for the write lock there.
+            let writing = lock.lock().await;
+            let taken = async {
+                while asked() < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                let holder = Holder::of(&path, Kind::Batch);
+                drop(writing);
+                holder
+            };
+            let (joined, holder) = tokio::join!(join("other"), taken);
+            let e = joined.expect_err("the config is in use");
+            assert!(crate::config::is_in_use(&e), "{e:#}");
+            assert!(format!("{e:#}").contains("nothing was written"), "{e:#}");
+            drop(holder);
+            assert_eq!(files(), before);
+
+            join("other").await.expect("it is free");
+            let now = crate::config::load(&path).unwrap();
+            let orgs: Vec<&str> = now.orgs.iter().map(|o| o.label.as_str()).collect();
+            assert_eq!(orgs, ["acme", "other"]);
+            assert_eq!(now.agent_token, cfg.agent_token);
+        };
+        let run = move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(work());
+        };
+        within(LIMIT, run).expect("it waits for the other program");
     }
 
     /// #4352 (T6 at a caller) — the config is left byte for byte, and the row

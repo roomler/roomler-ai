@@ -3189,12 +3189,12 @@ pub(crate) fn x_server_query(
     ask: impl FnOnce(&x11rb::rust_connection::RustConnection, x11rb::protocol::xproto::Window) -> bool,
 ) -> Option<bool> {
     use x11rb::connection::Connection as _;
-    let (conn, screen) = x_connect_local(display, |_| Ok(())).ok()?;
+    let (conn, screen) = x_connect_local(display, |_| Ok::<_, ()>(())).ok()?;
     let root = conn.setup().roots.get(screen)?.root;
     Some(ask(&conn, root))
 }
 
-/// Why [`x_connect_local`] has no connection, in the words of what refused.
+/// Why [`x_connect_local`] has no connection.
 #[cfg(all(
     target_os = "linux",
     any(
@@ -3205,9 +3205,9 @@ pub(crate) fn x_server_query(
 ))]
 #[cfg_attr(not(feature = "viewer-indicator-x11"), allow(dead_code))]
 #[derive(Debug)]
-pub(crate) enum NoXServer {
+pub(crate) enum NoXServer<Why> {
     /// A server was reached, and the caller does not take it.
-    NotTaken(String),
+    NotTaken(Why),
     /// None was reached, or it refused this client.
     Failed(String),
 }
@@ -3232,10 +3232,10 @@ pub(crate) enum NoXServer {
         feature = "viewer-indicator-x11"
     )
 ))]
-pub(crate) fn x_connect_local(
+pub(crate) fn x_connect_local<Why>(
     display: &str,
-    takes: impl Fn(&std::os::unix::net::UnixStream) -> Result<(), String>,
-) -> Result<(x11rb::rust_connection::RustConnection, usize), NoXServer> {
+    takes: impl Fn(&std::os::unix::net::UnixStream) -> Result<(), Why>,
+) -> Result<(x11rb::rust_connection::RustConnection, usize), NoXServer<Why>> {
     use std::os::linux::net::SocketAddrExt as _;
     use std::os::unix::net::{SocketAddr, UnixStream};
     use x11rb::reexports::x11rb_protocol::parse_display::{ConnectAddress, parse_display};
@@ -5910,39 +5910,12 @@ mod xwayland_probe_tests {
     /// fallback can see this one.
     #[test]
     fn an_old_xwayland_is_known_by_its_monitors() {
-        use x11rb::connection::Connection as _;
-        use x11rb::protocol::randr::{ConnectionExt as _, MonitorInfo};
-        use x11rb::protocol::xproto::ConnectionExt as _;
-        use x11rb::wrapper::ConnectionExt as _;
         let Some(display) = xvfb_display() else {
             return;
         };
-        let (conn, screen) = x11rb::connect(Some(&display)).expect("the Xvfb");
-        let root = conn.setup().roots[screen].root;
-        conn.randr_query_version(1, 5).unwrap().reply().unwrap();
-        let name = conn
-            .intern_atom(false, b"XWAYLAND0")
-            .unwrap()
-            .reply()
-            .unwrap()
-            .atom;
-        let monitor = MonitorInfo {
-            name,
-            primary: false,
-            automatic: false,
-            x: 0,
-            y: 0,
-            width: 64,
-            height: 64,
-            width_in_millimeters: 10,
-            height_in_millimeters: 10,
-            outputs: Vec::new(),
-        };
-        conn.randr_set_monitor(root, monitor).unwrap();
-        conn.sync().unwrap();
-        let seen = x_server_is_xwayland(&display);
-        conn.randr_delete_monitor(root, name).unwrap();
-        conn.sync().unwrap();
+        let seen = crate::xwayland::stand_in::as_an_old_xwayland(&display, || {
+            x_server_is_xwayland(&display)
+        });
         assert!(seen, "an XWAYLAND0 monitor did not read as Xwayland");
         assert!(
             !x_server_is_xwayland(&display),

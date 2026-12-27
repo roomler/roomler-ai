@@ -28,7 +28,8 @@
 
 #![cfg(target_os = "windows")]
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use roomler_node_core::no_wait::{self, Deadline};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -95,7 +96,12 @@ fn wide(s: &OsStr) -> Vec<u16> {
 
 /// Start `exe args…` detached, inheriting NO handle. Returns the child's pid;
 /// the process and thread handles are closed at once (nobody waits on it).
-pub fn spawn_detached_no_inherit(exe: &Path, args: &[&str]) -> Result<u32> {
+///
+/// An error that [`no_wait::comes_from_held`]: another program has `exe` open
+/// and has not let go by `until`. Nothing was started.
+pub fn spawn_detached_no_inherit(exe: &Path, args: &[&str], until: Deadline) -> Result<u32> {
+    let _kept = no_wait::keep(exe, no_wait::Use::Start, until)
+        .with_context(|| format!("{} was not started", exe.display()))?;
     let exe_w = wide(exe.as_os_str());
     let line = command_line(exe, args);
     let base = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
@@ -258,7 +264,8 @@ mod tests {
         )
         .join("System32")
         .join("PING.EXE");
-        let pid = spawn_detached_no_inherit(&ping, &["-n", "6", "127.0.0.1"])
+        let until = Deadline::for_a_start();
+        let pid = spawn_detached_no_inherit(&ping, &["-n", "6", "127.0.0.1"], until)
             .expect("spawning the probe child");
         // SAFETY: our own child, opened for the two rights used below.
         let child = unsafe { OpenProcess(PROCESS_DUP_HANDLE | PROCESS_TERMINATE, 0, pid) };

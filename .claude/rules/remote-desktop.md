@@ -93,6 +93,12 @@ Three that must not be re-learned the hard way:
 - ⚠️ **A gate applies at every entry point, or it is a courtesy.** The cell denylist was probe-only until 0.4.90, and a session opened a denied cell the hello never advertised.
 - ⚠️ **A probe proves an OPEN; only a SESSION proves a CELL.**
 
+### A notice belongs to the session that sees the picture (#5337, #5345)
+
+- Sessions of one profile share a pump. What its capture finds out goes to every session on the pipeline, through `Pipeline::opened`, `tell_waiting`, `tell_unavailable` and `session_notices` (`docs/multi-org.md` §6.2). A pump that tells only its own session leaves the others without a word.
+- ⚠️ Never keep the answer on how far the input reaches for who joins later: a permission granted or lost since makes it untrue, and the page keeps a warning until it is closed. Ask again, at the joiner's first picture (while the capture is opened again the input route is gone). A page that is loaded again shares its own old session's pump for 25 to 30 s: it is left to its own open (`may_be_its_owner_again`).
+- ⚠️ An `asking` mark is set and ended under the pipeline's lock, and nothing under that lock waits, sends or asks the desktop. Set after the lock, it can outlive the first picture, and the "Being viewed" banner stays away while somebody watches.
+
 ### Input: typed text never attaches per frame (#3047)
 
 `KeyText` reads the target's CapsLock through `AttachThreadInput`, and that call resets the target's key state.
@@ -113,6 +119,8 @@ Moved from CLAUDE.md's Known Issues; the full field log is in `docs/fr/FR-27-con
   - `native=true` is said only once the X server answered that the window is on the screen, within 2 s; those 2 s are never spent on the signalling loop.
   - A per-user daemon shows it there, with no guarantee of stacking above native windows (mutter offers no `wlr-layer-shell` at all; KWin offers `zwlr_layer_shell_v1`, but only to a native Wayland client, #2286).
   - A root daemon has no `DISPLAY` and falls through to the companion by design, not by omission.
+- ⚠️ The X11 panel uses the session's own X server over its local socket, and no other (`indicator::x11`, "Whose X server"): one that runs as the daemon's account, or one of root's where logind names an active X11 session of that account on exactly that display; for a root daemon anyone's session there counts (`docs/remote-control.md` §11.2).
+  - An answer that does not come in time is no panel, and the next surface is asked. Never read it as a yes.
 - ⚠️ An agent-side prompt timeout must not come back as a bare `granted:false`: "nobody was at the machine" reaching the controller as "a human refused you".
   - The hub waits 5 s longer than the window it announces: with equal timers its own fallback fired ~130 ms before the agent's reasoned verdict.
   - ⚠️ So an RC prompt's window runs from the request, its surfaces beside it (#4000): never make it wait for them again. On a Linux root daemon they take up to 11 s, and the hub's timer then answers a bare timeout first.
@@ -174,6 +182,13 @@ An injector without permission is dropped and opened again, so a first event bef
   - Without an answer in time, the brief's kind stands.
   - Later, only a NEWER read of the seat changes the kind.
 - ⚠️ `has_permission()` must stay true for any backend that works: this retry drops whatever reports false.
+
+### A daemon at rest starts no X server (#2029)
+
+On GNOME Wayland the first client that connects to `DISPLAY` starts an Xwayland, and GNOME's own programs then hold it until the person signs out. One read that lets go at once is enough.
+
+- ⚠️ Before the daemon connects to X on its own account (no question, no session), it asks `xwayland::connect_starts_none`, or `is_xwayland` where an Xwayland is of no use (`docs/linux-capture.md` §1.4). `scrap::Display` is an X11 client on Linux too.
+- ⚠️ "Not Wayland" is not "X11": logind has no type for a session in the background, and taken for X11 it lets a read start an Xwayland at a user switch.
 
 ### The virtual desktop's X server exit (#3671, #3918)
 

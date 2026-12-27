@@ -801,7 +801,7 @@ would start a child at every consented session, the pattern such products escala
 
 **When it runs** (D19 = C, `trigger::run`, `agents/roomlerd/src/encode/gpu_cross/trigger.rs:134`).
 In the SYSTEM worker, at a consented session's start
-(`agents/roomlerd/src/peer.rs:1741`, right after the session's
+(`agents/roomlerd/src/peer.rs:1705`, right after the session's
 `rc:media-plan` starts), and only:
 
 - when the session's `cross_adapter` or `copy_readback` is on, from the device's
@@ -1386,6 +1386,14 @@ something holds its pipe is a unit test with a real process on each OS.
   would show it.
 - **A report lost to the bound on the read** reads as a clean exit with no report: no second
   run, and in `base` no hardware until a later try or the next start.
+- **A child that was not started, on Windows, because another program has our program's file
+  open** (`Ending::Held`) says nothing about the host, in any phase. Our program never waits for
+  another program that has a file open: the daemon asks for it for at most 5 s with an open that
+  answers at once (`kept_for_the_start`, over `no_wait::keep`), or until a session asks for the
+  host, and keeps it open across the start. No cell is denied and nothing is cached for such a
+  child, and [the same try](#a-host-that-ran-out-of-time-gets-another-try) is made again after a
+  minute. A `gpu-cross` or a `gpu-shared` one leaves its question open: the next session asks
+  again.
 
 ### A host that ran out of time gets another try
 
@@ -1435,6 +1443,7 @@ sequenceDiagram
 | `base` gave up and any of its runs hung or was cut off, or it passed its budget | out of time: no hardware | **yes** |
 | A `444` or `gpu` child hung or was cut off | out of time: short by those forms | **yes** |
 | A child that would not die | out of time: short by the Media Foundation cells, whatever else it left | **yes** |
+| A child that was not started (`Ending::Held`), and none that ran out of time | not time, and no word about the host | **yes**, the same row again after 1 min |
 
 **The table** ([`LADDER`](../agents/roomlerd/src/encode/caps.rs#L3381)). Each try is a whole probe, `base` and then `444`
 and `gpu`, because its answer has to stand alone. A later try has an answer in force to fall
@@ -2448,7 +2457,7 @@ direct `av1_nvenc` session at 144 fps on the dev box (0.4.186, 2026-10-29) climb
 coarsened to the top rung and `set_bitrate` returned. Until its first rung crossing the
 encoder runs at the maxrate it opened with, and after that at the rung, never at the target.
 
-**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:10913-10946`):
+**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:10994-11027`):
 
 | Field | Meaning |
 |---|---|
@@ -2457,7 +2466,7 @@ encoder runs at the maxrate it opened with, and after that at the rung, never at
 | `rebuilds` | synchronous reopens, the inline arm |
 | `swaps` | background-rebuilt encoders adopted. Read it beside the two above: on a direct QSV session every rate move lands here and only here (FR-65) |
 | `dims_swaps` | reopens for a resolution change (FR-70 M2) |
-| `idr_count` | every keyframe the encoder emitted, including one per frame while the DC is not open yet (`dc_unopen_drops`; a relayed session on 2026-10-31 started at 18), so baseline it at the first heartbeat. To isolate the rate-caused ones, read it per window against `dims_swaps`, the session's `keyframe_requests` (on `rc:session.stats`; `PLI/FIR → forcing keyframe`, `peer.rs:881`, is the RTP path's line) and `frames_dropped_backpressure`, because each shed asks a key frame of its own, at the shed (the chain rule, FR-148 P4b-6 step 6f; FR-62 AC3's read) |
+| `idr_count` | every keyframe the encoder emitted, including one per frame while the DC is not open yet (`dc_unopen_drops`; a relayed session on 2026-10-31 started at 18), so baseline it at the first heartbeat. To isolate the rate-caused ones, read it per window against `dims_swaps`, the session's `keyframe_requests` (on `rc:session.stats`; `PLI/FIR → forcing keyframe`, `peer.rs:883`, is the RTP path's line) and `frames_dropped_backpressure`, because each shed asks a key frame of its own, at the shed (the chain rule, FR-148 P4b-6 step 6f; FR-62 AC3's read) |
 | `chain_withheld` | the frames the chain rule withheld from the owner's send queue since the pump started, cumulative as `frames_dropped_backpressure` is: after a shed, every delta until a key frame ([rate-control.md](rate-control.md#the-chain-rule-fr-148-p4b-6-step-6f--after-a-shed-no-frame-until-a-key-frame)). A shed is counted there, never here |
 | `reconfig_forces_idr` | whether the pump rations a move as an IDR: `false` on patched NVENC, `true` for QSV-CBR and every rebuild. `ROOMLERD_ENCODER_NVENC_ASSUME_IDR=1` flips NVENC back |
 
@@ -2525,7 +2534,7 @@ constant bitrate (`libavcodec/qsvenc.c:628-631`). The runtime then pads every fr
 and `global_quality` is never read. [FR-148](fr/FR-148-path-measured-plan-follows.md)
 measured what follows on CORPLAP-1: a still screen spends the cap (about 0.9 Mbit/s of
 keepalive filler in a 1.64 Mbit/s session), and every real frame, a caret blink's too,
-is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:10379`), so
+is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:10460`), so
 a rebuild-bound rate apply that waits for quiet waits for good: 0 rate moves in 16,719 s.
 
 `qsv_rate_mode = qvbr` (`ROOMLERD_QSV_RATE_MODE`) opens HEVC and H.264 QSV off that
@@ -2618,7 +2627,7 @@ read on silicon.
 Under `inflight_budget = on` the in-flight budget holds frames on a relayed session
 ([FR-148](fr/FR-148-path-measured-plan-follows.md) D51, B4). Both data-channel pumps run
 that gate before they capture: the FFmpeg pump re-polls it every 2 ms
-(`agents/roomlerd/src/peer.rs:8678-8768`) and captures after it (`:8817`), and its
+(`agents/roomlerd/src/peer.rs:8759-8849`) and captures after it (`:8898`), and its
 encoder stamps each frame with the capture's time (`encoder.rs:96-99`, `:2455-2460`), so
 a hold of H ms reaches the encoder as a pts gap of one interval plus H. libvpx, the
 VP9-444 pump's encoder, grants that gap: after a 500 ms hold its next three seconds
@@ -2632,7 +2641,7 @@ same gap.
 **Every NVENC and AMF encoder holds, to the byte.** `o18_spend_after_a_hold`
 (`encoder.rs:5172-5584`) opens each encoder as a relayed session does (`new_preferred`
 with `constrained`, as `FfmpegDcCodec::open` does at
-`agents/roomlerd/src/peer.rs:5739-5742`; `hevc_nvenc`
+`agents/roomlerd/src/peer.rs:5733-5736`; `hevc_nvenc`
 4:4:4 through `new_hevc_adaptive`) and feeds it two arms, a fresh encoder each: three
 seconds at the frame interval, a 500 ms jump in the pts, three more seconds (`hold`);
 and the same frames with no jump (`interval`). The content is the libvpx cell's, a grey
@@ -3094,7 +3103,7 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
 - **#3472 — a frame fed again carries its own time.** libvpx's one-pass CBR
   reads its frame rate off the gaps between timestamps and grants each encode
   `target ÷ that rate`. The VP9 4:4:4 data-channel pump's idle keepalive
-  re-encodes its last frame 60 ms after it (`IDLE_KEEPALIVE`, `peer.rs:4231`): the same
+  re-encodes its last frame 60 ms after it (`IDLE_KEEPALIVE`, `peer.rs:4240`): the same
   `Arc<Frame>`, so the same `monotonic_us`. That repeated pts added no time
   and still took a grant, so a damage-gated screen spent about twice its
   target: 2.0–2.4× in the field, 1.76× at 800×600 and 2.05× at 1920×1080
@@ -3111,7 +3120,7 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
   made; `media_deadline::Pump::layering`,
   `agents/roomlerd/src/media_deadline.rs:1276`), and the pump hands it to every
   encoder it builds (`Vp9Encoder::with_layering`,
-  `agents/roomlerd/src/encode/libvpx.rs:409`, at `peer.rs:5058`), so a rebuilt
+  `agents/roomlerd/src/encode/libvpx.rs:409`, at `peer.rs:5052`), so a rebuilt
   encoder keeps it. While it is on, frames alternate TL0 and TL1 from a key
   frame. A TL1 frame is asked with `VP8_EFLAG_NO_UPD_LAST`, `_GF`, `_ARF` and
   `_ENTROPY` (`TL1_FLAGS`, `libvpx.rs:947`): it refreshes no reference slot and
@@ -3129,9 +3138,9 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
   every TL0 frame decodes byte for byte the same with TL1 dropped, in both
   chroma forms (`tl0_decodes_the_same_without_tl1`, `libvpx.rs:2802`). The
   pump's `video-bytes` record sets bit 1 on a discardable packet
-  (`encode::layering::record_bytes`, `layering.rs:263`, at `peer.rs:5498`), and
+  (`encode::layering::record_bytes`, `layering.rs:263`, at `peer.rs:5492`), and
   its four shed arms ask a key frame only when a frame they shed is referenced
-  (`layering.rs:274`; `peer.rs:5443`, `:5449`, `:5478`, `:5531`). The layers
+  (`layering.rs:274`; `peer.rs:5437`, `:5443`, `:5472`, `:5525`). The layers
   cost bytes: at equal quantizer the layered stream spends 1.72–2.46× the
   unlayered stream's bytes per frame on the clip's scroll, 1.41–1.47× on the
   dragged window alone and up to 4.33× on a full-frame pan; error resilience

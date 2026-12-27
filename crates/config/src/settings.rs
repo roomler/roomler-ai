@@ -1143,12 +1143,12 @@ pub struct RcSettings {
     /// FR-157 P2 — read a Mac's screen-worker word (`capabilities.gui_worker`):
     /// the `gui_workers` counts in the org and platform overviews, the device
     /// list's `?gui_worker=` filter, and the word in the device list's rows.
-    /// Default **false**: the overviews carry no `gui_workers`, the rows leave
-    /// the word out and the filter is refused with this switch's name, so
-    /// nothing a response says changes. The word is stored with the caps
-    /// either way. P4 turns it on once its field cells read green.
+    /// Default **true** since P4's field cells read green on 0.4.262. `false`
+    /// is the kill switch: the overviews carry no `gui_workers`, the rows
+    /// leave the word out and the filter is refused with this switch's name.
+    /// The word is stored with the caps either way.
     /// Env: `ROOMLER__RC__GUI_WORKER_READ`.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub gui_worker_read: bool,
     /// FR-159 P1 — a tunnel-client enrollment that carries the client's own
     /// `instance_id` is keyed by it: the row that holds it is revived, else an
@@ -1358,7 +1358,7 @@ impl Default for RcSettings {
             session_slots: false,
             session_resume_secs: 0,
             tunnel_resume_secs: 0,
-            gui_worker_read: false,
+            gui_worker_read: true,
             tunnel_instance_id: true,
             control_ws_handover: default_control_ws_handover(),
             tunnel_send_deadline: None,
@@ -2066,7 +2066,7 @@ impl Settings {
             .set_default("rc.session_slots", false)?
             .set_default("rc.session_resume_secs", 0)?
             .set_default("rc.tunnel_resume_secs", 0)?
-            .set_default("rc.gui_worker_read", false)?
+            .set_default("rc.gui_worker_read", true)?
             .set_default("rc.tunnel_instance_id", true)?
             .set_default("rc.control_ws_handover", "shadow")?
             .set_default("rc.row_liveness_check", true)?
@@ -2901,5 +2901,70 @@ mod access_ends_tests {
         .expect("the defaults and the file load");
         assert!(!s.rc.device_access_ends);
         assert!(s.rc.access_ends);
+    }
+}
+
+#[cfg(test)]
+mod gui_worker_read_tests {
+    use super::{RcSettings, Settings};
+    use config::{Config, File, FileFormat, Map};
+
+    /// FR-157: the server reads a Mac's screen-worker word wherever a default
+    /// is written: the struct's own, and the loader's with no source.
+    #[test]
+    fn the_read_is_on_in_the_structs_default_and_in_the_loaders() {
+        let loaded = Settings::load_from(Config::builder()).expect("the defaults alone load");
+        assert_eq!(
+            (
+                RcSettings::default().gui_worker_read,
+                loaded.rc.gui_worker_read
+            ),
+            (true, true)
+        );
+    }
+
+    /// An `[rc]` section that names only the keys with no serde default, and
+    /// so omits the switch: the field's own default.
+    #[test]
+    fn a_section_that_omits_the_read_turns_it_on() {
+        let rc: RcSettings = serde_json::from_value(serde_json::json!({
+            "ws_rx_deadline_secs": 90,
+            "ws_liveness_tick_secs": 30,
+            "presence_batch_ms": 2000,
+            "presence_sweep_secs": 30,
+            "rehome_direction_guard_ms": 5000,
+            "nudge_cooldown_secs": 60,
+            "nudge_max_attempts": 3,
+            "nudge_attempts_reset_secs": 600,
+            "nudge_requester_throttle_ms": 5000,
+            "tunnel_grace_secs": 0,
+            "ephemeral_reaper_enabled": false,
+            "ephemeral_reap_interval_secs": 60,
+            "ephemeral_default_ttl_secs": 900
+        }))
+        .expect("the section loads");
+        assert!(rc.gui_worker_read);
+    }
+
+    /// The control, and the kill switch: `ROOMLER__RC__GUI_WORKER_READ=false`
+    /// turns the read off, and so does a file.
+    #[test]
+    fn a_deployment_turns_the_read_off() {
+        let vars = Map::from([(
+            "ROOMLER__RC__GUI_WORKER_READ".to_string(),
+            "false".to_string(),
+        )]);
+        let s = Settings::load_from(
+            Config::builder().add_source(Settings::environment().source(Some(vars))),
+        )
+        .expect("the defaults and the variable load");
+        assert!(!s.rc.gui_worker_read);
+
+        let file = "[rc]\ngui_worker_read = false\n";
+        let s = Settings::load_from(
+            Config::builder().add_source(File::from_str(file, FileFormat::Toml)),
+        )
+        .expect("the defaults and the file load");
+        assert!(!s.rc.gui_worker_read);
     }
 }

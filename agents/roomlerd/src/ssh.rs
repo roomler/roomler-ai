@@ -1761,7 +1761,7 @@ mod sshd {
         #[cfg(unix)]
         tunnel_core::child::inherit_only_stdio_async(&mut cmd);
 
-        let mut child = match cmd.spawn() {
+        let mut child = match crate::exec::start_kept(&mut cmd) {
             Ok(c) => c,
             Err(e) => {
                 drop(rx);

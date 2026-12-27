@@ -99,7 +99,7 @@ A phase's kill switch is an entry in `rc_media_legacy`, which sends a session ba
 
 | Phase | Built | Left |
 |---|---|---|
-| R8 ([#5002](https://github.com/roomler/roomler-ai/issues/5002)) | Part 1, the stage, the controller and the FFmpeg loop (#5008, [#5003](https://github.com/roomler/roomler-ai/issues/5003)). Part 2, the VP9 loop (#5009, [#5004](https://github.com/roomler/roomler-ai/issues/5004)). Its RED is read (§8) | #3334's fix in the new stage, the canary, the GREEN and the pair, the flip, the delete |
+| R8 ([#5002](https://github.com/roomler/roomler-ai/issues/5002)) | Part 1, the stage, the controller and the FFmpeg loop (#5008, [#5003](https://github.com/roomler/roomler-ai/issues/5003)). Part 2, the VP9 loop (#5009, [#5004](https://github.com/roomler/roomler-ai/issues/5004)). Its RED is read (§8) | #3334's fix in the new stage, the canary, the GREEN and the pair, the flip, the delete. Before it is on by default, a picture sent again while the capture is opened again must not count as a joiner's first picture (`whom_to_ask_for`, #5337) |
 | R10 ([#5028](https://github.com/roomler/roomler-ai/issues/5028)) | R10a, the hello, the pick and the RTP track (#5029). R10b, the data channel's dispatcher and open (#5038) | R10c, the GPU plan, the probe and the bench. R10d, the hybrid rule. Then the canary, the fleet week, the flip, the delete |
 | R11, R11b, R15 | nothing | all of it. None has an issue yet |
 

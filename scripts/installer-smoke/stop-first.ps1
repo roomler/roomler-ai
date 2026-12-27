@@ -156,9 +156,9 @@ static class P {
 '@ | Set-Content -LiteralPath "$otherExe.cs" -Encoding ascii
 & "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /r:System.ServiceProcess.dll "/out:$otherExe" "$otherExe.cs" | Out-Host
 if ($LASTEXITCODE -ne 0) { throw "csc exited $LASTEXITCODE" }
-function Start-Other([string]$label, [string]$when) {
+function Start-Other([string]$label, [string]$when, [string]$file = $exe) {
   $flag = Join-Path $env:RUNNER_TEMP "$label.other"
-  $p = Start-Process -FilePath $otherExe -ArgumentList "hold `"$exe`" `"$flag`" $when" -PassThru -WindowStyle Hidden
+  $p = Start-Process -FilePath $otherExe -ArgumentList "hold `"$file`" `"$flag`" $when" -PassThru -WindowStyle Hidden
   $null = $p.Handle
   if ($when -ne 'stopping') { foreach ($i in 1..200) { if (Test-Path -LiteralPath $flag) { break }; Start-Sleep -Milliseconds 50 } }
   $flag
@@ -177,14 +177,14 @@ function Start-Scan([string]$label, [int]$long, [int]$every, [string]$how = 'now
 }
 # Whether the program had the file open, and left by itself: nobody ended it.
 function Stop-Other([string]$label, [string]$flag) {
-  if (-not (Test-Path -LiteralPath $flag)) { throw "${label}: the other program never had roomlerd.exe open, so this cell proves nothing" }
-  Write-Host "${label}: the other program has had roomlerd.exe open since $(Get-Content -LiteralPath $flag -Raw)"
+  if (-not (Test-Path -LiteralPath $flag)) { throw "${label}: the other program never had its file open, so this cell proves nothing" }
+  Write-Host "${label}: the other program has had its file open since $(Get-Content -LiteralPath $flag -Raw)"
   Set-Content -LiteralPath "$flag.stop" -Value 'stop'
   foreach ($i in 1..100) {
     if (Test-Path -LiteralPath "$flag.left") {
       $times = Get-Content -LiteralPath "$flag.left" -Raw
       Write-Host "${label}: it left by itself, after $times"
-      if ($times -like '0 times*') { Add-Wrong "${label}: the other program never got roomlerd.exe open, so this cell proves nothing" }
+      if ($times -like '0 times*') { Add-Wrong "${label}: the other program never got its file open, so this cell proves nothing" }
       return
     }
     Start-Sleep -Milliseconds 50
@@ -355,12 +355,15 @@ Start-Service -Name Roomler
 # 6. A program of somebody else's that has roomlerd.exe open brings the looks back,
 #    whatever the service does. Then the service runs through them, as it did before:
 #    over a plain handle, over a running program of that file that is not the service's,
-#    and over a handle that shares nothing, where no version of ours can install.
+#    and over a handle that shares nothing, where no version of ours can install. That one
+#    is on roomler.exe: the service has roomlerd.exe open itself for as long as it runs, so
+#    nobody else has it alone.
 foreach ($h in @('now', 'smoke-other', @(0, 3010)), @('image', 'roomlerd', @(0, 3010)), @('alone', 'smoke-other', @(1603))) {
   $label = "first-8-held-$($h[0])"
   $was = "0.4.94$('{0:d2}' -f $n)"
   $m = if ($h[0] -eq 'alone') { New-Release '0.4.9490' "$label.msi" } else { New-Next $label }
-  $flag = Start-Other $label $h[0]
+  $file = if ($h[0] -eq 'alone') { Join-Path (Split-Path -Parent $exe) 'roomler.exe' } else { $exe }
+  $flag = Start-Other $label $h[0] $file
   $holder = (Get-Content -LiteralPath $flag -Raw).Split(' ')[1]
   $r = Measure-Run $label { Invoke-Run $label "/i `"$m`" /qn /norestart" }
   Stop-Other $label $flag

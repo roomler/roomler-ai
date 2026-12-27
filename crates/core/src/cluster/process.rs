@@ -233,6 +233,37 @@ async fn ask(core: &Core, epoch: &str, last_seen: &DateTime) {
     }
 }
 
+/// When the oldest process that runs, or may, began, this one included
+/// (#5328): a socket opened before that is on none of them. One that went
+/// less than `back_within` ago counts too: its pages are on their way back.
+pub async fn oldest_began(
+    core: &Core,
+    back_within: Duration,
+) -> Result<Option<DateTime>, mongodb::error::Error> {
+    let on_record: Vec<Document> = records(core)
+        .find(doc! {})
+        .projection(doc! { "started_at": 1 })
+        .await?
+        .try_collect()
+        .await?;
+    let began: HashMap<String, DateTime> = on_record
+        .iter()
+        .filter_map(|r| {
+            let epoch = r.get_str("_id").ok()?.to_string();
+            Some((epoch, *r.get_datetime("started_at").ok()?))
+        })
+        .collect();
+    let lives = lives(core, began.keys().cloned().collect()).await?;
+    Ok(began
+        .into_iter()
+        .filter(|(epoch, _)| match lives.get(epoch) {
+            Some(Life::Gone { silent, .. }) => *silent < back_within,
+            _ => true,
+        })
+        .map(|(_, began)| began)
+        .min())
+}
+
 /// What is known of the process now on `pod`: the running one on record, else
 /// what Redis says. A server from before this record keeps only Redis's.
 pub async fn on_pod(core: &Core, pod: &str) -> Result<OnPod, mongodb::error::Error> {

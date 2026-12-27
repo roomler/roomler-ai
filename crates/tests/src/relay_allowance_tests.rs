@@ -21,7 +21,7 @@ use crate::fixtures::test_app::TestApp;
 
 const GB: i64 = 1_000_000_000;
 
-fn net(app: &TestApp) -> &NetworkState {
+pub(crate) fn net(app: &TestApp) -> &NetworkState {
     app.state
         .modules
         .network
@@ -29,7 +29,7 @@ fn net(app: &TestApp) -> &NetworkState {
         .expect("the network module is mounted in tests")
 }
 
-fn oid(hex: &str) -> ObjectId {
+pub(crate) fn oid(hex: &str) -> ObjectId {
     ObjectId::parse_str(hex).unwrap()
 }
 
@@ -545,11 +545,15 @@ async fn exempt_and_enterprise_orgs_are_never_throttled() {
     );
 }
 
-type Ws =
+pub(crate) type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// The next frame of type `want`, or `None` once `wait` passes.
-async fn recv_t(ws: &mut Ws, want: &str, wait: std::time::Duration) -> Option<serde_json::Value> {
+pub(crate) async fn recv_t(
+    ws: &mut Ws,
+    want: &str,
+    wait: std::time::Duration,
+) -> Option<serde_json::Value> {
     use futures::StreamExt;
     use tokio_tungstenite::tungstenite::Message;
     let deadline = tokio::time::Instant::now() + wait;
@@ -575,12 +579,32 @@ async fn recv_t(ws: &mut Ws, want: &str, wait: std::time::Duration) -> Option<se
 /// Join the overlay as a node that rides DERP, with a server-reflexive
 /// address (so its capability verdict is single-relay, not DERP).
 /// `verdicts` = it reads the server's relay verdict; else it is an older
-/// node that honours only a forced-DERP pin.
-async fn join_derp(ws: &mut Ws, seed: u8, verdicts: bool) {
+/// node that honours only a forced-DERP pin. Returns its netmap.
+pub(crate) async fn join_derp(ws: &mut Ws, seed: u8, verdicts: bool) -> serde_json::Value {
+    join_derp_saying(ws, seed, verdicts, serde_json::json!({})).await
+}
+
+/// [`join_derp`], with what else the join says.
+pub(crate) async fn join_derp_saying(
+    ws: &mut Ws,
+    seed: u8,
+    verdicts: bool,
+    more: serde_json::Value,
+) -> serde_json::Value {
+    send_join(ws, seed, verdicts, more).await;
+    let netmap = recv_t(ws, "rc:overlay.netmap", std::time::Duration::from_secs(5))
+        .await
+        .expect("a netmap answers the join");
+    send_srflx(ws, seed).await;
+    netmap
+}
+
+/// The join of [`join_derp_saying`] alone.
+pub(crate) async fn send_join(ws: &mut Ws, seed: u8, verdicts: bool, more: serde_json::Value) {
     use base64::Engine as _;
     use futures::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
-    let join = serde_json::json!({
+    let mut join = serde_json::json!({
         "t": "rc:overlay.join",
         "wg_public_key": base64::engine::general_purpose::STANDARD.encode([seed; 32]),
         "mtu": 1280,
@@ -590,12 +614,19 @@ async fn join_derp(ws: &mut Ws, seed: u8, verdicts: bool) {
         "supports_relay_single": true,
         "supports_server_relay_strategy": verdicts,
     });
+    for (field, value) in more.as_object().into_iter().flatten() {
+        join[field] = value.clone();
+    }
     ws.send(Message::Text(join.to_string().into()))
         .await
         .expect("send join");
-    recv_t(ws, "rc:overlay.netmap", std::time::Duration::from_secs(5))
-        .await
-        .expect("a netmap answers the join");
+}
+
+/// The address report that follows a join: a change of the node's row, which the server
+/// answers with the rows of all its peers.
+pub(crate) async fn send_srflx(ws: &mut Ws, seed: u8) {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
     let srflx = serde_json::json!({
         "t": "rc:overlay.srflx",
         "candidates": [format!("198.51.100.{seed}:41641")],
@@ -616,7 +647,11 @@ async fn relay_request(ws: &mut Ws, peer: ObjectId) {
 
 /// The relay verdict the next netmap delta carrying `peer`'s row stamps on
 /// it (`"none"` when the row carries no verdict), or `None` after `wait`.
-async fn verdict_for(ws: &mut Ws, peer: ObjectId, wait: std::time::Duration) -> Option<String> {
+pub(crate) async fn verdict_for(
+    ws: &mut Ws,
+    peer: ObjectId,
+    wait: std::time::Duration,
+) -> Option<String> {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -630,7 +665,7 @@ async fn verdict_for(ws: &mut Ws, peer: ObjectId, wait: std::time::Duration) -> 
     }
 }
 
-async fn live_node(
+pub(crate) async fn live_node(
     app: &TestApp,
     tid: ObjectId,
     machine: &str,
@@ -744,9 +779,78 @@ async fn an_over_allowance_orgs_pairs_leave_turn_for_the_derp_floor() {
     );
 }
 
+/// #5309 — the push that re-stamps ONE pair has only the pair's two rows in hand, and it
+/// keeps to whom a relay address is for all the same: the other end's own is there, another
+/// peer's is not, and one that is for a node that is gone is everybody's.
+#[tokio::test]
+async fn a_pairs_own_push_leaves_out_another_peers_relay_address() {
+    use futures::SinkExt;
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message;
+    let app = TestApp::spawn_with_settings(|s| {
+        enable(s);
+        s.relay_allowance.turn = true;
+    })
+    .await;
+    let Some(redis) = app.state.redis_pubsub.clone() else {
+        eprintln!("skipping: no Redis available");
+        return;
+    };
+    let seeded = app.seed_tenant("marks-pair").await;
+    let tid = oid(&seeded.tenant_id);
+    let mut ws: Vec<Ws> = Vec::new();
+    let mut ids = Vec::new();
+    for (seed, m) in [
+        (1, "marks-pair-a"),
+        (2, "marks-pair-b"),
+        (3, "marks-pair-c"),
+    ] {
+        let (_, token) = enroll(&app, &seeded, m).await;
+        let mut socket = connect_agent(&app, &token).await;
+        join_derp(&mut socket, seed, true).await;
+        ws.push(socket);
+        ids.push(live_node(&app, tid, m).await);
+    }
+    let (a_id, b_id, c_id) = (ids[0].id.unwrap(), ids[1].id.unwrap(), ids[2].id.unwrap());
+    let set = serde_json::json!({ ids[0].network_id.to_hex(): 125_000 }).to_string();
+    let key = relay_allowance::set_key(app.db.name());
+    redis.kv_set_ex(&key, &set, 900).await.unwrap();
+    relay_allowance::refresh(net(&app)).await;
+
+    let relay = |port: u16| format!("192.0.2.7:{port}");
+    let is_for = |port, node: ObjectId| serde_json::json!({ "endpoint": relay(port), "node_id": node.to_hex() });
+    let holds = serde_json::json!({
+        "t": "rc:overlay.endpoints",
+        "candidates": [relay(1), relay(2), relay(3)],
+        "relay_for": [is_for(1, b_id), is_for(2, c_id), is_for(3, ObjectId::new())],
+    });
+    ws[0]
+        .send(Message::Text(holds.to_string().into()))
+        .await
+        .expect("send endpoints");
+    // What the change itself sent is read off first, so the next row is the pair push's.
+    recv_t(&mut ws[1], "drain", Duration::from_secs(1)).await;
+    relay_request(&mut ws[0], b_id).await;
+    let delta = recv_t(
+        &mut ws[1],
+        "rc:overlay.netmap_delta",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("the pair's own push");
+    let rows = delta["upserts"].as_array().expect("rows");
+    assert_eq!(rows.len(), 1, "one pair, one row: {delta}");
+    assert_eq!(rows[0]["node_id"], a_id.to_hex());
+    assert_eq!(
+        rows[0]["endpoints"],
+        serde_json::json!(["203.0.113.1:41641", relay(1), relay(3)])
+    );
+    redis.kv_del(&key).await.unwrap();
+}
+
 /// A relay request that says whether the requester's `/derp` failed, as an
 /// agent's does (`derp_mux_failed`, absent when false).
-async fn relay_request_reporting(ws: &mut Ws, peer: ObjectId, derp_mux_failed: bool) {
+pub(crate) async fn relay_request_reporting(ws: &mut Ws, peer: ObjectId, derp_mux_failed: bool) {
     use futures::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
     let req = serde_json::json!({
@@ -766,7 +870,8 @@ async fn relay_request_reporting(ws: &mut Ws, peer: ObjectId, derp_mux_failed: b
 /// capability verdict. The server remembers the report per node, so the
 /// other end, whose own `/derp` works, is granted TURN too. A later request
 /// from the reporting end with `/derp` up takes the report back, and the pair
-/// is stamped DERP again.
+/// is stamped DERP again. So does its `/derp` once it registers (#5321), with
+/// no request.
 #[tokio::test]
 async fn the_allowance_pin_lets_go_of_a_pair_whose_end_cannot_hold_derp() {
     use std::time::Duration;
@@ -782,9 +887,11 @@ async fn the_allowance_pin_lets_go_of_a_pair_whose_end_cannot_hold_derp() {
     let seeded = app.seed_tenant("i2992").await;
     let tid = oid(&seeded.tenant_id);
     let mut ws: Vec<Ws> = Vec::new();
+    let mut tokens = Vec::new();
     for m in ["i2992-a", "i2992-b"] {
         let (_, token) = enroll(&app, &seeded, m).await;
         ws.push(connect_agent(&app, &token).await);
+        tokens.push(token);
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     let [a, b] = &mut ws[..] else { unreachable!() };
@@ -867,5 +974,22 @@ async fn the_allowance_pin_lets_go_of_a_pair_whose_end_cannot_hold_derp() {
             .await
             .is_none(),
         "and granted no TURN"
+    );
+
+    // Reported once more, and this time A's /derp registers and A asks nothing.
+    recv_t(b, "drain", drain).await;
+    relay_request_reporting(a, b_id, true).await;
+    assert!(single_relay(
+        &verdict_for(b, a_id, Duration::from_secs(5)).await
+    ));
+    recv_t(b, "drain", drain).await;
+    let mut derp = crate::token_rotation_tests::open_derp(&app, &tokens[0]).await;
+    crate::token_rotation_tests::send_registration(&mut derp, [4; 32]).await;
+    assert_eq!(
+        verdict_for(b, a_id, Duration::from_secs(5))
+            .await
+            .as_deref(),
+        Some("derp"),
+        "the registration re-stamps the pair, as the request did"
     );
 }

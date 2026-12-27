@@ -27,6 +27,7 @@ use windows_sys::Win32::System::Registry::{
 
 use crate::boot_values::{self, Change, Key, Stored, session_manager};
 use crate::{carry, pending_ops, service, stop_first};
+use roomler_no_wait as no_wait;
 
 // The pure module's component states are msi.h's.
 const _: () = assert!(
@@ -747,11 +748,12 @@ fn spare(install: MSIHANDLE, sort_out: SortOut) -> u32 {
     ERROR_SUCCESS
 }
 
-/// Whether two files are the same, byte for byte.
-fn same_file(one: &str, two: &str) -> std::io::Result<bool> {
+/// Whether two files are the same, byte for byte. An error where another
+/// program has one of them open past `until`, as for any that cannot be read.
+fn same_file(one: &str, two: &str, until: no_wait::Deadline) -> std::io::Result<bool> {
     use std::io::{BufRead, BufReader};
-    let open = |path: &str| -> std::io::Result<(u64, BufReader<std::fs::File>)> {
-        let file = std::fs::File::open(path)?;
+    let open = |path: &str| -> std::io::Result<(u64, BufReader<no_wait::Twice>)> {
+        let file = no_wait::open_to_read(std::path::Path::new(path), until)?;
         Ok((
             file.metadata()?.len(),
             BufReader::with_capacity(1 << 20, file),
@@ -776,9 +778,13 @@ fn same_file(one: &str, two: &str) -> std::io::Result<bool> {
 }
 
 /// What the copy of a pending replacement is now ([`pending_ops::CopyNow`]).
-fn copy_now((src, dst): &pending_ops::Replacement) -> pending_ops::CopyNow {
+/// One of the two that cannot be read is another file: the replacement stays.
+fn copy_now(
+    (src, dst): &pending_ops::Replacement,
+    until: no_wait::Deadline,
+) -> pending_ops::CopyNow {
     let (src, dst) = (pending_ops::normalize(src), pending_ops::normalize(dst));
-    match same_file(&src, &dst) {
+    match same_file(&src, &dst, until) {
         Ok(true) => pending_ops::CopyNow::Same,
         _ if pending_ops::is_gone(&src) => pending_ops::CopyNow::Gone,
         _ => pending_ops::CopyNow::Other,
@@ -789,7 +795,8 @@ fn copy_now((src, dst): &pending_ops::Replacement) -> pending_ops::CopyNow {
 /// installed product is through, out of both values.
 fn drop_finished(install: MSIHANDLE) -> u32 {
     let older = pending_ops::split_replacements(&property(install, "CustomActionData"));
-    let finished = pending_ops::finished(&older, copy_now);
+    let until = no_wait::Deadline::for_a_start();
+    let finished = pending_ops::finished(&older, |pair| copy_now(pair, until));
     for (src, dst) in older.iter().filter(|r| !finished.contains(r)) {
         log(
             install,
@@ -939,6 +946,7 @@ mod tests {
         let named = |name: &str| format!(r"*1\??\{}\{name}", dir.display());
         let (exe, copy) = (dir.join("roomlerd.exe"), dir.join("TBM1.tmp"));
         let pair = (named("TBM1.tmp"), named("roomlerd.exe"));
+        let copy_now = |pair: &_| super::copy_now(pair, no_wait::Deadline::for_a_start());
         // Over more than one buffer of the comparison.
         let mut bytes: Vec<u8> = (0..(3 << 20) + 7).map(|n: u32| (n % 251) as u8).collect();
         std::fs::write(&exe, &bytes).unwrap();
@@ -953,6 +961,34 @@ mod tests {
         // Nothing at the path, and a copy that is: it is what puts a file there.
         std::fs::remove_file(&exe).unwrap();
         assert_eq!(copy_now(&pair), CopyNow::Other);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Our program never waits for another program that has a file open: with
+    /// either of the two in use, the replacement stays, and the commit goes on.
+    #[test]
+    fn a_copy_in_use_is_not_waited_for_and_its_replacement_stays() {
+        use roomler_no_wait::test_support::{Holder, Kind, within};
+        let dir = std::env::temp_dir().join(format!("roomler-copy-in-use-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let named = |name: &str| format!(r"*1\??\{}\{name}", dir.display());
+        for name in ["TBM1.tmp", "roomlerd.exe"] {
+            std::fs::write(dir.join(name), "the same").unwrap();
+        }
+        let pair = (named("TBM1.tmp"), named("roomlerd.exe"));
+        for name in ["TBM1.tmp", "roomlerd.exe"] {
+            for kind in Kind::STOP_A_READ {
+                let holder = Holder::of(&dir.join(name), kind);
+                let of = pair.clone();
+                let now = within(std::time::Duration::from_secs(5), move || {
+                    copy_now(&of, no_wait::Deadline::for_a_start())
+                });
+                drop(holder);
+                assert_eq!(now, Some(CopyNow::Other), "{name}, {kind:?}");
+            }
+        }
+        let now = copy_now(&pair, no_wait::Deadline::for_a_start());
+        assert_eq!(now, CopyNow::Same);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
