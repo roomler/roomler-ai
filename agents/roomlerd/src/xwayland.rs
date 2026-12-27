@@ -75,6 +75,297 @@ pub(crate) fn xwayland_serves(number: &str) -> bool {
     })
 }
 
+/// #2029 — which sessions a read of the X display may connect in, as one table
+/// for every reader: a display of the test's own that counts its connections,
+/// and a process of its own that reads, in the environment of the session.
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(feature = "enigo-input", feature = "scrap-capture")
+))]
+pub(crate) mod stand_in {
+    use std::os::linux::net::SocketAddrExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::{SocketAddr, UnixListener};
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    /// Set in the process that reads.
+    const CHILD: &str = "ROOMLERD_TEST_X_CHILD";
+    /// What it says once it has read.
+    const READ: &str = "the display was read";
+
+    /// One session, as a daemon finds it.
+    struct Session {
+        what: &'static str,
+        /// `XDG_SESSION_TYPE` and `WAYLAND_DISPLAY` of the daemon.
+        env: &'static [(&'static str, &'static str)],
+        /// `Active` and `Type` of this account's session. `None`: logind does
+        /// not answer.
+        logind: Option<(&'static str, &'static str)>,
+        /// A compositor listens in the account's runtime folder.
+        compositor: bool,
+        /// The X server that runs, and how far its display is from the
+        /// daemon's.
+        runs: Option<(&'static str, u32)>,
+        /// How many connections one read makes.
+        connects: usize,
+    }
+
+    const SILENT: &[(&str, &str)] = &[];
+    const WAYLAND: &[(&str, &str)] = &[
+        ("XDG_SESSION_TYPE", "wayland"),
+        ("WAYLAND_DISPLAY", "wayland-0"),
+    ];
+    const X11: &[(&str, &str)] = &[("XDG_SESSION_TYPE", "x11")];
+    const ON_WAYLAND: Option<(&str, &str)> = Some(("yes", "wayland"));
+
+    /// The upper half is Wayland, where a connect starts an Xwayland unless one
+    /// runs. In the lower half the display has a real X server.
+    const SESSIONS: [Session; 14] = [
+        Session {
+            what: "Wayland",
+            env: WAYLAND,
+            logind: ON_WAYLAND,
+            compositor: true,
+            runs: None,
+            connects: 0,
+        },
+        Session {
+            what: "Wayland, an Xwayland runs",
+            env: WAYLAND,
+            logind: ON_WAYLAND,
+            compositor: true,
+            runs: Some(("Xwayland", 0)),
+            connects: 1,
+        },
+        Session {
+            what: "Wayland, an Xwayland runs for another display",
+            env: WAYLAND,
+            logind: ON_WAYLAND,
+            compositor: true,
+            runs: Some(("Xwayland", 1)),
+            connects: 0,
+        },
+        Session {
+            what: "Wayland, in the background behind another person's session",
+            env: WAYLAND,
+            logind: Some(("no", "wayland")),
+            compositor: true,
+            runs: None,
+            connects: 0,
+        },
+        Session {
+            what: "Wayland, and logind does not answer",
+            env: WAYLAND,
+            logind: None,
+            compositor: true,
+            runs: None,
+            connects: 0,
+        },
+        Session {
+            what: "Wayland by logind's word alone",
+            env: SILENT,
+            logind: ON_WAYLAND,
+            compositor: false,
+            runs: None,
+            connects: 0,
+        },
+        Session {
+            what: "Wayland, in the environment of an X11 session before it",
+            env: X11,
+            logind: ON_WAYLAND,
+            compositor: true,
+            runs: None,
+            connects: 0,
+        },
+        Session {
+            what: "Wayland by its compositor's socket alone",
+            env: SILENT,
+            logind: None,
+            compositor: true,
+            runs: None,
+            connects: 0,
+        },
+        Session {
+            what: "X11",
+            env: X11,
+            logind: Some(("yes", "x11")),
+            compositor: false,
+            runs: None,
+            connects: 1,
+        },
+        Session {
+            what: "X11, in the environment of a Wayland session before it",
+            env: WAYLAND,
+            logind: Some(("yes", "x11")),
+            compositor: false,
+            runs: None,
+            connects: 1,
+        },
+        Session {
+            what: "X11 with a compositor in one of its windows",
+            env: X11,
+            logind: None,
+            compositor: true,
+            runs: None,
+            connects: 1,
+        },
+        Session {
+            what: "startx, which logind calls a tty",
+            env: &[("XDG_SESSION_TYPE", "tty")],
+            logind: Some(("yes", "tty")),
+            compositor: false,
+            runs: Some(("Xorg", 0)),
+            connects: 1,
+        },
+        Session {
+            what: "a container that is given an X server it cannot see run",
+            env: SILENT,
+            logind: None,
+            compositor: false,
+            runs: None,
+            connects: 1,
+        },
+        Session {
+            what: "the virtual desktop beside a Wayland login screen",
+            env: SILENT,
+            logind: ON_WAYLAND,
+            compositor: false,
+            runs: Some(("Xvfb", 0)),
+            connects: 1,
+        },
+    ];
+
+    /// `read` in a process of its own for every session of the table, and the
+    /// connections it made there. `test` is the calling test's own name: this
+    /// binary runs it again, and there it only reads.
+    pub(crate) fn each_session(test: &str, read: impl FnOnce()) {
+        if std::env::var_os(CHILD).is_some() {
+            read();
+            println!("{READ}");
+            return;
+        }
+        let mut wrong = Vec::new();
+        for session in SESSIONS {
+            let dir = tempfile::tempdir().unwrap();
+            let (number, display) = display();
+            let _compositor = session
+                .compositor
+                .then(|| UnixListener::bind(dir.path().join("wayland-0")).unwrap());
+            let _server = session
+                .runs
+                .map(|(name, beside)| Server::start(dir.path(), name, number + beside));
+            let reads = reads(test, &session, dir.path(), number);
+            let made = connections(&display, reads);
+            if made != session.connects {
+                wrong.push(format!("{}: {made} for {}", session.what, session.connects));
+            }
+        }
+        assert!(wrong.is_empty(), "connections made: {wrong:#?}");
+    }
+
+    /// An X display that has no server: its number, and the socket.
+    fn display() -> (u32, UnixListener) {
+        // An abstract name, which an X client tries first: it needs no file in
+        // `/tmp/.X11-unix`, and it ends with the process.
+        (20_000..60_000)
+            .find_map(|number| {
+                let name = format!("/tmp/.X11-unix/X{number}");
+                let name = SocketAddr::from_abstract_name(name).unwrap();
+                Some((number, UnixListener::bind_addr(&name).ok()?))
+            })
+            .expect("a free display number")
+    }
+
+    /// How many connections `reads` makes until it ends. Each is closed with no
+    /// answer.
+    fn connections(display: &UnixListener, mut reads: Child) -> usize {
+        display.set_nonblocking(true).unwrap();
+        let mut made = 0;
+        loop {
+            // Asked first: what it left in the socket is counted.
+            let ended = reads.try_wait().unwrap().is_some();
+            while display.accept().is_ok() {
+                made += 1;
+            }
+            if ended {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let out = reads.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.contains(READ),
+            "it did not read: {said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        made
+    }
+
+    /// This test binary's `test`, as `session`'s daemon finds itself. `dir` is
+    /// its runtime folder and its whole `PATH`.
+    fn reads(test: &str, session: &Session, dir: &Path, number: u32) -> Child {
+        if let Some((active, kind)) = session.logind {
+            // SAFETY: `geteuid` reads the caller's own credentials.
+            let uid = unsafe { libc::geteuid() };
+            let loginctl = dir.join("loginctl");
+            let says = format!(
+                "#!/bin/sh\ncase $1 in\nlist-sessions) echo '2 {uid} person seat0' ;;\n\
+                 show-session) printf 'Id=2\\nUser={uid}\\nClass=user\\nActive={active}\\n\
+                 Type={kind}\\n' ;;\nesac\n"
+            );
+            std::fs::write(&loginctl, says).unwrap();
+            let runs = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&loginctl, runs).unwrap();
+        }
+        let mut reads = Command::new(std::env::current_exe().unwrap());
+        for var in ["XDG_SESSION_TYPE", "WAYLAND_DISPLAY", "XAUTHORITY"] {
+            reads.env_remove(var);
+        }
+        reads
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("DISPLAY", format!(":{number}"))
+            .env("PATH", dir)
+            .env("XDG_RUNTIME_DIR", dir)
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .envs(session.env.iter().copied())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// A process that `/proc` shows as the X server `name` of a display, until
+    /// it is dropped.
+    struct Server(Child);
+
+    impl Server {
+        fn start(dir: &Path, name: &str, number: u32) -> Self {
+            // A shell under that name, which waits for its standard input.
+            let program = dir.join(name);
+            std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+            let server = Command::new(program)
+                .args(["-c", "read _", &format!(":{number}")])
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("the stand-in for an X server");
+            Self(server)
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

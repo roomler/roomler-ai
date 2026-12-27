@@ -97,6 +97,43 @@ mod tests {
         assert!(!list.is_empty(), "enumerator must return ≥ 1 display");
     }
 
+    /// #2029 — the hello's look at the screens never makes the connection that
+    /// starts an X server, and asks a real one as it did. The table's displays
+    /// answer nothing, so each of these hellos carries the stub.
+    #[cfg(all(target_os = "linux", feature = "scrap-capture"))]
+    #[test]
+    fn the_hellos_look_starts_no_x_server() {
+        crate::xwayland::stand_in::each_session(
+            "displays::tests::the_hellos_look_starts_no_x_server",
+            || {
+                let mut cfg = crate::config::test_fixture();
+                cfg.advertise_local_subnets = false;
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let (displays, _) = runtime.block_on(crate::host_looks::HERE.for_hello(&cfg));
+                let stub = serde_json::to_value([stub_primary()]).unwrap();
+                assert_eq!(serde_json::to_value(displays).unwrap(), stub);
+            },
+        );
+    }
+
+    /// #2029 — an X11 session keeps its true list: the lane's X server is
+    /// asked, and the hello says its screen.
+    #[cfg(all(target_os = "linux", feature = "scrap-capture"))]
+    #[test]
+    fn an_x11_session_says_its_own_screen() {
+        if std::env::var_os("ROOMLERD_TEST_X11").is_none() {
+            eprintln!("skipped: ROOMLERD_TEST_X11 is not set");
+            return;
+        }
+        let list = enumerate();
+        let sizes: Vec<_> = list.iter().map(|d| (d.width_px, d.height_px)).collect();
+        assert_eq!(sizes, [(1280, 1024)], "{list:?}");
+        println!("x11-real: the look at the screens read the X server's own");
+    }
+
     #[test]
     fn stub_reports_primary() {
         let s = stub_primary();

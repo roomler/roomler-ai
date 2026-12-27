@@ -296,6 +296,18 @@ mod tests {
         assert!(!same_desktop(&prev, &other_desktop));
     }
 
+    /// #2029 — the brief's read of the input reach starts no X server either,
+    /// also where logind does not say "wayland": the person's session is in the
+    /// background, or logind does not answer.
+    #[cfg(feature = "enigo-input")]
+    #[test]
+    fn the_brief_starts_no_x_server() {
+        crate::xwayland::stand_in::each_session(
+            "desktop_brief::tests::the_brief_starts_no_x_server",
+            || drop(super::linux::gather(None)),
+        );
+    }
+
     fn s(id: &str, uid: u32, class: &str, active: bool, kind: &str) -> Session {
         Session {
             id: id.into(),
