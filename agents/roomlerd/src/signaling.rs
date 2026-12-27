@@ -2042,6 +2042,11 @@ pub async fn run(
                 backoff = Duration::from_secs(1);
                 handed = Some(*replacement);
             }
+            Err(ConnectError::Stopped) => {
+                // #5369 — nothing was learnt of the server, the path or the
+                // token, so nothing is noted. The loop's top ends the loop.
+                info!("shutdown signalled while connecting; the attempt ends unfinished");
+            }
             Err(ConnectError::Transient(e)) => {
                 // A5 — first failure of this outage stamps the clock the
                 // reconnect-recovery update check keys off.
@@ -2332,6 +2337,11 @@ enum ConnectError {
     /// path.
     #[error("ended for the re-key; the look before the next connection asks")]
     Rekey,
+    /// #5369 — the order to stop came before this connection served
+    /// ([`unless_stopped`]). Never an `Ok`: that arm takes the notice of a
+    /// refused token away.
+    #[error("stopped before the connection served")]
+    Stopped,
     #[error(transparent)]
     Transient(#[from] anyhow::Error),
 }
@@ -2446,8 +2456,10 @@ async fn connect_once(
         // that hears it once more in the query (`ws_connect::dial`), and the
         // arms below read the last answer.
         // FR-138 — and the dial serves what the last connection kept meanwhile.
+        // #5369 — and it ends at the order to stop.
         let dial = crate::ws_connect::dial(&control, WS_CONNECT_TIMEOUT);
-        let dialled = serving_kept(dial, peers, side, kill_rx, idle_rx, &indicator).await;
+        let dial = unless_stopped(&mut shutdown, dial);
+        let dialled = serving_kept(dial, peers, side, kill_rx, idle_rx, &indicator).await?;
         let (ws, response) = match dialled {
             Ok(Ok(pair)) => pair,
             Ok(Err(e)) => {
@@ -2521,14 +2533,14 @@ async fn connect_once(
     // served meanwhile, as at the dial.
     way.next(crate::host_looks::LOOKS);
     let (displays, advertised_routes) = serving_kept(
-        ctx.host_looks.for_hello(cfg),
+        unless_stopped(&mut shutdown, ctx.host_looks.for_hello(cfg)),
         peers,
         side,
         kill_rx,
         idle_rx,
         &indicator,
     )
-    .await;
+    .await?;
     way.next("setup.kept");
     // Say hello.
     // #3439 — subscribed before the generation is read, so an answer that lands
@@ -2649,14 +2661,14 @@ async fn connect_once(
     // FR-138 P2a-2 (L8) — the send can take `WS_SEND_TIMEOUT`, and what the
     // last connection kept is served meanwhile: its deadlines, its ends.
     serving_kept(
-        send_msg(&mut ws, &hello),
+        unless_stopped(&mut shutdown, send_msg(&mut ws, &hello)),
         peers,
         side,
         kill_rx,
         idle_rx,
         &indicator,
     )
-    .await
+    .await?
     .context("sending hello")?;
     way.next("setup");
     // rc.58: explicit tick on hello — the 25 s keepalive timer hasn't
@@ -2753,23 +2765,26 @@ async fn connect_once(
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     watchdog::stage(ctx.pump, "setup.overlay");
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-    let mut overlay_evt_tx = serving_kept(
-        crate::overlay::maybe_start(
-            cfg,
-            &crate::overlay::LAN,
-            ctx.token.clone(),
-            outbound_tx.clone(),
-            overlay_view_tx.clone(),
-            derp_ticket.slot(),
-            crate::ssh::SessionServices {
-                power_activity: Some(crate::power::shared_activity().clone()),
-                asker: crate::ssh::Asker::Here {
-                    broker: consent_broker.clone(),
-                    indicator: indicator.clone(),
-                    companion: crate::companion::Companion::System,
+    let overlay = serving_kept(
+        unless_stopped(
+            &mut shutdown,
+            crate::overlay::maybe_start(
+                cfg,
+                &crate::overlay::LAN,
+                ctx.token.clone(),
+                outbound_tx.clone(),
+                overlay_view_tx.clone(),
+                derp_ticket.slot(),
+                crate::ssh::SessionServices {
+                    power_activity: Some(crate::power::shared_activity().clone()),
+                    asker: crate::ssh::Asker::Here {
+                        broker: consent_broker.clone(),
+                        indicator: indicator.clone(),
+                        companion: crate::companion::Companion::System,
+                    },
+                    activity: crate::ssh::ActivitySink::new(cfg, outbound_tx.clone()),
                 },
-                activity: crate::ssh::ActivitySink::new(cfg, outbound_tx.clone()),
-            },
+            ),
         ),
         peers,
         side,
@@ -2778,6 +2793,16 @@ async fn connect_once(
         &indicator,
     )
     .await;
+    // #5369 — the server has the device on its books since the hello, so a
+    // stop here ends the socket as every stop does (#4780).
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    let mut overlay_evt_tx = match overlay {
+        Ok(evt_tx) => evt_tx,
+        Err(stopped) => {
+            close_control_socket(&mut ws).await;
+            return Err(stopped);
+        }
+    };
     // #4690 — a session the device ended while this connection came up (its
     // deadline, or the person, in `serving_kept`) leaves no setup for an offer
     // on it.
@@ -10726,6 +10751,32 @@ where
             });
         }
     })
+}
+
+/// #5369 — `wait`, one of [`connect_once`]'s on the way to a socket that
+/// serves, unless the order to stop comes first or was there before it. Then
+/// `wait` is dropped where it is, and the attempt has failed
+/// ([`ConnectError::Stopped`]). Before, the loop heard a stop only once its
+/// socket served, so a server that took the connection and never answered
+/// held it for [`WS_CONNECT_TIMEOUT`].
+///
+/// A dial dropped so tells no memory anything: an address is distrusted, a
+/// carrier noted and a token marked only on an answer or a failure.
+///
+/// ⚠️ Inside [`serving_kept`], never around it: a kept session's close that has
+/// begun there runs to its end. And only around a wait that may be dropped
+/// half done: one that changes something on the host first needs an owner
+/// that takes it back.
+async fn unless_stopped<F: std::future::Future>(
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    wait: F,
+) -> Result<F::Output, ConnectError> {
+    tokio::select! {
+        // The stop first: an answer that comes with it starts nothing more.
+        biased;
+        Ok(_) = shutdown.wait_for(|stop| *stop) => Err(ConnectError::Stopped),
+        out = wait => Ok(out),
+    }
 }
 
 /// #5369 — the order to stop while the loop connects, through [`run`].

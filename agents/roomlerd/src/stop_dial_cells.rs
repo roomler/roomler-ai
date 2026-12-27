@@ -237,7 +237,9 @@ impl Org {
             .expect("the loop still runs GIVE_UP after the stop")
             .expect("no panic")
             .expect("a stop is no error");
-        asked.elapsed()
+        let took = asked.elapsed();
+        println!("the loop ended {took:?} after the stop");
+        took
     }
 
     /// Waits until the loop's socket is up: it has read the upgrade's answer.
@@ -267,8 +269,9 @@ async fn until(what: &str, holds: impl Fn() -> bool) {
 }
 
 /// Asserts that the loop took no stopped attempt for one that failed on its
-/// own or for a connection that closed cleanly.
-fn no_verdict(logs: &Logged) {
+/// own, for a connection that closed cleanly, or for a refusal beyond the
+/// `refusals` the server gave.
+fn no_verdict(logs: &Logged, refusals: usize) {
     for line in [
         "signaling connect failed",
         "signaling connection closed cleanly",
@@ -276,6 +279,7 @@ fn no_verdict(logs: &Logged) {
     ] {
         assert_eq!(logs.lines_with(line), Vec::<String>::new(), "{line:?}");
     }
+    assert_eq!(logs.lines_with(REFUSED).len(), refusals, "refusals counted");
 }
 
 /// Moves the runtime's clock past a wait of `by`.
@@ -299,6 +303,52 @@ async fn refused(server: &mut Server, logs: &Logged, times: u32) {
     }
 }
 
+/// Every wait between a connection's start and its loop hears the stop, inside
+/// `serving_kept`, or is one of these, with the reason it is not cut.
+#[test]
+fn every_wait_of_the_setup_hears_the_stop() {
+    const UNCUT: [&str; 4] = [
+        // Closes what cannot be kept, as the stop itself would: 5 s a session.
+        "letkept_sessions=peers.begin_connection(survive)",
+        // The goodbye of a stop, with its own bound.
+        "close_control_socket(&mutws)",
+        // An interval's first tick is there at once.
+        "keepalive.tick()",
+        "heartbeat.tick()",
+    ];
+    const HEARS: &str = "unless_stopped(&mutshutdown,";
+    let setup: String = include_str!("signaling.rs")
+        .split("async fn connect_once(")
+        .nth(1)
+        .and_then(|rest| rest.split("drop(setup_stage);").next())
+        .expect("connect_once and the end of its setup")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(str::split_whitespace)
+        .collect();
+    let mut heard = 0;
+    let waits: Vec<&str> = setup.split(".await").collect();
+    for wait in &waits[..waits.len() - 1] {
+        if UNCUT.iter().any(|uncut| wait.ends_with(uncut)) {
+            continue;
+        }
+        let served = wait.rfind("serving_kept(").map(|at| &wait[at..]);
+        let hears = served.is_some_and(|call| {
+            call.starts_with(&format!("serving_kept({HEARS}"))
+                || (call.starts_with("serving_kept(dial,")
+                    && wait.contains(&format!("letdial={HEARS}dial);")))
+        });
+        let tail = wait.char_indices().rev().nth(120).map_or(0, |(at, _)| at);
+        assert!(
+            hears,
+            "a wait that does not hear a stop: …{}",
+            &wait[tail..]
+        );
+        heard += 1;
+    }
+    assert_eq!(heard, 4, "the dial, the looks, the hello, the overlay");
+}
+
 /// The issue's own case: the server takes the connection and never answers,
 /// and the stop comes a second into the attempt.
 #[test]
@@ -318,7 +368,7 @@ fn a_server_that_never_answers_does_not_hold_the_stop() {
         org.no_outage();
         assert!(dial.given_up().await, "the attempt's socket outlives it");
     });
-    no_verdict(&logs);
+    no_verdict(&logs, 0);
 }
 
 /// The attempt's second dial, with the credential in the query: a stop there
@@ -345,7 +395,7 @@ fn a_stop_in_the_second_dial_notes_no_carrier() {
         );
         assert!(again.given_up().await, "the attempt's socket outlives it");
     });
-    no_verdict(&logs);
+    no_verdict(&logs, 0);
 }
 
 /// A token the server refused, then an attempt the stop ends: the loop does
@@ -367,7 +417,7 @@ fn a_refused_token_is_not_recovered_by_a_stop_while_connecting() {
         assert!(took < BAR, "the loop ended {took:?} after the stop");
         assert!(dial.given_up().await, "the attempt's socket outlives it");
     });
-    no_verdict(&logs);
+    no_verdict(&logs, 1);
 }
 
 /// The person's notice of a refused token, which the primary's loop writes at
@@ -426,7 +476,7 @@ fn a_refused_tokens_notice_outlives_a_stop_while_connecting() {
         assert!(notice.exists(), "the stop took the notice away");
         assert!(dial.given_up().await, "the attempt's socket outlives it");
     });
-    no_verdict(&logs);
+    no_verdict(&logs, 3);
     println!("{CHECKED}");
 }
 
@@ -449,7 +499,7 @@ fn a_stop_between_two_attempts_ends_the_wait() {
         let took = org.ends(asked).await;
         assert!(took < BAR, "the loop ended {took:?} after the stop");
     });
-    no_verdict(&logs);
+    no_verdict(&logs, 1);
 }
 
 /// The server's answer and the stop, at the same time and a little apart. The
@@ -520,7 +570,7 @@ fn a_stop_during_the_hellos_looks_ends_the_attempt() {
         org.no_outage();
         assert_eq!(all(said).await, Vec::<String>::new());
     });
-    no_verdict(&logs);
+    no_verdict(&logs, 0);
 }
 
 /// A server that stops reading holds the hello's send for up to 15 s. A stop
@@ -553,7 +603,7 @@ fn a_stop_during_the_hellos_send_ends_the_attempt() {
         let _ = tokio::time::timeout(PATIENCE, stream.read_to_end(&mut arrived)).await;
         assert!(arrived.len() < LONG, "the whole hello arrived");
     });
-    no_verdict(&logs);
+    no_verdict(&logs, 0);
 }
 
 /// The overlay's running node does not take the re-attach: a wait with no
@@ -590,7 +640,7 @@ fn a_stop_while_the_overlay_re_attaches_says_goodbye() {
         assert!(node.try_recv().is_ok(), "what filled the node's queue");
         assert!(node.try_recv().is_err(), "a re-attach nobody waits for");
     });
-    no_verdict(&logs);
+    no_verdict(&logs, 0);
 }
 
 /// Two organisations and one stop, as at a daemon's end: the one that is

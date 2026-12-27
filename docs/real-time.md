@@ -78,7 +78,10 @@ meanwhile hears the header again the same day. The note is in memory, per
 process. A redial refused too notes nothing, so a refused credential is offered in
 the header first again next time. Each dial has its own 30 s limit
 (`WS_CONNECT_TIMEOUT`, `DERP_CONNECT_TIMEOUT`, and the CLI's `WS_DIAL_TIMEOUT`,
-new: the CLI's dial had none), so a dial that falls back can take two.
+new: the CLI's dial had none), so a dial that falls back can take two. The
+daemon's control connection also ends its attempt at the order to stop (#5369):
+the attempt has then failed and notes nothing, no outage, no carrier and no word
+on the token (`unless_stopped`, `agents/roomlerd/src/signaling.rs`).
 
 tungstenite writes a client's whole upgrade request at TRACE, the `Authorization`
 line included, and marking the value sensitive does not reach that line. The
