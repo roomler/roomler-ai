@@ -133,8 +133,8 @@ overlay pairs leave TURN for that same DERP floor, and so meet the same throttle
 keeps TURN all the same: a pair with an end that has said, on its relay request, that it
 cannot hold `/derp` (`derp_mux_failed`, #2992). An agent says so when it has no `/derp` to
 open, or when its `/derp` has been down for 60 s. The server keeps the report per node, on
-the pod that heard it, for 30 min or until that node's next request finds `/derp` up, and
-each change re-stamps the node's pairs at once. Remote
+the pod that heard it, for 30 min, or until that node's `/derp` registers there (#5321) or
+its next request finds `/derp` up, and each change re-stamps the node's pairs at once. Remote
 desktop, meetings and tunnels keep TURN: a browser's WebRTC has no DERP path, and a
 tunnel's TURN leg cannot be steered from the server. The plan's session and meeting caps bound
 them instead, and their bytes still count (FR-115 *P4c, as proposed*).

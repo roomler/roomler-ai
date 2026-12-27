@@ -1158,10 +1158,19 @@ flowchart TD
 - **A P7 pin ends on both ends** (#5321). When an end of a pinned pair reports so, the
   server drops the pin, stamps both rows anew and sends the other end a pin of no length
   (`rc:overlay.force_derp` with `ttl_ms: 0`), which ends the copy it holds. That end's
-  own `/derp` works, so it used to wait there for the rest of the half hour. No pair is
-  pinned while either end's report stands: 30 minutes, or until that end asks for a
-  relay with its `/derp` up (`handle_overlay_relay_request`,
-  `crates/modules/network/src/overlay.rs`).
+  own `/derp` works, so it used to wait there for the rest of the half hour. The push can
+  miss it (its socket gone, half-open or full), so its next join within that half hour
+  says it once more, unless it has asked for a relay since
+  (`repush_forced_pairs_on_join`). No pair is pinned while either end's report stands:
+  30 minutes, or until that end's `/derp` registers again, or until it asks for a relay
+  with its `/derp` up (`handle_overlay_relay_request`,
+  `crates/modules/network/src/overlay.rs`). A dialer never asks while its `/derp` works,
+  so for it the registration is the way out. A report that arrives less than 45 s behind
+  the registration was sent before it, and is not kept.
+- **What bounds the asking while a report stands** is the asking end, not the server:
+  from its third dead relay link in a row it waits 60, 120, 240 and then 300 s before the
+  next request (`relay_death_backoff`, `relay_link.rs`), so about 12 an hour. A peer it
+  hears lifts that wait, and then `RELAY_REFRESH_COOLDOWN` (30 s) is the bound.
 - **Only the central mux is bounded.** A pair pinned to a regional relay keeps the pin
   through a regional outage, as before: falling back without the evidence would only
   make the server push the pin again.

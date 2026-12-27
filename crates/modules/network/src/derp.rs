@@ -810,6 +810,10 @@ async fn handle_derp_socket(
             "derp: re-registration displaced a live socket (reconnect churn — old flow was still parked)"
         );
     }
+    // #5321 — a report that this node cannot hold `/derp` is out of date now. The
+    // node may never take it back: a dialler asks for no relay while its `/derp`
+    // works.
+    crate::overlay::keep_derp_report(&state, &node, false).await;
     // C-5 — directory record + one convergence sweep over this network's
     // registrations.
     super::derp_cluster::on_derp_register(&state, network_id, &self_pubkey, agent_id).await;
