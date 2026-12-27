@@ -273,7 +273,7 @@ async fn until(what: &str, holds: impl Fn() -> bool) {
 /// `refusals` the server gave.
 fn no_verdict(logs: &Logged, refusals: usize) {
     for line in [
-        "signaling connect failed",
+        FAILED,
         "signaling connection closed cleanly",
         "auth recovered",
     ] {
@@ -290,6 +290,7 @@ async fn jump(by: Duration) {
 }
 
 const REFUSED: &str = "agent token rejected; will retry";
+const FAILED: &str = "signaling connect failed";
 
 /// The server refuses the loop's next `times` dials, and the waits after them
 /// are jumped over.
@@ -641,6 +642,61 @@ fn a_stop_while_the_overlay_re_attaches_says_goodbye() {
         assert!(node.try_recv().is_err(), "a re-attach nobody waits for");
     });
     no_verdict(&logs, 0);
+}
+
+/// With no stop in the attempt, as before: the server answers, the device says
+/// hello and serves, and a stop then says goodbye.
+#[test]
+fn with_no_stop_an_attempt_that_is_answered_serves() {
+    let probe = crate::encode::caps::loop_fixture();
+    let logs = Logged::start();
+    probe.block_on(async {
+        let mut server = Server::start().await;
+        let (stop, stopped) = watch::channel(false);
+        let mut org = start(server.config(), secondary("answered"), stopped);
+        let mut said = heard(server.next().await.accept().await);
+        let first = tokio::time::timeout(PATIENCE, said.recv()).await;
+        assert_eq!(first.ok().flatten().as_deref(), Some(HELLO));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(org.connected.load(Ordering::SeqCst), "it still serves");
+        assert_eq!(logs.lines_with(FAILED), Vec::<String>::new());
+        let asked = Instant::now();
+        stop.send(true).unwrap();
+        let took = org.ends(asked).await;
+        assert!(took < BAR, "the loop ended {took:?} after the stop");
+        assert_eq!(all(said).await.last().map(String::as_str), Some(CLOSE));
+    });
+}
+
+/// With no stop, as before: a server that never answers costs the attempt its
+/// 30 s, no less and no more. Then the attempt has failed, an outage begins,
+/// and the loop dials again.
+#[test]
+fn with_no_stop_a_silent_server_costs_the_attempt_its_whole_limit() {
+    /// Room for a slow machine on either side of the limit.
+    const ROOM: Duration = Duration::from_secs(5);
+    let probe = crate::encode::caps::loop_fixture();
+    let logs = Logged::start();
+    probe.block_on(async {
+        let mut server = Server::start().await;
+        let (stop, stopped) = watch::channel(false);
+        let mut org = start(server.config(), secondary("limit"), stopped);
+        let dial = server.next().await;
+        jump(super::WS_CONNECT_TIMEOUT - ROOM).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(logs.lines_with(FAILED), Vec::<String>::new(), "too soon");
+        org.no_outage();
+        jump(ROOM).await;
+        let failed = || logs.lines_with(FAILED).len() == 1;
+        until("the attempt fails at its limit", failed).await;
+        let down = org.down_since.load(Ordering::SeqCst);
+        assert_ne!(down, 0, "a failed attempt begins an outage");
+        assert!(dial.given_up().await, "the attempt's socket outlives it");
+        let _again = server.next().await;
+        let asked = Instant::now();
+        stop.send(true).unwrap();
+        org.ends(asked).await;
+    });
 }
 
 /// Two organisations and one stop, as at a daemon's end: the one that is
