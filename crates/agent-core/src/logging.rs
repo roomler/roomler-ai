@@ -522,7 +522,7 @@ fn filter_for(rust_log: Option<&str>) -> EnvFilter {
                 .parse()
                 .expect("static EnvFilter directive is valid"),
         )
-        // #4380 — the route guard's two INFO lines, on a target of their own
+        // #4380 — the route guard's INFO lines, on a target of their own (#5318's too)
         // (tunnel-core's `overlay::ROUTE_GUARD_LOG`): the off switch's
         // (`ROOMLERD_OVERLAY_SUBNET_GUARD=0`), once per process, and the one
         // that names another route holding a subnet's prefix, once per hold.

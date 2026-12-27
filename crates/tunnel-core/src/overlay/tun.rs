@@ -6145,10 +6145,10 @@ mod system {
                 }
             }
 
-            // Dual-stack: assign the derived overlay v6 on the ULA /96 (the
-            // `tun` crate's Configuration is v4-only, so this is an OS call —
-            // sync + best-effort like the metric pin; a failure leaves the
-            // node v4-only, which keeps working unchanged).
+            // Dual-stack: the derived overlay v6 on the ULA /96, an OS call, best-effort
+            // like the metric pin: a failure leaves the node v4-only. #5318 — kept first.
+            #[cfg(target_os = "linux")]
+            super::keep_v6_over_a_down(std::os::fd::AsRawFd::as_raw_fd(&**dev));
             #[cfg(target_os = "windows")]
             let tun_luid = dev.tun_luid();
             #[cfg(not(target_os = "windows"))]
@@ -13126,4 +13126,61 @@ mod subnet_held_line_tests {
             "{said:?}"
         );
     }
+}
+
+/// #5318 — Linux: tell the kernel to keep the IPv6 address of the TUN behind
+/// `tun` while its link is down.
+///
+/// A link that goes down loses its IPv6 addresses, and the kernel puts none
+/// back when it comes up again; the IPv4 ones it keeps. So a short down and up
+/// left the device with no overlay IPv6 until the daemon's next start, while
+/// its name went on giving that address to every peer. With
+/// `keep_addr_on_down` (Linux 4.6) the kernel puts the address and its
+/// connected route, the peers' road, back itself. An address somebody takes
+/// away while the link is up stays away.
+///
+/// Best-effort, once a device: where the kernel cannot be told, one line says
+/// what a down will do, on the target the packaged log keeps, and the bring-up
+/// goes on.
+#[cfg(all(target_os = "linux", feature = "overlay-l3"))]
+fn keep_v6_over_a_down(tun: std::os::fd::RawFd) {
+    if let Err(why) = ask_to_keep_v6(tun) {
+        tracing::info!(
+            target: crate::overlay::ROUTE_GUARD_LOG,
+            %why,
+            "overlay: the kernel was not told to keep the IPv6 address: a down of this link takes \
+             it until the daemon's next start"
+        );
+    }
+}
+
+/// The value is written in one folder, the one of the interface the kernel
+/// names for our own descriptor, and it goes with that interface when the
+/// daemon ends. So it is not written on one that stays: a TUN somebody made
+/// beforehand (`ip tuntap add`). A value that is not 0 is an administrator's.
+#[cfg(all(target_os = "linux", feature = "overlay-l3"))]
+fn ask_to_keep_v6(tun: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: an all-zero `ifreq` is a valid value of a plain C struct.
+    let mut ours: libc::ifreq = unsafe { std::mem::zeroed() };
+    // SAFETY: `tun` is an open TUN descriptor; the kernel fills `ours`.
+    if unsafe { libc::ioctl(tun, libc::TUNGETIFF, &mut ours) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the kernel answers a NUL-terminated name, and the flags.
+    let (name, flags) = unsafe {
+        let name = std::ffi::CStr::from_ptr(ours.ifr_name.as_ptr());
+        (name.to_string_lossy(), ours.ifr_ifru.ifru_flags)
+    };
+    if libc::c_int::from(flags) & libc::IFF_PERSIST != 0 {
+        return Err(std::io::Error::other("another program made the interface"));
+    }
+    let folder = std::path::Path::new("/proc/sys/net/ipv6/conf").join(&*name);
+    if !folder.exists() {
+        return Ok(()); // no IPv6 here, and the address's own line says so
+    }
+    let value = folder.join("keep_addr_on_down");
+    if std::fs::read_to_string(&value)?.trim() == "0" {
+        std::fs::write(&value, "1")?;
+    }
+    Ok(())
 }
