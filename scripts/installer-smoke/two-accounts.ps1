@@ -150,7 +150,10 @@ Start-Sleep 30
     if ($state.Exit -ne 1603 -or $state.Sum -ne $sums[$p262]) { throw "runs-5-too-early: exited $($state.Exit), roomlerd.exe $($state.Sum): docs/installation.md says something else" }
     $null = Invoke-Person $a 'runs-6-stop' '& "$env:LOCALAPPDATA\Programs\Roomler\roomlerd.exe" service stop'
     $null = Update $a 'runs-7-this-build' $new $sums[$new]
-    Uninstall $a 'runs-8-out' $new
+    # The daemon had fetched the desktop app, which is not the package's and stays today (#5356).
+    $state = Invoke-TheirMsi $a 'runs-8-out' '/x' $new ''
+    if ($state.Names -and -not @($state.Names | Where-Object { $_ -notin 'roomler-desktop.exe', 'roomler-desktop.exe.version' })) { $state.Folder = $false }
+    Test-Gone 'runs-8-out' $state
   }
 
   Invoke-Cell 'three releases with the oldest still registered, a repair, and one uninstall' {

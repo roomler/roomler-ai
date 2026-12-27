@@ -1581,6 +1581,9 @@ with standard accounts:
 | two accounts have the same version, and this is the last of the two uninstalls | exit 1603, everything stays, and the product is no longer registered | everything goes |
 | two accounts have different versions | everything goes | everything goes |
 
+"Everything" is what the package put there. A desktop app that the daemon fetched beside itself
+(`roomler-desktop.exe` and its `.version` file) stays, with the folder, until #5356.
+
 **An older version that stays registered.** Windows Installer counts, for each component, the products
 of the account that use it, and leaves a component where it is while there is another one. It goes by
 the component's Guid alone, and the releases up to 0.4.262 have the same ones: seven, and from 0.4.198 on
