@@ -655,10 +655,15 @@ made to start one again and again.
 
 ⚠️ This is about a daemon that nobody uses. A **session** may still start an
 Xwayland: its input verdict (`rc:input-reach`), the X11 arm and the guard before it
-(§1.1), the X11 injector and the clipboard ask X. And one start is left: a daemon
-**without** a `DISPLAY` (a system install, or one that a boot started) looks for the
-person's X display with `wmctrl -m`, where that is installed, to say in its hello
-whether Remote Apps work (`apps/linux.rs`, `discover`).
+(§1.1), the X11 injector and the clipboard ask X. So may opening Remote apps.
+
+A daemon **without** a `DISPLAY` (a system install, or one that a boot started) has
+one more question at its start: do Remote Apps work, for its hello. It asks with
+`wmctrl -m` on the display of the person at the screen, which is a connect too. On a
+Wayland session it asks only where that display's X server runs, one display at a time
+([#5360](https://github.com/roomler/roomler-ai/issues/5360),
+[`remote-apps.md`](remote-apps.md#43-the-hello-is-a-boot-time-snapshot-the-reply-is-live)
+§4.3).
 
 ## 2. The X11 arm, and the virtual desktop
 
