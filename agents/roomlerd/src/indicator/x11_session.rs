@@ -78,9 +78,11 @@ impl Logind {
     }
 }
 
-/// The number of a display on this host, from its name.
+/// The number of a display on this host, read only from a name that begins
+/// with `:`.
 fn number(display: &str) -> Option<u32> {
-    crate::xwayland::display_number(display)?.parse().ok()
+    let local = display.starts_with(':').then_some(display)?;
+    crate::xwayland::display_number(local)?.parse().ok()
 }
 
 fn has_session(
