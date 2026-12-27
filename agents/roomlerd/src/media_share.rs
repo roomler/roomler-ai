@@ -276,7 +276,8 @@ struct PipelineInner {
     /// #5077 — millis ([`now_ms`]) of the owner's last [`Pipeline::fan_out`]:
     /// every frame the owner sends, and every idle keepalive (each DC pump
     /// re-sends its last frame after 60 ms without a new one, `IDLE_KEEPALIVE`
-    /// in `peer.rs`). Set at registration.
+    /// in `peer.rs`). Set at registration. #5081 — and at the frame that ends a
+    /// wait or a refusal the owner told ([`Pipeline::on_frame`]).
     last_fan_out_ms: u64,
     /// #5081 — the owner fanned out at least once. Until then it is starting,
     /// not quiet: a session owns its pipeline before its pump detects its
@@ -361,6 +362,12 @@ fn now_ms() -> u64 {
 
 type Registry = Mutex<HashMap<PipelineKey, Arc<Mutex<PipelineInner>>>>;
 
+/// ⚠️ Lock order: a pipeline's lock, then this one, never the other way round.
+/// The spill gate holds both ([`Pipeline::step_viewer_windows`] reads
+/// [`pipeline_count`] under its pipeline's lock), and a thread that locked a
+/// pipeline while it held this one could deadlock with it. Everyone else holds
+/// one at a time: take the `Arc` out, let go of the registry, then lock the
+/// pipeline.
 fn registry() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
@@ -960,11 +967,19 @@ impl Pipeline {
     /// viewers told already clear their notices at their own first frame.
     /// #3260's reason goes too. Only `NoopCapture` has one, and it captures
     /// nothing, so a frame means a reopen found a capture after all.
+    /// #5081 — and the followers count the owner's quiet from here
+    /// ([`release_a_quiet_owner`]). Until now the notice kept them, and the
+    /// owner still has to open its encoder for this frame: counted from their
+    /// join, the whole wait would read as quiet, and they would leave for a
+    /// second capture just as the person at the screen said yes. Only where a
+    /// notice was told: an owner that captures and sends nothing is let go.
     /// Called for every captured frame, so it only takes the lock that
     /// [`Self::beat`] takes on every pass.
     pub fn on_frame(&self) {
         let mut inner = self.inner.lock().unwrap();
-        inner.notice = None;
+        if inner.notice.take().is_some() {
+            inner.last_fan_out_ms = now_ms();
+        }
     }
 
     /// Test hook: the wait kept for the viewers that join later, and the time
@@ -1221,6 +1236,8 @@ fn tell_waiting(
 }
 
 impl Drop for Pipeline {
+    /// #5081 — the entry goes first, then the followers are told: each asks for
+    /// the key again as it wakes, and finds it free or the next owner's.
     fn drop(&mut self) {
         if self.registered {
             // Identity-aware removal (rc.443): a stale-evicted owner's LATE
@@ -1319,11 +1336,12 @@ impl FollowerGuard {
 /// Left alone:
 /// - an owner that told its followers why it has no picture
 ///   (`rc:media-unavailable` or `rc:media-waiting`, kept until its next frame,
-///   [`Pipeline::on_frame`]): a pump of their own would open the same capture,
-///   and on a portal host ask its person a second time. A display that is off
-///   is told after 2 s of quiet (`CaptureWait::QUIET_BEFORE_TELL` in
-///   `peer.rs`), inside this release's 4 s. #5081 — only while the owner's
-///   own viewer may still see it ([`a_notice_keeps_the_followers`]);
+///   [`Pipeline::on_frame`], and its quiet is counted from that frame on): a
+///   pump of their own would open the same capture, and on a portal host ask
+///   its person a second time. A display that is off is told after 2 s of
+///   quiet (`CaptureWait::QUIET_BEFORE_TELL` in `peer.rs`), inside this
+///   release's 4 s. #5081 — only while the owner's own viewer may still see it
+///   ([`a_notice_keeps_the_followers`]);
 /// - a pipeline already closed (the owner's `Drop`, rc.443's eviction, or a
 ///   retire whose owner and followers go on).
 ///
@@ -1750,24 +1768,35 @@ pub fn try_join(
     // `PIPELINE_STALE` can only mean that wedge (a healthy loop beats every
     // few ms); evict the entry and refuse the join — the caller then runs
     // its own pump, which registers freshly as the new owner.
+    // #5081 — in the order of the owner's own end (`Drop for Pipeline`): the
+    // entry goes, and only then are the followers told. One that woke before
+    // could ask for the key `CLAIM_TRIES` times while this closed pipeline
+    // still held it, and run a pump of its own beside the next owner's. The
+    // two locks are taken one after the other, neither inside the other (their
+    // order: `registry`).
     let silent_ms = now_ms().saturating_sub(guard.last_beat_ms.load(Relaxed));
     if silent_ms > PIPELINE_STALE.as_millis() as u64 {
         guard.closed = true;
-        for f in guard.followers.drain(..) {
-            f.detach(DetachReason::PipelineClosed);
-        }
+        let left: Vec<Follower> = guard.followers.drain(..).collect();
         drop(guard);
-        let mut reg = registry().lock().unwrap();
+        // Used as it is when poisoned: the followers are told after it.
+        let mut reg = registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(cur) = reg.get(&key)
             && Arc::ptr_eq(cur, &inner)
         {
             reg.remove(&key);
         }
+        drop(reg);
         tracing::warn!(
             ?key,
             silent_ms,
             "media_share: evicted stale pipeline (owner pump silent — wedged encode?); joiner will own a fresh one"
         );
+        for f in left {
+            f.detach(DetachReason::PipelineClosed);
+        }
         return None;
     }
     // #3918 — an owner that is beating and is marked as having no picture
