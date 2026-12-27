@@ -413,7 +413,21 @@ impl TenantDao {
         Ok(())
     }
 
-    pub async fn get_role_by_name(&self, tenant_id: ObjectId, name: &str) -> DaoResult<Role> {
+    /// The role a new member gets when nobody named one: the managed row
+    /// seeded as the org's default (`member`).
+    ///
+    /// ⚠️ Found by the flags it was seeded with, never by its name: no route
+    /// writes them.
+    pub async fn default_role(&self, tenant_id: ObjectId) -> DaoResult<Role> {
+        self.roles
+            .find_one(doc! { "tenant_id": tenant_id, "is_managed": true, "is_default": true })
+            .await?
+            .ok_or(DaoError::NotFound)
+    }
+
+    /// Only for [`Self::create`], which seeded the rows a moment before.
+    /// ⚠️ Not a way to decide a grant: use [`Self::default_role`] or an id.
+    async fn get_role_by_name(&self, tenant_id: ObjectId, name: &str) -> DaoResult<Role> {
         self.roles
             .find_one(doc! { "tenant_id": tenant_id, "name": name })
             .await?
@@ -431,7 +445,7 @@ impl TenantDao {
     /// from a definition — a tightening — does not propagate, and needs its
     /// own migration that says out loud whose permissions it is taking away.
     ///
-    /// ⚠️ Groups by `(name, permissions)` and issues one `update_many` per
+    /// ⚠️ Groups by `(name, permissions, seeded flags)` and issues one `update_many` per
     /// group, so the whole deployment costs as many writes as it has distinct
     /// drift strata (measured: 12 across 72 orgs / 360 managed roles), not
     /// one per role. Matching on the exact stored value also makes it a
@@ -441,6 +455,12 @@ impl TenantDao {
     /// A managed row whose name is not in the table is left alone and
     /// reported — drift that is visible beats drift that is corrected by
     /// guesswork.
+    ///
+    /// ⚠️ So is a row whose name is in the table but whose seeded flags are
+    /// another definition's (`ManagedRole::seeded_flags_match`): what a row
+    /// was seeded as decides, and never the name alone. `admin` and
+    /// `moderator` have the same flags; [`Self::rows_out_of_seed_order`]
+    /// tells those two apart.
     pub async fn reconcile_managed_roles(&self) -> DaoResult<Vec<RoleReconcileGroup>> {
         use futures::TryStreamExt;
 
@@ -450,7 +470,13 @@ impl TenantDao {
             .aggregate(vec![
                 doc! { "$match": { "is_managed": true } },
                 doc! { "$group": {
-                    "_id": { "name": "$name", "permissions": "$permissions" },
+                    "_id": {
+                        "name": "$name",
+                        "permissions": "$permissions",
+                        "is_default": "$is_default",
+                        "is_mentionable": "$is_mentionable",
+                        "is_hoisted": "$is_hoisted",
+                    },
                     "rows": { "$sum": 1 },
                 } },
             ])
@@ -460,7 +486,7 @@ impl TenantDao {
         // the collection this aggregation reads, and "iterate and mutate the
         // same collection" is a shape worth not having, whatever the server
         // happens to guarantee about a `$group` cursor's batches.
-        let mut strata: Vec<(String, u64, u64)> = Vec::new();
+        let mut strata: Vec<(String, u64, u64, [bool; 3])> = Vec::new();
         while let Some(doc) = cursor.try_next().await? {
             let Ok(id) = doc.get_document("_id") else {
                 continue;
@@ -485,12 +511,28 @@ impl TenantDao {
                 .or_else(|_| doc.get_i64("rows"))
                 .unwrap_or(0)
                 .max(0) as u64;
-            strata.push((name.to_string(), stored, rows));
+            let flags = ["is_default", "is_mentionable", "is_hoisted"]
+                .map(|f| id.get_bool(f).unwrap_or(false));
+            strata.push((name.to_string(), stored, rows, flags));
         }
 
+        let unsure = self.rows_out_of_seed_order().await?;
+
         let mut groups = Vec::with_capacity(strata.len());
-        for (name, stored, rows) in strata {
-            let Some(def) = role::ManagedRole::by_name(&name) else {
+        for (name, stored, rows, [is_default, is_mentionable, is_hoisted]) in strata {
+            let named = role::ManagedRole::by_name(&name);
+            let def =
+                named.filter(|d| d.seeded_flags_match(is_default, is_mentionable, is_hoisted));
+            let Some(def) = def else {
+                if named.is_some() {
+                    tracing::warn!(
+                        role = %name,
+                        rows,
+                        stored = format!("{stored:#x}"),
+                        "managed-role reconcile: rows carry this name but were seeded as \
+                         another role — left as they are"
+                    );
+                }
                 // Not ours to define. Report it; do not touch it.
                 groups.push(RoleReconcileGroup {
                     name,
@@ -502,18 +544,39 @@ impl TenantDao {
                 continue;
             };
 
-            let reconciled = stored | def.permissions;
+            let mut reconciled = stored | def.permissions;
+            let mut rows = rows;
             if reconciled != stored {
-                self.roles
+                let written = self
+                    .roles
                     .collection()
                     .update_many(
-                        doc! { "is_managed": true, "name": &name, "permissions": stored as i64 },
+                        doc! {
+                            "is_managed": true,
+                            "name": &name,
+                            "permissions": stored as i64,
+                            "is_default": def.is_default,
+                            "is_mentionable": def.is_mentionable,
+                            "is_hoisted": def.is_hoisted,
+                            "_id": { "$nin": &unsure },
+                        },
                         doc! { "$set": {
                             "permissions": reconciled as i64,
                             "updated_at": DateTime::now(),
                         } },
                     )
-                    .await?;
+                    .await?
+                    .modified_count;
+                if written == 0 {
+                    // Every row of the group was kept out, or changed since it
+                    // was read. Nothing was granted, so nothing is reported
+                    // or recorded as granted.
+                    reconciled = stored;
+                } else {
+                    rows = written;
+                }
+            }
+            if reconciled != stored {
                 // The durable record, written HERE rather than at the call
                 // site so it cannot drift from the write it describes: the
                 // two are one statement apart and share `stored`/`reconciled`
@@ -558,6 +621,63 @@ impl TenantDao {
 
         groups.sort_by(|a, b| a.name.cmp(&b.name).then(a.stored.cmp(&b.stored)));
         Ok(groups)
+    }
+
+    /// The managed rows whose name is `admin` or `moderator` and which cannot
+    /// be shown to have been seeded as that. The reconcile gives them nothing.
+    ///
+    /// The two definitions have the same seeded flags, so the flags do not
+    /// tell their rows apart. Their order does: [`Self::create_default_roles`]
+    /// inserts them one after the other in the table's order, always has, and
+    /// an `_id` never changes. An org that holds anything but two such rows,
+    /// or holds them the other way round, is a doubt, and a doubt is no grant.
+    async fn rows_out_of_seed_order(&self) -> DaoResult<Vec<ObjectId>> {
+        use futures::TryStreamExt;
+
+        const SEEDED: [&str; 2] = ["admin", "moderator"];
+        let mut cursor = self
+            .roles
+            .collection()
+            .aggregate(vec![
+                doc! { "$match": {
+                    "is_managed": true,
+                    "is_default": false,
+                    "is_mentionable": true,
+                    "is_hoisted": true,
+                } },
+                doc! { "$sort": { "_id": 1 } },
+                doc! { "$group": {
+                    "_id": "$tenant_id",
+                    "ids": { "$push": "$_id" },
+                    "names": { "$push": "$name" },
+                } },
+                doc! { "$match": { "names": { "$ne": SEEDED.to_vec() } } },
+            ])
+            .await?;
+
+        let mut unsure = Vec::new();
+        while let Some(org) = cursor.try_next().await? {
+            let (Ok(ids), Ok(names)) = (org.get_array("ids"), org.get_array("names")) else {
+                continue;
+            };
+            for (at, (id, name)) in ids.iter().zip(names).enumerate() {
+                let (Some(id), Some(name)) = (id.as_object_id(), name.as_str()) else {
+                    continue;
+                };
+                let as_seeded = ids.len() == SEEDED.len() && SEEDED[at] == name;
+                if SEEDED.contains(&name) && !as_seeded {
+                    tracing::warn!(
+                        tenant = %org.get_object_id("_id").map(|t| t.to_hex()).unwrap_or_default(),
+                        role_id = %id,
+                        role = %name,
+                        "managed-role reconcile: this row cannot be shown to have been seeded \
+                         under its name — left as it is"
+                    );
+                    unsure.push(id);
+                }
+            }
+        }
+        Ok(unsure)
     }
 
     /// A new membership holding `role_ids`. `NotFound` when any of them is not

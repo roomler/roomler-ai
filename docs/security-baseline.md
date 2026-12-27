@@ -308,7 +308,7 @@ of the org it decides for, read at that decision**, and nothing else. The
 permission mask (`TenantDao::get_member_permissions`) and every rule that names a
 role (the tunnel forward, the overlay ACL, a device's remote-control, SSH and exec
 allow-lists) read through one filter, `TenantDao::org_roles_among`
-(`crates/services/src/dao/tenant.rs:729`). Each reader, each writer and the delete
+(`crates/services/src/dao/tenant.rs:849`). Each reader, each writer and the delete
 are in [permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used).
 
 - **Scoped to the org like any id.** A role of another org never satisfies a rule
@@ -324,7 +324,7 @@ are in [permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where
   `Unknown role id`; an invite gives at redemption only the roles its org still has.
 - **Deleting a role takes it from its holders**: the role row goes, then its id is
   pulled from the org's membership rows (`RoleDao::delete`,
-  `crates/services/src/dao/role.rs:114`).
+  `crates/services/src/dao/role.rs:143`).
 - ⚠️ **The read-time filter stays, with the writes checked too.** It is the half no
   write path can get around, and a membership row can still list an id the org no
   longer has (a pull that failed, an assign that raced a delete). Such an id is
@@ -613,6 +613,10 @@ code:
   `DEFAULT_ADMIN |= EXEC_DEVICE` — a one-token edit that reads as tidying — would
   open exec-as-SYSTEM deployment-wide at the next boot, with no migration to
   review and no admin action to audit.
+  ⚠️⚠️ **A role's name is a label, never an identity.** `RoleDao::update` refuses
+  to rename a managed or default role, an invite that names no role gives
+  `TenantDao::default_role`, and the reconcile matches the seeded flags beside the
+  name ([permissions.md](permissions.md) §2, §3).
 
 ### Per-(caller, device) ceilings on exec and SSH
 
