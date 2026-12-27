@@ -51,19 +51,27 @@ mod check {
     use std::io;
     use std::net::{SocketAddr, ToSocketAddrs};
     use std::sync::{Mutex, MutexGuard, PoisonError};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use tokio::sync::watch;
+    use tokio::time::Instant;
 
     /// How long a lookup keeps its place. Over UDP the resolver's own schedule ends
     /// each call long before. A question over TCP has no such end: a server that
-    /// takes it and never answers holds the call for good.
-    const KEPT: Duration = Duration::from_secs(5 * 60);
+    /// takes it and never answers holds the call for good, and its thread with it.
+    /// So the time doubles with each one left behind: eight in a day of that.
+    pub(super) const KEPT: Duration = Duration::from_secs(5 * 60);
 
-    /// The names that are being asked, each with when that began and the end of its
-    /// [`Place`] to wait for.
+    /// A lookup in flight: since when, how long it is waited for, and its [`Place`]'s
+    /// end.
+    struct Asked {
+        since: Instant,
+        kept: Duration,
+        end: watch::Receiver<()>,
+    }
+
+    /// The names that are being asked.
     static ASKED: Mutex<BTreeMap<String, Asked>> = Mutex::new(BTreeMap::new());
-    type Asked = (Instant, watch::Receiver<()>);
 
     fn asked() -> MutexGuard<'static, BTreeMap<String, Asked>> {
         ASKED.lock().unwrap_or_else(PoisonError::into_inner)
@@ -80,28 +88,30 @@ mod check {
         fn drop(&mut self) {
             let mut asked = asked();
             // It may be another lookup's by now.
-            if let Some((_, end)) = asked.get(&self.name)
-                && end.same_channel(&self.held.subscribe())
+            if let Some(now) = asked.get(&self.name)
+                && now.end.same_channel(&self.held.subscribe())
             {
                 asked.remove(&self.name);
             }
         }
     }
 
-    async fn place(name: &str, kept: Duration) -> Place {
+    async fn place(name: &str) -> Place {
         loop {
             let mut older = {
                 let mut asked = asked();
-                match asked.get(name) {
-                    Some((since, end)) if since.elapsed() < kept => end.clone(),
-                    _ => {
-                        let (held, end) = watch::channel(());
-                        asked.insert(name.to_string(), (Instant::now(), end));
-                        return Place {
-                            name: name.to_string(),
-                            held,
-                        };
-                    }
+                let older = asked.get(name);
+                if let Some(older) = older
+                    && older.since.elapsed() < older.kept
+                {
+                    older.end.clone()
+                } else {
+                    let kept = older.map_or(KEPT, |older| older.kept * 2);
+                    let since = Instant::now();
+                    let (held, end) = watch::channel(());
+                    let name = name.to_string();
+                    asked.insert(name.clone(), Asked { since, kept, end });
+                    return Place { name, held };
                 }
             };
             // Nothing is ever sent, so this is the older one's end.
@@ -120,21 +130,20 @@ mod check {
         hostport: String,
         limit: Duration,
     ) -> Option<Vec<SocketAddr>> {
-        by(&hostport, limit, KEPT, |name| {
+        by(&hostport, limit, |name| {
             Ok(name.to_socket_addrs()?.collect())
         })
         .await
     }
 
-    /// [`one_at_a_time`] with the OS's part and [`KEPT`] injected (tests).
+    /// [`one_at_a_time`] with the OS's part injected (tests).
     pub(super) async fn by(
         hostport: &str,
         limit: Duration,
-        kept: Duration,
         ask: impl FnOnce(&str) -> io::Result<Vec<SocketAddr>> + Send + 'static,
     ) -> Option<Vec<SocketAddr>> {
         let answer = async {
-            let place = place(hostport, kept).await;
+            let place = place(hostport).await;
             super::on_its_own_thread(move || {
                 let found = ask(&place.name);
                 drop(place);
@@ -207,7 +216,7 @@ mod tests {
         let (end, call) = silent();
         let started = Instant::now();
         let old = answers(1);
-        let first = by(name, SHORT, LONG, move |n: &str| {
+        let first = by(name, SHORT, move |n: &str| {
             let old = old(n);
             call();
             old
@@ -215,22 +224,22 @@ mod tests {
         assert_eq!(first.await, None, "nobody answers in time");
         // Checks go on coming round, and none of them asks while the first is out.
         for _ in 0..3 {
-            assert_eq!(by(name, SHORT, LONG, answers(2)).await, None);
+            assert_eq!(by(name, SHORT, answers(2)).await, None);
         }
         assert_eq!(asks.load(Ordering::SeqCst), 1, "one is in flight");
         // Another organisation's check has nothing to do with it.
-        let other = by("t5364-two.example:0", LONG, LONG, answers(3));
+        let other = by("t5364-two.example:0", LONG, answers(3));
         assert_eq!(other.await, Some(vec![addr(3)]));
 
         // A check that came before the first one's end asks when it ends, and says
         // what it was told, not the first one's answer.
-        let waits = tokio::spawn(by(name, LONG, LONG, answers(4)));
+        let waits = tokio::spawn(by(name, LONG, answers(4)));
         tokio::time::sleep(SHORT).await;
         assert_eq!(asks.load(Ordering::SeqCst), 2, "it waits");
         assert!(started.elapsed() < Duration::from_secs(5), "a slow host");
         drop(end);
         assert_eq!(waits.await.unwrap(), Some(vec![addr(4)]));
-        assert_eq!(by(name, LONG, LONG, answers(5)).await, Some(vec![addr(5)]));
+        assert_eq!(by(name, LONG, answers(5)).await, Some(vec![addr(5)]));
         assert_eq!(asks.load(Ordering::SeqCst), 4);
     }
 
@@ -241,49 +250,71 @@ mod tests {
         use super::check::by;
         let name = "t5364-dies.example:0";
         let limit = Duration::from_secs(20);
-        assert_eq!(by(name, limit, limit, |_| panic!("on purpose")).await, None);
-        assert_eq!(by(name, limit, limit, |_| Ok(vec![])).await, Some(vec![]));
+        assert_eq!(by(name, limit, |_| panic!("on purpose")).await, None);
+        assert_eq!(by(name, limit, |_| Ok(vec![])).await, Some(vec![]));
     }
 
     /// A lookup that never returns (a server that takes a question over TCP and says
-    /// nothing) does not leave the check without an answer for the life of the daemon.
+    /// nothing) does not leave the check without an answer for the life of the daemon,
+    /// nor a row of threads behind.
     #[cfg(feature = "overlay")]
     #[tokio::test]
     async fn a_lookup_that_never_returns_loses_its_place() {
-        use super::check::by;
+        use super::check::{KEPT, by};
         const SHORT: Duration = Duration::from_millis(100);
         const LONG: Duration = Duration::from_secs(20);
-        const NOW: Duration = Duration::ZERO;
+        const MINUTE: Duration = Duration::from_secs(60);
+        /// The clock goes on, and nobody waits for it.
+        async fn later(time: Duration) {
+            tokio::time::pause();
+            tokio::time::advance(time).await;
+            tokio::time::resume();
+        }
         let name = "t5364-never.example:0";
-        // A lookup that lasts until its sender goes, and that says when it is over.
+        // A lookup that lasts until `end` goes. It says when it is asked and over.
         let never = || {
             let (end, ended) = mpsc::channel::<()>();
-            let (gone, over) = tokio::sync::oneshot::channel::<()>();
+            let (began, asked) = oneshot::channel();
+            let (gone, over) = oneshot::channel::<()>();
             let ask = move |_: &str| {
                 let _gone = gone;
+                let _ = began.send(());
                 let _ = ended.recv();
                 Ok(vec![])
             };
-            (end, over, ask)
+            (end, asked, over, ask)
         };
 
-        let (end_first, first_over, first) = never();
-        assert_eq!(by(name, SHORT, LONG, first).await, None);
+        let (_end, asked, _over, ask) = never();
+        assert_eq!(by(name, SHORT, ask).await, None);
+        asked.await.unwrap();
         // While it may still end by itself, it is waited for.
-        assert_eq!(by(name, SHORT, LONG, |_| Ok(vec![])).await, None);
-        // Past its time the OS is asked anew, and its answer counts.
-        assert_eq!(by(name, LONG, NOW, |_| Ok(vec![])).await, Some(vec![]));
+        later(KEPT - MINUTE).await;
+        assert_eq!(by(name, SHORT, |_| Ok(vec![])).await, None);
+        // Then the OS is asked anew. That one hangs too, and is given twice the time.
+        later(MINUTE).await;
+        let (_end, asked, _over, ask) = never();
+        assert_eq!(by(name, SHORT, ask).await, None);
+        asked.await.expect("asked anew");
+        later(KEPT * 2 - MINUTE).await;
+        assert_eq!(by(name, SHORT, |_| Ok(vec![])).await, None);
+        later(MINUTE).await;
+        assert_eq!(by(name, LONG, |_| Ok(vec![])).await, Some(vec![]));
 
-        // One that lost its place and does end leaves the newer one's alone.
-        let (end_second, second_over, second) = never();
-        assert_eq!(by(name, SHORT, LONG, second).await, None);
-        let (end_third, _, third) = never();
-        assert_eq!(by(name, SHORT, NOW, third).await, None);
-        drop((end_first, end_second));
-        let _ = tokio::join!(first_over, second_over);
+        // That one ended by itself, so the next is given the usual time again. Its
+        // end, after it lost its place, leaves the newer one's alone.
+        let (end, asked, over, ask) = never();
+        assert_eq!(by(name, SHORT, ask).await, None);
+        asked.await.unwrap();
+        later(KEPT).await;
+        let (end_newer, asked, _over, ask) = never();
+        assert_eq!(by(name, SHORT, ask).await, None);
+        asked.await.expect("the usual time");
+        drop(end);
+        let _ = over.await;
         tokio::time::sleep(SHORT).await;
-        assert_eq!(by(name, SHORT, LONG, |_| Ok(vec![])).await, None);
-        drop(end_third);
-        assert_eq!(by(name, LONG, LONG, |_| Ok(vec![])).await, Some(vec![]));
+        assert_eq!(by(name, SHORT, |_| Ok(vec![])).await, None);
+        drop(end_newer);
+        assert_eq!(by(name, LONG, |_| Ok(vec![])).await, Some(vec![]));
     }
 }
