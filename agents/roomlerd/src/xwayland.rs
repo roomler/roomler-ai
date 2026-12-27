@@ -431,7 +431,7 @@ pub(crate) mod stand_in {
     }
 
     /// An X display that has no server: its number, and the socket.
-    fn display() -> (u32, UnixListener) {
+    pub(crate) fn display() -> (u32, UnixListener) {
         // An abstract name, which an X client tries first: it needs no file in
         // `/tmp/.X11-unix`, and it ends with the process. Five digits: this
         // session's other display has six, so it is no other test's.
@@ -540,10 +540,10 @@ pub(crate) mod stand_in {
 
     /// A process that `/proc` shows as the X server `name` of a display, until
     /// it is dropped.
-    struct Server(Child);
+    pub(crate) struct Server(Child);
 
     impl Server {
-        fn start(dir: &Path, name: &str, number: String) -> Self {
+        pub(crate) fn start(dir: &Path, name: &str, number: String) -> Self {
             // A shell under that name, which waits for its standard input.
             let program = dir.join(name);
             std::os::unix::fs::symlink("/bin/sh", &program).unwrap();

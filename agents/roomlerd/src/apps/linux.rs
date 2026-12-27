@@ -1080,6 +1080,60 @@ mod tests {
         }
     }
 
+    /// #5360 — the hello says whether Remote Apps work, and nobody asked it to
+    /// find out: on Wayland a display is tried only where its X server runs. In
+    /// a process of its own, a daemon with no `DISPLAY` whose logind has a
+    /// person at the screen.
+    #[cfg(any(feature = "enigo-input", feature = "scrap-capture"))]
+    #[test]
+    fn the_hello_tries_a_wayland_display_only_where_its_server_runs() {
+        use crate::xwayland::stand_in;
+        use std::os::unix::fs::PermissionsExt as _;
+        const CHILD: &str = "ROOMLERD_TEST_APPS_CHILD";
+        const ME: &str =
+            "apps::linux::tests::the_hello_tries_a_wayland_display_only_where_its_server_runs";
+        if std::env::var_os(CHILD).is_some() {
+            let why = crate::apps::availability_for(&Default::default()).err();
+            println!("the hello: {}.", why.map_or("ok", |why| why.code()));
+            return;
+        }
+        for (kind, runs, tries) in [
+            ("wayland", false, false),
+            ("wayland", true, true),
+            ("x11", false, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (number, _display) = stand_in::display();
+            let _server =
+                runs.then(|| stand_in::Server::start(dir.path(), "Xwayland", number.to_string()));
+            let loginctl = dir.path().join("loginctl");
+            let says = format!(
+                "#!/bin/sh\ncase $1 in\nlist-sessions) echo '2 1000 person seat0' ;;\n\
+                 show-session) printf \"Id=2\\nUser=$(/usr/bin/id -u)\\nName=$(/usr/bin/id -un)\\n\
+                 Class=user\\nActive=yes\\nType={kind}\\nDisplay=:{number}\\n\" ;;\nesac\n"
+            );
+            std::fs::write(&loginctl, says).unwrap();
+            let program = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&loginctl, program).unwrap();
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([ME, "--exact", "--nocapture", "--test-threads=1"])
+                .env_remove("DISPLAY")
+                .env("PATH", dir.path())
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(said.contains("the hello: "), "{said}");
+            // A try ends in another word here: only root may run a program as
+            // somebody, and there is no `wmctrl` in this `PATH`.
+            assert_eq!(
+                !said.contains("the hello: no_x_display."),
+                tries,
+                "{kind}, its X server runs: {runs}: {said}"
+            );
+        }
+    }
+
     #[test]
     fn no_session_keeps_the_sentence_and_never_probes() {
         let probes = RefCell::new(0u32);
