@@ -3077,7 +3077,7 @@ most 480 × 240 logical. On a Mac, since #3999, that screen is the one the point
 | Daemon panel | Size | Where |
 |---|---|---|
 | macOS | 480 × 240 pt | `agents/roomlerd/src/indicator/mac.rs:132`, `:809` |
-| X11 | 480 × 236 at the desktop's scale | `agents/roomlerd/src/indicator/x11.rs:90`, `:549` |
+| X11 | 480 × 236 at the desktop's scale | `agents/roomlerd/src/indicator/x11.rs:102`, `:628` |
 | Windows | 460 × 232 physical px, no larger in logical units | `agents/roomlerd/src/indicator/win.rs:135`, `:610` |
 
 The prompt opens in the middle of its screen. Where the middle comes within 16 of that

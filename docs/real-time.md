@@ -558,7 +558,7 @@ pod looks at those right after it, at its boot, before it listens, and each minu
 | A session closed within the last minute | Left: its pages may be on their way back |
 | An open session names no process, and was opened when a pod already ran that still runs, or may, or went less than a minute ago | Left: the person's socket may be on that pod |
 | None of these, and the room's media claim names a process that runs, or may | Left. A claim of a process that is gone does not count, nor one of the process that ran on this very pod before |
-| None of these and no such claim: a call that nobody joined, or an older client's session, of a pod that is gone | Ended, with `room:call_ended`, its stats record closed as `stale_reset` |
+| None of these and no such claim: a call that nobody joined, or an older client's session, of a pod that is gone | Ended, with `room:call_ended`, its stats record closed as `stale_reset`. The log line `calls nobody carries: ended` names the rooms' ids, 20 at most, and how many `more` there were |
 | Redis does not answer | All of these are left, with a warning. The next minute's run asks again, until Redis answers |
 | Somebody is back while the claims are read | Left: who holds the call is read again behind them. A person whose old session is still open is not counted anew, so the count, which the end compares, does not show them |
 
