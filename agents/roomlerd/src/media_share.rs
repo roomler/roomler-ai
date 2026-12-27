@@ -365,10 +365,11 @@ impl PipelineInner {
     }
 
     /// #5337, #5345 — `session` may be the owner's own page, loaded again while
-    /// the device still has its old session: until ICE reads the old viewer gone
-    /// (5 s) and the watchdog ends it (20 s more). It takes the pump over then,
+    /// the device still has its old session: for 25 to 30 s, until ICE has read
+    /// the old viewer gone and the watchdog ends it. It takes the pump over then,
     /// and its own open finds out what holds. So it is left to that, as it would
-    /// be with no pump to share.
+    /// be with no pump to share. A second window or device of the same person
+    /// reads the same.
     fn may_be_its_owner_again(&self, session: bson::oid::ObjectId) -> bool {
         self.owner
             .is_some_and(|owner| crate::media_pair_memory::PairFacts::one_viewer(owner, session))
@@ -382,6 +383,11 @@ impl PipelineInner {
     /// automatic `uinput`), so asked while the capture is opened again, the
     /// device answers for a desktop that nobody sees. Where the pump has said
     /// that there is no picture (FR-80), at once.
+    ///
+    /// ⚠️ On the capture stage and the encode stage (both off by default) the pump
+    /// sends the last picture again while the stage opens the capture again.
+    /// Before either is on by default, such a picture must not count as a joiner's
+    /// first one.
     fn whom_to_ask_for(&mut self) -> Vec<(bson::oid::ObjectId, bool)> {
         if !self.reach_told || !self.followers.iter().any(|f| f.reach_due) {
             return Vec::new();
@@ -400,12 +406,15 @@ impl PipelineInner {
     }
 
     /// #5337 — whether `session` still shares this pipeline's picture; if so,
-    /// whether the owner's own viewer is there to see it too.
+    /// whether the device can be asked for it as a second window now: the owner's
+    /// own viewer is there to see the picture too, and a picture goes out, or the
+    /// pump has said that there is none (as in [`Self::whom_to_ask_for`]).
     fn shares_with_a_viewer(&self, session: bson::oid::ObjectId) -> Option<bool> {
-        self.followers
-            .iter()
-            .any(|f| f.sink.session_id == session)
-            .then(|| a_notice_keeps_the_followers(self.owner_peer_state()))
+        let shares = self.followers.iter().any(|f| f.sink.session_id == session);
+        let quiet_ms = now_ms().saturating_sub(self.last_fan_out_ms);
+        let shown = quiet_ms < OWNER_WATCH_EVERY.as_millis() as u64
+            || matches!(self.notice, Some(OwnerNotice::Unavailable(_)));
+        shares.then(|| shown && a_notice_keeps_the_followers(self.owner_peer_state()))
     }
 }
 
@@ -425,8 +434,11 @@ const PIPELINE_STALE: Duration = Duration::from_secs(10);
 /// ([`PipelineInner::may_be_its_owner_again`]), is one before the device is
 /// asked about its input. By then ICE has read a viewer that is gone as such
 /// (5 s without an answer). If the owner's viewer is still there, these are two
-/// windows of one person. If not, this is read again after as long.
-const MAY_COME_BACK_FOR: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+/// windows of one person. If not, or if no picture goes out, this is read again
+/// after as long.
+const MAY_COME_BACK_FOR: Duration = Duration::from_secs(if cfg!(test) { 1 } else { AS_SHIPPED });
+const AS_SHIPPED: u64 = 10;
+const _: () = assert!(AS_SHIPPED > 5, "ICE has to read the old viewer gone first");
 
 /// #5077 — an owner that fanned out nothing for this long, with no notice told,
 /// is let go by its followers (one still full is spilled first, while another

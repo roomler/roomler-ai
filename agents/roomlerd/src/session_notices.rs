@@ -37,7 +37,9 @@ type ControlDc = Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>;
 /// The sessions whose media task runs. Weak: only the dispatcher keeps one.
 ///
 /// ⚠️ Lock order: a pipeline's lock, then this one, then a session's [`Told`],
-/// then the list of the `asking` marks. Nothing here waits, sends or asks the
+/// then the list of the `asking` marks. The map of the sessions' facts
+/// (`media_pair_memory::PairFacts`) is taken under a pipeline's lock too, and
+/// nothing is taken under it. Nothing here waits, sends or asks the
 /// desktop while it holds one of them. The one thing it starts under a `Told` is
 /// the task that sends an answer, so that a newer answer finds it to stop.
 static LIVE: LazyLock<Mutex<HashMap<ObjectId, Weak<State>>>> = LazyLock::new(Mutex::default);
@@ -177,16 +179,22 @@ pub(crate) fn sees_a_picture_of(session: ObjectId, arm: Option<CaptureArm>) {
 
 /// How far `session`'s input reaches. Its viewer is told once, and again only
 /// with another answer. One that reaches everything is told nothing: a page of
-/// today shows whatever it is told here as a warning.
+/// today shows whatever it is told here as a warning. An older answer that is
+/// still on its way then does not go out, and so was not told.
 pub(crate) fn input_reaches(session: ObjectId, reach: &InputReach) {
     let Some(state) = of(session) else {
         return;
     };
+    let mut told = state.told();
     if reach.reach == Reach::Full {
+        if let Some(older) = told.sending.take_if(|older| !older.is_finished()) {
+            older.abort();
+            told.reach = None;
+        }
+        drop(told);
         debug!(%session, reason = %reach.reason, "input: this session's input reaches the whole desktop");
         return;
     }
-    let mut told = state.told();
     if told.ended || told.reach.as_ref() == Some(reach) {
         return;
     }
