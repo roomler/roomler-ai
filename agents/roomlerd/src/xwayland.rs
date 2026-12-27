@@ -82,19 +82,17 @@ fn on_wayland(
 
 /// Whether a Wayland compositor listens in this account's runtime folder
 /// (`$XDG_RUNTIME_DIR/wayland-0`), read from the kernel's list of sockets: a
-/// file that a compositor left behind is not in it.
+/// file that a compositor left behind is not in it. Root has no such folder
+/// (`appdirs::own_folders`), so for a root daemon this says nothing.
 #[cfg(all(
     target_os = "linux",
     any(feature = "enigo-input", feature = "scrap-capture")
 ))]
 fn compositor_listens() -> bool {
-    let Some(dir) = std::env::var("XDG_RUNTIME_DIR")
-        .ok()
-        .filter(|dir| dir.starts_with('/'))
-    else {
+    let Some(dir) = roomler_node_core::appdirs::own_folders().and_then(|own| own.runtime) else {
         return false;
     };
-    let socket = format!(" {}/wayland-", dir.trim_end_matches('/'));
+    let socket = format!(" {}", dir.join("wayland-").display());
     std::fs::read_to_string("/proc/net/unix").is_ok_and(|all| all.contains(&socket))
 }
 
