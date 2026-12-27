@@ -226,6 +226,18 @@ impl<T: Clone + Send + 'static> OneInFlight<T> {
         drop(self.join_or_start(lookup));
     }
 
+    /// #3471 — how long the lookup running now has been out: `None` when none
+    /// runs. For whoever says in the log that one hangs.
+    #[cfg(all(any(target_os = "linux", windows), feature = "recording"))]
+    fn out_for(&self) -> Option<Duration> {
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|flight| flight.is_running())
+            .map(|flight| flight.began.elapsed())
+    }
+
     /// The lookup running now, when it began before `asked`.
     fn running_from_before(&self, asked: Instant) -> Option<Arc<Flight<T>>> {
         self.last
@@ -286,7 +298,7 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
 /// wait at all, over one [`OneInFlight`] (the module's rules). The daemon's
 /// are statics, so the methods take `&'static self`: the lookup's own thread
 /// stores what it answers.
-#[cfg(any(all(target_os = "linux", feature = "recording"), test))]
+#[cfg(any(all(any(target_os = "linux", windows), feature = "recording"), test))]
 pub(crate) struct Remembered<T> {
     /// How long an answer counts as current.
     window: Duration,
@@ -297,7 +309,7 @@ pub(crate) struct Remembered<T> {
     lookups: OneInFlight<T>,
 }
 
-#[cfg(any(all(target_os = "linux", feature = "recording"), test))]
+#[cfg(any(all(any(target_os = "linux", windows), feature = "recording"), test))]
 impl<T: Clone + Send + 'static> Remembered<T> {
     /// Lookups on a thread named `thread_name`, each answer current for
     /// `window`.
@@ -329,6 +341,7 @@ impl<T: Clone + Send + 'static> Remembered<T> {
 
     /// An answer from inside the window, or else the answer of a lookup that
     /// began at or after this call, within `wait` ([`OneInFlight::ask`]).
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) async fn current<F>(&'static self, wait: Duration, lookup: F) -> Asked<T>
     where
         F: FnOnce() -> T + Send + 'static,
@@ -348,6 +361,12 @@ impl<T: Clone + Send + 'static> Remembered<T> {
         F: FnOnce() -> T + Send + 'static,
     {
         self.lookups.ask(wait, self.storing(lookup)).await
+    }
+
+    /// [`OneInFlight::out_for`].
+    #[cfg(all(any(target_os = "linux", windows), feature = "recording"))]
+    pub(crate) fn out_for(&self) -> Option<Duration> {
+        self.lookups.out_for()
     }
 
     /// The stored answer and when its lookup began.

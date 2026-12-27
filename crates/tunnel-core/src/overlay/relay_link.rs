@@ -56,6 +56,11 @@ use crate::transport::relay::RelayConn;
 use roomler_ai_remote_control::signaling::{ClientMsg, IceServer, RelayStrategyWire};
 use roomler_ai_remote_control::worker_pick::pick_worker_fnv1a;
 
+/// #5312 — how long a regrade that is made beside `/derp` may take to get its relay
+/// link. Both ends begin on the same news, each at its next walk (every 30 s at the
+/// latest), and the end that owns the address waits 90 s to be met on it.
+const REGRADE_WINDOW: Duration = Duration::from_secs(120);
+
 /// Minimum spacing between break-before-make regrades OFF an established DERP
 /// link for the same peer (see [`RelayCoordinator::derp_regrade_due`]).
 ///
@@ -299,6 +304,12 @@ pub struct RelayCoordinator {
     /// WireGuard to a dead allocation forever (the rc.125→126 field failure).
     /// Each `endpoints` trickle carries every *current* value.
     advertised: HashMap<ObjectId, String>,
+    /// #5312 — [`forget`](Self::forget) took an address out of `advertised`, and the server has
+    /// not been told ([`send_owed_list`](Self::send_owed_list)).
+    list_owed: bool,
+    /// A cell's relay, in place of the socket of a single-relay dialer.
+    #[cfg(test)]
+    pub(super) dials_from: Option<Arc<dyn RelayConn>>,
     /// rc.135 — this node's DIRECT LAN endpoints (from `setup_direct`). The
     /// server REPLACES a node's stored endpoints on each `rc:overlay.endpoints`
     /// trickle, so the trickle MUST re-include the LAN endpoints or they're
@@ -466,6 +477,8 @@ pub struct RelayCoordinator {
     /// never consumed, so it can enforce the absolute minimum spacing even when
     /// fresh evidence waives the backoff.
     derp_regrade_fired_at: HashMap<ObjectId, Instant>,
+    /// #5312 — a peer whose regrade is being made beside its `/derp` link, and since when.
+    regrading: HashMap<ObjectId, Instant>,
     /// U1 — one-shot context for the NEXT [`request`](Self::request) per
     /// peer: which relay flavour is being replaced + why it died. Stamped by
     /// the health sweep's teardown just before its re-request; consumed on
@@ -585,6 +598,9 @@ impl RelayCoordinator {
             pending: HashMap::new(),
             allocated: HashMap::new(),
             advertised: HashMap::new(),
+            list_owed: false,
+            #[cfg(test)]
+            dials_from: None,
             lan_endpoints,
             coturn_ips: Vec::new(),
             my_public_key,
@@ -625,6 +641,7 @@ impl RelayCoordinator {
             derp_regrade_strikes: HashMap::new(),
             derp_regrade_inputs: HashMap::new(),
             derp_regrade_fired_at: HashMap::new(),
+            regrading: HashMap::new(),
             refresh_ctx: HashMap::new(),
             death_streaks: HashMap::new(),
             derp_mux_failed: false,
@@ -999,6 +1016,104 @@ impl RelayCoordinator {
             .or(self.derp_mux.as_ref())
     }
 
+    /// #5312 — is the `/derp` socket that serves `node_id` up?
+    pub fn derp_is_up(&self, node_id: &ObjectId) -> bool {
+        self.mux_for(node_id).is_some_and(|m| m.is_alive())
+    }
+
+    /// #5312 — nobody answered on the relay link that was tried beside the pair's `/derp`
+    /// link, so the pair rests there, as one whose TURN carrier followed its peer back to
+    /// `/derp` always has. The address this end advertised for it goes with the
+    /// allocation, and out of the server's list at the next tick
+    /// ([`send_owed_list`](Self::send_owed_list)): a peer that dials it meets nobody. A
+    /// peer that is being coordinated anew keeps what it has.
+    ///
+    /// A regrade that ended so leaves the pair as it found it, established on `/derp`. One
+    /// that failed books the `strike` of an overruled one, and why: the next needs a reason.
+    pub fn beside_lost(&mut self, node_id: &ObjectId, strike: Option<&'static str>) {
+        if self.is_regrading(node_id) {
+            self.forget(node_id);
+            self.roles.insert(*node_id, RelayStrategy::Derp);
+            if let Some(why) = strike {
+                self.note_regrade_overruled(node_id, Instant::now(), why);
+            }
+        } else if !self.is_tracking(node_id) {
+            self.forget(node_id);
+        }
+    }
+
+    /// The pair's relay could not be had: the allocation failed, or the bind at an org
+    /// relay. Its coordination is dropped, and the walk asks again: for a peer without a
+    /// carrier, and (#5312) for a regrade, within its window.
+    pub fn relay_failed(&mut self, node_id: &ObjectId) {
+        let regrading = self.regrading.get(node_id).copied();
+        self.forget(node_id);
+        if let Some(since) = regrading {
+            self.regrading.insert(*node_id, since);
+        }
+    }
+
+    /// #5312 — is a regrade of this peer being made beside its `/derp` link?
+    pub fn is_regrading(&self, node_id: &ObjectId) -> bool {
+        self.regrading.contains_key(node_id)
+    }
+
+    /// #5312 — a direct path is tried, and the walk does not look at the regrade meanwhile:
+    /// its time begins again.
+    pub fn regrade_waits(&mut self, node_id: &ObjectId, now: Instant) {
+        if let Some(since) = self.regrading.get_mut(node_id) {
+            *since = now;
+        }
+    }
+
+    /// #5312 — the pair left `/derp`: its regrade held, until something overrules it.
+    pub fn regrade_done(&mut self, node_id: &ObjectId) {
+        self.regrading.remove(node_id);
+    }
+
+    /// #5312 — a regrade that [`derp_regrade_due`](Self::derp_regrade_due) allowed begins:
+    /// the pair is coordinated as a new one is, and its `/derp` link is not touched. The
+    /// link comes at once for a dialer whose anchor has its address out already.
+    pub async fn begin_regrade(
+        &mut self,
+        node_id: ObjectId,
+        peer: &PeerConfig,
+        since: Instant,
+    ) -> Option<ReadyLink> {
+        self.forget(&node_id);
+        self.regrading.insert(node_id, since);
+        self.request(node_id, peer.clone()).await;
+        self.maybe_complete(node_id, peer)
+    }
+
+    /// #5312 — a running regrade, seen from the walk: its link, if it is there now. `Err`:
+    /// it is over, and why.
+    pub async fn regrade_look(
+        &mut self,
+        node_id: ObjectId,
+        peer: &PeerConfig,
+        now: Instant,
+    ) -> Result<Option<ReadyLink>, &'static str> {
+        let Some(&since) = self.regrading.get(&node_id) else {
+            return Ok(None);
+        };
+        if self.strategy_is_derp(&node_id, peer) {
+            self.beside_lost(&node_id, None);
+            return Err("/derp is the pair's best tier again");
+        }
+        if now.saturating_duration_since(since) >= REGRADE_WINDOW {
+            let why = "no relay link in its time";
+            self.beside_lost(&node_id, Some(why));
+            return Err(why);
+        }
+        let link = self.maybe_complete(node_id, peer);
+        if link.is_none() && !self.is_tracking(&node_id) {
+            // Its role changed, or its grant was lost: once more, in the same window.
+            return Ok(self.begin_regrade(node_id, peer, since).await);
+        }
+        Ok(link)
+    }
+
     /// P7 — is `node_id` currently force-pinned to DERP (unexpired pin)?
     fn forced_derp_active(&self, node_id: &ObjectId) -> bool {
         self.forced_derp_until
@@ -1076,7 +1191,7 @@ impl RelayCoordinator {
         );
         // If this pin lands right after WE moved the pair off DERP, the churn
         // it is reacting to is ours — back off before trying that again.
-        self.note_regrade_overruled(&node_id, Instant::now());
+        self.note_regrade_overruled(&node_id, Instant::now(), "the server's pin");
         let peer_cfg = if let Some(pp) = self.pending.remove(&node_id) {
             Some(pp.peer)
         } else if let Some(p) = self.dialing.remove(&node_id) {
@@ -1364,7 +1479,7 @@ impl RelayCoordinator {
             return false;
         }
         self.too_small_until.insert(node_id, now + TOO_SMALL_HOLD);
-        self.note_regrade_overruled(&node_id, now);
+        self.note_regrade_overruled(&node_id, now, "the path is too small for TURN");
         true
     }
 
@@ -1611,10 +1726,11 @@ impl RelayCoordinator {
     /// server's DERP stamp both fall through, and the regrade's relay request
     /// carries the `derp_mux_failed` that lets the server let go of the pair.
     ///
-    /// ⚠️ The regrade is **break-before-make** (same as the P7 force-DERP
-    /// teardown/rebuild it mirrors): the caller drops a WORKING carrier to
-    /// rebuild it on the new tier. Hence the cooldown, and hence the caller's
-    /// requirement that no direct probe be in flight — a pair that oscillates
+    /// ⚠️ The regrade was **break-before-make** (same as the P7 force-DERP
+    /// teardown/rebuild it mirrors), and still is with `OVERLAY_RELAY_MBB=0`: the
+    /// caller drops a WORKING carrier to rebuild it on the new tier. #5312 makes it
+    /// beside that carrier, and it costs an allocation. Hence the cooldown, and hence
+    /// the caller's requirement that no direct probe be in flight — a pair that oscillates
     /// must cost at most one disturbance per [`DERP_REGRADE_COOLDOWN`].
     pub fn derp_regrade_due(
         &mut self,
@@ -1707,7 +1823,7 @@ impl RelayCoordinator {
     ///
     /// Called from [`force_derp`](Self::force_derp), which is the only place a
     /// pin is applied; a pin for a peer we did NOT just regrade is left alone.
-    fn note_regrade_overruled(&mut self, node_id: &ObjectId, now: Instant) {
+    fn note_regrade_overruled(&mut self, node_id: &ObjectId, now: Instant, why: &'static str) {
         if self
             .derp_regrade_last
             .get(node_id)
@@ -1725,8 +1841,8 @@ impl RelayCoordinator {
         let strikes = *strikes;
         self.derp_regrade_at.insert(*node_id, now + wait);
         info!(
-            peer = %node_id, strikes, backoff_s = wait.as_secs(),
-            "overlay relay: our DERP regrade was overruled (the server's pin, or a path too small for TURN) — backing off before retrying this pair"
+            peer = %node_id, strikes, backoff_s = wait.as_secs(), why,
+            "overlay relay: our DERP regrade was overruled — backing off before retrying this pair"
         );
     }
 
@@ -1756,6 +1872,30 @@ impl RelayCoordinator {
         let mut eps = self.lan_endpoints.clone();
         eps.extend(self.advertised.values().cloned());
         eps
+    }
+
+    /// The same, for a re-join, which tells the server all of it.
+    pub(crate) fn rejoin_endpoints(&mut self) -> Vec<String> {
+        self.list_owed = false;
+        self.all_endpoints()
+    }
+
+    async fn send_list(&mut self) {
+        let candidates = self.all_endpoints();
+        let sent = self.outbound.send(ClientMsg::OverlayEndpoints {
+            candidates,
+            relay_for: Vec::new(),
+        });
+        self.list_owed &= sent.await.is_err();
+    }
+
+    /// #5312 — on the 5 s tick: one list for all the tries that ended since the last one,
+    /// and none where the server has it already. A peer that walks for it starts nothing:
+    /// the list is no reason for a regrade ([`strategy_fingerprint`]).
+    pub async fn send_owed_list(&mut self) {
+        if self.list_owed {
+            self.send_list().await;
+        }
     }
 
     /// Already coordinating a link to this peer (pending, allocated, or a
@@ -1921,12 +2061,7 @@ impl RelayCoordinator {
                 info!(peer = %node_id, %own,
                       "overlay relay: warm leg committed as the anchor allocation (no round-trips)");
                 self.advertised.insert(node_id, own.to_string());
-                let _ = self
-                    .outbound
-                    .send(ClientMsg::OverlayEndpoints {
-                        candidates: self.all_endpoints(),
-                    })
-                    .await;
+                self.send_list().await;
             }
             // Straight into `allocated` — NOT via `commit_alloc`, whose
             // `try_build` would hand the ReadyLink back to US; every call
@@ -2010,12 +2145,7 @@ impl RelayCoordinator {
             // `advertised` field doc. A peer reads `endpoints[0]`, so a stale
             // relay must never outlive its allocation here.
             self.advertised.insert(node_id, own.to_string());
-            let _ = self
-                .outbound
-                .send(ClientMsg::OverlayEndpoints {
-                    candidates: self.all_endpoints(),
-                })
-                .await;
+            self.send_list().await;
         }
         self.pending.remove(&node_id);
         self.allocated.insert(node_id, Allocated { conn, peer });
@@ -2248,6 +2378,35 @@ impl RelayCoordinator {
             node_id,
             rotate,
         )?;
+        let (conn, src_ip) = self.dial_socket(r)?;
+        let carrier = Carrier::relay(conn.clone(), r);
+        let link = ReadyLink {
+            node_id: *node_id,
+            public_key: peer.public_key,
+            overlay_ip: peer.overlay_ip,
+            carrier,
+            relay_parts: Some((conn, r)),
+            extra_permission_targets: Vec::new(),
+            supports_quic: peer.supports_quic,
+            single_relay: Some(false),
+            relay_kind: RelayKind::Turn,
+            subnets: peer.subnets.clone(),
+        };
+        self.dialing.remove(node_id);
+        // A2 — a dialer link supersedes the birth floor.
+        self.floored.remove(node_id);
+        info!(peer = %node_id, %r, ?src_ip,
+              "overlay relay: single-relay dialer link ready (raw → anchor R)");
+        Some(link)
+    }
+
+    /// The socket a single-relay dialer dials the anchor's `r` from, and the address the OS
+    /// sends from there.
+    fn dial_socket(&self, r: SocketAddr) -> Option<(Arc<dyn RelayConn>, Option<IpAddr>)> {
+        #[cfg(test)]
+        if let Some(conn) = &self.dials_from {
+            return Some((conn.clone(), None));
+        }
         // Fresh raw socket, NO TURN allocation. Bind via std (sync) then adopt
         // into the tokio reactor without awaiting, so this stays on the sync
         // build path (`maybe_complete` is not async).
@@ -2272,25 +2431,7 @@ impl RelayCoordinator {
                 p.local_addr().ok()
             })
             .map(|a| a.ip());
-        let carrier = Carrier::relay(conn.clone(), r);
-        let link = ReadyLink {
-            node_id: *node_id,
-            public_key: peer.public_key,
-            overlay_ip: peer.overlay_ip,
-            carrier,
-            relay_parts: Some((conn, r)),
-            extra_permission_targets: Vec::new(),
-            supports_quic: peer.supports_quic,
-            single_relay: Some(false),
-            relay_kind: RelayKind::Turn,
-            subnets: peer.subnets.clone(),
-        };
-        self.dialing.remove(node_id);
-        // A2 — a dialer link supersedes the birth floor.
-        self.floored.remove(node_id);
-        info!(peer = %node_id, %r, ?src_ip,
-              "overlay relay: single-relay dialer link ready (raw → anchor R)");
-        Some(link)
+        Some((conn, src_ip))
     }
 
     /// Phase D (DERP) build: we hold NO allocation. Vend a per-peer
@@ -2414,7 +2555,7 @@ impl RelayCoordinator {
         self.org_peers.remove(peer);
         self.org_jobs.retain(|j| j.node_id != *peer);
         if self.roles.get(peer) == Some(&RelayStrategy::OrgRelay) {
-            self.forget(peer);
+            self.relay_failed(peer);
         }
     }
 
@@ -2683,16 +2824,18 @@ impl RelayCoordinator {
     /// (`wg.remove_peer`) and the underlying allocation closes, we stop
     /// advertising that now-dead address. Without this the next
     /// `OverlayEndpoints` trickle still carries the stale relay and a
-    /// re-joining peer dials it (the rc.125 accumulation bug).
+    /// re-joining peer dials it (the rc.125 accumulation bug). The server hears of it
+    /// at the next tick at the latest ([`send_owed_list`](Self::send_owed_list)).
     pub fn forget(&mut self, node_id: &ObjectId) {
         self.pending.remove(node_id);
         self.allocated.remove(node_id);
-        self.advertised.remove(node_id);
+        self.list_owed |= self.advertised.remove(node_id).is_some();
         self.dialing.remove(node_id);
         self.derping.remove(node_id);
         self.floored.remove(node_id);
         self.roles.remove(node_id);
         self.org_binding.remove(node_id);
+        self.regrading.remove(node_id);
         self.org_jobs.retain(|j| j.node_id != *node_id);
         // C4 stage 2 (PR-B) — release the single-pair warm commit. If the leg
         // itself is still alive (its probes decide that, not this pair's
@@ -3437,7 +3580,7 @@ mod tests {
             rx.try_recv(),
             Ok(ClientMsg::OverlayRelayRequest { peer_node_id, .. }) if peer_node_id == node
         ));
-        let Ok(ClientMsg::OverlayEndpoints { candidates }) = rx.try_recv() else {
+        let Ok(ClientMsg::OverlayEndpoints { candidates, .. }) = rx.try_recv() else {
             panic!("expected the endpoints trickle carrying the warm leg");
         };
         assert!(candidates.contains(&"5.9.157.221:12795".to_string()));
@@ -3597,6 +3740,70 @@ mod tests {
             .or_else(|| parsed.iter().find(|s| !is_lan_addr(s.ip())))
             .copied();
         assert!(dst.is_none());
+    }
+
+    /// #5312 — an anchor with many peers after a restart: the addresses of the tries that
+    /// ended since the last tick leave the server's list together, and a tick with nothing
+    /// new sends none.
+    #[tokio::test]
+    async fn tries_that_ended_leave_the_list_together() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let lan = vec!["192.168.68.5:51820".to_string()];
+        let mut c = RelayCoordinator::new(tx, [0u8; 32], true, lan.clone(), None);
+        let peers: Vec<ObjectId> = (0..40).map(|_| ObjectId::new()).collect();
+        for (i, p) in peers.iter().enumerate() {
+            c.advertised
+                .insert(*p, format!("203.0.113.1:{}", 50_000 + i));
+        }
+        c.send_owed_list().await;
+        for ended in peers.chunks(20) {
+            ended.iter().for_each(|p| c.beside_lost(p, None));
+            for _ in 0..3 {
+                c.send_owed_list().await;
+            }
+        }
+        let mut told = Vec::new();
+        while let Ok(ClientMsg::OverlayEndpoints { candidates, .. }) = rx.try_recv() {
+            told.push(candidates.len());
+        }
+        assert_eq!(told, [21, 1], "one a tick");
+        // So does the address of a pair that lost its link, whatever took that.
+        c.advertised.insert(peers[0], "203.0.113.1:50000".into());
+        c.forget(&peers[0]);
+        c.send_owed_list().await;
+        let told = rx.try_recv();
+        assert!(
+            matches!(told, Ok(ClientMsg::OverlayEndpoints { candidates, .. }) if candidates == lan)
+        );
+        // One without an address changes nothing, and a re-join tells the server itself.
+        c.beside_lost(&peers[0], None);
+        c.send_owed_list().await;
+        c.advertised.insert(peers[0], "203.0.113.1:50000".into());
+        c.beside_lost(&peers[0], None);
+        assert_eq!(c.rejoin_endpoints(), lan);
+        c.send_owed_list().await;
+        assert!(rx.try_recv().is_err());
+        // Without a session it stays owed.
+        drop(rx);
+        c.advertised.insert(peers[0], "203.0.113.1:50000".into());
+        c.beside_lost(&peers[0], None);
+        c.send_owed_list().await;
+        assert!(c.list_owed);
+    }
+
+    /// #5312 — a regrade that was to use an org relay which goes keeps its time, and asks
+    /// again within it.
+    #[test]
+    fn an_org_relay_that_goes_does_not_end_the_regrade() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let mut c = RelayCoordinator::new(tx, [0u8; 32], true, vec![], None);
+        let (node, since) = (ObjectId::new(), Instant::now());
+        c.regrading.insert(node, since);
+        c.roles.insert(node, RelayStrategy::OrgRelay);
+        c.org_binding.insert(node);
+        c.org_bind_failed(&node);
+        assert!(!c.is_tracking(&node), "it is asked for anew");
+        assert_eq!(c.regrading.get(&node), Some(&since));
     }
 
     #[test]
@@ -4059,7 +4266,7 @@ mod tests {
         assert!(c.derp_regrade_due(&nid, &udp_ok, t0), "first regrade fires");
 
         // ~3 min later the server pins the pair — that is our churn.
-        c.note_regrade_overruled(&nid, t0 + Duration::from_secs(180));
+        c.note_regrade_overruled(&nid, t0 + Duration::from_secs(180), "a cell");
         assert_eq!(c.derp_regrade_strikes.get(&nid), Some(&1));
 
         // The pin lapses at +1800 s. Pre-fix the regrade re-fired here.
@@ -4083,7 +4290,7 @@ mod tests {
         // ceiling re-arms. Same `moved` config as the last fire, so the
         // evidence gate is neutral and the gating alone is under test.
         let t2 = t0 + Duration::from_secs(180 + 2_400);
-        c.note_regrade_overruled(&nid, t2 + Duration::from_secs(180));
+        c.note_regrade_overruled(&nid, t2 + Duration::from_secs(180), "a cell");
         assert_eq!(c.derp_regrade_strikes.get(&nid), Some(&2));
         c.roles.insert(nid, RelayStrategy::Derp);
         assert!(!c.derp_regrade_due(&nid, &moved, t2 + Duration::from_secs(2_400)));
@@ -4119,11 +4326,11 @@ mod tests {
 
         // Two overruled regrades put the peer deep into the backoff.
         assert!(c.derp_regrade_due(&nid, &ep(1), t0));
-        c.note_regrade_overruled(&nid, t0 + Duration::from_secs(120));
+        c.note_regrade_overruled(&nid, t0 + Duration::from_secs(120), "a cell");
         c.roles.insert(nid, RelayStrategy::Derp);
         let t1 = t0 + Duration::from_secs(3_000);
         assert!(c.derp_regrade_due(&nid, &ep(2), t1));
-        c.note_regrade_overruled(&nid, t1 + Duration::from_secs(120));
+        c.note_regrade_overruled(&nid, t1 + Duration::from_secs(120), "a cell");
         assert_eq!(c.derp_regrade_strikes.get(&nid), Some(&2));
 
         // The next regrade is NOT overruled — it survives the window.
@@ -4163,7 +4370,7 @@ mod tests {
         let t0 = Instant::now();
 
         assert!(c.derp_regrade_due(&nid, &peer, t0));
-        c.note_regrade_overruled(&nid, t0 + Duration::from_secs(120));
+        c.note_regrade_overruled(&nid, t0 + Duration::from_secs(120), "a cell");
 
         // Backoff elapsed, inputs IDENTICAL ⇒ still refused. Pre-fix this
         // fired and produced the repeat.
@@ -4204,7 +4411,7 @@ mod tests {
         c.roles.insert(nid, RelayStrategy::Derp);
         let t0 = Instant::now();
         assert!(c.derp_regrade_due(&nid, &peer, t0));
-        c.note_regrade_overruled(&nid, t0 + Duration::from_secs(120));
+        c.note_regrade_overruled(&nid, t0 + Duration::from_secs(120), "a cell");
 
         // Unchanged inputs inside the ceiling ⇒ gated (the baseline).
         c.roles.insert(nid, RelayStrategy::Derp);
@@ -4223,7 +4430,7 @@ mod tests {
         );
 
         // Our OWN measured bit flipping is evidence too.
-        c.note_regrade_overruled(&nid, t0 + Duration::from_secs(3_200));
+        c.note_regrade_overruled(&nid, t0 + Duration::from_secs(3_200), "a cell");
         c.roles.insert(nid, RelayStrategy::Derp);
         assert!(!c.derp_regrade_due(&nid, &measured, t0 + Duration::from_secs(6_000)));
         c.set_relay_band_udp(Some(true));
@@ -4254,7 +4461,7 @@ mod tests {
         c.roles.insert(nid, RelayStrategy::Derp);
         let t0 = Instant::now();
         assert!(c.derp_regrade_due(&nid, &peer, t0));
-        c.note_regrade_overruled(&nid, t0 + Duration::from_secs(120));
+        c.note_regrade_overruled(&nid, t0 + Duration::from_secs(120), "a cell");
 
         // The peer re-NATs to a different mapping — that IS new information.
         let moved = PeerConfig {
@@ -4272,7 +4479,7 @@ mod tests {
             srflx_endpoints: vec!["198.51.100.7:51000".into()],
             ..moved.clone()
         };
-        c.note_regrade_overruled(&nid, t0 + Duration::from_secs(1_000));
+        c.note_regrade_overruled(&nid, t0 + Duration::from_secs(1_000), "a cell");
         c.roles.insert(nid, RelayStrategy::Derp);
         assert!(!c.derp_regrade_due(&nid, &reordered, t0 + Duration::from_secs(4_000)));
     }
@@ -4316,12 +4523,16 @@ mod tests {
         let nid = test_nid();
         let mut c = RelayCoordinator::new(tx, [0x00u8; 32], false, vec![], Some(mux));
         // Never regraded at all.
-        c.note_regrade_overruled(&nid, Instant::now());
+        c.note_regrade_overruled(&nid, Instant::now(), "a cell");
         assert!(!c.derp_regrade_strikes.contains_key(&nid));
         // Regraded, but far outside the attribution window.
         let t0 = Instant::now();
         c.derp_regrade_last.insert(nid, t0);
-        c.note_regrade_overruled(&nid, t0 + REGRADE_OVERRULE_WINDOW + Duration::from_secs(1));
+        c.note_regrade_overruled(
+            &nid,
+            t0 + REGRADE_OVERRULE_WINDOW + Duration::from_secs(1),
+            "a cell",
+        );
         assert!(!c.derp_regrade_strikes.contains_key(&nid));
     }
 

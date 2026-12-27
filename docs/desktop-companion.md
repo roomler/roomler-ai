@@ -544,7 +544,7 @@ flowchart TD
 ```
 
 - **The same code decides both.** `shape_full_netmap`
-  (`crates/modules/network/src/overlay.rs:3192`) was extracted from the overlay join and is
+  (`crates/modules/network/src/overlay.rs:3304`) was extracted from the overlay join and is
   what the join itself now calls, so the list can never show a peer the netmap withholds:
   ACL `off` / `warn` list every live node, `enforce` only the shaped set.
 - ⚠️ **The device's node is found before any ACL read.** Loading the ACL can create the
@@ -1868,7 +1868,7 @@ Every caller of the portal's session helper takes the walk through `helper_sessi
 blocking threads: the capture, the portal probe, the audio, keep busy, FR-95's notification
 probe, the notification prompt and the being-viewed notice (FR-93 P6g). So does the recorder's
 launch (`session_of`,
-[`recording/launch.rs:1827`](../agents/roomlerd/src/recording/launch.rs#L1827)). A walk out of
+[`recording/launch.rs:2213`](../agents/roomlerd/src/recording/launch.rs#L2213)). A walk out of
 time is `SpawnError::Other` with the reason for the helper's callers (so the capture says the
 session is not known, the audio is a `backend_error`, keep busy a spawn error), and an error
 naming the uid for the recorder. logind's own answer keeps its words and its kind
@@ -3077,7 +3077,7 @@ most 480 × 240 logical. On a Mac, since #3999, that screen is the one the point
 | Daemon panel | Size | Where |
 |---|---|---|
 | macOS | 480 × 240 pt | `agents/roomlerd/src/indicator/mac.rs:132`, `:809` |
-| X11 | 480 × 236 at the desktop's scale | `agents/roomlerd/src/indicator/x11.rs:67`, `:300` |
+| X11 | 480 × 236 at the desktop's scale | `agents/roomlerd/src/indicator/x11.rs:90`, `:549` |
 | Windows | 460 × 232 physical px, no larger in logical units | `agents/roomlerd/src/indicator/win.rs:135`, `:610` |
 
 The prompt opens in the middle of its screen. Where the middle comes within 16 of that
