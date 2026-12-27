@@ -1227,11 +1227,16 @@ mod tests {
     }
 
     /// The peer answered on the new link and went back to `/derp`, as an older release does
-    /// on a frame that was still on its way. This end finds out by asking, and follows. (One
-    /// that has just been answered asks again after 5 s only, [`DERP_FOLLOW_COOLDOWN`].)
+    /// on a frame that was still on its way. This end finds out by asking, and follows. The
+    /// peer's first question on the relay was still to come, and does not come any more: this
+    /// end would take it for the wish to be there, and ask again after 5 s to 10 s only
+    /// ([`DERP_FOLLOW_COOLDOWN`]).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_peer_that_went_back_is_followed_back() {
         let mut t = fresh_on_the_relay().await;
+        // This end did not have to ask yet, so it goes by an answer.
+        let nid = t.ends[0].nid;
+        t.ends[0].by_node.get_mut(&nid).unwrap().follow_stayed = None;
         let back = &mut t.ends[1];
         let cfg = peer_config_from_netmap(&back.peers[&back.nid]).unwrap();
         let link = back.relay.as_mut().unwrap();

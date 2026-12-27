@@ -1693,7 +1693,7 @@ sequenceDiagram
     B->>A: data
 ```
 
-What each initiation gets (`process_inbound`, `wg.rs:2713-2776`):
+What each initiation gets (`process_inbound`, `wg.rs:2720-2783`):
 
 | Initiation | B's `Tunn` | The shadow | The working session |
 |---|---|---|---|

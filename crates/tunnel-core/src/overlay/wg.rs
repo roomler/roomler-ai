@@ -1176,7 +1176,11 @@ impl Drop for Peer {
 /// Send one handshake initiation for `tunn` over `carrier`, `after` from now
 /// (zero: at once). rc.211 — the bytes are formatted under the session lock
 /// and sent once it is released, the same split as the timer tasks.
-fn spawn_initiation(tunn: Arc<Mutex<Tunn>>, carrier: Arc<Carrier>, after: Duration) {
+fn spawn_initiation(
+    tunn: Arc<Mutex<Tunn>>,
+    carrier: Arc<Carrier>,
+    after: Duration,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         if !after.is_zero() {
             tokio::time::sleep(after).await;
@@ -1192,7 +1196,7 @@ fn spawn_initiation(tunn: Arc<Mutex<Tunn>>, carrier: Arc<Carrier>, after: Durati
         if let Some(b) = out {
             let _ = carrier.send(&b).await;
         }
-    });
+    })
 }
 
 /// rc.134/143 — shared-routes demux for N direct-LAN peers. One UDP socket
@@ -1845,10 +1849,13 @@ impl WgDevice {
         initiate_after: Duration,
     ) {
         self.drop_direct_probe(&peer_public).await;
-        let peer = self.build_carrier_session(peer_public, overlay_ip, carrier.clone());
-        let tunn = peer.tunn.clone();
+        let mut peer = self.build_carrier_session(peer_public, overlay_ip, carrier.clone());
+        // #5312 — one of the session's own tasks: it waits as long as the session is on trial
+        // or in use, and ends with it. Sent for one that was dropped or replaced, it would say
+        // that this end wants to be on that carrier, and the peer goes by that (`follow.rs`).
+        peer.tasks
+            .push(spawn_initiation(peer.tunn.clone(), carrier, initiate_after));
         self.insert_probe(peer_public, peer);
-        spawn_initiation(tunn, carrier, initiate_after);
     }
 
     /// #2952 — the wake every probe's handshake latch fires
@@ -3808,6 +3815,48 @@ mod tests {
         assert_eq!(dev.probe_count(), 0);
     }
 
+    /// #5312 — an initiation that waits goes out for the session it was made for, on trial
+    /// or in use. For one that was dropped or replaced in the meantime nothing goes out. The
+    /// same for a device with sockets of its own and for one on a shared plane.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_initiation_that_waits_is_not_sent_for_a_session_that_is_gone() {
+        const WAITS: Duration = Duration::from_millis(400);
+        async fn sent(what: &str, shared: bool) -> u64 {
+            let (us, peer) = (WgKeypair::generate(), WgKeypair::generate());
+            let (mut dev, _rx) = WgDevice::new(us.secret.clone());
+            if shared {
+                let plane = crate::overlay::carrier_plane::CarrierPlane::new();
+                dev.set_plane(plane.attach(dev.plane_hooks()));
+            }
+            let (pk, ip) = (peer.public.to_bytes(), Ipv4Addr::new(100, 64, 0, 4));
+            let dst = SocketAddr::from(([127, 0, 0, 1], 11));
+            let relay = Arc::new(CountsSent::default());
+            dev.start_relay_probe(pk, ip, Carrier::relay(relay.clone(), dst), WAITS)
+                .await;
+            if what == "dropped" {
+                dev.drop_direct_probe(&pk).await;
+            }
+            if what == "in use" || what == "replaced" {
+                dev.test_latch_probe_handshake_done(&pk);
+                assert!(dev.promote_direct_probe(&pk));
+            }
+            if what == "replaced" {
+                dev.add_peer(pk, ip, Carrier::relay(Arc::new(OkRelay), dst), false);
+            }
+            tokio::time::sleep(WAITS * 3).await;
+            relay.0.load(Ordering::Relaxed)
+        }
+        for shared in [false, true] {
+            let all = tokio::join!(
+                sent("on trial", shared),
+                sent("in use", shared),
+                sent("dropped", shared),
+                sent("replaced", shared)
+            );
+            assert_eq!(all, (1, 1, 0, 0), "on a shared plane: {shared}");
+        }
+    }
+
     /// P1 (S6) — the shared send half must track every routing mutation:
     /// add routes, promote swaps the pump's view to the probe's carrier
     /// atomically, remove unroutes. Observed from the OUTSIDE via a
@@ -5155,6 +5204,23 @@ mod tests {
     #[async_trait::async_trait]
     impl RelayConn for OkRelay {
         async fn send_to(&self, buf: &[u8], _dst: SocketAddr) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+        async fn recv_from(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            std::future::pending().await
+        }
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok("127.0.0.1:0".parse().unwrap())
+        }
+    }
+
+    /// [`OkRelay`], and how many packets it was given.
+    #[derive(Default)]
+    struct CountsSent(AtomicU64);
+    #[async_trait::async_trait]
+    impl RelayConn for CountsSent {
+        async fn send_to(&self, buf: &[u8], _dst: SocketAddr) -> io::Result<usize> {
+            self.0.fetch_add(1, Ordering::Relaxed);
             Ok(buf.len())
         }
         async fn recv_from(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
