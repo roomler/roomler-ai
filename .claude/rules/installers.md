@@ -248,6 +248,7 @@ paths:
 - Never `CREATE_NEW_PROCESS_GROUP` (it turns Ctrl+C off for the watcher) and never a console handler that answers TRUE (it keeps the watcher through every event): the installer must still be able to stop it.
 - Never `DETACHED_PROCESS`: a console tool the watcher runs without `CREATE_NO_WINDOW` of its own would open a window on the signed-in desktop (`run_recovery_cmd`'s `taskkill` has had one since FR-169; a future spawn may not).
 - Its handler only notes the stop in `last-install.json`, waiting at most 200 ms for the record (`console_event_answer`, `agents/roomlerd/src/post_install.rs`). `docs/update-outcome.md` §3.
+- After a failed per-user install no daemon counts as up while the updater runs (#5362).
 
 ⚠️ **The watcher's copy is made before the attempt marker and the installer, and the watcher starts after the installer.** Our program never waits for another program that has a file open (`crates/no-wait/src/lib.rs`, `docs/update-outcome.md` §3).
 - An update begins with its copy or not at all, and the loop looks again (`spawn_update_with_watch`). The rollback goes on (`spawn_installer_with_watch`): its one try is marked as used before it gets there. `each_caller_of_the_two_installs_asks_for_its_own` reads who calls which.

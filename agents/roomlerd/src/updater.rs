@@ -3827,6 +3827,12 @@ fn spawn_watcher(
     crate::post_install::missing_service::hand_over(&mut cmd, service_before);
     #[cfg(not(target_os = "windows"))]
     let _ = service_before;
+    // #5362 — and which process this is. Only a copy of this very program is told:
+    // the installed file can be another release's by now, which would not know it.
+    #[cfg(target_os = "windows")]
+    if staged {
+        crate::post_install::starter::hand_over(&mut cmd);
+    }
     // ...and it keeps nothing else of ours either.
     #[cfg(unix)]
     tunnel_core::child::inherit_only_stdio(&mut cmd);

@@ -965,6 +965,15 @@ enum Command {
         /// the very event that kills this process. FR-67 (#1267).
         #[arg(long)]
         installer_already_exited: bool,
+        /// #5362 — the process that started this watcher (Windows), which
+        /// ends only after the installer has begun. Absent = the watcher
+        /// waits for no such process.
+        #[arg(long, requires = "starter_created")]
+        starter_pid: Option<u32>,
+        /// When that process was created: its number alone can be another
+        /// one's by the time the watcher looks.
+        #[arg(long, requires = "starter_pid")]
+        starter_created: Option<u64>,
     },
 }
 
@@ -2620,13 +2629,19 @@ async fn daemon_main() -> Result<()> {
             expected_version,
             origin_exe,
             installer_already_exited,
+            starter_pid,
+            starter_created,
         } => {
+            let starter = starter_pid
+                .zip(starter_created)
+                .map(|(pid, created)| post_install::starter::Starter { pid, created });
             post_install_watch_cmd(
                 installer_pid,
                 installer_path,
                 expected_version,
                 origin_exe,
                 installer_already_exited,
+                starter,
             )
             .await
         }
@@ -2986,6 +3001,7 @@ async fn post_install_watch_cmd(
     expected_version: String,
     origin_exe: Option<PathBuf>,
     already_exited: bool,
+    starter: Option<post_install::starter::Starter>,
 ) -> Result<()> {
     tracing::info!(
         installer_pid,
@@ -2993,6 +3009,7 @@ async fn post_install_watch_cmd(
         expected = %expected_version,
         origin = ?origin_exe,
         already_exited,
+        ?starter,
         "post-install watcher started"
     );
     // `watch` is blocking — spin a blocking task so we don't hold
@@ -3004,6 +3021,7 @@ async fn post_install_watch_cmd(
             expected_version,
             origin_exe,
             already_exited,
+            starter,
         )
     })
     .await
@@ -8588,6 +8606,56 @@ mod tests {
     }
 
     use clap::Parser;
+
+    /// #5362 — the watcher's two arguments that say who started it come together, and
+    /// what the updater hands over is what the watcher reads. Without them it knows
+    /// of nobody to wait for.
+    #[test]
+    fn the_post_install_watcher_is_told_who_started_it() {
+        type Told = (Option<u32>, Option<u64>);
+        let told = |more: &[&str]| -> Result<Told, clap::Error> {
+            let watch = [
+                "roomlerd",
+                "post-install-watch",
+                "--installer-pid",
+                "1",
+                "--installer-path",
+                "no-package.msi",
+                "--expected-version",
+                "agent-v0.4.999",
+            ];
+            match Cli::try_parse_from(watch.iter().chain(more))?.command {
+                Some(Command::PostInstallWatch {
+                    starter_pid,
+                    starter_created,
+                    ..
+                }) => Ok((starter_pid, starter_created)),
+                other => panic!("expected PostInstallWatch, got {other:?}"),
+            }
+        };
+        assert_eq!(told(&[]).unwrap(), (None, None));
+        let both = [
+            "--starter-pid",
+            "4711",
+            "--starter-created",
+            "134000000000000000",
+        ];
+        assert_eq!(
+            told(&both).unwrap(),
+            (Some(4711), Some(134_000_000_000_000_000))
+        );
+        assert!(told(&both[..2]).is_err() && told(&both[2..]).is_err());
+
+        #[cfg(target_os = "windows")]
+        {
+            let mut cmd = std::process::Command::new("roomlerd-watch.exe");
+            post_install::starter::hand_over(&mut cmd);
+            let args: Vec<&str> = cmd.get_args().filter_map(|arg| arg.to_str()).collect();
+            let (pid, created) = told(&args).unwrap();
+            assert_eq!(pid, Some(std::process::id()));
+            assert!(created.is_some());
+        }
+    }
 
     #[test]
     fn parses_enable_system_context_default() {
