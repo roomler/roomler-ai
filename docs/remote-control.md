@@ -4846,7 +4846,7 @@ panel connects to its display for a question, never at the daemon's start, and c
    nothing or did not answer (#3967; `docs/desktop-companion.md` §10.8). An exec question reads it
    from `ensure_running_verdict` ([`:1194`](../agents/roomlerd/src/companion.rs#L1194)), an SSH
    question from `Companion::verdict` ([`:1475`](../agents/roomlerd/src/companion.rs#L1475)), in
-   `ask_here` ([`ssh.rs:3311`](../agents/roomlerd/src/ssh.rs#L3311)). `TrayVerdict::why_not_shown`
+   `ask_here` ([`ssh.rs:3307`](../agents/roomlerd/src/ssh.rs#L3307)). `TrayVerdict::why_not_shown`
    ([`companion.rs:1240`](../agents/roomlerd/src/companion.rs#L1240)) picks the closed road's
    sentence only where the tray was up with the question's marker to read, and FR-27's sentence
    otherwise. Until #4140 both causes were one `false` (`tray_up() && reaches_the_tray()`), so on a
