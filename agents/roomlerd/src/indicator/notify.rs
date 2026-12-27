@@ -920,6 +920,24 @@ mod parent {
         }
     }
 
+    /// FR-93 P6g — what the person at the screen does with the notification of
+    /// `session`. **Disconnect** ends that session and no other: each viewer has
+    /// a notification of their own (#5337). A close is noted in `closed`.
+    fn answer_of_the_viewed(
+        session: ObjectId,
+        registry: crate::rc_sessions::RcSessionRegistry,
+        closed: Arc<AtomicBool>,
+    ) -> impl FnMut(&Said) + Send + 'static {
+        move |said| match said {
+            Said::Action(k) if k == DISCONNECT => {
+                let ended = registry.disconnect(&session, crate::rc_sessions::Via::Notification);
+                tracing::info!(%session, ended, "the person at the screen pressed Disconnect on the being-viewed notification (FR-93 P6g)");
+            }
+            Said::Closed(2) => closed.store(true, Ordering::Relaxed),
+            _ => {}
+        }
+    }
+
     /// FR-93 P6g — the notification for `session`, with **Disconnect**: the
     /// way it is said when the companion's banner does not say it, logged with
     /// `because`.
@@ -932,14 +950,7 @@ mod parent {
         let req = viewing_request(&info.controller_name, &info.permissions);
         let closed = Arc::new(AtomicBool::new(false));
         let (closed_said, closed_end) = (closed.clone(), closed);
-        let on_said = move |said: &Said| match said {
-            Said::Action(k) if k == DISCONNECT => {
-                let ended = registry.disconnect(&session, crate::rc_sessions::Via::Notification);
-                tracing::info!(%session, ended, "the person at the screen pressed Disconnect on the being-viewed notification (FR-93 P6g)");
-            }
-            Said::Closed(2) => closed_said.store(true, Ordering::Relaxed),
-            _ => {}
-        };
+        let on_said = answer_of_the_viewed(session, registry, closed_said);
         let on_end = move || {
             // Ended by the person's close: remembered, so a reopen of the
             // capture does not put it back. Any other end leaves the entry
@@ -986,6 +997,97 @@ mod parent {
     /// down. Idempotent.
     pub(crate) fn viewing_ended(session: &ObjectId) {
         with_viewings(|v| v.remove(session));
+    }
+
+    /// Two viewers, and a notification for each. The session helper is stood in
+    /// by `sh`: its notification is a file, up until its stdin closes.
+    #[cfg(test)]
+    mod two_viewers_tests {
+        use super::*;
+        use crate::rc_sessions::{RcSessionRegistry, Via};
+        use std::path::{Path, PathBuf};
+
+        fn registry() -> (
+            RcSessionRegistry,
+            [ObjectId; 2],
+            tokio::sync::mpsc::Receiver<crate::rc_sessions::KillOrder>,
+        ) {
+            let (kill, orders) = tokio::sync::mpsc::channel(4);
+            let registry = RcSessionRegistry::new();
+            let ids = [ObjectId::new(), ObjectId::new()];
+            for (id, name) in ids.iter().zip(["first", "second"]) {
+                let (name, may) = (name.to_owned(), "VIEW | INPUT".to_owned());
+                registry.insert(*id, name, may, String::new(), kill.clone());
+            }
+            (registry, ids, orders)
+        }
+
+        fn put_up_for(session: ObjectId, dir: &Path) -> PathBuf {
+            let up = dir.join(session.to_hex());
+            let mut helper = std::process::Command::new("sh")
+                .args(["-c", r#": > "$1"; cat > /dev/null; rm "$1""#, "sh"])
+                .arg(&up)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("sh");
+            let stdin = helper.stdin.take().expect("its stdin");
+            std::thread::spawn(move || helper.wait());
+            with_viewings(|v| v.insert(session, Viewing::Live(stdin)));
+            assert!(soon(|| up.exists()), "the notification of {session}");
+            up
+        }
+
+        fn soon(done: impl Fn() -> bool) -> bool {
+            for _ in 0..500 {
+                if done() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        }
+
+        /// Each notification's Disconnect ends the session it is about, and
+        /// the other viewer goes on.
+        #[test]
+        fn each_disconnect_ends_the_session_of_its_own_notification() {
+            let (registry, [first, second], mut orders) = registry();
+            let closed = || Arc::new(AtomicBool::new(false));
+            let mut on_first = answer_of_the_viewed(first, registry.clone(), closed());
+            let mut on_second = answer_of_the_viewed(second, registry, closed());
+            let press = Said::Action(DISCONNECT.to_string());
+            on_second(&press);
+            assert_eq!(orders.try_recv().ok(), Some((second, Via::Notification)));
+            assert!(orders.try_recv().is_err(), "the first viewer goes on");
+            on_first(&press);
+            assert_eq!(orders.try_recv().ok(), Some((first, Via::Notification)));
+            assert!(orders.try_recv().is_err());
+        }
+
+        /// The first viewer's session ends, and its notification goes with it.
+        /// The second one's stays up, also when their session takes the pump
+        /// over and says again that it is viewing: there is no second one. It
+        /// goes with their own session.
+        #[test]
+        fn who_stays_keeps_their_notification_when_the_other_leaves() {
+            let (registry, [first, second], _orders) = registry();
+            let dir = tempfile::tempdir().expect("a folder");
+            let (of_first, of_second) = (
+                put_up_for(first, dir.path()),
+                put_up_for(second, dir.path()),
+            );
+            viewing_ended(&first);
+            assert!(soon(|| !of_first.exists()), "the one who left");
+            viewing(second, registry);
+            assert!(
+                with_viewings(|v| matches!(v.get(&second), Some(Viewing::Live(_)))),
+                "the one that is up stands for this session"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(of_second.exists(), "the one who stays");
+            viewing_ended(&second);
+            assert!(soon(|| !of_second.exists()));
+        }
     }
 
     /// #3886 — a session helper the daemon gives up on, stood in by `sh` and

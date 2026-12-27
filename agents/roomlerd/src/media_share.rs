@@ -62,6 +62,7 @@ use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 
 use crate::encode::viewer_rate::ViewerRateController;
 use crate::peer::TargetResolution;
+use crate::session_notices;
 
 /// Ceiling on encoder pipelines created BY SPILLING. Organic distinct
 /// profiles (different codecs negotiated) still each get a pump — the
@@ -226,6 +227,12 @@ struct PipelineInner {
     /// canvas and a stall, and blamed the network. #3423 — or what it waits
     /// for at the host (FR-93), for as long as it waits.
     notice: Option<OwnerNotice>,
+    /// #5337 — the pump's first open returned, with a capture of this arm
+    /// ([`Pipeline::opened`]).
+    opened: Option<Option<crate::capture::CaptureArm>>,
+    /// #5337 — how far the input of every session on this pipeline reaches,
+    /// once the pump that opened the capture knows.
+    reach: Option<crate::input::reach::InputReach>,
     /// Owner marks this when its pump exits; blocks late joins racing the
     /// registry removal. #3671 — `retire_all` marks it too, for a pipeline
     /// whose capture was opened on an X server that is gone: its owner and
@@ -299,6 +306,31 @@ struct PipelineInner {
     /// it. Weak: the pipeline never keeps a peer alive, and the owner's pump
     /// holds its own for as long as the pipeline is open.
     owner_peer: Option<std::sync::Weak<RTCPeerConnection>>,
+}
+
+impl PipelineInner {
+    /// #5337 — every session that sees this pipeline's picture: the one whose
+    /// pump makes it, and the ones that joined.
+    fn sessions(&self) -> Vec<bson::oid::ObjectId> {
+        let joined = self.followers.iter().map(|f| f.sink.session_id);
+        self.owner.into_iter().chain(joined).collect()
+    }
+
+    /// #5345 — the kept notice is the desktop's own dialog.
+    fn dialog_asks(&self) -> bool {
+        matches!(&self.notice, Some(OwnerNotice::Waiting { why, .. }) if is_dialog(*why))
+    }
+
+    /// #5345 — no session of the pipeline waits for a dialog any more.
+    fn nobody_asks(&self) {
+        for session in self.sessions() {
+            session_notices::asking(session, false);
+        }
+    }
+}
+
+fn is_dialog(why: crate::capture::WaitFor) -> bool {
+    matches!(why, crate::capture::WaitFor::Dialog { .. })
 }
 
 /// Owner silence beyond this ⇒ the pipeline is a corpse a joiner may evict.
@@ -807,7 +839,14 @@ impl Pipeline {
         // #5077 — the owner sends: its followers do not let it go.
         inner.last_fan_out_ms = now_ms();
         // #5081 — and from now on its quiet is read at the 4 s release.
-        inner.fanned_out = true;
+        if !std::mem::replace(&mut inner.fanned_out, true)
+            && matches!(inner.notice, Some(OwnerNotice::Waiting { .. }))
+        {
+            // #5345 — the first picture. A pump on the encode stage never calls
+            // [`Self::on_frame`] (#5002), and what its opening waited for is over.
+            inner.notice = None;
+            inner.nobody_asks();
+        }
         if inner.followers.is_empty() {
             return;
         }
@@ -930,6 +969,7 @@ impl Pipeline {
         let mut inner = self.inner.lock().unwrap();
         inner.notice = Some(OwnerNotice::Unavailable(reason.clone()));
         inner.capture_not_x = false;
+        inner.nobody_asks();
         let targets: Vec<_> = inner
             .followers
             .iter()
@@ -939,6 +979,38 @@ impl Pipeline {
         for (session, cdc) in targets {
             crate::peer::spawn_capture_unavailable_notice(session, cdc, reason.clone());
         }
+    }
+
+    /// #5337 — the pump's first open returned, with a capture of `arm` (or none
+    /// that names one). Every session on the pipeline is told what is due of it
+    /// ([`session_notices`]), and each that joins later as it joins: at the
+    /// screen that it is viewing, and how far its input reaches. That is asked
+    /// after the open, because a portal capture registers its input route as it
+    /// opens, and off this task: it probes the X server and reads `/proc`.
+    ///
+    /// #5345 — whatever the open came to, it is over: a mark that the session
+    /// brought along from the pump before it goes. Who joined during the dialog
+    /// keeps theirs until the first picture.
+    pub fn opened(&self, arm: Option<crate::capture::CaptureArm>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.opened = Some(arm);
+        if !inner.dialog_asks() {
+            inner.nobody_asks();
+        } else if let Some(owner) = inner.owner {
+            session_notices::asking(owner, false);
+        }
+        let sessions = inner.sessions();
+        drop(inner);
+        for session in sessions {
+            session_notices::sees_a_picture_of(session, arm);
+        }
+        let inner = self.inner.clone();
+        tokio::spawn(async move {
+            // `None` is the kill switch of FR-93 P1, which tells nothing (P1a).
+            if let Ok(Some(reach)) = tokio::task::spawn_blocking(crate::input::reach::told).await {
+                tell_reach(&inner, reach);
+            }
+        });
     }
 
     /// #3423 — the owner's capture waits on its host (FR-93), and `wait` is
@@ -979,6 +1051,7 @@ impl Pipeline {
         let mut inner = self.inner.lock().unwrap();
         if inner.notice.take().is_some() {
             inner.last_fan_out_ms = now_ms();
+            inner.nobody_asks();
         }
     }
 
@@ -1214,6 +1287,19 @@ impl CaptureOpens for PipelineOpens {
     }
 }
 
+/// #5337 — every session on the pipeline is told how far its input reaches, and
+/// so is each that joins later.
+fn tell_reach(inner: &Mutex<PipelineInner>, reach: crate::input::reach::InputReach) {
+    let sessions = {
+        let mut inner = inner.lock().unwrap();
+        inner.reach = Some(reach.clone());
+        inner.sessions()
+    };
+    for session in sessions {
+        session_notices::input_reaches(session, &reach);
+    }
+}
+
 fn tell_waiting(
     inner: &Mutex<PipelineInner>,
     wait: crate::capture::OpenWait,
@@ -1224,6 +1310,15 @@ fn tell_waiting(
         why: wait.why,
         until: std::time::Instant::now() + wait.gives_up_in,
     });
+    // #5345 — nobody on this pipeline sees anything while the dialog asks. The
+    // owner's own mark is its open's (`peer::media_waiting_hook`).
+    if is_dialog(wait.why) {
+        for f in &guard.followers {
+            session_notices::asking(f.sink.session_id, true);
+        }
+    } else {
+        guard.nobody_asks();
+    }
     let targets: Vec<_> = guard
         .followers
         .iter()
@@ -1875,6 +1970,15 @@ pub fn try_join(
         None => None,
     }
     .map(|tells| (tells, sink.control_dc.clone()));
+    // #5345 — under this lock: the picture that ends the dialog takes the mark
+    // with it, whichever of the two comes first. Where the pump is still opening
+    // and has told nothing, a mark this session brought along stands.
+    let dialog = matches!(&notice, Some((JoinNotice::Waiting(wait), _)) if is_dialog(wait.why));
+    if notice.is_some() || guard.opened.is_some() {
+        session_notices::asking(session_id, dialog);
+    }
+    // #5337 — and what else stands. Not known yet: told with the owner.
+    let (arm, reach) = (guard.opened.flatten(), guard.reach.clone());
     guard.followers.push(Follower {
         sink,
         send_tx,
@@ -1894,6 +1998,10 @@ pub fn try_join(
     // #5009 review m3 — the joiner's plan names what its leader runs.
     if let Some(owner) = owner {
         crate::media_plan::follow_leader(session_id, owner);
+    }
+    session_notices::sees_a_picture_of(session_id, arm);
+    if let Some(reach) = reach {
+        session_notices::input_reaches(session_id, &reach);
     }
     match notice {
         Some((JoinNotice::Unavailable(reason), cdc)) => {
@@ -3870,6 +3978,11 @@ mod tests {
                 assert_eq!(body.matches(text).count(), 1, "{name}: one {text}");
                 body.find(text).unwrap()
             };
+            // #5337 — what it was told outlives each pipeline it is on.
+            let notices = at(
+                "let_notices=crate::session_notices::SessionNotices::start(session_id,&control_dc,&rc_sessions);",
+            );
+            assert!(notices < at("loop{"), "{name}: its notices, once");
             let enters =
                 at("letpipeline=matchcrate::media_share::join_or_own(key,session_id,sink,");
             let spilled = at("crate::media_share::Pipeline::register(key,session_id)}");
@@ -3901,6 +4014,13 @@ mod tests {
                 !pump.contains("Pipeline::register("),
                 "{name}: its pump registers"
             );
+            // #5337 — the pipeline tells every session on it, and the pump
+            // tells its own nothing beside that.
+            let opened = pump.matches("pipeline.opened(capturer.arm());").count();
+            assert_eq!(opened, 1, "{name}: after the pump's first open");
+            for own in ["tell_the_screen(", "spawn_input_reach_notice("] {
+                assert!(!pump.contains(own), "{name}: its pump calls {own}");
+            }
         }
     }
 
@@ -3922,8 +4042,7 @@ mod tests {
             "ifletSome(reason)=capturer.unavailable(){",
             "spawn_capture_unavailable_notice(session_id,control_dc.clone(),reason.clone());",
             "pipeline.tell_unavailable(reason);}",
-            "tell_the_screen(session_id,capturer.arm(),&rc_sessions);",
-            "spawn_input_reach_notice(session_id,control_dc.clone());",
+            "pipeline.opened(capturer.arm());",
             "detect_constrained_transport(&pc,session_id,&viewer_report).await;",
         ] {
             let at = pump[from..]
