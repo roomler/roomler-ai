@@ -661,7 +661,9 @@ anchor's (the service checks it before it claims).
 **The account.** A Windows device's execution policy chooses who the service
 runs a command as: **SYSTEM** (the default) or **the signed-in user**
 (`run_as: console_user`), whom only SYSTEM can reach (`WTSQueryUserToken`), and
-which is refused when nobody is signed in. Both need the service, so
+which is refused when nobody is signed in. The service asks for that person's token
+off its async worker, 3 s at most (#3471,
+[`roomler-ssh.md`](roomler-ssh.md) § `console_user` on Linux and macOS). Both need the service, so
 `console_user` on a device that cannot take that path is refused
 (`run_as_unavailable`) rather than run as the worker, which in SystemContext
 mode is SYSTEM, the opposite of the policy. A policy `PUT` that does not name

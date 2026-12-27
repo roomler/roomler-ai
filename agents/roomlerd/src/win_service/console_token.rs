@@ -26,7 +26,7 @@ use std::time::Duration;
 use tunnel_core::localapi::CANNOT_TELL_WHO_IS_AT_THE_SCREEN as TRY_AGAIN;
 
 use super::supervisor::{self, OwnedHandle};
-use crate::one_in_flight::OneInFlightPerKey;
+use crate::one_in_flight::{Asked, OneInFlightPerKey};
 
 /// How long a command or a shell waits for the token: as long as a recording
 /// waits to learn who is there (`recording::launch::console`). A healthy call is
@@ -74,17 +74,26 @@ async fn ask<T: Send + Sync + 'static>(
     token: impl FnOnce(u32) -> anyhow::Result<Option<T>> + Send + 'static,
 ) -> Result<(u32, Arc<T>), NoToken> {
     let session = console().ok_or(NoToken::NoConsole)?;
-    // Red on purpose: on the caller's own worker, for as long as it takes.
-    let _ = (questions, wait);
-    let token = match token(session) {
-        Ok(Some(token)) => Arc::new(token),
-        Ok(None) => return Err(NoToken::Nobody { session }),
-        Err(e) => return Err(NoToken::Refused(e.to_string())),
+    let question = move || {
+        token(session)
+            .map(|token| token.map(Arc::new))
+            .map_err(|e| e.to_string())
     };
+    let token = match questions.ask(session, wait, question).await {
+        Asked::Answer(Ok(Some(token))) => token,
+        Asked::Answer(Ok(None)) => return Err(NoToken::Nobody { session }),
+        Asked::Answer(Err(why)) => return Err(NoToken::Refused(why)),
+        Asked::Failed(why) => return Err(not_told(&why)),
+        Asked::OutOfTime => {
+            return Err(not_told(&format!("Windows gave no answer within {wait:?}")));
+        }
+    };
+    if console() != Some(session) {
+        return Err(not_told("the screen went to another session meanwhile"));
+    }
     Ok((session, token))
 }
 
-#[allow(dead_code)]
 fn not_told(why: &str) -> NoToken {
     tracing::warn!(
         why,
