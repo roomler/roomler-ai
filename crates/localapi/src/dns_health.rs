@@ -142,6 +142,9 @@ pub enum DnsHealth {
     ResolverBinding,
     /// The resolver is up, and the OS steer could not be written.
     SteerFailed,
+    /// The resolver is up, and the OS steer is still to be written: that is tried
+    /// again.
+    SteerDue,
     /// The probe was not answered: the OS does not reach the resolver.
     NotReached { why: Option<String> },
     /// The first measurement has not been taken.
@@ -157,11 +160,14 @@ pub enum DnsHealth {
     ProbeOff(LegacyDns),
 }
 
+const STEER_DUE: &str = "resolver up, OS steer not written yet (retrying)";
+
 /// What can be said without a measurement: what was attempted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LegacyDns {
     ResolverDown,
     SteerFailed,
+    SteerDue,
     Bypassed(String),
     Steered,
 }
@@ -172,6 +178,7 @@ impl LegacyDns {
         match self {
             Self::ResolverDown => "resolver DOWN".into(),
             Self::SteerFailed => "resolver up, OS steer FAILED".into(),
+            Self::SteerDue => STEER_DUE.into(),
             Self::Bypassed(_) => "steered but BYPASSED".into(),
             // Nothing measured it: never `active`.
             Self::Steered => format!("steered, not measured ({why})"),
@@ -184,6 +191,8 @@ impl DnsStatus {
     fn attempted(&self) -> LegacyDns {
         if !self.resolver_bound {
             LegacyDns::ResolverDown
+        } else if self.os_steer_due {
+            LegacyDns::SteerDue
         } else if !self.os_steer_active {
             LegacyDns::SteerFailed
         } else if let Some(why) = &self.os_steer_bypassed {
@@ -222,6 +231,8 @@ impl DnsStatus {
         if self.hosts_fallback {
             let cause = if !self.resolver_bound {
                 Some("the resolver is binding (retrying)".to_string())
+            } else if self.os_steer_due {
+                Some("the OS steer is still to be written (retrying)".to_string())
             } else if !self.os_steer_active {
                 // The NRPT's words describe a rule this daemon WROTE; with no
                 // steer written they would say something that is not so.
@@ -251,6 +262,7 @@ impl DnsStatus {
                 by: probe.answered_by.clone(),
                 bypass: self.os_steer_bypassed.clone(),
             },
+            _ if self.os_steer_due => DnsHealth::SteerDue,
             _ if !self.os_steer_active => DnsHealth::SteerFailed,
             DnsProbeOutcome::Unanswered => DnsHealth::NotReached {
                 why: not_reached_why(),
@@ -285,6 +297,7 @@ impl DnsHealth {
             Self::HostsFile { .. } => "names served from the hosts file".into(),
             Self::ResolverBinding => "resolver binding (retrying)".into(),
             Self::SteerFailed => "resolver up, OS steer FAILED".into(),
+            Self::SteerDue => STEER_DUE.into(),
             Self::NotReached { .. } => "the OS does not reach the resolver".into(),
             Self::NotMeasured => "not measured yet".into(),
             Self::Stale { age_s } => format!("not measured for {} min", age_s / 60),
@@ -335,6 +348,7 @@ mod tests {
             magic_domain: "myorg.roomler.net".into(),
             resolver_bound: true,
             os_steer_active: true,
+            os_steer_due: false,
             upstream: "1.1.1.1:53".into(),
             answer_aaaa: true,
             os_steer_bypassed: None,
@@ -493,6 +507,16 @@ mod tests {
         assert_eq!(s.health(NOW), DnsHealth::SteerFailed);
         s.probe = Some(reading(DnsProbeOutcome::Pending));
         assert_eq!(s.health(NOW), DnsHealth::SteerFailed);
+        // One that is still to be written has not failed, measured or not.
+        s.os_steer_due = true;
+        assert_eq!(s.health(NOW), DnsHealth::SteerDue);
+        let without_probe = DnsStatus {
+            probe: None,
+            ..s.clone()
+        };
+        for h in [s.health(NOW), without_probe.health(NOW)] {
+            assert!(h.headline().contains("not written yet"), "{h:?}");
+        }
         // A rule the host's own policy wrote can still reach this resolver:
         // the outcome is what the words follow.
         s.probe = Some(reading(DnsProbeOutcome::Answered));

@@ -24,6 +24,7 @@
 use std::process::{Command, Stdio};
 
 use anyhow::{Result, anyhow, bail};
+use roomler_node_core::no_wait::{self, Deadline};
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GetForegroundWindow, GetWindow, GetWindowTextLengthW, GetWindowTextW,
@@ -155,12 +156,14 @@ impl WindowManager for WindowsWm {
             .command
             .split_first()
             .ok_or_else(|| anyhow!("empty command"))?;
-        Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(rest)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::null());
+        // One named by its full path is kept open for its start.
+        no_wait::spawn_kept(&mut command, Deadline::for_a_start())
             .map_err(|e| anyhow!("spawn {program}: {e}"))?;
         Ok(LaunchOutcome::default())
     }

@@ -15,6 +15,7 @@ paths:
   - "agents/roomlerd/src/win_service/boot_ops/**"
   - "agents/roomler-msi-ca/**"
   - "crates/boot-ops/**"
+  - "crates/no-wait/**"
   - "agents/roomlerd/src/post_install.rs"
   - "agents/roomlerd/src/post_install/**"
   - "agents/roomler-desktop/Cargo.toml"
@@ -151,7 +152,7 @@ paths:
 - A held `roomlerd.exe` leaves the new product registered and the old file running. `held_files.rs` keeps the updater from installing that release again at every check: `msiexec /i` of an installed product replaces nothing and restarts the service. Only `REINSTALL=ALL` finishes it, once the file is free and at most once a day for a release. The retry after a killed installer never passes it: that product may not be installed.
 - Whoever a person sends, a push or the app, starts no install over such a file, and says what finishes it (#5132, `Asker`, `left_to_a_restart`, `docs/update-outcome.md` §11). A new path that installs a named release asks that first. ⚠️ A person's process, the worker of an attended install too, is refused the look: that is `Hold::Unknown`, never "free". A person's `self-update` and the app ask the daemon for both reasons (`update_holds.rs`); an elevated process never does.
 - In an update over a held file the NEW package's steps run the OLD `roomlerd.exe`, because the launcher starts the file beside it. ⚠️ So a new verb or flag on `EnableSystemContext`, the one step under `Return="check"`, would roll back every held device with SystemContext on. Ship the verb a release before the package uses it.
-- A program or library added to the per-Machine package goes into `held_files::PROGRAM_FILES` too (a test compares them).
+- A program or library added to a package goes into `held_files::PROGRAM_FILES` too, a text file into `TEXT_FILES` (`updater.rs`); tests compare them.
 - installer-smoke keeps Restart Manager off by policy, for the runner's sake, in every per-Machine step of the main Windows job but the one that tests it. The job `windows-held-files` sets no policy: its packages have the property, and only its last step starts from a released one.
 
 ⚠️ **A release that failed to install here twice, or that the device rolled back from, is left alone: one record a release, in one short list** (#5125, #3346, `agents/roomlerd/src/held_release.rs`, `docs/update-outcome.md` §10).
@@ -247,9 +248,9 @@ paths:
 - Never `DETACHED_PROCESS`: a console tool the watcher runs without `CREATE_NO_WINDOW` of its own would open a window on the signed-in desktop (`run_recovery_cmd`'s `taskkill` has had one since FR-169; a future spawn may not).
 - Its handler only notes the stop in `last-install.json`, waiting at most 200 ms for the record (`console_event_answer`, `agents/roomlerd/src/post_install.rs`). `docs/update-outcome.md` §3.
 
-⚠️ **The watcher's copy is made before the attempt marker and the installer, and the watcher starts after the installer.** Our program never waits for another program that has a file open (`crates/agent-core/src/no_wait.rs`, `docs/update-outcome.md` §3).
-- An update begins with its copy or not at all, and the next check tries again (`spawn_update_with_watch`). The rollback goes on (`spawn_installer_with_watch`): its one try is marked as used before it gets there. `each_caller_of_the_two_installs_asks_for_its_own` reads who calls which.
-- A start of the installed binary goes through `run_and_read`, which keeps the file open for the start alone and has a budget. Never a bare `Command`.
+⚠️ **The watcher's copy is made before the attempt marker and the installer, and the watcher starts after the installer.** Our program never waits for another program that has a file open (`crates/no-wait/src/lib.rs`, `docs/update-outcome.md` §3).
+- An update begins with its copy or not at all, and the loop looks again (`spawn_update_with_watch`). The rollback goes on (`spawn_installer_with_watch`): its one try is marked as used before it gets there. `each_caller_of_the_two_installs_asks_for_its_own` reads who calls which.
+- A start of the installed binary goes through `run_and_read`, which keeps the file open for the start and the libraries beside it until the verb has ended, and has a budget. Never a bare `Command`.
 - A try that was not started, because the binary was in use, is none of the watcher's three: it is asked again within `IN_USE_BUDGET`. A new wait there is counted in `longest_after_the_verdict`.
 
 ⚠️ **The watcher registers a per-Machine service an update left unregistered, and never undoes a person** (#5098, `agents/roomlerd/src/post_install/missing_service.rs`, `docs/update-outcome.md` §3).

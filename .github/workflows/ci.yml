@@ -76,11 +76,12 @@ jobs:
           binds=true
           docs='^(docs/|\.claude/)|^[^/]+\.md$'
           # #4550 — what tunnel-core's and the CLI's tests are built from, where a bind
-          # can change: the two crates, the TURN-over-TCP crate, the vendored forks
+          # can change: the two crates, no-wait (which starts the programs of Windows for
+          # tunnel-core), the TURN-over-TCP crate, the vendored forks
           # (webrtc-rs gathers), the workspace's dependency versions, the bind audit's
           # scripts and this file. windows-agent-extras runs those suites under the
           # bind audit only when one of these changed, and on every master push.
-          bindsrc='^(crates/(tunnel-core|tcp-turn-conn|vendored)/|agents/roomler-cli/|scripts/test-binds-|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml$)'
+          bindsrc='^(crates/(no-wait|tunnel-core|tcp-turn-conn|vendored)/|agents/roomler-cli/|scripts/test-binds-|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml$)'
           if files=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files?per_page=100" \
                        --jq '.[] | .filename, (.previous_filename // empty)'); then
             n=$(printf '%s\n' "$files" | grep -c .)
@@ -1859,17 +1860,17 @@ jobs:
         if: matrix.part == 3
         run: cargo check -p roomler-desktop
 
-      # #4020 — the companion's enrollment status on a real Mac. A one-row Mac
-      # whose daemon misses an answer, or is stopped, reads its enrollment as
-      # not known, never "Not enrolled" with an offer to enroll, and this
-      # build's rule is the Mac's (`Platform::HERE`, the stat of a real file
-      # and of a folder closed to the runner). The companion's other tests run
-      # on Linux and Windows (rust-unit, and the Windows job's #3940 step);
-      # only these run here.
+      # #4020 — the companion's enrollment status on a real Mac. A one-row Mac whose daemon misses an answer, or is stopped, reads its enrollment as not known, never "Not enrolled" with an offer to enroll,
+      # and this build's rule is the Mac's (`Platform::HERE`, the stat of a real file and of a folder closed to the runner). The companion's other tests run on Linux and Windows (rust-unit, and the Windows job's #3940 step); only these and the next step's run here.
       - name: cargo test the companion's enrollment status on a real Mac (#4020)
         if: matrix.part == 3
+        run: "cargo test -p roomler-desktop --bins -- commands::tests::enrollment::"
+      # #5339 — the app itself, opened as the root daemon opens it for a question and then as a person does: what macOS holds of it for the next log-in, and that it is in the Dock.
+      - name: "The companion on a real Mac: what macOS holds of an app opened for a question (#5339)"
+        if: matrix.part == 3
         run: |
-          cargo test -p roomler-desktop --bins -- commands::tests::enrollment::
+          ROOMLER_DESKTOP_TEST_RELAUNCH=1 cargo test -p roomler-desktop --test relaunch_on_a_mac -- --nocapture 2>&1 | tee /tmp/relaunch.log
+          grep -q "mac-relaunch: every step held" /tmp/relaunch.log
 
       # FR-129 B1 — the setup wizard installs the daemon on macOS now (the
       # `osascript` half, `agents/roomler-setup/src/unix_daemon.rs`), and its
@@ -2128,11 +2129,13 @@ jobs:
       # `#[cfg(windows)]`, so no Linux lane compiles it. The tests hold the
       # carry's encoding and merge rule, and read the per-Machine wxs for the
       # entry points, the hidden properties and the order the carry needs.
-      - name: The MSI's custom-action DLL and roomler-boot-ops on Windows — clippy + unit tests (#3375, #5133)
+      # roomler-no-wait is Windows' alone, so no Linux lane compiles it. Its tests
+      # have a file open from a second handle of their own.
+      - name: The MSI's custom-action DLL, roomler-boot-ops and roomler-no-wait on Windows — clippy + unit tests (#3375, #5133)
         if: ${{ !cancelled() && matrix.part == 1 }}
         run: |
-          cargo clippy -p roomler-msi-ca -p roomler-boot-ops --all-targets -- -D warnings
-          cargo test -p roomler-msi-ca -p roomler-boot-ops --lib
+          cargo clippy -p roomler-msi-ca -p roomler-boot-ops -p roomler-no-wait --all-targets -- -D warnings
+          cargo test -p roomler-msi-ca -p roomler-boot-ops -p roomler-no-wait --lib
       # #3116 — the setup wizard's Windows half ran in NO lane: its unit tests
       # run on Linux and its `cargo check` on macOS, so every
       # `#[cfg(target_os = "windows")]` arm of the daemon pipeline (the MSI,
@@ -2468,18 +2471,19 @@ jobs:
       # FR-145 P3a: the machine attention file (`notify::tests::in_the_machine_folder`).
       # FR-145 P3b-2: the gate on writes by path in the machine folder
       # (`machine_folder_gate`, D8). It reads sources, needs no elevation and
-      # runs in the Linux unit lane too; here it reads a Windows checkout.
+      # runs in the Linux unit lane too; here it reads a Windows checkout. So
+      # does the gate on starts (`program_gate`).
       # Our program never waits for another program that has a file open:
-      # `no_wait::tests`, `machine_tree::in_use_tests` and
-      # `config::in_use_tests`. They are Windows' alone, so no Linux lane has
-      # them, and some of the machine tree's take this lane's elevated token.
+      # `machine_tree::in_use_tests` and `config::in_use_tests` (and
+      # `roomler-no-wait`'s own, in part 1). They are Windows' alone, so no Linux
+      # lane has them, and some of the machine tree's take this lane's elevated token.
       # `test-every-filter.sh` fails the step for a filter that matches no test,
       # which `cargo test` itself passes over.
       # ⚠️ No `: ` in a plain YAML value (`machine_tree:: x` is a mapping, and
       # the whole workflow file fails to load), and no ` #` in a name.
       - name: "The machine tree is repaired and checked, the anchor key's check, and the machine folder by handle (#3073, #3609, #3737, FR-145)"
         if: ${{ !cancelled() && matrix.part == 3 }}
-        run: bash scripts/test-every-filter.sh cargo test -p roomler-node-core --lib -- machine_tree::tests machine_key::tests config::tests::a_save_never_writes_into_a_file_it_did_not_make config::tests::machine_merge_base config::tests::machine_copy config::tests::machine_load crash_recorder::tests machine_tree::held::tests logging::held_logs::tests machine::tests::a_windows_machine_ notify::tests::in_the_machine_folder machine_folder_gate no_wait::tests machine_tree::in_use_tests config::in_use_tests --nocapture
+        run: bash scripts/test-every-filter.sh cargo test -p roomler-node-core --lib -- machine_tree::tests machine_key::tests config::tests::a_save_never_writes_into_a_file_it_did_not_make config::tests::machine_merge_base config::tests::machine_copy config::tests::machine_load crash_recorder::tests machine_tree::held::tests logging::held_logs::tests logging::tests::a_log_in_use machine::tests::a_windows_machine_ notify::tests::in_the_machine_folder machine_folder_gate program_gate machine_tree::in_use_tests config::in_use_tests --nocapture
       # Runs even when the unit step failed (since FR-166 it runs in another part): the two prove different halves (the child's integrity, the daemon's impersonation), and one red must not hide the other's evidence.
       - name: The identity rule — the recorder launched as the person, end to end
         if: ${{ !cancelled() && matrix.part == 3 }}

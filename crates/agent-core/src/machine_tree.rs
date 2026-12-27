@@ -600,7 +600,7 @@ fn open_by_walk_until(
     until: Deadline,
 ) -> Result<Option<win::Entry>, String> {
     let asks = if write { Asks::Write } else { Asks::Read };
-    open_walked(base, path, kind, asks, until)
+    Ok(open_walked(base, path, kind, asks, until)?)
 }
 
 /// FR-145 P3b-3 — the open of every take of the parent and of the machine
@@ -624,7 +624,8 @@ fn open_by_walk_until(
 /// take, and never ask it.
 #[cfg(windows)]
 fn open_to_take(base: &Path, path: &Path, kind: win::Kind) -> Result<Option<win::Entry>, String> {
-    open_walked(base, path, kind, Asks::Take, Deadline::for_a_start())
+    let until = Deadline::for_a_start();
+    Ok(open_walked(base, path, kind, Asks::Take, until)?)
 }
 
 /// What [`open_walked`] asks of the entry it opens.
@@ -648,16 +649,10 @@ fn open_walked(
     kind: win::Kind,
     asks: Asks,
     until: Deadline,
-) -> Result<Option<win::Entry>, String> {
+) -> Result<Option<win::Entry>, NotRead> {
     use held::Below;
     if !held_switch_on("machine tree") {
-        return Ok(win::open_until(
-            path,
-            kind,
-            false,
-            asks != Asks::Read,
-            until,
-        )?);
+        return win::open_until(path, kind, false, asks != Asks::Read, until);
     }
     // A name that is not valid Unicode refuses the path, as HeldPath's walks do.
     let names: Option<Vec<&str>> = crate::appdirs::names_below(path, base)
@@ -669,18 +664,19 @@ fn open_walked(
         return Err(match &names {
             None => format!("{} holds a name that is not valid Unicode", path.display()),
             Some(_) => format!("{} is not below {}", path.display(), base.display()),
-        });
+        }
+        .into());
     };
-    let base = HeldPath::base_until(base, until).map_err(|r| r.to_string())?;
+    let base = HeldPath::base_until(base, until)?;
     let folder = if way.is_empty() {
         base
     } else {
-        match base.walk_to(way).map_err(|r| r.to_string())? {
+        match base.walk_to(way)? {
             Some(folder) => folder,
             None => return Ok(None),
         }
     };
-    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    let failed = |e: std::io::Error| NotRead::of(path.display(), &e);
     let open = |access: u32| match folder.open_any_below(last, access) {
         Ok(found) => Ok(found),
         Err(Below::Failed(e)) => Err(failed(e)),
@@ -688,8 +684,9 @@ fn open_walked(
             "{} ends elsewhere ({})",
             path.display(),
             final_path.display()
-        )),
-        Err(Below::Link) => Err(win::a_link(path, kind)),
+        )
+        .into()),
+        Err(Below::Link) => Err(win::a_link(path, kind).into()),
     };
     const READ_CONTROL: u32 = 0x2_0000;
     const WRITE_DAC: u32 = 0x4_0000;
@@ -715,11 +712,7 @@ fn open_walked(
             None => return Ok(None),
         },
     };
-    win::judged_kind(path, &file, kind).map_err(|not| match not {
-        win::NotOpened::Held(why)
-        | win::NotOpened::Failed(_, why)
-        | win::NotOpened::NotPlain(why) => why,
-    })?;
+    win::judged_kind(path, &file, kind)?;
     Ok(Some(win::Entry { file, writable }))
 }
 
@@ -859,6 +852,26 @@ impl From<String> for NotRead {
 impl From<NotRead> for String {
     fn from(not: NotRead) -> Self {
         not.why
+    }
+}
+
+#[cfg(windows)]
+impl From<held::Refusal> for NotRead {
+    fn from(refusal: held::Refusal) -> Self {
+        Self {
+            why: refusal.to_string(),
+            held: matches!(refusal.why, held::Why::Held),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl From<win::NotOpened> for NotRead {
+    fn from(not: win::NotOpened) -> Self {
+        match not {
+            win::NotOpened::Held(why) => Self { why, held: true },
+            win::NotOpened::Failed(_, why) | win::NotOpened::NotPlain(why) => why.into(),
+        }
     }
 }
 
@@ -1098,6 +1111,10 @@ pub fn repair(tree: &MachineTree, writing: bool) -> Repairs {
 pub(crate) fn repair_under(tree: &MachineTree, writing: bool, closed: &Closed) -> Repairs {
     let mut out = Repairs::default();
     let tree = &tree.for_one_pass();
+    // Said once by the save that owes it, and by the check that refuses it.
+    if owed::settle(tree).is_err() {
+        return out;
+    }
     let (base, until) = (tree.program_data(), tree.deadline());
     let parent = match open_by_walk_until(base, tree.parent(), win::Kind::Dir, true, until) {
         Ok(Some(entry)) => entry,
@@ -1166,14 +1183,15 @@ pub(crate) fn repair_under(tree: &MachineTree, writing: bool, closed: &Closed) -
                         }
                         if writing || closed_entry(&tree.keys(), &keys, &mut out) {
                             let held = Some((closed, Closes::Keys));
-                            repair_entry_as(&tree.keys(), &keys, Role::PrivateDir, held, &mut out);
+                            let role = Role::PrivateDir;
+                            repair_entry_as(&tree.keys(), &keys, role, held, until, &mut out);
                         }
                     }
                     Ok(None) => {}
                     Err(why) => out.left.push(why),
                 }
                 let held = Some((closed, Closes::Folder));
-                repair_entry_as(tree.folder(), &folder, Role::Folder, held, &mut out);
+                repair_entry_as(tree.folder(), &folder, Role::Folder, held, until, &mut out);
             }
         }
         Ok(None) => {}
@@ -1193,6 +1211,7 @@ pub(crate) fn repair_under(tree: &MachineTree, writing: bool, closed: &Closed) -
         &parent,
         Role::Parent { spare },
         held,
+        until,
         &mut out,
     );
     out
@@ -1337,10 +1356,11 @@ fn repair_path_if_closed(
     role: Role,
     out: &mut Repairs,
 ) {
-    match open_by_walk_until(tree.program_data(), path, kind, true, tree.deadline()) {
+    let until = tree.deadline();
+    match open_by_walk_until(tree.program_data(), path, kind, true, until) {
         Ok(Some(entry)) => {
             if closed_entry(path, &entry, out) {
-                repair_entry(path, &entry, role, out);
+                repair_entry(path, &entry, role, until, out);
             }
         }
         Ok(None) => {}
@@ -1352,16 +1372,17 @@ fn repair_path_if_closed(
 /// repaired as `role`.
 #[cfg(windows)]
 fn repair_path(tree: &MachineTree, path: &Path, kind: win::Kind, role: Role, out: &mut Repairs) {
-    match open_by_walk_until(tree.program_data(), path, kind, true, tree.deadline()) {
-        Ok(Some(entry)) => repair_entry(path, &entry, role, out),
+    let until = tree.deadline();
+    match open_by_walk_until(tree.program_data(), path, kind, true, until) {
+        Ok(Some(entry)) => repair_entry(path, &entry, role, until, out),
         Ok(None) => {}
         Err(why) => out.left.push(why),
     }
 }
 
 #[cfg(windows)]
-fn repair_entry(path: &Path, entry: &win::Entry, role: Role, out: &mut Repairs) {
-    repair_entry_as(path, entry, role, None, out);
+fn repair_entry(path: &Path, entry: &win::Entry, role: Role, until: Deadline, out: &mut Repairs) {
+    repair_entry_as(path, entry, role, None, until, out);
 }
 
 /// [`repair_entry`] for an entry a save may hold (`held`, [`Closed`]): the plan
@@ -1373,6 +1394,7 @@ fn repair_entry_as(
     entry: &win::Entry,
     role: Role,
     held: Option<(&Closed, Closes)>,
+    until: Deadline,
     out: &mut Repairs,
 ) {
     let found = held
@@ -1443,6 +1465,7 @@ fn repair_entry_as(
         take,
         dacl.as_ref()
             .map(|(aces, protected)| (aces.as_slice(), *protected)),
+        until,
     ) {
         Ok(()) => {
             if let Some((closed, which)) = held
@@ -1973,7 +1996,8 @@ pub(crate) fn seal_machine_parent_under(parent: &Path, closed: &Closed) -> Resul
 /// may still read it.
 #[cfg(windows)]
 pub fn seal_new_record(file: &std::fs::File) -> std::io::Result<()> {
-    win::set_sd(file, true, Some((&record_aces(), true)))
+    let until = Deadline::for_a_start();
+    win::write_sd(file, true, Some((&record_aces(), true)), until)
 }
 
 /// B: may SYSTEM run the machine config under `tree`? `Ok` when the parent, the
@@ -2050,6 +2074,7 @@ fn path_checked(tree: &MachineTree, path: &Path) -> Result<(), Refusal> {
 /// opened by path and judged before the next is opened.
 #[cfg(windows)]
 fn check_folders(tree: &MachineTree) -> Result<(), Refusal> {
+    owed::still_owed(tree)?;
     let Some(parent) = open_entry(tree, tree.parent(), win::Kind::Dir, false)? else {
         return Err(Refusal::Absent);
     };
@@ -2110,6 +2135,7 @@ fn the_machines_with(
     tree: &MachineTree,
     file: impl FnOnce() -> Result<(Sd, String), Refusal>,
 ) -> Result<(), Refusal> {
+    owed::still_owed(tree)?;
     let parent = read_as_found(tree, tree.parent(), win::Kind::Dir)?;
     let folder = read_as_found(tree, tree.folder(), win::Kind::Dir)?;
     let file = file()?;
@@ -2183,6 +2209,7 @@ fn machine_copy(tree: &MachineTree) -> Result<Vec<u8>, Refusal> {
     if !there(&copy) {
         return Err(Refusal::Absent);
     }
+    owed::still_owed(tree)?;
     let Some(parent) = open_entry(tree, tree.parent(), win::Kind::Dir, false)? else {
         return Err(Refusal::Absent);
     };
@@ -2211,7 +2238,12 @@ fn machine_copy(tree: &MachineTree) -> Result<Vec<u8>, Refusal> {
     verdict(&folder_sd, WRITE_LIKE, &folder_name).map_err(Refusal::NotPrivate)?;
     verdict(&file_sd, WRITE_LIKE, &file_name).map_err(Refusal::NotPrivate)?;
     check_keys(tree)?;
-    Ok(win::read_to_end(&file.file, &copy, 1 << 20)?)
+    Ok(win::read_to_end(
+        &file.file,
+        &copy,
+        1 << 20,
+        tree.deadline(),
+    )?)
 }
 
 /// [`win::open`] of an entry of `tree` for the check: read only, and a failure
@@ -2259,6 +2291,9 @@ pub fn private_machine_config(tree: &MachineTree, switches: Switches) -> Result<
     let tree = &tree.for_one_pass();
     if switches.repair {
         log_repairs(&repair(tree, false));
+    } else {
+        // An earlier save's own change is taken back all the same.
+        let _ = owed::settle(tree);
     }
     let verdict = check_chain(tree);
     note_verdict(&verdict, switches.check);
@@ -2332,6 +2367,7 @@ pub fn open_config(tree: &MachineTree, path: &Path) -> ConfigOpen {
         Ok(Some(entry)) => ConfigOpen::File(HeldFile {
             file: entry.file,
             path: path.to_path_buf(),
+            until: tree.deadline(),
         }),
         Err(win::NotOpened::Failed(std::io::ErrorKind::PermissionDenied, why)) => {
             ConfigOpen::Denied(why)
@@ -2512,10 +2548,7 @@ fn fold_on(judged: Result<(), Refusal>, check: bool, stage: Stage) -> Result<(),
 /// what it has to judge or to read (`why`, which names it).
 #[cfg(windows)]
 pub(crate) fn stopped_by_a_holder(why: &str) -> String {
-    format!(
-        "{why}. Nothing is changed: close what has it open, or wait until it is done, and run \
-         this again"
-    )
+    format!("{why}. Close what has it open, or wait until it is done, and run this again")
 }
 
 /// Log what a repair changed, once per change, and what it left, once until
@@ -2627,7 +2660,7 @@ fn read_record_checked(tree: &MachineTree) -> Result<Option<Vec<u8>>, NotRead> {
         return Ok(None);
     };
     judge_text(&record, &file, WRITE_LIKE)?;
-    win::read_to_end(&file.file, &record, 64 * 1024).map(Some)
+    win::read_to_end(&file.file, &record, 64 * 1024, until).map(Some)
 }
 
 #[cfg(windows)]
@@ -2644,11 +2677,12 @@ fn judge_text(path: &Path, entry: &win::Entry, counts: u32) -> Result<(), String
 /// `Ok(None)` when it is not there.
 #[cfg(windows)]
 pub fn read_checked(path: &Path, max_len: u64) -> Result<Option<Vec<u8>>, NotRead> {
-    let Some(file) = win::open(path, win::Kind::File, true, false)? else {
+    let until = Deadline::for_a_start();
+    let Some(file) = win::open_until(path, win::Kind::File, true, false, until)? else {
         return Ok(None);
     };
     judge_text(path, &file, WRITE_LIKE)?;
-    win::read_to_end(&file.file, path, max_len).map(Some)
+    win::read_to_end(&file.file, path, max_len, until).map(Some)
 }
 
 /// W: give a file this process just made ([`create_fresh`]) Administrators as
@@ -2660,7 +2694,8 @@ pub fn read_checked(path: &Path, max_len: u64) -> Result<Option<Vec<u8>>, NotRea
 /// into place, and the next [`repair`] does the rest.
 #[cfg(windows)]
 pub fn seal_new_file(file: &std::fs::File) -> std::io::Result<()> {
-    win::set_sd(file, true, Some((&sealed_aces(0), true)))
+    let until = Deadline::for_a_start();
+    win::write_sd(file, true, Some((&sealed_aces(0), true)), until)
 }
 
 /// #3737 — a folder held open by its own handle, never through a link at its
@@ -2691,6 +2726,9 @@ pub enum OpenFor {
 pub struct HeldFile {
     file: std::fs::File,
     path: PathBuf,
+    /// Until when a read of its content and its deletion ask for it, once at
+    /// least.
+    until: Deadline,
 }
 
 #[cfg(windows)]
@@ -2735,7 +2773,7 @@ impl HeldFolder {
         let path = self.path.join(name);
         let at = path.display();
         match win::open_below(&self.entry.file, name, open_for == OpenFor::Delete, until) {
-            Ok(file) => Ok(file.map(|file| HeldFile { file, path })),
+            Ok(file) => Ok(file.map(|file| HeldFile { file, path, until })),
             Err(Why::Io(e)) => Err(NotRead::of(at, &e)),
             Err(Why::Link) => Err(win::a_link(&path, win::Kind::File).into()),
             Err(Why::NotFile) => Err(format!("{at} is a folder, not a plain file").into()),
@@ -2766,7 +2804,7 @@ impl HeldFile {
         if len > max_len {
             return Err(format!("{what} is too large to be one").into());
         }
-        let bytes = win::read_to_end(&self.file, &self.path, max_len)?;
+        let bytes = win::read_to_end(&self.file, &self.path, max_len, self.until)?;
         String::from_utf8(bytes).map_err(|e| format!("reading {what}: {e}").into())
     }
 
@@ -2781,7 +2819,7 @@ impl HeldFile {
         if len > max_len {
             return Ok(None);
         }
-        win::read_to_end(&self.file, &self.path, max_len).map(Some)
+        win::read_to_end(&self.file, &self.path, max_len, self.until).map(Some)
     }
 
     /// FR-145 P3a — when the file was last written, read through this handle.
@@ -2795,7 +2833,8 @@ impl HeldFile {
     /// Delete the file through this handle (`FileDispositionInfo`), never by
     /// its name. Opened [`OpenFor::Delete`].
     pub fn delete(self) -> Result<(), String> {
-        win::delete_by_handle(&self.file).map_err(|e| format!("{}: {e}", self.path.display()))
+        win::delete_by_handle(&self.file, self.until)
+            .map_err(|e| format!("{}: {e}", self.path.display()))
     }
 }
 
@@ -3001,10 +3040,7 @@ mod win {
         write: bool,
         until: Deadline,
     ) -> Result<Option<Entry>, NotRead> {
-        open_as(path, kind, read_data, write, until).map_err(|not| match not {
-            NotOpened::Held(why) => NotRead { why, held: true },
-            NotOpened::Failed(_, why) | NotOpened::NotPlain(why) => why.into(),
-        })
+        Ok(open_as(path, kind, read_data, write, until)?)
     }
 
     /// Why [`open_as`] opened nothing. Each reason names the path, in the
@@ -3093,14 +3129,19 @@ mod win {
         }
     }
 
-    /// Read at most `max_len` bytes of `file`, opened with `read_data`.
+    /// Read at most `max_len` bytes of `file`, opened with `read_data`, which
+    /// is open twice meanwhile. One that another program has past `until` is
+    /// not read.
     pub(super) fn read_to_end(
         file: &std::fs::File,
         path: &Path,
         max_len: u64,
+        until: Deadline,
     ) -> Result<Vec<u8>, NotRead> {
         use std::io::Read as _;
         let at = path.display();
+        let _second =
+            no_wait::beside(file, no_wait::For::Read, until).map_err(|e| NotRead::of(&at, &e))?;
         let len = file.metadata().map_err(|e| NotRead::of(&at, &e))?.len();
         if len > max_len {
             return Err(format!("{at} is too large").into());
@@ -3220,26 +3261,29 @@ mod win {
 
     /// #3737 — delete the file behind `file`, opened with `DELETE`, through its
     /// handle (`FileDispositionInfo`): the name it goes from is the one the
-    /// handle was opened by, never one looked up again.
-    pub(super) fn delete_by_handle(file: &std::fs::File) -> std::io::Result<()> {
+    /// handle was opened by, never one looked up again. [`no_wait::Held`]
+    /// where another program has it past `until`; it is still there then.
+    pub(super) fn delete_by_handle(file: &std::fs::File, until: Deadline) -> std::io::Result<()> {
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
         };
         let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-        // SAFETY: a live handle opened with DELETE; `info` is the struct the
-        // class names, alive across the call.
-        let ok = unsafe {
-            SetFileInformationByHandle(
-                file.as_raw_handle() as HANDLE,
-                FileDispositionInfo,
-                (&raw const info).cast(),
-                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
-            )
-        };
-        if ok == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
+        no_wait::change(file, until, || {
+            // SAFETY: a live handle opened with DELETE; `info` is the struct
+            // the class names, alive across the call.
+            let ok = unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle() as HANDLE,
+                    FileDispositionInfo,
+                    (&raw const info).cast(),
+                    std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })?
     }
 
     fn sid_string(sid: PSID) -> std::io::Result<String> {
@@ -3524,13 +3568,19 @@ mod win {
     /// disabled, as the service does (measured: such a child kept every ACE it
     /// had inherited before). The DACL alone reaches them. The DACL never
     /// leaves SYSTEM or Administrators out, so taking the owner after it is
-    /// still allowed. A file has nothing below it: one call, both or neither.
+    /// still allowed. A file has nothing below it: one call, both or neither,
+    /// and [`no_wait::Held`] with neither where another program has it past
+    /// `until`.
     pub(super) fn write_sd(
         file: &std::fs::File,
         take: bool,
         dacl: Option<(&[Ace], bool)>,
+        until: Deadline,
     ) -> std::io::Result<()> {
-        if take && dacl.is_some() && file.metadata()?.is_dir() {
+        if !file.metadata()?.is_dir() {
+            return no_wait::change(file, until, || set_sd(file, take, dacl))?;
+        }
+        if take && dacl.is_some() {
             set_sd(file, false, dacl)?;
             return set_sd(file, true, None);
         }
@@ -3560,7 +3610,7 @@ mod win {
     }
 
     /// [`write_sd`]'s one call: the owner (when `take`) and `dacl` together,
-    /// both or neither.
+    /// both or neither. For a folder; a file goes through [`write_sd`].
     pub(super) fn set_sd(
         file: &std::fs::File,
         take: bool,
@@ -3618,11 +3668,13 @@ mod win {
     /// marks included, and so is a DACL's mark that it is auto-inherited
     /// (`AI`); nothing below it changes. The owner is never written. A DACL
     /// that is not protected is set exactly as given on an entry whose DACL is
-    /// still the protected one this save set.
+    /// still the protected one this save set. [`no_wait::Held`] where another
+    /// program has the entry past `until`; it keeps the DACL it had then.
     pub(super) fn set_own(
         file: &std::fs::File,
         dacl: &str,
         protected: bool,
+        until: Deadline,
     ) -> std::io::Result<()> {
         let sd = Descriptor::from_sddl(dacl)?;
         // The `AI` mark is kept only when the write asks for it.
@@ -3649,12 +3701,14 @@ mod win {
             } else {
                 UNPROTECTED_DACL_SECURITY_INFORMATION
             };
-        // SAFETY: a live handle opened with WRITE_DAC; `sd` is a valid
-        // descriptor, alive across the call.
-        if unsafe { SetKernelObjectSecurity(file.as_raw_handle() as HANDLE, info, sd.0) } == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
+        no_wait::change(file, until, || {
+            // SAFETY: a live handle opened with WRITE_DAC; `sd` is a valid
+            // descriptor, alive across the call.
+            if unsafe { SetKernelObjectSecurity(file.as_raw_handle() as HANDLE, info, sd.0) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })?
     }
 
     /// Who owns an entry, as R treats it.
@@ -4224,6 +4278,44 @@ pub mod test_support {
         assert!(made.status.success(), "mklink /J: {made:?}");
     }
 
+    /// The trees whose closed folders this process's account may still open.
+    #[cfg(test)]
+    static OF_THIS_ACCOUNT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+    /// From now on what a save closes or seals below `root` stays open to this
+    /// process's account too, as it is to an elevated one: a case about a
+    /// closed folder then needs no administrator's token.
+    #[cfg(test)]
+    pub fn also_open_to_this_account(root: &Path) {
+        OF_THIS_ACCOUNT.lock().unwrap().push(root.to_path_buf());
+    }
+
+    #[cfg(test)]
+    fn is_of_this_account(path: &Path) -> bool {
+        let roots = OF_THIS_ACCOUNT.lock().unwrap();
+        roots.iter().any(|root| path.starts_with(root))
+    }
+
+    /// `dacl`, for the folder at `path`, with this account's own entry where
+    /// [`also_open_to_this_account`] says so.
+    #[cfg(test)]
+    pub fn and_this_account(path: &Path, dacl: &str) -> String {
+        if is_of_this_account(path) {
+            format!("{dacl}(A;OICI;FA;;;{})", me())
+        } else {
+            dacl.to_string()
+        }
+    }
+
+    /// The file at `path`, which was just sealed, open to this account too
+    /// where [`also_open_to_this_account`] says so.
+    #[cfg(test)]
+    pub fn give_to_this_account(path: &Path) {
+        if is_of_this_account(path) {
+            assert!(icacls(path, &["/grant", &format!("*{}:F", me())]));
+        }
+    }
+
     /// This process's account SID, from `whoami`.
     pub fn me() -> String {
         let out = std::process::Command::new(crate::appdirs::system32_tool("whoami.exe"))
@@ -4431,6 +4523,26 @@ pub mod test_support {
         let tree = unsealed_tree(root);
         super::repair(&tree, true);
         tree
+    }
+
+    /// The machine folder of `tree` with the DACL `folder`, and in it an ended
+    /// save's note that names the parent and the folder, which SYSTEM and
+    /// Administrators may read and not delete, where `folder` does not let them.
+    /// Answers the note's path.
+    #[cfg(test)]
+    pub(crate) fn a_note_that_stays(tree: &super::MachineTree, folder: &str) -> PathBuf {
+        let note = tree.folder().join("closed-by-a-save.json");
+        let one = |which: &str| {
+            format!(
+                r#"{{"which":"{which}","found":"D:P(A;OICI;FA;;;WD)","protected":true,"closed":"{}","to_its_owner":false}}"#,
+                super::CLOSED
+            )
+        };
+        std::fs::write(&note, format!("[{},{}]", one("parent"), one("folder"))).expect("a note");
+        assert!(icacls(&note, &["/setowner", "*S-1-5-32-544"]));
+        set_dacl(&note, "D:P(A;;0x120089;;;SY)(A;;0x120089;;;BA)");
+        set_dacl_here_alone(tree.folder(), folder);
+        note
     }
 
     /// [`waiting_tree`] with a machine config, a previous copy, and a key
@@ -4982,7 +5094,8 @@ pub(crate) fn keep_aside_what_was_not_the_machines(
 /// The three folders an elevated save of the machine config holds while it
 /// judges what they hold ([`close_and_keep_aside`]).
 #[cfg(windows)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum Closes {
     /// `%ProgramData%\roomler`.
     Parent,
@@ -5032,7 +5145,8 @@ const OWNER_ENTRY_TAKEN: &str = "(A;IO;0x100000;;;OW)";
 /// [`adopt_machine_folder_under`], [`seal_machine_parent_under`]): each folder
 /// it closed, through the handle that closed it, with its owner and DACL as
 /// found, which those writes plan from. Dropped, it writes back each one whose
-/// DACL no write set.
+/// DACL no write set; they are noted while it does, and one that another
+/// program has open then is written back by the next pass or save ([`owed`]).
 #[cfg(windows)]
 #[must_use]
 pub(crate) struct Closed {
@@ -5043,6 +5157,8 @@ pub(crate) struct Closed {
     /// For each of them: whether a write that follows set its DACL, held or
     /// not.
     wrote: std::cell::Cell<[bool; 3]>,
+    /// The tree's base and its machine folder, where what is owed is noted.
+    of: Option<(PathBuf, PathBuf)>,
 }
 
 /// One folder [`Closed`] holds.
@@ -5062,19 +5178,28 @@ struct Held {
     to_its_owner: bool,
 }
 
+/// Whether `now`, a closed folder's DACL read again, is still the one the
+/// close left (`closed`): that string, or, after a close that wrote
+/// [`CLOSED_TO_ITS_OWNER`] (`to_its_owner`), that string with [`OWNER_ENTRY`]
+/// read as [`OWNER_ENTRY_TAKEN`] and nothing else different.
 #[cfg(windows)]
-impl Held {
-    /// Whether `now`, its DACL read again, is still the one the close left
-    /// (`closed`): that string, or, after a close that wrote
-    /// [`CLOSED_TO_ITS_OWNER`], that string with [`OWNER_ENTRY`] read as
-    /// [`OWNER_ENTRY_TAKEN`] and nothing else different.
-    fn still_closed(&self, closed: &str, now: &str) -> bool {
-        now == closed
-            || (self.to_its_owner
-                && closed
-                    .split_once(OWNER_ENTRY)
-                    .is_some_and(|(head, tail)| now == format!("{head}{OWNER_ENTRY_TAKEN}{tail}")))
-    }
+fn still_closed(to_its_owner: bool, closed: &str, now: &str) -> bool {
+    now == closed
+        || (to_its_owner
+            && closed
+                .split_once(OWNER_ENTRY)
+                .is_some_and(|(head, tail)| now == format!("{head}{OWNER_ENTRY_TAKEN}{tail}")))
+}
+
+/// The one line for a folder at `path` that stays closed after a save, for
+/// the reason `e`.
+#[cfg(windows)]
+fn stays_closed(path: &Path, e: &str) {
+    tracing::warn!(
+        path = %path.display(), %e,
+        "machine tree: a folder closed while the save judged what it holds could not be written \
+         back as it was found; it stays closed to every account but SYSTEM and Administrators"
+    );
 }
 
 #[cfg(windows)]
@@ -5085,6 +5210,78 @@ impl Closed {
             held: Vec::new(),
             inherits: [false; 3],
             wrote: std::cell::Cell::new([false; 3]),
+            of: None,
+        }
+    }
+
+    /// Nothing held yet, of `tree`.
+    fn of(tree: &MachineTree) -> Self {
+        let mut closed = Self::nothing();
+        closed.of = Some((
+            tree.program_data().to_path_buf(),
+            tree.folder().to_path_buf(),
+        ));
+        closed
+    }
+
+    /// Note each folder that is still to be written back. `None`: there is none,
+    /// or the note could not be made, which is said before one is written back.
+    fn note_all(&self) -> Option<owed::Note> {
+        let wrote = self.wrote.get();
+        let owes = self.held.iter().filter(|held| !wrote[held.which.at()]);
+        let these: Vec<owed::Owed> = owes.filter_map(owed::Owed::of).collect();
+        match &self.of {
+            Some((base, folder)) if !these.is_empty() => match owed::note(base, folder, &these) {
+                Ok(note) => Some(note),
+                Err(e) => {
+                    tracing::warn!(%e, "machine tree: the folders to write back are not noted");
+                    None
+                }
+            },
+            _ => None,
+        }
+    }
+
+    /// Each was tried, and `left` could not be written back: they alone stay
+    /// noted, with one line for each. `noted` is what [`Self::note_all`] said.
+    fn keep_noted(&self, left: &[(PathBuf, owed::Owed)], noted: Option<owed::Note>) {
+        let Some((base, folder)) = &self.of else {
+            return;
+        };
+        if left.is_empty() {
+            // One that stays says of a folder what is so no longer, and goes
+            // with the next pass.
+            if let Some(Err(e)) = noted.map(owed::Note::forget) {
+                owed::stays(&folder.join(owed::NAME), &e);
+            }
+            return;
+        }
+        // Closed, or no other could take its name.
+        let noted = noted.map_or(0, |note| note.names);
+        let these: Vec<owed::Owed> = left.iter().map(|(_, one)| one.clone()).collect();
+        let noted = if noted == left.len() {
+            Ok(())
+        } else {
+            match owed::note(base, folder, &these).map(drop) {
+                Err(e) if noted > 0 => {
+                    // The first note stays, and it names each of them.
+                    tracing::debug!(%e, "machine tree: more folders stay noted than are owed");
+                    Ok(())
+                }
+                now => now,
+            }
+        };
+        for (path, _) in left {
+            match &noted {
+                Ok(()) => tracing::warn!(
+                    path = %path.display(),
+                    "machine tree: another program has a folder open that was closed while the \
+                     save judged what it holds; it stays closed to every account but SYSTEM and \
+                     Administrators until it is written back as it was found, which every pass \
+                     and the next save try"
+                ),
+                Err(e) => stays_closed(path, &format!("in use, and not noted: {e}")),
+            }
         }
     }
 
@@ -5104,13 +5301,14 @@ impl Closed {
     }
 
     /// Close `entry` (`which`, at `path`), found as `found` (its owner and
-    /// DACL, and that DACL in SDDL), through its handle.
+    /// DACL, and that DACL in SDDL), through its handle, by `until`.
     fn close(
         &mut self,
         which: Closes,
         path: &Path,
         entry: win::Entry,
         (found, found_dacl): (Sd, String),
+        until: Deadline,
     ) -> Result<(), String> {
         let not_closed = |why: String| {
             format!(
@@ -5130,7 +5328,9 @@ impl Closed {
         } else {
             CLOSED
         };
-        win::set_own(&entry.file, dacl, true).map_err(|e| not_closed(e.to_string()))?;
+        #[cfg(test)]
+        let dacl = &test_support::and_this_account(path, dacl);
+        win::set_own(&entry.file, dacl, true, until).map_err(|e| not_closed(e.to_string()))?;
         tracing::debug!(
             path = %path.display(),
             "machine tree: closed to every other account while the save judges what it holds"
@@ -5157,15 +5357,18 @@ impl Closed {
 /// longer reads as the close left it was set by a write this guard was not
 /// told of: it is left as that write set it, as with nothing held, and counts
 /// as a write for the folders below it. A take of its owner is no such write
-/// ([`Held::still_closed`]). A write-back that fails leaves the folder closed,
-/// and says so.
+/// ([`still_closed`]). A write-back that fails leaves the folder closed, and
+/// says so; one that failed because another program has the folder open stays
+/// noted, and is done later ([`owed`]).
 #[cfg(windows)]
 impl Drop for Closed {
     fn drop(&mut self) {
         let wrote = self.wrote.get();
+        let noted = self.note_all();
         // Whether a DACL set above reaches this level, as it would have with
         // nothing held.
         let mut reaching = false;
+        let mut owed = Vec::new();
         for which in Closes::ALL {
             if wrote[which.at()] {
                 reaching = true;
@@ -5179,7 +5382,7 @@ impl Drop for Closed {
             // that fails at either end leaves it to the write-back.
             let now = win::read_found(&held.entry.file).ok().map(|(_, dacl)| dacl);
             if let (Some(closed), Some(now)) = (&held.closed_dacl, &now)
-                && !held.still_closed(closed, now)
+                && !still_closed(held.to_its_owner, closed, now)
             {
                 tracing::debug!(
                     path = %held.path.display(),
@@ -5200,7 +5403,8 @@ impl Drop for Closed {
                     .collect();
                 win::set_sd(&held.entry.file, false, Some((&own, false)))
             } else {
-                win::set_own(&held.entry.file, &held.found_dacl, held.found.protected)
+                let (dacl, protected) = (&held.found_dacl, held.found.protected);
+                win::set_own(&held.entry.file, dacl, protected, Deadline::for_a_start())
             };
             reaching = derive && written.is_ok();
             match written {
@@ -5208,14 +5412,13 @@ impl Drop for Closed {
                     path = %held.path.display(),
                     "machine tree: written back as it was found"
                 ),
-                Err(e) => tracing::warn!(
-                    path = %held.path.display(), %e,
-                    "machine tree: a folder closed while the save judged what it holds could not \
-                     be written back as it was found; it stays closed to every account but SYSTEM \
-                     and Administrators"
-                ),
+                Err(e) => match owed::Owed::of(held) {
+                    Some(one) if crate::no_wait::is_held(&e) => owed.push((held.path.clone(), one)),
+                    _ => stays_closed(&held.path, &e.to_string()),
+                },
             }
         }
+        self.keep_noted(&owed, noted);
     }
 }
 
@@ -5284,6 +5487,9 @@ fn close_and_keep_aside_with(
         return Ok(Closed::nothing());
     }
     let tree = &tree.for_one_pass();
+    // Before anything is judged: a folder that an earlier save closed and still
+    // owes its DACL is not closed as found.
+    owed::settle(tree).map_err(|why| stopped_by_a_holder(&why))?;
     let (base, until) = (tree.program_data(), tree.deadline());
     let Ok(Some(parent)) = open_walked(base, tree.parent(), win::Kind::Dir, opens, until) else {
         return Ok(Closed::nothing());
@@ -5306,7 +5512,7 @@ fn close_and_keep_aside_with(
             .is_err()
         })
     };
-    let mut closed = Closed::nothing();
+    let mut closed = Closed::of(tree);
     // Dropped on every way out below that answers nothing closed, `closed`
     // writes back what it holds as found.
     let (parent, folder) = match open_walked(base, tree.folder(), win::Kind::Dir, opens, until) {
@@ -5326,7 +5532,7 @@ fn close_and_keep_aside_with(
             let Ok(found) = parent_found.clone() else {
                 return Ok(Closed::nothing());
             };
-            closed.close(Closes::Parent, tree.parent(), parent, found)?;
+            closed.close(Closes::Parent, tree.parent(), parent, found, until)?;
             match open_walked(base, tree.folder(), win::Kind::Dir, opens, until) {
                 Ok(Some(folder)) => (None, folder),
                 _ => return Ok(Closed::nothing()),
@@ -5366,12 +5572,12 @@ fn close_and_keep_aside_with(
         && open_as_found(&parent_found, tree.parent(), REPLACE)
         && let Ok(found) = parent_found
     {
-        closed.close(Closes::Parent, tree.parent(), parent, found)?;
+        closed.close(Closes::Parent, tree.parent(), parent, found, until)?;
     }
     if open_as_found(&folder_found, tree.folder(), PLANT)
         && let Ok(found) = folder_found
     {
-        closed.close(Closes::Folder, tree.folder(), folder, found)?;
+        closed.close(Closes::Folder, tree.folder(), folder, found, until)?;
     }
     // `peer-auth\` owned by an account that is not an administrator is kept
     // aside whole below, never closed.
@@ -5380,7 +5586,8 @@ fn close_and_keep_aside_with(
         && let Ok((sd, dacl)) = found
         && win::is_administrator(&sd.owner)
     {
-        closed.close(Closes::Keys, &keys_path, entry, (sd.clone(), dacl.clone()))?;
+        let found = (sd.clone(), dacl.clone());
+        closed.close(Closes::Keys, &keys_path, entry, found, until)?;
     }
     let found = not_the_machines(
         tree,
@@ -5757,7 +5964,7 @@ fn keep_as_found(tree: &MachineTree, path: &Path) -> Result<(), String> {
     let Some(aces) = sd.dacl else {
         return Err(format!("{} has no DACL", path.display()));
     };
-    win::set_sd(&entry.file, false, Some((&aces, true)))
+    win::write_sd(&entry.file, false, Some((&aces, true)), tree.deadline())
         .map_err(|e| format!("{}: keeping its entries: {e}", path.display()))
 }
 
@@ -5871,6 +6078,8 @@ fn rename_where_none_is(from: &Path, to: &Path) -> std::io::Result<()> {
 
 #[cfg(all(windows, test))]
 mod in_use_tests;
+#[cfg(windows)]
+mod owed;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -7072,11 +7281,12 @@ pub(crate) mod tests {
             let (_, as_found) = win::read_found(&folder.file).unwrap();
             println!("SDDL M-d-dacl {} {as_found}", tree.folder().display());
             assert!(as_found.starts_with("D:AI("), "{as_found}");
-            win::set_own(&folder.file, CLOSED, true).unwrap();
+            let until = Deadline::for_a_start();
+            win::set_own(&folder.file, CLOSED, true, until).unwrap();
             let closed = sddls("M-d-closed", &entries);
             assert!(sealed(&closed[1], true), "{}", closed[1]);
             assert_eq!(closed[2..], found[2..], "nothing the folder holds changes");
-            win::set_own(&folder.file, &as_found, false).unwrap();
+            win::set_own(&folder.file, &as_found, false, until).unwrap();
             assert_eq!(sddls("M-d-after", &entries), found);
         }
 

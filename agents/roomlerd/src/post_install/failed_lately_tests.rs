@@ -153,6 +153,28 @@ fn without_a_record_that_reads_the_check_goes_on() {
     assert!(held(false).is_some_and(|why| why != "recent-install cooldown"));
 }
 
+/// A record that another program has open is not waited for. It is not "no
+/// record" either: the first check waits as after a failed install.
+#[cfg(windows)]
+#[test]
+fn a_record_in_use_holds_the_first_check() {
+    use roomler_node_core::no_wait::test_support::{Holder, Kind, done_beside};
+    for kind in Kind::STOP_A_READ {
+        let dir = tempfile::tempdir().unwrap();
+        let went_through = record(InstallStatus::SucceededVerified, STARTED, Some(NOW - 900));
+        let path = on_disk(dir.path(), &went_through, NOW - 900);
+        let holder = Holder::of(&path, kind);
+        let said = done_beside(Some(&holder), Duration::from_secs(3), move || {
+            first_check_held_by(false, &[path], NOW, COOLDOWN)
+        });
+        let why = said.unwrap_or_else(|| panic!("{kind:?}: waited for the other program"));
+        assert!(
+            why.is_some_and(|why| why.contains("open")),
+            "{kind:?}: {why:?}"
+        );
+    }
+}
+
 /// The real clock and a record this process wrote just now.
 #[test]
 fn a_record_written_now_reads_as_now() {

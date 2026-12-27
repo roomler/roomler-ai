@@ -1465,7 +1465,7 @@ fn read_log_tail(n: usize) -> String {
 /// stderr need not be UTF-8 (a driver's localized text), and one such byte must not
 /// hide what came after it.
 fn read_tail_of(path: &Path, n: usize) -> String {
-    let Ok(mut file) = fs::File::open(path) else {
+    let Ok(mut file) = crate::logging::open_to_read(path) else {
         return String::new();
     };
     let from = file
@@ -1623,6 +1623,22 @@ mod tests {
         assert_eq!(read_tail_of(&log, 200), "");
 
         assert_eq!(read_tail_of(&dir.path().join("absent"), 200), "");
+    }
+
+    /// A log that another program has open gives no lines, and is not waited for.
+    #[cfg(windows)]
+    #[test]
+    fn a_log_in_use_gives_no_lines() {
+        use crate::no_wait::test_support::{Holder, Kind, done_beside};
+        for kind in Kind::STOP_A_READ {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("t.log");
+            fs::write(&log, "a line\n").unwrap();
+            let holder = Holder::of(&log, kind);
+            let later = std::time::Duration::from_secs(3);
+            let said = done_beside(Some(&holder), later, move || read_tail_of(&log, 200));
+            assert_eq!(said.as_deref(), Some(""), "{kind:?}");
+        }
     }
 
     // ─── scrub: Bearer ─────────────────────────────────────────────────────

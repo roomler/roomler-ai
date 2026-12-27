@@ -71,7 +71,7 @@ pub(super) trait Folder: Machine {
     fn copies(&self) -> Vec<LeftCopy>;
     fn install_suspended(&self) -> bool;
     /// Delete this one, if it is still that file and `still` says so with it open.
-    fn remove(&self, copy: &LeftCopy, still: impl FnOnce() -> bool) -> Removed;
+    fn remove(&self, copy: &LeftCopy, still: impl FnMut() -> bool) -> Removed;
 }
 
 /// What keeps every copy where it is, whatever names it.
@@ -221,7 +221,7 @@ fn copies_below(base: &Path) -> Vec<LeftCopy> {
         .collect()
 }
 
-fn remove_below(base: &Path, copy: &LeftCopy, still: impl FnOnce() -> bool) -> Removed {
+fn remove_below(base: &Path, copy: &LeftCopy, still: impl FnMut() -> bool) -> Removed {
     let removed = folder_below(base).and_then(|folder| match folder {
         Some(folder) => folder
             .remove_file_if(&copy.name, copy.id, still)
@@ -250,7 +250,7 @@ impl Folder for Here {
         may_be_suspended(&crate::appdirs::windows_directory())
     }
 
-    fn remove(&self, copy: &LeftCopy, still: impl FnOnce() -> bool) -> Removed {
+    fn remove(&self, copy: &LeftCopy, still: impl FnMut() -> bool) -> Removed {
         remove_below(&crate::appdirs::machine_program_files(), copy, still)
     }
 }
@@ -354,7 +354,7 @@ mod tests {
             self.asked.borrow_mut().push("suspended");
             self.says.borrow().suspended
         }
-        fn remove(&self, copy: &LeftCopy, still: impl FnOnce() -> bool) -> Removed {
+        fn remove(&self, copy: &LeftCopy, mut still: impl FnMut() -> bool) -> Removed {
             self.tries.set(self.tries.get() + 1);
             if self.refuses.get() {
                 return Removed::Refused("it is open in another program".to_string());

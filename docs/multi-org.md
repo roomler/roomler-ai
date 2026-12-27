@@ -629,7 +629,9 @@ nor `ROOMLERD_OVERLAY_TUN_PER_ORG` is read any more:
   its whole `/96` would cover every sibling's embedded range), so v6
   longest-prefix picks the right adapter;
 - the boot stray-adapter sweep structurally EXEMPTS `roomler-*` (orgs come
-  up at their own pace; a sibling's persisted adapter is not a stray);
+  up at their own pace; a sibling's persisted adapter is not a stray). It runs
+  once, at the first bring-up whose program starts: one that another program
+  has open is tried at the next (`StraySweep`, `overlay/tun.rs`);
   explicit org removal owns real adapter deletion — a loop end only drops
   the process's device handle, so an EDR-watched host never sees device
   churn on reconnects;

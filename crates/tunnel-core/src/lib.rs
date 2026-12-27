@@ -73,6 +73,9 @@ pub mod live_flows;
 /// lists the update gate counts from.
 pub mod liveness;
 pub mod mux;
+/// #5364 — a name asked of the OS resolver on a thread of its own, so that no
+/// stop waits for a resolver that says nothing.
+mod os_lookup;
 /// Overlay L3 data plane (userspace WireGuard mesh) — feature `overlay`.
 #[cfg(feature = "overlay")]
 pub mod overlay;
@@ -95,6 +98,8 @@ pub mod signaling;
 pub mod signaling_link;
 /// SOCKS5 server + client wire codec — the userspace-mode proxy + mesh chaining.
 pub mod socks5;
+#[cfg(any(windows, feature = "overlay"))]
+mod start;
 pub mod transport;
 /// SOCKS5 UDP ASSOCIATE relay for the tunnel client's userspace mode.
 pub mod udp;

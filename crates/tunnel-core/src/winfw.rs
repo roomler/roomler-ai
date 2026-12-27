@@ -463,8 +463,7 @@ pub use win::*;
 #[cfg(windows)]
 mod win {
     use super::*;
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Output, Stdio};
+    use std::process::Output;
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
@@ -472,8 +471,6 @@ mod win {
         HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegEnumValueW,
         RegOpenKeyExW,
     };
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     /// The local persistent store (under `HKLM`). GPO-delivered rules live
     /// elsewhere (`SOFTWARE\Policies\…`) and are deliberately not read: we
@@ -501,23 +498,34 @@ mod win {
         }
     }
 
+    /// How much of a call's time is left once it has stopped asking for its program:
+    /// the answer that it was not started comes before the call's own end.
+    const NOT_STARTED_IS_HEARD: Duration = Duration::from_millis(500);
+
     /// Run `program args…` hidden, with a deadline. `Command::output` has
     /// none, so it runs on a helper thread and the deadline sits on the
-    /// channel.
+    /// channel. `program` is one of the system's ([`crate::start`]), and it is asked
+    /// for as long as the call lasts.
     pub fn run_bounded(
         program: &str,
         args: &[String],
         timeout: Duration,
     ) -> Result<Output, RunError> {
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW);
+        let mut cmd = crate::start::system_command(program);
+        cmd.args(args);
+        #[cfg(test)]
+        if let Some(answer) = crate::start::stand_in(&cmd) {
+            return answer.map_err(|e| match e.kind() {
+                std::io::ErrorKind::TimedOut => RunError::TimedOut,
+                _ => RunError::Spawn(e),
+            });
+        }
+        let asks = timeout.saturating_sub(NOT_STARTED_IS_HEARD);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("roomler-winfw".into())
             .spawn(move || {
-                let _ = tx.send(cmd.output());
+                let _ = tx.send(crate::start::output_kept_within(&mut cmd, asks));
             })
             .map_err(RunError::Spawn)?;
         match rx.recv_timeout(timeout) {
@@ -561,12 +569,84 @@ mod win {
     /// delete + add, each `netsh` call bounded by `per_call_timeout`. A
     /// delete that fails is the normal first-run case (no such rule) and is
     /// ignored; a delete that TIMES OUT skips the add — netsh is unhealthy
-    /// and a second wait buys nothing.
+    /// and a second wait buys nothing. So does one that was not started: the rule
+    /// that stands stays alone.
+    ///
+    /// Where a call was not started, or not heard of in its time
+    /// ([`EnsureOutcome::Failed`]), the rule can be missing, so a thread makes it as
+    /// soon as it can ([`make_the_rule_later`]).
     pub fn ensure_udp_in_allow(rule: &UdpInAllowRule, per_call_timeout: Duration) -> EnsureOutcome {
-        if let Err(RunError::TimedOut) =
-            run_bounded("netsh", &rule.netsh_delete_args(), per_call_timeout)
-        {
-            return EnsureOutcome::Failed(RunError::TimedOut);
+        let made = make_the_rule(rule, per_call_timeout);
+        if let EnsureOutcome::Failed(e) = &made {
+            let timed_out = matches!(e, RunError::TimedOut);
+            make_the_rule_later(rule.clone(), per_call_timeout, timed_out);
+        }
+        made
+    }
+
+    /// Try [`make_the_rule`] until the rule stands, less often each time
+    /// ([`crate::start::Again`]), on a thread of its own. One of them a process: its
+    /// rule is the only one.
+    fn make_the_rule_later(rule: UdpInAllowRule, per_call_timeout: Duration, timed_out: bool) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static AT_WORK: AtomicBool = AtomicBool::new(false);
+        if AT_WORK.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let begun = crate::start::later("roomler-winfw-later", move |waits| {
+            let stands = || current_rule_present(&rule) == Some(true);
+            match until_it_stands(&rule, per_call_timeout, timed_out, stands, waits) {
+                None => tracing::info!(rule = %rule.name, "firewall: the inbound-UDP rule stands"),
+                Some(made) => {
+                    tracing::info!(rule = %rule.name, ?made, "firewall: the inbound-UDP rule was tried again");
+                }
+            }
+            AT_WORK.store(false, Ordering::SeqCst);
+        });
+        if !begun {
+            AT_WORK.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// How many calls in a row may go unheard before no more are made: each leaves a
+    /// child behind, and `netsh` does not answer on this host.
+    const UNHEARD: u32 = 3;
+
+    /// `None` where the rule stands with nothing done. Each try looks first.
+    /// `timed_out` says it of the try before the first of these.
+    fn until_it_stands(
+        rule: &UdpInAllowRule,
+        per_call_timeout: Duration,
+        timed_out: bool,
+        stands: impl Fn() -> bool,
+        waits: impl Fn(Duration),
+    ) -> Option<EnsureOutcome> {
+        let mut again = crate::start::Again::default();
+        let mut unheard = u32::from(timed_out);
+        // A delete that timed out can still take effect, so the first look behind one
+        // does not count.
+        let mut late = timed_out;
+        loop {
+            waits(again.not_started(std::time::Instant::now(), crate::start::Again::MOST));
+            if stands() {
+                if !std::mem::take(&mut late) {
+                    return None;
+                }
+                continue;
+            }
+            let made = make_the_rule(rule, per_call_timeout);
+            late = matches!(made, EnsureOutcome::Failed(RunError::TimedOut));
+            unheard = if late { unheard + 1 } else { 0 };
+            if !matches!(made, EnsureOutcome::Failed(_)) || unheard == UNHEARD {
+                return Some(made);
+            }
+        }
+    }
+
+    /// [`ensure_udp_in_allow`], once.
+    fn make_the_rule(rule: &UdpInAllowRule, per_call_timeout: Duration) -> EnsureOutcome {
+        if let Err(e) = run_bounded("netsh", &rule.netsh_delete_args(), per_call_timeout) {
+            return EnsureOutcome::Failed(e);
         }
         match run_bounded("netsh", &rule.netsh_add_args(), per_call_timeout) {
             Ok(o) if o.status.success() => EnsureOutcome::Installed,
@@ -575,6 +655,157 @@ mod win {
                 stderr: output_text(&o),
             },
             Err(e) => EnsureOutcome::Failed(e),
+        }
+    }
+
+    /// Stand-ins alone: `netsh` never runs, and no rule of this machine changes.
+    #[cfg(test)]
+    mod started_or_not {
+        use super::*;
+        use crate::start::{STAND_IN, StandIn};
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+        use std::process::Command;
+        use std::sync::{Arc, Mutex};
+
+        type Ran = Arc<Mutex<Vec<&'static str>>>;
+
+        /// One of these tests at a time lets a thread of [`make_the_rule_later`] run.
+        static ONE: Mutex<()> = Mutex::new(());
+
+        /// `netsh`, where each entry says whether the next call starts, and what ran.
+        fn netsh(starts: &[bool]) -> (StandIn, Ran) {
+            let (ran, starts) = (Ran::default(), Mutex::new(VecDeque::from(starts.to_vec())));
+            let theirs = ran.clone();
+            let stand_in: StandIn = Arc::new(move |command: &Command| {
+                let starts = starts.lock().unwrap().pop_front();
+                if !starts.expect("a call too many") {
+                    return Err(roomler_no_wait::Held.into());
+                }
+                let deletes = command.get_args().any(|a| a == "delete");
+                theirs
+                    .lock()
+                    .unwrap()
+                    .push(if deletes { "delete" } else { "add" });
+                Ok(Output {
+                    status: Default::default(),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            });
+            (stand_in, ran)
+        }
+
+        #[test]
+        fn a_rule_that_was_deleted_and_not_added_is_made_again() {
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let rule = UdpInAllowRule::for_exe(Path::new(r"C:\x\roomlerd.exe"));
+            let bound = Duration::from_secs(1);
+            let made = |starts: &[bool]| {
+                let (stand_in, ran) = netsh(starts);
+                let made = STAND_IN.sync_scope(stand_in, || ensure_udp_in_allow(&rule, bound));
+                (made, ran.lock().unwrap().clone())
+            };
+            let (made_at_once, ran) = made(&[true, true]);
+            assert!(matches!(made_at_once, EnsureOutcome::Installed));
+            assert_eq!(ran, ["delete", "add"]);
+            let not_started = |m| matches!(m, EnsureOutcome::Failed(RunError::Spawn(_)));
+            let (half, ran) = made(&[true, false]);
+            assert!(not_started(half), "it says so");
+            assert_eq!(ran, ["delete"]);
+            // The rule that stands is not doubled.
+            let (none, ran) = made(&[false]);
+            assert!(not_started(none) && ran.is_empty(), "{ran:?}");
+
+            let (stand_in, ran) = netsh(&[false, true, false, true, true]);
+            let waits = RefCell::new(Vec::new());
+            let later = STAND_IN.sync_scope(stand_in, || {
+                let waits = |w: Duration| waits.borrow_mut().push(w.as_secs());
+                until_it_stands(&rule, bound, false, || false, waits)
+            });
+            assert!(matches!(later, Some(EnsureOutcome::Installed)));
+            assert_eq!(*ran.lock().unwrap(), ["delete", "delete", "add"]);
+            assert_eq!(*waits.borrow(), [5, 10, 20]);
+        }
+
+        /// A rule that stands is not taken out for one that is the same. Behind a
+        /// call that was not heard of it has to stand at two looks: its delete can
+        /// still take effect.
+        #[test]
+        fn a_later_try_leaves_a_rule_that_stands() {
+            let rule = UdpInAllowRule::for_exe(Path::new(r"C:\x\roomlerd.exe"));
+            let bound = Duration::from_secs(1);
+            for (timed_out, looks, starts, ends) in [
+                (false, vec![true], vec![], None),
+                (true, vec![true, true], vec![], None),
+                // Gone at the second look: it is made.
+                (true, vec![true, false], vec![true, true], Some(())),
+                (false, vec![false, true], vec![false], None),
+            ] {
+                let (stand_in, ran) = netsh(&starts);
+                let left = RefCell::new(looks.into_iter());
+                let later = STAND_IN.sync_scope(stand_in, || {
+                    let stands = || left.borrow_mut().next().expect("a look too many");
+                    until_it_stands(&rule, bound, timed_out, stands, |_| {})
+                });
+                assert_eq!(later.map(drop), ends, "{timed_out} {starts:?}");
+                assert_eq!(left.borrow_mut().next(), None, "{timed_out} {starts:?}");
+                let all = starts.iter().filter(|s| **s).count();
+                assert_eq!(ran.lock().unwrap().len(), all);
+            }
+        }
+
+        /// A call that was not heard of in its time is made again, and not for ever.
+        #[test]
+        fn a_call_that_timed_out_is_due_again() {
+            let rule = UdpInAllowRule::for_exe(Path::new(r"C:\x\roomlerd.exe"));
+            let bound = Duration::from_secs(1);
+            let timed_out = || Err(std::io::ErrorKind::TimedOut.into());
+            let made = |answers: [bool; 4]| {
+                let (next, asked) = (Mutex::new(answers.into_iter()), Ran::default());
+                let theirs = asked.clone();
+                let stand_in: StandIn = Arc::new(move |_: &Command| {
+                    theirs.lock().unwrap().push("asked");
+                    if !next.lock().unwrap().next().expect("a call too many") {
+                        return timed_out();
+                    }
+                    Ok(Output {
+                        status: Default::default(),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    })
+                });
+                let later = STAND_IN.sync_scope(stand_in, || {
+                    until_it_stands(&rule, bound, true, || false, |_| {})
+                });
+                (later, asked.lock().unwrap().len())
+            };
+            let (later, asked) = made([false, true, true, true]);
+            assert!(matches!(later, Some(EnsureOutcome::Installed)));
+            assert_eq!(asked, 3);
+            let (later, asked) = made([false, false, true, true]);
+            let gave_up = matches!(later, Some(EnsureOutcome::Failed(RunError::TimedOut)));
+            assert!(gave_up && asked == 2, "{asked}");
+        }
+
+        /// The thread itself, from the call that was not started to the rule.
+        #[test]
+        fn a_rule_that_was_not_made_is_made_by_a_thread() {
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let rule = UdpInAllowRule::for_exe(Path::new(r"C:\x\no-such-roomlerd.exe"));
+            let (stand_in, ran) = netsh(&[false, false, true, true]);
+            let made = crate::start::WAITS.sync_scope(Duration::from_millis(1), || {
+                STAND_IN.sync_scope(stand_in, || {
+                    ensure_udp_in_allow(&rule, Duration::from_secs(1))
+                })
+            });
+            assert!(matches!(made, EnsureOutcome::Failed(RunError::Spawn(_))));
+            let from = std::time::Instant::now();
+            while ran.lock().unwrap().len() < 2 {
+                assert!(from.elapsed() < Duration::from_secs(10), "{ran:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(*ran.lock().unwrap(), ["delete", "add"]);
         }
     }
 
