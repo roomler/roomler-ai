@@ -3280,6 +3280,117 @@ mod tests {
         drop((follower, owner));
     }
 
+    /// #5081 — a wait on the host ends at the owner's next frame, and from there its
+    /// followers count its quiet anew. The owner sent nothing while it waited, and
+    /// after that frame it still opens its encoder (2.9 s at the most measured), with
+    /// no notice left to keep them. Counted from their join, the whole wait read as
+    /// quiet: the person at the screen said yes after 30 s, and the next watch closed
+    /// the pipeline and opened a second capture, which on a portal host without a
+    /// restore token asked the person again. An owner that sends nothing after that
+    /// frame is let go as any other: at 7 s where it never sent, at 4 s where it did.
+    #[tokio::test]
+    async fn a_followers_quiet_is_counted_from_the_end_of_its_owners_wait() {
+        let _s = serial();
+        let longest_open = Duration::from_millis(2_900);
+        let asks: fn(&Pipeline) = |owner| owner.tell_waiting(dialog(Duration::from_secs(120)));
+        let locked: fn(&Pipeline) = |owner| {
+            owner.tell_waiting(crate::capture::OpenWait {
+                gives_up_in: Duration::from_secs(120),
+                why: crate::capture::WaitFor::Unlock,
+            });
+        };
+        let refused: fn(&Pipeline) = |owner| owner.tell_unavailable(&no_display());
+        for (what, label, sent, tells, limit) in [
+            (
+                "the portal's question at its first open",
+                "TEST-5081-WAIT-DIALOG",
+                false,
+                asks,
+                OWNER_STARTUP_RELEASE,
+            ),
+            (
+                "a locked screen in a running session",
+                "TEST-5081-WAIT-UNLOCK",
+                true,
+                locked,
+                OWNER_QUIET_RELEASE,
+            ),
+            (
+                "a capture that had no picture and then has one",
+                "TEST-5081-WAIT-REFUSED",
+                false,
+                refused,
+                OWNER_STARTUP_RELEASE,
+            ),
+        ] {
+            let key = PipelineKey::FfmpegDc(label);
+            let owner = Pipeline::register(key, ObjectId::new());
+            let id = ObjectId::new();
+            let follower = try_join(key, sink(id), 60).expect("join");
+            if sent {
+                owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
+            }
+            tells(&owner);
+            owner.age_quiet(Duration::from_secs(30));
+            release_a_quiet_owner(&owner.inner, id);
+            assert_eq!(
+                owner.follower_sessions(),
+                vec![id],
+                "{what}: the notice keeps the follower through 30 s of it"
+            );
+            owner.on_frame();
+            release_a_quiet_owner(&owner.inner, id);
+            assert_eq!(
+                owner.follower_sessions(),
+                vec![id],
+                "{what}: it ended at this frame, and the owner's encoder is about to open"
+            );
+            owner.age_quiet(longest_open);
+            release_a_quiet_owner(&owner.inner, id);
+            assert_eq!(
+                owner.follower_sessions(),
+                vec![id],
+                "{what}: the owner's encoder may still be opening"
+            );
+            owner.age_quiet(limit + Duration::from_millis(500));
+            release_a_quiet_owner(&owner.inner, id);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_millis(100), follower.detached())
+                    .await
+                    .ok(),
+                Some(DetachReason::PipelineClosed),
+                "{what}: an owner that sends nothing after it is let go"
+            );
+            drop((follower, owner));
+        }
+    }
+
+    /// #5081 — a frame that ends no wait leaves the owner's quiet as it was: an
+    /// owner that captures and sends nothing is let go at 4 s, however many frames
+    /// it captures meanwhile.
+    #[tokio::test]
+    async fn an_owner_that_captures_and_sends_nothing_is_still_let_go() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5081-CAPTURES");
+        let owner = Pipeline::register(key, ObjectId::new());
+        let id = ObjectId::new();
+        let follower = try_join(key, sink(id), 60).expect("join");
+        owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
+        owner.force_quiet();
+        for _ in 0..3 {
+            owner.on_frame();
+        }
+        release_a_quiet_owner(&owner.inner, id);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(100), follower.detached())
+                .await
+                .ok(),
+            Some(DetachReason::PipelineClosed),
+            "an owner that told nothing and sent nothing for 5 s"
+        );
+        drop((follower, owner));
+    }
+
     /// #5081 — what a session is after it entered a key, in words.
     fn entered(e: &Entered) -> &'static str {
         match e {
@@ -3362,6 +3473,85 @@ mod tests {
         let got = join_or_own_with(true, key, id, || sink(id), 60, || refused += 1);
         assert_eq!((entered(&got), refused), ("runs alone", 3));
         drop((got, closing));
+    }
+
+    /// What the registry holds for `key` at the moment a follower is woken: a
+    /// waker runs where the follower is let go, before anything after it.
+    struct AtTheWake {
+        key: PipelineKey,
+        saw: Mutex<Vec<&'static str>>,
+    }
+
+    impl std::task::Wake for AtTheWake {
+        fn wake(self: Arc<Self>) {
+            // `try_lock`: a wake from under the registry's lock would wait here
+            // for itself.
+            let saw = match registry().try_lock() {
+                Ok(reg) if reg.contains_key(&self.key) => "the entry is there",
+                Ok(_) => "the entry is gone",
+                Err(_) => "the registry's lock is held",
+            };
+            self.saw.lock().unwrap().push(saw);
+        }
+    }
+
+    /// #5081 — whichever way a pipeline ends, its entry leaves the registry before
+    /// a follower is woken. One that wakes earlier asks for a key that a closed
+    /// pipeline still holds: it can use up its [`CLAIM_TRIES`] in that moment, and
+    /// then runs a capture and an encoder of its own beside the next owner's, until
+    /// its session ends.
+    #[tokio::test]
+    async fn a_pipelines_entry_is_gone_before_its_followers_are_let_go() {
+        let _s = serial();
+        for (way, label) in [
+            ("its owner's pump ends", "TEST-5081-ENTRY-ENDS"),
+            (
+                "a joiner evicts its silent owner",
+                "TEST-5081-ENTRY-EVICTED",
+            ),
+            ("its quiet owner is let go", "TEST-5081-ENTRY-QUIET"),
+        ] {
+            let key = PipelineKey::FfmpegDc(label);
+            let owner = Pipeline::register(key, ObjectId::new());
+            let id = ObjectId::new();
+            let follower = try_join(key, sink(id), 60).expect("join");
+            let at = Arc::new(AtTheWake {
+                key,
+                saw: Mutex::new(Vec::new()),
+            });
+            let waker = std::task::Waker::from(at.clone());
+            let mut cx = std::task::Context::from_waker(&waker);
+            let mut waits = Box::pin(follower.detached());
+            assert!(waits.as_mut().poll(&mut cx).is_pending(), "{way}");
+            // Nothing is awaited from here on, so only the detach wakes it.
+            let still_there = match way {
+                "its owner's pump ends" => {
+                    drop(owner);
+                    None
+                }
+                "a joiner evicts its silent owner" => {
+                    owner.force_stale();
+                    assert!(try_join(key, sink(ObjectId::new()), 60).is_none());
+                    Some(owner)
+                }
+                _ => {
+                    owner.age_quiet(OWNER_STARTUP_RELEASE + Duration::from_secs(1));
+                    release_a_quiet_owner(&owner.inner, id);
+                    Some(owner)
+                }
+            };
+            assert_eq!(
+                *at.saw.lock().unwrap(),
+                ["the entry is gone"],
+                "{way}: what a follower finds as it is woken"
+            );
+            assert_eq!(
+                waits.as_mut().poll(&mut cx),
+                std::task::Poll::Ready(DetachReason::PipelineClosed),
+                "{way}"
+            );
+            drop((waits, still_there));
+        }
     }
 
     /// #5081 — with sharing switched off (`shared_encoder`) no session asks to
