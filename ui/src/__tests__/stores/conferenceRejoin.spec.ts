@@ -663,6 +663,18 @@ describe('#5325: the media room of a pod that stops', () => {
     expect(rest.calls.at(-1)).toBe('leave r1 on c1')
   })
 
+  it('is not followed by a page whose person leaves in the same moment', async () => {
+    const store = await inCall()
+    wire.sent.length = 0
+
+    moved()
+    store.leaveRoom()
+    await new Promise((r) => setTimeout(r, 50))
+
+    expect(joins()).toEqual([])
+    expect(store.isInCall).toBe(false)
+  })
+
   it('is followed by a first join that hears of it on its way', async () => {
     const store = useConferenceStore()
     const joining = store.joinRoom('t1', 'r1', 'Room')

@@ -421,6 +421,44 @@ async fn a_claim_won_while_the_pod_begins_to_stop_is_given_back() {
     assert_eq!(owner_of(&dir, &room).await, None);
 }
 
+/// Two people are told together and join together: both joins read that nobody
+/// holds the claim, and one of them wins it. The other one gets a seat too,
+/// although the room is not open yet when it learns who won. The order is
+/// forced, since on one thread it does not come by itself: Redis' answer is
+/// held until both joins have asked, and the winner's router until the other
+/// one has its answer.
+#[tokio::test]
+async fn two_people_who_join_at_once_both_get_a_seat() {
+    let fwd = RedisBlackout::start(&test_redis_url()).await;
+    let app = TestApp::spawn_with_settings(|s| s.redis.url = fwd.url_for(&s.redis.url)).await;
+    let tenant = app.seed_tenant("movedpair").await;
+    let room = start_call_in_new_room(&app, &tenant, "Pair").await;
+    let mut pages = Vec::new();
+    for token in [&tenant.admin.access_token, &tenant.member.access_token] {
+        join_call(&app, &tenant.tenant_id, &room, token).await;
+        pages.push(connect_user_ws_conn(&app, token).await.0);
+    }
+    // The call goes on in the database, and no pod serves its media.
+    let rid = oid_of(&room);
+    media_cluster::close_room_everywhere(conf(&app), &rid, media_cluster::CloseReason::Ended).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let router = conf(&app).room_manager.hold_answers("create_router");
+    fwd.delay_next_reply(Duration::from_millis(400));
+    for page in &mut pages {
+        send_media(page, "media:join", &room).await;
+    }
+    let opened = async {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        drop(router);
+    };
+    let answers = futures::future::join_all(pages.iter_mut().map(next_media_msg));
+    let ((), answers) = tokio::join!(opened, answers);
+    for answer in answers {
+        assert_eq!(answer["type"], "media:router_capabilities", "{answer}");
+    }
+}
+
 /// How long the stop waits with many calls: 200 rooms, each with a person on
 /// the other pod.
 #[tokio::test]
