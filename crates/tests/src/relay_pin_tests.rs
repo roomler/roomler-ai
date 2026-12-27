@@ -668,14 +668,15 @@ async fn a_pin_with_a_released_peer_does_not_come_back() {
     assert!(at_a.is_empty(), "{at_a:?}");
 }
 
-/// A pin is its pair's. The `/derp` of a third node of the org brings back none of it, and an
-/// end that asks for a relay is granted one.
+/// A pin is its pair's. When a third node of the org has a `/derp` that answers, nobody hears
+/// of a pin, and the pair's one return is still to come: with the `/derp` of the end that
+/// reported.
 #[tokio::test]
 async fn a_third_nodes_derp_leaves_the_pair_alone() {
     let app = TestApp::spawn().await;
     let name = "i5321third";
     let seeded = app.seed_tenant(name).await;
-    let (mut ws, a_id, b_id, _) = a_pair_in(&app, &seeded, name, true).await;
+    let (mut ws, a_id, b_id, tokens) = a_pair_in(&app, &seeded, name, true).await;
     let machine = format!("{name}-c");
     let (_, token) = enroll(&app, &seeded, &machine).await;
     let mut third = connect_agent(&app, &token).await;
@@ -685,14 +686,14 @@ async fn a_third_nodes_derp_leaves_the_pair_alone() {
     a_pin_that_a_ended(&app, &mut ws, a_id, b_id).await;
 
     let _derp_c = derp_answers(&app, &token, c.id.unwrap(), 6).await;
-    for at in both_hear(&mut ws, a_id, b_id).await {
-        assert!(at.is_empty(), "{at:?}");
+    for node in ws.iter_mut().chain([&mut third]) {
+        let pushed = pins_and_grants(node, Duration::from_secs(2)).await;
+        assert!(pushed.is_empty(), "{pushed:?}");
     }
-    relay_request_reporting(&mut ws[1], a_id, false).await;
-    assert_eq!(
-        next_pin_or_grant(&mut ws[1], FIVE_S).await.as_deref(),
-        Some("rc:overlay.relay_grant")
-    );
+    let _derp_a = derp_answers(&app, &tokens[0], a_id, 4).await;
+    for at in both_hear(&mut ws, a_id, b_id).await {
+        assert_eq!(at, ["derp"]);
+    }
 }
 
 /// Neither end may be without `/derp` when the pin comes back. B has reported as well, so A's
