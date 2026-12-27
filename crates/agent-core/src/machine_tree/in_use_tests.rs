@@ -644,32 +644,42 @@ fn note_of(tree: &MachineTree) -> std::path::PathBuf {
     tree.folder().join("closed-by-a-save.json")
 }
 
-/// A save under `tree` whose process ended once each folder was as it was found
-/// again, with its note still there.
-fn a_save_that_ended(tree: &MachineTree) {
-    let closed = close(tree);
+/// A save under `tree` whose process ended with its note still there: before a
+/// folder was written back, or once each was.
+fn a_save_that_ended(tree: &MachineTree, written_back: bool) {
+    let mut closed = close(tree);
     assert!(closed.note_all().is_some(), "noted");
-    for held in &closed.held {
-        let (file, was) = (&held.entry.file, held.found.protected);
-        win::set_own(file, &held.found_dacl, was, Deadline::for_a_start()).expect("as found");
+    for held in closed.held.drain(..) {
+        if written_back {
+            let (file, was) = (&held.entry.file, held.found.protected);
+            win::set_own(file, &held.found_dacl, was, Deadline::for_a_start()).expect("as found");
+        }
     }
-    std::mem::forget(closed);
     assert!(note_of(tree).exists());
 }
 
-/// Such a note is owed nothing: whoever comes next deletes it and goes on.
+/// Whoever comes next writes back what is still owed, deletes the note and goes
+/// on, whichever folder lets nobody in once it is as it was found.
 #[test]
 fn the_note_of_a_save_that_ended_stops_nobody() {
     use super::test_support::own_sddl;
-    for which in ["the folder", "the parent", "both"] {
-        let root = tempfile::tempdir().unwrap();
-        let tree = a_tree_closed_to_us(root.path(), which);
-        let found = [tree.parent(), tree.folder()].map(own_sddl);
-        a_save_that_ended(&tree);
-        drop(close(&tree));
-        assert!(!note_of(&tree).exists(), "{which}: the note stays");
-        assert_eq!([tree.parent(), tree.folder()].map(own_sddl), found);
+    let mut wrong = Vec::new();
+    for written_back in [true, false] {
+        for which in ["the folder", "the parent", "both"] {
+            let root = tempfile::tempdir().unwrap();
+            let tree = a_tree_closed_to_us(root.path(), which);
+            let found = [tree.parent(), tree.folder()].map(own_sddl);
+            a_save_that_ended(&tree, written_back);
+            let is = || [tree.parent(), tree.folder()].map(own_sddl);
+            assert_eq!(is() == found, written_back, "the case is another");
+            assert_eq!(owed::settle(&tree), Ok(()));
+            if is() != found || note_of(&tree).exists() {
+                wrong.push(format!("{which}, written back {written_back}: {:?}", is()));
+            }
+            drop(close(&tree));
+        }
     }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 /// Nor does one that may not be deleted: that is said once, however many passes
@@ -681,7 +691,7 @@ fn a_note_that_cannot_be_deleted_stops_nobody() {
     let root = tempfile::tempdir().unwrap();
     let tree = a_tree_closed_to_us(root.path(), "the folder");
     let found = own_sddl(tree.folder());
-    a_save_that_ended(&tree);
+    a_save_that_ended(&tree, true);
     let read = "0x120089";
     let kept = format!("D:P(A;;{read};;;SY)(A;;{read};;;BA)(A;;{read};;;{})", me());
     set_dacl(&note_of(&tree), &kept);
@@ -754,6 +764,11 @@ fn what_is_refused_is_not_said_to_be_in_use() {
     set_dacl_here_alone(tree.parent(), "D:P(A;OICI;FA;;;BG)(A;;0x100000;;;OW)");
     let looked = win::open(tree.parent(), win::Kind::Dir, false, false);
     assert!(looked.is_err_and(|not| !not.held), "the case is another");
+    assert_eq!(owed::still_owed(&tree), Ok(()), "it is not known to be");
+    let Err(Refusal::NotPrivate(why)) = check_folders(&tree) else {
+        panic!("the check does not refuse it");
+    };
+    assert!(why.contains("(os error 5)"), "{why}");
     assert_eq!(owed::settle(&tree), Ok(()));
     assert!(!note_of(&tree).exists(), "owed no longer");
     win::set_own(&again.file, OPEN, true, Deadline::for_a_start()).expect("open again");
@@ -777,7 +792,7 @@ fn a_take_goes_on_over_the_note_of_a_save_that_ended() {
         let folder = tree.folder();
         assert!(icacls(folder, &["/setowner", &format!("*{GUESTS}")]));
         set_dacl(folder, "D:P(A;OICI;FA;;;BG)");
-        a_save_that_ended(&tree);
+        a_save_that_ended(&tree, true);
         if !deletable {
             let read = "D:P(A;;0x120089;;;SY)(A;;0x120089;;;BA)";
             set_dacl(&note_of(&tree), read);

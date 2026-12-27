@@ -4525,6 +4525,26 @@ pub mod test_support {
         tree
     }
 
+    /// The machine folder of `tree` with the DACL `folder`, and in it an ended
+    /// save's note that names the parent and the folder, which SYSTEM and
+    /// Administrators may read and not delete, where `folder` does not let them.
+    /// Answers the note's path.
+    #[cfg(test)]
+    pub(crate) fn a_note_that_stays(tree: &super::MachineTree, folder: &str) -> PathBuf {
+        let note = tree.folder().join("closed-by-a-save.json");
+        let one = |which: &str| {
+            format!(
+                r#"{{"which":"{which}","found":"D:P(A;OICI;FA;;;WD)","protected":true,"closed":"{}","to_its_owner":false}}"#,
+                super::CLOSED
+            )
+        };
+        std::fs::write(&note, format!("[{},{}]", one("parent"), one("folder"))).expect("a note");
+        assert!(icacls(&note, &["/setowner", "*S-1-5-32-544"]));
+        set_dacl(&note, "D:P(A;;0x120089;;;SY)(A;;0x120089;;;BA)");
+        set_dacl_here_alone(tree.folder(), folder);
+        note
+    }
+
     /// [`waiting_tree`] with a machine config, a previous copy, and a key
     /// file, made by this process, and nothing repaired: the machine folder
     /// still lets Users add to it, so its config is not the machine's as found.

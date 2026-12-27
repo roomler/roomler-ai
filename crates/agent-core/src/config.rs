@@ -9328,6 +9328,63 @@ tenant_id = "tid2"
             load(&tree.config()).map(|cfg| cfg.server_url)
         }
 
+        /// A save's note that cannot be deleted says nothing of a folder that is
+        /// closed no longer: a start goes by the folder as it is. The machine's is
+        /// taken, another is refused for its own rights, and one that is still
+        /// closed is refused as owed.
+        #[test]
+        fn a_start_goes_by_the_folder_as_it_is_over_a_note_that_stays() {
+            use crate::machine_tree::{Refusal, as_found, private_machine_config};
+            if !elevated_or_skip("a start over a note that stays") {
+                return;
+            }
+            crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
+            const OURS: &str = "D:P(A;OICI;0x1f01bf;;;SY)(A;OICI;0x1f01bf;;;BA)";
+            let as_it_is = Switches {
+                repair: false,
+                ..Switches::ON
+            };
+            for users in ["", "(A;OICI;0x1301bf;;;BU)"] {
+                let root = tempfile::tempdir().unwrap();
+                let tree = sealed_tree(root.path(), "https://a.invalid");
+                let note = a_note_that_stays(&tree, &format!("{OURS}{users}"));
+                stand_in(&tree);
+                let before = [tree.parent(), tree.folder()].map(sddl);
+                // What an earlier save owes is settled first, and then it is judged.
+                let judged = private_machine_config(&tree, as_it_is);
+                assert!(note.exists(), "the case is another");
+                if users.is_empty() {
+                    assert_eq!(judged, Ok(()));
+                    assert_eq!(as_found(&tree), Ok(()));
+                    for (name, load) in LOADERS {
+                        let server = server_of(load, &tree).expect(name);
+                        assert_eq!(server, "https://a.invalid", "{name}");
+                    }
+                } else {
+                    let Err(Refusal::NotPrivate(why)) = judged else {
+                        panic!("{judged:?}");
+                    };
+                    let its_own = format!(
+                        "{} lets an account other than SYSTEM or Administrators",
+                        tree.folder().display()
+                    );
+                    assert!(why.starts_with(&its_own), "{why}");
+                    for (name, load) in LOADERS {
+                        let why = format!("{:#}", server_of(load, &tree).expect_err(name));
+                        assert!(!why.contains("before a save closed it"), "{name}: {why}");
+                    }
+                }
+                assert_eq!([tree.parent(), tree.folder()].map(sddl), before);
+
+                set_dacl_here_alone(tree.folder(), "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+                let owed = as_found(&tree);
+                let Err(Refusal::NotPrivate(why)) = &owed else {
+                    panic!("{owed:?}");
+                };
+                assert!(why.contains("before a save closed it"), "{why}");
+            }
+        }
+
         /// What the swap hook (`between_check_and_use`) does when it runs: a
         /// config naming `https://b.invalid` is written at the config's path.
         fn written_at_the_path(tree: &MachineTree) {

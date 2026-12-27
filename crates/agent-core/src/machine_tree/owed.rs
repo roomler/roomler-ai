@@ -28,8 +28,8 @@ use serde::{Deserialize, Serialize};
 
 use super::held::{HeldPath, Seal, dispose};
 use super::{
-    Asks, Closes, Held, MachineTree, PLANT, Refusal, closed_as_found, open_walked, security,
-    still_closed, win,
+    Asks, Closes, Held, MachineTree, PLANT, Refusal, closed_as_found, open_entry, open_walked,
+    security, still_closed, win,
 };
 use crate::no_wait::{self, Deadline};
 
@@ -84,15 +84,18 @@ impl Owed {
         }
     }
 
-    fn write_back(&self, tree: &MachineTree, until: Deadline) -> Tried {
-        let path = self.path(tree);
-        let base = tree.program_data();
-        let entry = match open_walked(base, &path, win::Kind::Dir, Asks::Write, until) {
-            Ok(Some(entry)) => entry,
-            Ok(None) => return Tried::Over,
-            Err(not) if not.held => return Tried::Held(not.why),
-            Err(not) => return Tried::NotRead(not.why),
-        };
+    /// The folder, to be written back. `Err`: what became of it instead.
+    fn open(&self, tree: &MachineTree, until: Deadline) -> Result<win::Entry, Tried> {
+        let (base, path) = (tree.program_data(), self.path(tree));
+        match open_walked(base, &path, win::Kind::Dir, Asks::Write, until) {
+            Ok(Some(entry)) => Ok(entry),
+            Ok(None) => Err(Tried::Over),
+            Err(not) if not.held => Err(Tried::Held(not.why)),
+            Err(not) => Err(Tried::NotRead(not.why)),
+        }
+    }
+
+    fn write_back(&self, path: &Path, entry: &win::Entry, until: Deadline) -> Tried {
         let now = match win::read_found(&entry.file) {
             Ok((_, dacl)) => dacl,
             Err(e) => return Tried::NotRead(format!("{}: {e}", path.display())),
@@ -199,9 +202,16 @@ pub(super) fn settle(tree: &MachineTree) -> Result<(), String> {
     let before = owed.len();
     let mut why = Ok(());
     let mut left = Vec::new();
-    for one in owed {
+    // ⚠️ All of them open before the first is written back: that one, as it was
+    // found, may let this process no further.
+    let opened: Vec<_> = owed
+        .into_iter()
+        .map(|one| (one.open(tree, tree.deadline()), one))
+        .collect();
+    for (entry, one) in opened {
         let path = one.path(tree);
-        match one.write_back(tree, tree.deadline()) {
+        let tried = entry.map(|entry| one.write_back(&path, &entry, tree.deadline()));
+        match tried.unwrap_or_else(|instead| instead) {
             Tried::Done => tracing::info!(
                 path = %path.display(),
                 "machine tree: written back as it was found, now that no other program has it open"
@@ -263,21 +273,34 @@ pub(super) fn stays(path: &Path, e: &std::io::Error) {
 }
 
 /// Whether something is owed under `tree`: then it is not the machine's, for
-/// it was not as found.
+/// it was not as found. A noted folder that is closed no longer is judged as it
+/// is, by whoever asks, and the note says nothing of it. So is one that may not
+/// be looked at: the check opens it in the same way, and refuses it for that.
 pub(super) fn still_owed(tree: &MachineTree) -> Result<(), Refusal> {
-    match read(tree) {
-        Noted::Nothing => Ok(()),
-        Noted::Held(why) => Err(Refusal::Held(why)),
-        Noted::These(owed, _) => {
-            let names: Vec<String> = owed
-                .iter()
-                .map(|one| one.path(tree).display().to_string())
-                .collect();
-            Err(Refusal::NotPrivate(format!(
-                "{} was not the machine's alone before a save closed it, and is not yet written \
-                 back as it was found",
-                names.join(" and ")
-            )))
+    let owed = match read(tree) {
+        Noted::Nothing => return Ok(()),
+        Noted::Held(why) => return Err(Refusal::Held(why)),
+        Noted::These(owed, _) => owed,
+    };
+    let mut names = Vec::new();
+    for one in owed {
+        let path = one.path(tree);
+        let folder = match open_entry(tree, &path, win::Kind::Dir, false) {
+            Ok(Some(folder)) => folder,
+            Err(Refusal::Held(why)) => return Err(Refusal::Held(why)),
+            Ok(None) | Err(_) => continue,
+        };
+        let now = win::read_found(&folder.file);
+        if now.is_ok_and(|(_, now)| still_closed(one.to_its_owner, &one.closed, &now)) {
+            names.push(path.display().to_string());
         }
     }
+    if names.is_empty() {
+        return Ok(());
+    }
+    Err(Refusal::NotPrivate(format!(
+        "{} was not the machine's alone before a save closed it, and is not yet written back as \
+         it was found",
+        names.join(" and ")
+    )))
 }
