@@ -67,7 +67,7 @@ The rule this FR guarantees, and the paths it covers:
   that fails refuses the claim (`crates/modules/network/src/tunnel_resume.rs:2006`).
 - **Overlay rules.** A `UserId` selector matches a node through its owner only while that owner is a member of the
   compile's org, and `RoleId` selectors see only the roles held there (`counted`,
-  `crates/modules/network/src/overlay.rs:3891`; the selector, `crates/tunnel-core/src/policy.rs:395`). The
+  `crates/modules/network/src/overlay.rs:3912`; the selector, `crates/tunnel-core/src/policy.rs:395`). The
   membership comes from the read each compile already makes per node for its roles (`member_roles`,
   `overlay.rs:2903`, through `TenantDao::member_live_role_ids_in`, `crates/services/src/dao/tenant.rs:920`, which
   answers `None` for a non-member), so the rule adds no read. Both source builders apply it. The strict one,

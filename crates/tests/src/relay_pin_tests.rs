@@ -6,11 +6,12 @@
 //! set while that report stands, which is until that end's `/derp` registers. Once that
 //! `/derp` has answered, the pin is back as well, once and for the rest of its time: the end
 //! that reported still holds its copy. For a pair that reports nothing, every push is the one
-//! it always got.
+//! it always got. And whatever an end is sent, the last word on a pair is the verdict that
+//! stands.
 
 use std::time::{Duration, Instant};
 
-use bson::oid::ObjectId;
+use bson::{doc, oid::ObjectId};
 use futures::{SinkExt, StreamExt};
 use roomler_ai_mod_network::overlay::{
     PairChurn, arm_grant, churn_note_request, pair_key, release_overlay_node,
@@ -18,11 +19,11 @@ use roomler_ai_mod_network::overlay::{
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::agent_presence_tests::{connect_agent, enroll};
-use crate::fixtures::{seed::SeededTenant, test_app::TestApp};
+use crate::fixtures::{mongo_stall::MongoStall, seed::SeededTenant, test_app::TestApp};
 use crate::peer_relay_mint_tests::Rig;
 use crate::relay_allowance_tests::{
     Ws, join_derp, join_derp_saying, live_node, net, oid, recv_t, relay_request_reporting,
-    verdict_for,
+    send_join, send_srflx, verdict_for,
 };
 use crate::token_rotation_tests::{open_derp, send_registration, wait_derp};
 
@@ -79,15 +80,14 @@ async fn a_pair_in(
     (ws, a, b, tokens)
 }
 
+async fn network_of(app: &TestApp, node: ObjectId) -> ObjectId {
+    let nodes = &net(app).overlay_nodes;
+    nodes.base.find_by_id(node).await.unwrap().network_id
+}
+
 /// `node`'s `/derp` registers, with the key it joined under: `[seed; 32]`.
 async fn derp_registers(app: &TestApp, token: &str, node: ObjectId, seed: u8) -> Ws {
-    let network = net(app)
-        .overlay_nodes
-        .base
-        .find_by_id(node)
-        .await
-        .unwrap()
-        .network_id;
+    let network = network_of(app, node).await;
     let mut derp = open_derp(app, token).await;
     send_registration(&mut derp, [seed; 32]).await;
     wait_derp(app, network, [seed; 32], true).await;
@@ -446,14 +446,7 @@ async fn a_pin_is_back_on_both_ends_with_the_reporters_derp() {
 
     // A's /derp goes, and comes back a second time.
     drop(derp_a);
-    let network = net(&app)
-        .overlay_nodes
-        .base
-        .find_by_id(a_id)
-        .await
-        .unwrap()
-        .network_id;
-    wait_derp(&app, network, [4; 32], false).await;
+    wait_derp(&app, network_of(&app, a_id).await, [4; 32], false).await;
     a_reports(&mut ws, a_id, b_id).await;
     let _derp_a = derp_answers(&app, &tokens[0], a_id, 4).await;
     for at in both_hear(&mut ws, a_id, b_id).await {
@@ -601,12 +594,15 @@ async fn a_derp_that_does_not_answer_brings_no_pin_back() {
 }
 
 /// The verdict that brings the pin back goes with it. Nothing else happens to the pair, and
-/// both ends hear of the tier that is their own once the half hour is over.
+/// both ends hear of the tier that is their own once the half hour is over. Two seconds behind
+/// its end, since an end counts its copy of the pin from when that arrived.
 #[tokio::test]
 async fn the_verdict_of_a_pin_that_is_back_ends_with_the_pin() {
     let app = TestApp::spawn().await;
     let (mut ws, a_id, b_id, tokens) = a_pair_with_tokens(&app, "i5321over").await;
-    pinned_with(&app, a_id, b_id, Duration::from_secs(15));
+    let fifteen_s = Duration::from_secs(15);
+    let over = Instant::now() + fifteen_s;
+    pinned_with(&app, a_id, b_id, fifteen_s);
     a_reports(&mut ws, a_id, b_id).await;
     let _derp_a = derp_answers(&app, &tokens[0], a_id, 4).await;
     for at in both_hear(&mut ws, a_id, b_id).await {
@@ -621,6 +617,11 @@ async fn the_verdict_of_a_pin_that_is_back_ends_with_the_pin() {
                 .as_deref()
                 .is_some_and(|v| v.starts_with("single-relay")),
             "end {end}, once the pin is over: {verdict:?}"
+        );
+        let behind = over.elapsed();
+        assert!(
+            behind >= Duration::from_secs(2),
+            "end {end} may still hold its copy of the pin: {behind:?}"
         );
     }
 }
@@ -719,6 +720,178 @@ async fn a_pin_is_back_only_once_both_ends_hold_derp() {
     let _derp_b = derp_answers(&app, &tokens[1], b_id, 5).await;
     for at in both_hear(&mut ws, a_id, b_id).await {
         assert_eq!(at, ["derp"]);
+    }
+}
+
+/// A server whose reads of the database a cell can hold.
+async fn on_a_database_that_waits() -> (TestApp, MongoStall) {
+    let mut stall = None;
+    let app = TestApp::spawn_with_settings(|s| {
+        let forwarder = MongoStall::start(&s.database.url);
+        s.database.url = forwarder.url_for(&s.database.url);
+        stall = Some(forwarder);
+    })
+    .await;
+    (app, stall.expect("the forwarder"))
+}
+
+/// The server has come to the read that is held.
+async fn has_come_to_it(stall: &MongoStall) {
+    for _ in 0..100 {
+        if stall.waiting() > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("nobody reads what is held");
+}
+
+/// The last verdict on each of `peers` that reaches this end within `wait`, in a netmap or a
+/// delta: an agent goes by the one that came last. Empty for a peer of which none came.
+async fn last_verdicts<const N: usize>(
+    ws: &mut Ws,
+    peers: [ObjectId; N],
+    wait: Duration,
+) -> [String; N] {
+    let mut last = std::array::from_fn(|_| String::new());
+    let deadline = tokio::time::Instant::now() + wait;
+    while let Ok(Some(Ok(m))) = tokio::time::timeout_at(deadline, ws.next()).await {
+        let Message::Text(txt) = m else { continue };
+        let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+        let rows = match v["t"].as_str().unwrap_or_default() {
+            "rc:overlay.netmap" => &v["peers"],
+            "rc:overlay.netmap_delta" => &v["upserts"],
+            _ => continue,
+        };
+        for row in rows.as_array().into_iter().flatten() {
+            if let Some(i) = peers.iter().position(|p| row["node_id"] == p.to_hex()) {
+                last[i] = row["relay_strategy"].as_str().unwrap_or("none").into();
+            }
+        }
+    }
+    last
+}
+
+/// Four nodes of one org, A to D in the order they joined. A's report has ended the pin of A
+/// and B. The pin of B and C stands.
+struct TwoPins {
+    app: TestApp,
+    stall: MongoStall,
+    ws: Vec<Ws>,
+    ids: Vec<ObjectId>,
+    tokens: Vec<String>,
+    /// D's device.
+    last_device: ObjectId,
+}
+
+impl TwoPins {
+    async fn up(name: &str) -> Self {
+        let (app, stall) = on_a_database_that_waits().await;
+        let seeded = app.seed_tenant(name).await;
+        let (mut ws, a, b, mut tokens) = a_pair_in(&app, &seeded, name, true).await;
+        let mut ids = vec![a, b];
+        let mut devices = Vec::new();
+        for (node, seed) in [("c", 6), ("d", 7)] {
+            let machine = format!("{name}-{node}");
+            let (device, token) = enroll(&app, &seeded, &machine).await;
+            let mut socket = connect_agent(&app, &token).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            join_derp(&mut socket, seed, true).await;
+            let row = live_node(&app, oid(&seeded.tenant_id), &machine).await;
+            ids.push(row.id.unwrap());
+            ws.push(socket);
+            tokens.push(token);
+            devices.push(oid(&device));
+        }
+        a_pin_that_a_ended(&app, &mut ws, a, b).await;
+        after_dead_links(&app, b, ids[2], 2);
+        relay_request_reporting(&mut ws[2], b, false).await;
+        assert!(pin(&mut ws[1], FIVE_S).await.is_some(), "B and C");
+        quiet(&mut ws).await;
+        Self {
+            app,
+            stall,
+            ws,
+            ids,
+            tokens,
+            last_device: devices[1],
+        }
+    }
+
+    /// The server puts rows for B together, and waits for a read that the cell holds. Now the
+    /// pin of A and B comes back, the one of B and C ends, and B hears of both. Then the rows
+    /// go out, behind those two words, and must not take them back.
+    async fn the_rows_for_b_say_what_stands(mut self) {
+        let [a, b, c] = [self.ids[0], self.ids[1], self.ids[2]];
+        has_come_to_it(&self.stall).await;
+        let _derp_a = derp_answers(&self.app, &self.tokens[0], a, 4).await;
+        let back = verdict_for(&mut self.ws[1], a, FIVE_S).await;
+        assert_eq!(back.as_deref(), Some("derp"), "the pin of A and B is back");
+        relay_request_reporting(&mut self.ws[2], b, true).await;
+        let over = verdict_for(&mut self.ws[1], c, FIVE_S).await;
+        assert!(
+            over.as_deref()
+                .is_some_and(|v| v.starts_with("single-relay")),
+            "the pin of B and C has ended: {over:?}"
+        );
+
+        self.stall.release();
+        let three_s = Duration::from_secs(3);
+        let [on_a, on_c] = last_verdicts(&mut self.ws[1], [a, c], three_s).await;
+        assert!(
+            on_a == "derp" && on_c.starts_with("single-relay"),
+            "B's last word on A is {on_a:?}, and on C {on_c:?}"
+        );
+    }
+}
+
+/// Reads lie between the rows of a joining node's netmap and its way out. The last of them,
+/// the network's address blocks, waits here.
+#[tokio::test]
+async fn a_netmap_goes_out_with_the_verdicts_that_stand() {
+    let mut pins = TwoPins::up("i5321netmap").await;
+    pins.ws[1] = connect_agent(&pins.app, &pins.tokens[1]).await;
+    pins.stall.hold("find", "overlay_blocks");
+    send_join(&mut pins.ws[1], 5, true, serde_json::json!({})).await;
+    pins.the_rows_for_b_say_what_stands().await;
+}
+
+/// A node whose own row changed gets its peers' rows back in one message, put together one
+/// after the other, with reads for each. The read for D waits here, behind A's row and C's.
+#[tokio::test]
+async fn the_rows_of_a_change_go_back_with_the_verdicts_that_stand() {
+    let mut pins = TwoPins::up("i5321change").await;
+    let d = doc! { "_id": pins.last_device };
+    pins.stall.hold_where("find", "agents", d);
+    send_srflx(&mut pins.ws[1], 5).await;
+    pins.the_rows_for_b_say_what_stands().await;
+}
+
+/// The pin comes back on a task that outlives the socket whose answer began it. A `/derp`
+/// that is gone again by the time the pair's rows are read brings none back, and that was not
+/// the pin's one return: the next `/derp` that answers is.
+#[tokio::test]
+async fn a_derp_that_is_gone_again_brings_no_pin_back() {
+    let (app, stall) = on_a_database_that_waits().await;
+    let name = "i5321gone2";
+    let seeded = app.seed_tenant(name).await;
+    let (mut ws, a_id, b_id, tokens) = a_pair_in(&app, &seeded, name, true).await;
+    a_pin_that_a_ended(&app, &mut ws, a_id, b_id).await;
+
+    let both = doc! { "_id": { "$in": [a_id, b_id] } };
+    stall.hold_where("find", "overlay_nodes", both);
+    let derp_a = derp_answers(&app, &tokens[0], a_id, 4).await;
+    has_come_to_it(&stall).await;
+    drop(derp_a);
+    wait_derp(&app, network_of(&app, a_id).await, [4; 32], false).await;
+    stall.release();
+    for at in both_hear(&mut ws, a_id, b_id).await {
+        assert!(at.is_empty(), "the /derp is gone: {at:?}");
+    }
+
+    let _derp_a = derp_answers(&app, &tokens[0], a_id, 4).await;
+    for at in both_hear(&mut ws, a_id, b_id).await {
+        assert_eq!(at, ["derp"], "it is back to stay");
     }
 }
 
