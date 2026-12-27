@@ -34,6 +34,16 @@ pub async fn sweep_calls(state: &ConferenceState) -> anyhow::Result<()> {
 /// The `stats.call_sessions` end reason of a call that nobody carried.
 const STALE: &str = "stale_reset";
 
+/// How many of the calls it ended a run names in its log line, by their rooms.
+const NAMED: usize = 20;
+
+/// Ended calls as the log names them: the ids of the first [`NAMED`] rooms, as
+/// `room = %id` prints one, and how many more there were.
+fn named(rooms: &[ObjectId]) -> (String, usize) {
+    let ids: Vec<String> = rooms.iter().take(NAMED).map(ObjectId::to_hex).collect();
+    (ids.join(","), rooms.len().saturating_sub(NAMED))
+}
+
 /// #5328 — end the calls in progress that nobody carries. A pod's start used
 /// to end EVERY call in progress, as if none could outlive a server's start:
 /// with two pods, the calls of the living one too.
@@ -63,7 +73,8 @@ pub async fn end_calls_nobody_carries(state: &ConferenceState) -> anyhow::Result
     })?;
     let still = calls_without_a_process(state).await?;
     let still: HashSet<ObjectId> = still.into_iter().map(|call| call.room_id).collect();
-    let mut ended = 0;
+    let mut ended = Vec::new();
+    let mut failed = None;
     for call in calls {
         if carried.contains(&call.room_id)
             || state.room_manager.has_room(&call.room_id)
@@ -86,8 +97,14 @@ pub async fn end_calls_nobody_carries(state: &ConferenceState) -> anyhow::Result
             "$unset": { "current_call_id": "" },
         };
         let rooms = state.db.collection::<Document>("rooms");
-        if rooms.update_one(this_call, end).await?.modified_count == 0 {
-            continue;
+        match rooms.update_one(this_call, end).await {
+            Ok(write) if write.modified_count == 0 => continue,
+            Ok(_) => {}
+            // The calls ended by now are in the log before the run fails.
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
         }
         let member_ids = state
             .rooms
@@ -96,14 +113,18 @@ pub async fn end_calls_nobody_carries(state: &ConferenceState) -> anyhow::Result
             .unwrap_or_default();
         let call_id = call.call_id.as_object_id();
         crate::call::after_the_last_left(state, call.room_id, call_id, STALE, &member_ids).await;
-        ended += 1;
+        ended.push(call.room_id);
     }
-    if ended > 0 {
-        info!(ended, "calls nobody carries: ended");
+    if !ended.is_empty() {
+        let (rooms, more) = named(&ended);
+        info!(ended = ended.len(), %rooms, more, "calls nobody carries: ended");
         // The sessions left open in them, which name no process.
         close_orphaned_call_state(state).await;
     }
-    Ok(ended)
+    match failed {
+        Some(e) => Err(e.into()),
+        None => Ok(ended.len() as u64),
+    }
 }
 
 /// A call in progress that no session will end: its room, and what its end
