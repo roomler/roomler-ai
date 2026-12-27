@@ -575,7 +575,8 @@ async fn a_join_inside_an_ordinary_pin_is_told_of_it() {
 }
 
 /// A `/derp` can register and carry nothing. What it sends by itself says nothing of the way
-/// back, so the pin stays ended until it answers the server.
+/// back, a Pong that nobody asked for included, so the pin stays ended until it answers the
+/// server's Ping.
 #[tokio::test]
 async fn a_derp_that_does_not_answer_brings_no_pin_back() {
     let app = TestApp::spawn().await;
@@ -586,6 +587,7 @@ async fn a_derp_that_does_not_answer_brings_no_pin_back() {
     for sent in [
         Message::Binary(vec![9; 40].into()),
         Message::Ping(Vec::new().into()),
+        Message::Pong(Vec::new().into()),
     ] {
         derp_a.send(sent).await.unwrap();
     }

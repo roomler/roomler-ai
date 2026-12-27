@@ -1214,16 +1214,31 @@ flowchart TD
 - **The pin is back with that end's `/derp`** (#5321, `resume_pins`, `overlay.rs`). The
   end that reported hears nothing of the end of the pin, since a push would take the place
   of the relay it has just asked for. So it keeps its copy, and goes back to `/derp` on it
-  once its `/derp` is up. Its registration therefore gives the other end the pin back: on
-  the same relay, for the rest of its half hour and never longer, once per pin, and not
-  while either end's report stands. The DERP verdict carries it, and an agent moves a live
-  relay link by that only once the peer answers over `/derp`. A pair that gets no such
-  verdict (an end too old to read it, or a live org relay session) gets the pin itself. A
-  relay request that crosses the registration has its grant if it came first, with the
-  verdict behind it, and the rest of the pin if it came second.
+  once its `/derp` is up. The other end therefore gets the pin back once that `/derp` has
+  registered and answered a Ping that the server sent on it: one that registers and carries
+  nothing back brings none.
+  - **After how long:** the first Ping goes out right behind the registration, so after one
+    round trip. Where that Ping or its Pong gets lost, the next one goes 30 s later. The
+    WebSocket layer answers it, in every daemon that dials `/derp`, with the bytes that the
+    Ping carried. Those are the socket's own, so no other Pong counts (`Answer`,
+    `derp.rs`).
+  - **When:** for the rest of its half hour and never longer, and once per pin. Not while
+    either end's report stands, and not while the pair has an org relay session, whose link
+    only a push would take down.
+  - **How:** by the DERP verdict. An agent moves a live relay link by that only once the
+    peer answers over `/derp`. When the half hour is over, both ends get the verdict of
+    their own tier (`restamp_when_over`).
+  - **To an end too old for a verdict:** by the pin itself, to both ends. It names the
+    relay that it was for, which a verdict does not.
+  - **At a join** of either end meanwhile, nothing is pushed: that end may have kept a live
+    relay link, and its netmap has the verdict. Only a pin that was pushed is told of
+    again, as every ordinary one is.
+  - **A relay request that crosses it** has its grant if it came first, with the verdict
+    behind it, and the rest of the pin if it came second.
 - **What that leaves.** A pin is the memory of one pod since its start: one that has
   restarted can neither end a pin nor bring it back, and a `/derp` that registers on the
-  other pod brings back none. A second outage of that `/derp` inside the same half hour
+  other pod brings back none. Nor does the end of an org relay session: only the next
+  `/derp` that answers does. A second outage of that `/derp` inside the same half hour
   ends the pin for good. The pair then keeps its relay link while that lives; when it dies,
   the end that reported goes to `/derp` on its copy, and the other one meets it on its
   floor, or, with the floor off, behind the first frame it gets from there.
