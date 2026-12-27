@@ -418,8 +418,10 @@ pub(crate) mod stand_in {
     /// An X display that has no server: its number, and the socket.
     fn display() -> (u32, UnixListener) {
         // An abstract name, which an X client tries first: it needs no file in
-        // `/tmp/.X11-unix`, and it ends with the process.
+        // `/tmp/.X11-unix`, and it ends with the process. An even number: the
+        // one after it is this session's other display, and no other test's.
         (20_000..60_000)
+            .step_by(2)
             .find_map(|number| {
                 let name = format!("/tmp/.X11-unix/X{number}");
                 let name = SocketAddr::from_abstract_name(name).unwrap();
