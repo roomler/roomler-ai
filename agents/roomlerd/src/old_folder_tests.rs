@@ -349,9 +349,10 @@ fn a_path_that_cannot_be_written_is_said() {
     assert!(line.contains("Access is denied"), "{line}");
 }
 
-/// Through a junction the folder is somebody else's to choose.
+/// Through a junction the folder is somebody else's to choose, and can be on
+/// another computer: it is no candidate, and nothing asks what is behind it.
 #[test]
-fn a_folder_behind_a_link_is_left_whole() {
+fn a_folder_behind_a_link_is_no_candidate() {
     let mut case = case();
     let link = case.root.join("link");
     let made = std::process::Command::new("cmd")
@@ -363,7 +364,153 @@ fn a_folder_behind_a_link_is_left_whole() {
     assert!(made.status.success(), "{made:?}");
     let through = link.join(case.old.file_name().unwrap());
     case.device.path = path(&format!("{};{}", entry(&through), entry(&case.own)));
-    case.untouched("is a link");
+    let before = case.device.path.clone();
+    assert_eq!(case.run(), "");
+    assert_eq!(case.left().len(), PACKAGE.len());
+    assert_eq!(case.device.path, before);
+}
+
+/// A reader of a file that shares everything and has an oplock on it which it
+/// never gives up: whoever opens the file waits, until the drop.
+struct Oplock {
+    reader: Option<std::fs::File>,
+    asked: Box<Asked>,
+}
+
+/// What `FSCTL_REQUEST_OPLOCK` reads, and what Windows writes until the
+/// reader's handle is closed.
+#[repr(C)]
+struct Asked {
+    question: [u32; 3],
+    answer: [u32; 6],
+    overlapped: windows_sys::Win32::System::IO::OVERLAPPED,
+}
+
+impl Oplock {
+    /// Reading, writing and the handle are the holder's own.
+    const EXCLUSIVE: u32 = 7;
+
+    fn on(file: &Path, level: u32) -> Self {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        const FSCTL_REQUEST_OPLOCK: u32 = 0x0009_0240;
+        const ERROR_IO_PENDING: i32 = 997;
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2 | 0x4)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .open(file)
+            .unwrap();
+        // SAFETY: plain data, for which zeroes are valid.
+        let mut asked: Box<Asked> = Box::new(unsafe { std::mem::zeroed() });
+        // The structure's version 1 and its length, the level, "a request".
+        asked.question = [1 | 12 << 16, level, 1];
+        let at = &raw mut *asked;
+        // SAFETY: the handle is open for overlapped calls, and `asked` stays
+        // where it is until the handle is closed.
+        let done = unsafe {
+            DeviceIoControl(
+                reader.as_raw_handle().cast(),
+                FSCTL_REQUEST_OPLOCK,
+                (&raw const (*at).question).cast(),
+                12,
+                (&raw mut (*at).answer).cast(),
+                24,
+                std::ptr::null_mut(),
+                &raw mut (*at).overlapped,
+            )
+        };
+        let error = std::io::Error::last_os_error().raw_os_error();
+        assert_eq!((done, error), (0, Some(ERROR_IO_PENDING)), "not granted");
+        Self {
+            reader: Some(reader),
+            asked,
+        }
+    }
+
+    /// Has somebody opened the file since?
+    fn was_opened(&self) -> bool {
+        const STATUS_PENDING: usize = 0x103;
+        // SAFETY: Windows writes this word when it answers the request.
+        unsafe { (&raw const self.asked.overlapped.Internal).read_volatile() != STATUS_PENDING }
+    }
+}
+
+impl Drop for Oplock {
+    fn drop(&mut self) {
+        drop(self.reader.take());
+        // The handle's end answers the request; its memory goes after that.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The step on a thread of its own, or `None` when it is still at it after 10 s.
+fn run_within(mut case: Case) -> Option<(Case, String)> {
+    let (done, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let line = case.run();
+        let _ = done.send((case, line));
+    });
+    answer.recv_timeout(std::time::Duration::from_secs(10)).ok()
+}
+
+/// What the person put there is judged by its name. It is not opened: that
+/// would wait for whoever holds it, and fetch it from a cloud.
+#[test]
+fn the_persons_own_files_are_never_opened() {
+    let case = case();
+    let mine = ["notes.txt", "photo.JPG", "tool.exe", "data.bin", "Makefile"];
+    let held: Vec<Oplock> = mine
+        .iter()
+        .map(|name| {
+            let file = case.old.join(name);
+            std::fs::write(&file, "MZ mine").unwrap();
+            Oplock::on(&file, Oplock::EXCLUSIVE)
+        })
+        .collect();
+    let ended = run_within(case);
+    let opened: Vec<&str> = mine
+        .into_iter()
+        .zip(&held)
+        .filter_map(|(name, held)| held.was_opened().then_some(name))
+        .collect();
+    assert_eq!(opened, [""; 0]);
+    let (case, line) = ended.expect("the step ends");
+    let mut want: Vec<&str> = LIBRARIES.into_iter().chain(mine).collect();
+    want.sort_unstable();
+    assert_eq!(case.left(), want, "{line}");
+}
+
+/// A file whose content is not on this disk is fetched by whoever opens it.
+/// `FILE_ATTRIBUTE_OFFLINE` stands in for a cloud client's own two attributes,
+/// which nobody else can set.
+#[test]
+fn a_file_that_is_not_on_this_disk_is_not_opened() {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW};
+    let take_away = |file: &Path| {
+        let name: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: a NUL-terminated name that outlives the call.
+        assert_ne!(
+            unsafe { SetFileAttributesW(name.as_ptr(), FILE_ATTRIBUTE_OFFLINE) },
+            0
+        );
+    };
+    // One of the package's programs: the folder cannot prove itself.
+    let mut first = case();
+    take_away(&first.old.join("roomlerd.exe"));
+    first.untouched("do not carry our signature");
+    // One of the person's, whatever its name: the libraries stay.
+    let mut second = case();
+    std::fs::write(second.old.join("notes.txt"), "mine").unwrap();
+    take_away(&second.old.join("notes.txt"));
+    let line = second.run();
+    let mut want: Vec<&str> = LIBRARIES.to_vec();
+    want.push("notes.txt");
+    want.sort_unstable();
+    assert_eq!(second.left(), want, "{line}");
 }
 
 #[test]

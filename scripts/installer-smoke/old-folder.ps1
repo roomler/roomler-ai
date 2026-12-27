@@ -116,6 +116,8 @@ function Write-StepLine([string]$label) {
   $new = @($said | Select-Object -Skip $script:lines)
   $script:lines = $said.Count
   Write-Host "${label}: the step says: $(if ($new) { $new -join ' | ' } else { 'nothing' })"
+  # How long it took, by its own end line.
+  $script:stepMs = if ("$new" -match 'elapsed_ms=(\d+)') { [int]$Matches[1] } else { $null }
 }
 function Update([string]$label, [string]$msi) {
   Invoke-Msi '/i' $msi (Join-Path $logDir "$label.log") ''
@@ -147,7 +149,8 @@ $p260 = Save-Published '0.4.260' '14803259e9de7b6ee19c5a74510e341b38f1f5b8cb8ff5
 $p261 = Save-Published '0.4.261' 'fa3466107632027da1b4b9c7c280b446a06a96e7292322876ae92f56b39fd19f'
 $new = New-Build '0.4.9401' 'new.msi' @()
 $next = New-Build '0.4.9402' 'next.msi' @()
-$later = New-Build '0.4.9403' 'later.msi' @()
+$kept = 3..5 | ForEach-Object { New-Build "0.4.940$_" "kept-$_.msi" @() }
+$later = New-Build '0.4.9406' 'later.msi' @()
 # The task's registration, the last step ahead of the commit, asks for a verb there is
 # not, and its failure counts (64 is "continue").
 $type = [int](Get-MsiValue $branch "SELECT ``Type`` FROM ``CustomAction`` WHERE ``Action``='RegisterAutostart'")
@@ -242,7 +245,8 @@ function Start-OldDaemon([string]$label) {
 $null = Start-OldDaemon 'old-3'
 # What the account starts Roomler by, each with the program it names: the app at sign-in,
 # the shortcut in the Start menu, the task, and whatever else of its registry names the
-# folder $other. Windows' own notes of what ran are left out: they start nothing.
+# folder $other. Windows' own notes of what ran, and of the icons beside the clock, are
+# left out: they start nothing.
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 function Get-SignInEntry { (Get-ItemProperty -LiteralPath $runKey -Name 'Roomler Desktop' -ErrorAction SilentlyContinue).'Roomler Desktop' }
 function Get-Starts([string]$other) {
@@ -258,7 +262,7 @@ function Get-Starts([string]$other) {
   foreach ($line in @(reg query HKCU /s /f $other /d 2>$null)) {
     if ($line -like 'HKEY_*') { $key = $line; continue }
     if (-not $line.Trim() -or $line -notlike "*$other*") { continue }
-    $windows = $key -match '\\Software\\(Microsoft|Classes\\Local Settings)\\' -and $key -notmatch '\\CurrentVersion\\(Run|RunOnce|App Paths|Uninstall)'
+    $windows = $key -match '\\(Software\\(Microsoft|Classes\\Local Settings)|Control Panel\\NotifyIconSettings)\\' -and $key -notmatch '\\CurrentVersion\\(Run|RunOnce|App Paths|Uninstall)'
     if (-not $windows) { "registry ${key}: $($line.Trim())" }
   }
 }
@@ -310,7 +314,7 @@ Remove-Item -LiteralPath $config -Recurse -Force
 
 # 4. Something still uses the old folder: all of it stays, behind the new one, and the next
 #    update looks again. First its daemon, up and hung, so that the update cannot stop it.
-#    Then one file, open. Then nothing.
+#    Then one file, open. Then one that whoever opens it has to wait for. Then nothing.
 function Test-Kept([string]$label, [string]$before) {
   $entries = (Get-OurEntries) -join ';'
   Write-Host "${label}: PATH, ours: $entries; $f holds $((Get-Files $f).Count) files"
@@ -334,7 +338,109 @@ foreach ($p in $hung) { $p.Kill(); $null = $p.WaitForExit(10000) }
 
 $open = [IO.File]::Open("$f\wintun.dll", 'Open', 'Read', 'Read')
 try { Update 'old-4-open' $next; Test-Kept 'old-4-open' $before } finally { $open.Close() }
+
+# An exclusive oplock: whoever opens the file waits until its holder lets go of it, and this
+# holder never does. A cloud client or a server for shared folders holds files like that.
+# The installation may not wait for it, so the step has a bound (60 s). The launcher that
+# Windows Installer waits for has its own (90 s), for a step that cannot even end: here it
+# is suspended while it waits. After 150 s the cell lets go of everything, which is a
+# failure.
+Add-Type -TypeDefinition @'
+using System; using System.ComponentModel; using System.Runtime.InteropServices; using System.Threading;
+namespace Smoke {
+  public sealed class Oplock : IDisposable {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint how, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(IntPtr file, uint code, IntPtr ask, int askLength, IntPtr answer, int answerLength, IntPtr got, IntPtr overlapped);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    readonly ManualResetEvent answered = new ManualResetEvent(false);
+    readonly IntPtr memory = Marshal.AllocHGlobal(256);
+    readonly DateTime since = DateTime.UtcNow;
+    readonly Timer timer;
+    IntPtr file;
+    public bool LetGoLate { get; private set; }
+    public string Asked { get; private set; }
+    public Oplock(string path, int seconds) {
+      for (int i = 0; i < 256; i++) Marshal.WriteByte(memory, i, 0);
+      file = CreateFileW(path, 0x80000000, 7, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
+      if (file == new IntPtr(-1)) throw new Win32Exception();
+      Marshal.WriteInt16(memory, 0, 1); Marshal.WriteInt16(memory, 2, 12); Marshal.WriteInt32(memory, 4, 7); Marshal.WriteInt32(memory, 8, 1);
+      Marshal.WriteIntPtr(memory, 128 + 24, answered.SafeWaitHandle.DangerousGetHandle());
+      bool done = DeviceIoControl(file, 0x90240, memory, 12, memory + 64, 24, IntPtr.Zero, memory + 128);
+      int error = Marshal.GetLastWin32Error();
+      if (done || error != 997) throw new Win32Exception(error, "the oplock was not granted: " + error);
+      ThreadPool.RegisterWaitForSingleObject(answered, (s, late) => Note(), null, -1, true);
+      timer = new Timer(s => { LetGoLate = file != IntPtr.Zero; Dispose(); }, null, seconds * 1000, -1);
+    }
+    void Note() {
+      lock (gate) {
+        if (file == IntPtr.Zero || Asked != null) return;
+        Asked = String.Format("after {0:n0} s somebody opened it, which leaves its holder the level {1} and needs its answer: {2}",
+          (DateTime.UtcNow - since).TotalSeconds, Marshal.ReadInt32(memory, 64 + 8), (Marshal.ReadInt32(memory, 64 + 12) & 1) != 0);
+      }
+    }
+    readonly object gate = new object();
+    public void Dispose() {
+      lock (gate) {
+        if (file == IntPtr.Zero) return;
+        CloseHandle(file); file = IntPtr.Zero;
+      }
+      if (timer != null) timer.Dispose();
+    }
+  }
+}
+'@
+function Update-Held([string]$label, [string]$msi, [string]$file, [int]$most, [switch]$Suspended) {
+  $held = [Smoke.Oplock]::new("$f\$file", 150)
+  $watch = if ($Suspended) {
+    Start-ThreadJob {
+      $end = [DateTime]::UtcNow.AddSeconds(150)
+      while ([DateTime]::UtcNow -lt $end -and -not $step) {
+        $step = Get-CimInstance Win32_Process -Filter "Name='roomlerd.exe'" | Where-Object { $_.CommandLine -like '*clean-old-folder*' } | Select-Object -First 1
+        if (-not $step) { Start-Sleep -Milliseconds 500 }
+      }
+      if (-not $step) { return 'the step was never seen' }
+      $p = Get-Process -Id $step.ProcessId
+      if ([Smoke.Native]::NtSuspendProcess($p.Handle)) { return 'the step was not suspended' }
+      if ($p.WaitForExit([int][Math]::Max(1, ($end - [DateTime]::UtcNow).TotalMilliseconds))) { return 'ended' }
+      $p.Kill(); 'the step was ended by this cell'
+    }
+  }
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  try { Update $label $msi } finally { $took = [int]$clock.Elapsed.TotalSeconds; $held.Dispose() }
+  Write-Host "${label}: $took s with an oplock on ${file}: $(if ($held.Asked) { $held.Asked } else { 'nobody opened it' })"
+  if (-not $held.Asked) { throw "${label}: nobody opened $file, so this cell proves nothing" }
+  if ($held.LetGoLate) { Add-Wrong "${label}: the update did not end while $file was held, for 150 s" }
+  elseif ($took -gt $most) { Add-Wrong "${label}: the update took $took s while $file was held, want at most $most s" }
+  if ($watch) {
+    $end = Receive-Job $watch -Wait -AutoRemoveJob
+    Write-Host "${label}: the suspended step: $end"
+    if ($end -ne 'ended') { Add-Wrong "${label}: $end" }
+  }
+  $answer = @(Select-String -LiteralPath (Join-Path $logDir "$label.log") -SimpleMatch 'CustomAction CleanOldFolder returned')
+  if ($answer) { Add-Wrong "${label}: the step did not answer 0: $($answer[0].Line)" }
+}
+# To read it, for its signature. Then the same, and the step cannot end. Then to delete it.
+Update-Held 'old-4-read' $kept[0] 'roomlerd.exe' 80
+Test-Kept 'old-4-read' $before
+Update-Held 'old-4-stuck' $kept[1] 'roomlerd.exe' 110 -Suspended
+Test-Kept 'old-4-stuck' $before
+Update-Held 'old-4-delete' $kept[2] 'wintun.dll' 80
+Test-Kept 'old-4-delete' $before
+
+# Nobody holds anything any more: the next update takes the files. PATH also names a link
+# to a shared folder that does not answer (an address of RFC 5737's, which is nobody's), in
+# the form the package writes. It is not followed: asking the network takes some 20 s.
+$link = "$base\link"
+cmd /d /c mklink /D $link '\\192.0.2.1\share' | Out-Null
+$path = Get-UserPath
+[Environment]::SetEnvironmentVariable('PATH', "$link\;$path", 'User')
 Update 'old-4-later' $later
+[Environment]::SetEnvironmentVariable('PATH', ((Get-UserPath) -split ';' | Where-Object { $_ -ne "$link\" }) -join ';', 'User')
+cmd /d /c rmdir $link | Out-Null
+Write-Host "old-4-later: with a link to a shared folder in PATH the step took $script:stepMs ms"
+if ($null -eq $script:stepMs -or $script:stepMs -gt 10000) { Add-Wrong "old-4-later: the step took '$script:stepMs' ms, so it followed the link" }
 Test-Clean 'old-4-later' $f $others
 Uninstall 'old-4-uninstall' $later
 
