@@ -9,11 +9,11 @@
 //! it. GNOME's own programs connect with it too and hold it until the person
 //! signs out, so one read that lets go at once is enough.
 //!
-//! Four readers ask here first: the hello's look at the screens
+//! Five readers ask here first: the hello's look at the screens
 //! (`displays::enumerate`) and the desktop brief's prediction
 //! (`input::reach::predicted`) through [`connect_starts_none`], keep busy's X11
-//! host through [`is_xwayland`], and the X11 consent panel at each question
-//! (`indicator::x11`).
+//! host and the presence sampler through [`is_xwayland`], and the X11 consent
+//! panel at each question (`indicator::x11`).
 
 /// Whether a connect to this process's own X display (`DISPLAY`) starts no X
 /// server (#2029). For a read that can go without its answer. `kind` is
@@ -46,8 +46,9 @@ pub(crate) fn connect_starts_none(kind: impl FnOnce() -> String) -> bool {
 }
 
 /// Whether this process's own X display is an Xwayland, or a connect to it would
-/// start one (#2029). For keep busy, which refuses an Xwayland, so that it need
-/// not connect to learn that. `kind` as in [`connect_starts_none`].
+/// start one (#2029). For a reader that an Xwayland is no use to (keep busy, the
+/// presence sampler), so that it need not connect to learn that. `kind` as in
+/// [`connect_starts_none`].
 #[cfg(all(target_os = "linux", feature = "enigo-input"))]
 pub(crate) fn is_xwayland(kind: impl FnOnce() -> String) -> bool {
     let display = std::env::var("DISPLAY").unwrap_or_default();

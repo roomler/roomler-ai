@@ -1288,7 +1288,7 @@ jobs:
           # The other X servers, and the login sessions on two of them. The sessions end
           # with this step: a later one must find nobody at the screen.
           bash scripts/x11-lane-servers.sh start
-          xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" env ROOMLERD_TEST_X11=1 ROOMLERD_TEST_X11_SECOND=:7077 ROOMLERD_TEST_X11_ROOTS=:7078 ROOMLERD_TEST_X11_NO_SESSION=":7079 :7080" cargo test -p roomlerd --features scrap-capture,enigo-input,viewer-indicator-x11,clipboard --lib -- capture::pointer capture::x11_cursor keep_busy::host_x11 capture::xwayland_probe_tests indicator::x11 input::layout_x11 virtual_desktop::wm_nudge_tests virtual_desktop::supervise_tests probe_target:: displays:: --nocapture --test-threads=1 2>&1 | tee /tmp/x11-tests.log
+          xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" env ROOMLERD_TEST_X11=1 ROOMLERD_TEST_X11_SECOND=:7077 ROOMLERD_TEST_X11_ROOTS=:7078 ROOMLERD_TEST_X11_NO_SESSION=":7079 :7080" cargo test -p roomlerd --features scrap-capture,enigo-input,viewer-indicator-x11,clipboard --lib -- capture::pointer capture::x11_cursor keep_busy::host_x11 capture::xwayland_probe_tests indicator::x11 input::layout_x11 virtual_desktop::wm_nudge_tests virtual_desktop::supervise_tests probe_target:: displays:: presence::tests::the_sampler --nocapture --test-threads=1 2>&1 | tee /tmp/x11-tests.log
           bash scripts/x11-lane-servers.sh end-sessions
           grep -q "x11-real: XTest motion reset the idle counter" /tmp/x11-tests.log
           grep -q "x11-real: ran with idle" /tmp/x11-tests.log
@@ -1304,7 +1304,7 @@ jobs:
           grep -q "x11-real: a nudge woke a root listener" /tmp/x11-tests.log
           grep -q "x11-real: a killed X server came back on" /tmp/x11-tests.log
           grep -q "x11-real: after two vd-keeper exits the desktop on" /tmp/x11-tests.log
-          grep -q "x11-real: a killed X server on .* took the orphan of its X client with it" /tmp/x11-tests.log; grep -q "x11-real: probe-target painted cells 7, 12, 1 and 16 where the capture reads them" /tmp/x11-tests.log; grep -q "x11-real: probe-target showed the cursors of cells 7, 12, 1 and 16 as the capture reads them" /tmp/x11-tests.log; grep -q "x11-real: probe-target refuses an Xwayland server behind a bare DISPLAY and runs on Xvfb" /tmp/x11-tests.log; grep -q "x11-real: the look at the screens read the X server's own" /tmp/x11-tests.log
+          grep -q "x11-real: a killed X server on .* took the orphan of its X client with it" /tmp/x11-tests.log; grep -q "x11-real: probe-target painted cells 7, 12, 1 and 16 where the capture reads them" /tmp/x11-tests.log; grep -q "x11-real: probe-target showed the cursors of cells 7, 12, 1 and 16 as the capture reads them" /tmp/x11-tests.log; grep -q "x11-real: probe-target refuses an Xwayland server behind a bare DISPLAY and runs on Xvfb" /tmp/x11-tests.log; grep -q "x11-real: the look at the screens read the X server's own" /tmp/x11-tests.log; grep -q "x11-real: the presence sampler read the X server's idle clock" /tmp/x11-tests.log
 
       # #2029 — the built program's own answer to `socket-peer-uid`, which the
       # consent panel's unit runs (`indicator::x11_server`): the account at the

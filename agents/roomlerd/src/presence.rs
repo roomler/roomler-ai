@@ -232,7 +232,7 @@ pub fn steady(prev: Option<u32>, estimate: u32) -> u32 {
 
 /// FR-97 P3e-2 — Linux: the X11 session's idle clock, on a connection of its
 /// own. `None` until a display answers; tried again at most every
-/// [`x11_idle::RETRY`].
+/// [`x11_idle::RETRY`], and never at an Xwayland (#2029).
 #[cfg(all(target_os = "linux", feature = "enigo-input"))]
 mod x11_idle {
     use std::time::{Duration, Instant};
@@ -249,8 +249,7 @@ mod x11_idle {
         last: Option<u32>,
     }
 
-    pub static IDLE: std::sync::Mutex<(Option<Idle>, Option<Instant>)> =
-        std::sync::Mutex::new((None, None));
+    static IDLE: std::sync::Mutex<Option<Idle>> = std::sync::Mutex::new(None);
 
     impl Idle {
         fn open() -> Option<Self> {
@@ -279,15 +278,26 @@ mod x11_idle {
         }
     }
 
-    /// The tick of the last input, or `None` when no display answers. A
-    /// connection that fails a read is dropped and opened again later.
-    pub fn last_input_tick(now: u32) -> Option<u32> {
-        let mut slot = IDLE.lock().unwrap_or_else(|p| p.into_inner());
-        let (idle, tried) = &mut *slot;
-        if idle.is_none() && tried.is_none_or(|t| t.elapsed() >= RETRY) {
-            *tried = Some(Instant::now());
-            *idle = Idle::open();
+    /// Open the clock where there is none, `tried` at most every [`RETRY`].
+    /// Not at an Xwayland, which knows only the input of its own windows, and
+    /// which the connection could be what starts (#2029). That is asked of
+    /// logind, which can hang: only the sampler's own thread calls this.
+    pub fn follow(tried: &mut Option<Instant>) {
+        let is_open = IDLE.lock().unwrap_or_else(|p| p.into_inner()).is_some();
+        if is_open || tried.is_some_and(|t| t.elapsed() < RETRY) {
+            return;
         }
+        *tried = Some(Instant::now());
+        if !crate::xwayland::is_xwayland(crate::desktop_brief::kind_now) {
+            let opened = Idle::open();
+            *IDLE.lock().unwrap_or_else(|p| p.into_inner()) = opened;
+        }
+    }
+
+    /// The tick of the last input, or `None` when no display answers. A
+    /// connection that fails a read is dropped, and [`follow`] opens the next.
+    pub fn last_input_tick(now: u32) -> Option<u32> {
+        let mut idle = IDLE.lock().unwrap_or_else(|p| p.into_inner());
         let tick = idle.as_mut()?.read(now);
         if tick.is_none() {
             *idle = None;
@@ -457,6 +467,10 @@ fn sample() -> crate::lock_state::LockedOrSecure {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .observe(input, &[remote, own, switched]);
+    } else {
+        // No clock, so nobody is known: never an empty chair ([`decide`]).
+        let mut t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
+        (t.last_input, t.last_person) = (None, None);
     }
     crate::lock_state::LockedOrSecure::hint(locked)
 }
@@ -526,7 +540,11 @@ pub fn start() {
             let spawned = std::thread::Builder::new()
                 .name("presence".into())
                 .spawn(|| {
+                    #[cfg(target_os = "linux")]
+                    let mut tried = None;
                     loop {
+                        #[cfg(target_os = "linux")]
+                        x11_idle::follow(&mut tried);
                         std::thread::sleep(SAMPLE_EVERY);
                         sample_as(crate::lock_state::Caller::Presence);
                     }
@@ -703,6 +721,7 @@ mod tests {
                 assert!(samples());
                 let seen = os_tick().wrapping_sub(long_ago);
                 TRACKER.lock().unwrap().observe(seen, &[]);
+                x11_idle::follow(&mut None);
                 println!("presence: {:?}.", reading_of(sample()).presence);
             },
             |session| {
@@ -712,6 +731,24 @@ mod tests {
                 runs.then_some((connects, "presence: Attended."))
             },
         );
+    }
+
+    /// #2029 — on a real X server the sampler's thread opens the clock and reads
+    /// it: a person's input is known, as the first reading always is.
+    #[cfg(all(target_os = "linux", feature = "enigo-input"))]
+    #[test]
+    fn the_sampler_reads_a_real_x_servers_clock() {
+        if std::env::var_os("ROOMLERD_TEST_X11").is_none() {
+            eprintln!("skipped: ROOMLERD_TEST_X11 is not set");
+            return;
+        }
+        assert!(samples());
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while read().is_none_or(|r| r.person_ms_ago.is_none()) {
+            assert!(std::time::Instant::now() < until, "no reading in 20 s");
+            std::thread::sleep(SAMPLE_EVERY);
+        }
+        println!("x11-real: the presence sampler read the X server's idle clock");
     }
 
     #[test]
