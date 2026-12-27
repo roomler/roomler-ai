@@ -61,6 +61,7 @@ libc = "0.2"
 # its `Join …? [y/N]` question with `WriteConsoleW`, which the daemon's own
 # ConPTY code already enables on the same line.
 [target.'cfg(windows)'.dependencies]
+roomler-no-wait = { path = "../no-wait", features = ["anyhow", "tracing"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -91,7 +92,7 @@ windows-sys = { version = "0.59", features = [
 # Exposes `config::test_fixture` to DOWNSTREAM test builds (a foreign crate's
 # `cargo test` compiles this crate in normal mode, so `#[cfg(test)]` alone
 # hides it). Enabled from roomlerd's [dev-dependencies] only.
-test-fixtures = []
+test-fixtures = ["roomler-no-wait/test-fixtures"]
 # Passthrough twins of roomlerd's overlay features, for ONE call site:
 # enrollment's org-append mints the org's own WG identity when an overlay
 # surface is compiled in (`WgKeypair::generate`). Builds without the features
@@ -124,6 +125,7 @@ roomler-log-capture = { path = "../log-capture" }
 # privileges that let icacls rewrite a DACL it has no access to, which a shell
 # may hand it enabled (AdjustTokenPrivileges, OpenProcessToken).
 [target.'cfg(windows)'.dev-dependencies]
+roomler-no-wait = { path = "../no-wait", features = ["test-fixtures"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Security",
     "Win32_System_Threading",

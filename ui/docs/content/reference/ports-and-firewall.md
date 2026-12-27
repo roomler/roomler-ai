@@ -36,13 +36,15 @@ remote desktop.
 
 ## Allow-listing by hostname
 
-The control connection and the Windows installer use your server's own origin.
-Packages and updates come from GitHub's release downloads, so a corporate
-allow-list needs:
+The control connection and the install scripts use your server's own origin. The
+daemon looks for its updates on `roomler.ai`, whichever server the device is
+enrolled with. Packages and updates come from GitHub's release downloads. So a
+corporate allow-list needs:
 
 | Host | For |
 |---|---|
 | `roomler.ai` — or your own server's hostname | The API, the control connection, the relay floor, the Windows installer (MSI) and the tunnel CLI |
+| `roomler.ai`, also with a server of your own | The list of releases each daemon reads to find its updates, and the Windows installer and the tunnel CLI when Roomler Setup, the graphical installer, fetches them |
 | `github.com` and `release-assets.githubusercontent.com` | The Linux and macOS packages, the desktop companion, and every automatic update |
 | `aka.ms` | Windows only: Microsoft's Visual C++ runtime, when the installer script finds it missing |
 

@@ -44,6 +44,15 @@
 //! the admin token. A non-elevated perUser agent can uninstall its own
 //! perUser products without a prompt.
 //!
+//! ## The task of a per-user install (#5348)
+//!
+//! An older per-user package's removal runs that package's own steps: it stops
+//! the account's daemon and deletes the account's task. With a newer version
+//! installed, both are the newer one's. So the sweep records an upgrade before it
+//! removes one, or leaves it: a daemon that is stopped without that record removes
+//! an ephemeral device. Afterwards it registers the task again, which starts the
+//! daemon within a minute.
+//!
 //! The destructive `msiexec /x` path is **not** wired into agent
 //! startup yet — it's exposed only via the `sweep-old-versions`
 //! subcommand (with `--dry-run`) so it can be validated against a real
@@ -217,6 +226,8 @@ pub struct SweepReport {
     pub removed: Vec<String>,
     pub skipped: Vec<String>,
     pub errors: Vec<String>,
+    /// #5348 — what became of the account's task, where a removal took it.
+    pub task: Option<String>,
 }
 
 impl SweepReport {
@@ -236,10 +247,12 @@ impl SweepReport {
         )
     }
 
-    /// What the command prints: the products found, then the summary.
+    /// What the command prints: the products found, then the summary, then
+    /// what became of the task.
     pub fn text(&self) -> String {
         let mut lines = self.found.clone();
         lines.push(self.summary());
+        lines.extend(self.task.clone());
         lines.join("\n")
     }
 }
@@ -285,6 +298,71 @@ fn sweep(
     report
 }
 
+/// `sweep`, and then the account's task again where a removal took it (#5348).
+/// A task that was not there before is not made.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn keeping_the_task(
+    there: impl Fn() -> bool,
+    register: impl FnOnce() -> Result<()>,
+    sweep: impl FnOnce() -> SweepReport,
+) -> SweepReport {
+    let was_there = there();
+    let mut report = sweep();
+    if was_there && !there() {
+        match register() {
+            Ok(()) => {
+                report.task = Some(
+                    "The older version's removal stopped the daemon and took its task along. The \
+                     task is registered again. On an enrolled device it starts the daemon within a \
+                     minute."
+                        .to_string(),
+                );
+            }
+            Err(e) => report.errors.push(format!(
+                "the task that starts the daemon went with the older version, and could not be \
+                 registered again ({e:#}): run `roomlerd service install`"
+            )),
+        }
+    }
+    report
+}
+
+/// One removal, once `record` has the upgrade on disk (#5348). The removal stops the
+/// account's daemon, and an ephemeral device whose daemon is stopped without that
+/// record removes itself: then the older version stays.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn once_recorded(
+    record: impl FnOnce() -> bool,
+    uninstall: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if !record() {
+        anyhow::bail!(
+            "not removed: its removal stops the daemon, and the record of an update could \
+             not be written to the log folder"
+        );
+    }
+    uninstall()
+}
+
+/// What a sweep says that another `roomlerd.exe` ran, which leaves the task alone.
+#[cfg(target_os = "windows")]
+const NOT_THE_INSTALLED_ONE: &str = "This is not the installed roomlerd.exe, so the task that starts \
+     the daemon was left as the removal left it. On an enrolled device run `roomlerd service install` \
+     with the installed one.";
+
+/// Is this process the `roomlerd.exe` that the per-user package installed? Only
+/// then may its folder go into the account's task.
+#[cfg(target_os = "windows")]
+fn is_the_installed_one() -> bool {
+    use crate::updater::{INSTALL_FOLDER_NAME, WindowsInstallFlavour, install_dir_with_name};
+    let installed = install_dir_with_name(WindowsInstallFlavour::PerUser, INSTALL_FOLDER_NAME)
+        .map(|dir| dir.join("roomlerd.exe"));
+    let (Ok(exe), Some(installed)) = (std::env::current_exe(), installed) else {
+        return false;
+    };
+    exe.as_os_str().eq_ignore_ascii_case(installed.as_os_str())
+}
+
 /// Run the obsolete-version sweep. When `dry_run` is true, reports what
 /// WOULD be uninstalled without touching anything. Non-Windows hosts
 /// are a no-op (no MSI). Best-effort: a single `msiexec /x` failure is
@@ -299,13 +377,41 @@ pub fn run_sweep(dry_run: bool, flavour_override: Option<Flavour>) -> Result<Swe
                 crate::updater::WindowsInstallFlavour::PerMachine => Flavour::PerMachine,
             },
         };
-        Ok(sweep(
-            dry_run,
-            env!("CARGO_PKG_VERSION"),
-            own_flavour,
-            &crate::install_detect::enumerate_installed_products(),
-            uninstall_product,
-        ))
+        let products = crate::install_detect::enumerate_installed_products();
+        let run = |uninstall: &dyn Fn(&str) -> Result<()>| {
+            sweep(
+                dry_run,
+                env!("CARGO_PKG_VERSION"),
+                own_flavour,
+                &products,
+                uninstall,
+            )
+        };
+        if dry_run || own_flavour != Flavour::PerUser {
+            return Ok(run(&uninstall_product));
+        }
+        let task_is_there = || {
+            is_the_installed_one()
+                && matches!(
+                    crate::service::status(),
+                    Ok(crate::service::AutostartStatus::Installed)
+                )
+        };
+        let mut report = keeping_the_task(
+            task_is_there,
+            || crate::service::install(&crate::config::default_config_path()?),
+            || {
+                run(&|product_code| {
+                    once_recorded(crate::updater::record_update_attempt, || {
+                        uninstall_product(product_code)
+                    })
+                })
+            },
+        );
+        if !is_the_installed_one() && !report.removed.is_empty() {
+            report.task = Some(NOT_THE_INSTALLED_ONE.to_string());
+        }
+        Ok(report)
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -324,10 +430,15 @@ pub fn run_sweep(dry_run: bool, flavour_override: Option<Flavour>) -> Result<Swe
 #[cfg(target_os = "windows")]
 fn uninstall_product(product_code: &str) -> Result<()> {
     use anyhow::{Context, bail};
-    let status = std::process::Command::new("msiexec")
-        .args(["/x", product_code, "/qn", "/norestart"])
-        .status()
-        .context("spawning msiexec /x")?;
+    use roomler_node_core::no_wait::{self, Deadline};
+    let mut msiexec = std::process::Command::new(no_wait::windows_tool("msiexec.exe"));
+    msiexec.args(["/x", product_code, "/qn", "/norestart"]);
+    let status = no_wait::spawn_kept(
+        &mut msiexec,
+        Deadline::after(crate::post_install::HELD_WAIT),
+    )
+    .and_then(|mut child| child.wait())
+    .context("spawning msiexec /x")?;
     match status.code() {
         // 0 = success; 3010 = success, reboot required; 1605 = this
         // product is not installed (already removed — idempotent OK).
@@ -535,6 +646,88 @@ mod tests {
                 "sweep-old-versions: removed 0 skipped 1 errors 0 \
                  (no obsolete PerUser products older than 0.4.259 (found 1 installed))",
             ]
+        );
+    }
+
+    /// #5348 — an older per-user package's removal takes the account's task, which
+    /// is the installed version's. It comes back only where it was, and once.
+    #[test]
+    fn a_task_that_a_removal_took_is_registered_again() {
+        use std::cell::Cell;
+        let run = |before: bool, removal_takes_it: bool, registers: bool| {
+            let there = Cell::new(before);
+            let registered = Cell::new(0);
+            let report = keeping_the_task(
+                || there.get(),
+                || {
+                    registered.set(registered.get() + 1);
+                    if registers {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!("access is denied"))
+                    }
+                },
+                || {
+                    if removal_takes_it {
+                        there.set(false);
+                    }
+                    SweepReport::default()
+                },
+            );
+            (registered.get(), report)
+        };
+        let (times, report) = run(true, true, true);
+        assert_eq!((times, report.errors.len()), (1, 0));
+        assert!(
+            report.text().contains("registered again"),
+            "{}",
+            report.text()
+        );
+        for (before, taken) in [(true, false), (false, true), (false, false)] {
+            let (times, report) = run(before, taken, true);
+            assert_eq!((times, report.task), (0, None), "{before} {taken}");
+        }
+        let (_, report) = run(true, true, false);
+        assert_eq!(report.task, None);
+        let error = report.errors.join(" ");
+        assert!(
+            error.contains("access is denied") && error.contains("roomlerd service install"),
+            "{error}"
+        );
+    }
+
+    /// #5348 — without the record on disk the daemon would read the removal's stop as
+    /// its device's end, and an ephemeral device would be gone.
+    #[test]
+    fn nothing_is_removed_before_the_upgrade_is_on_record() {
+        use std::cell::RefCell;
+        let run = |recorded: bool| {
+            let steps = RefCell::new(Vec::new());
+            let older = [prod(Flavour::PerUser, "0.4.200", "{OLDER}")];
+            let report = sweep(false, "0.4.300", Flavour::PerUser, &older, |_| {
+                once_recorded(
+                    || {
+                        steps.borrow_mut().push("record");
+                        recorded
+                    },
+                    || {
+                        steps.borrow_mut().push("uninstall");
+                        Ok(())
+                    },
+                )
+            });
+            (steps.into_inner(), report)
+        };
+        let (steps, report) = run(true);
+        assert_eq!(steps, ["record", "uninstall"]);
+        assert_eq!((report.removed.len(), report.errors.len()), (1, 0));
+        let (steps, report) = run(false);
+        assert_eq!(steps, ["record"]);
+        assert_eq!((report.removed.len(), report.errors.len()), (0, 1));
+        let said = report.text();
+        assert!(
+            said.contains("0.4.200: not removed: its removal stops the daemon"),
+            "a person sees why nothing went: {said}"
         );
     }
 

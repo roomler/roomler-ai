@@ -98,13 +98,13 @@ Master asserts this demotion today: the test
 | 2 | Reconnect ladder (`:1536-1545`; `:2059-2067`) | ends the wait, restarts the flat redial, resets the treadmill | a control-path move during this wait |
 | 3 | Overlay DNS probe (`runtime.rs:2680-2681`; `:3694-3699`) | measures now and restarts its waits | the resolver's path |
 | 4 | Overlay roam lane (`runtime.rs:3708-3751`, `lifecycle.rs:592-603`) | every material delta, not Major-keyed | out of scope here: D4 |
-| 5 | Overlay Major fast lane (`runtime.rs:3766-3826`) | resets the dialer latch, drops netcheck's vector, wipes path evidence, revalidates every direct carrier | a control-path move, or a plane address lost |
-| 6 | Overlay route wave (`runtime.rs:3831-3883`) | every delta, 3 s apart | unchanged |
-| 7 | Overlay lag (`runtime.rs:3885-3900`) | regathers and re-selects | unchanged |
+| 5 | Overlay Major fast lane (`runtime.rs:3778-3838`) | resets the dialer latch, drops netcheck's vector, wipes path evidence, revalidates every direct carrier | a control-path move, or a plane address lost |
+| 6 | Overlay route wave (`runtime.rs:3843-3895`) | every delta, 3 s apart | unchanged |
+| 7 | Overlay lag (`runtime.rs:3897-3912`) | regathers and re-selects | unchanged |
 | 8 | Tunnel flow backoff (`client_mgr.rs:2150-2166`, `netwatch.rs:69-79`) | retries now | a control-path move during this wait |
 | 9 | Tunnel re-upgrade schedule (`client_mgr.rs:2414-2421`) | resets the probe timer | a control-path move |
 | 10 | Route reconciler (`route_reconciler.rs:318-335`) | clears every pending route's backoff | a control-path move |
-| 11 | Update gate (`updater.rs:6317-6333`) | reads the control-path stamp | unchanged |
+| 11 | Update gate (`updater.rs:6323-6339`) | reads the control-path stamp | unchanged |
 
 Three comments rest on "at most one Major per 120 s" and move with the phase that changes their lane:
 `netwatch.rs:13-16`, `lifecycle.rs:270-272` and `handover.rs:134-136`.

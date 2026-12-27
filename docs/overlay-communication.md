@@ -110,7 +110,7 @@ numbers. On `rc:overlay.join` the server looks the machine up by
   capability vector, the warm relay. So a node that joins again mid-session
   (a control-WS Reattach, or an exit whose setup changed its offer, #3562)
   follows the join with what it wiped (`rejoin_plan`,
-  `crates/tunnel-core/src/overlay/runtime.rs:4730`), and an exit's re-offer
+  `crates/tunnel-core/src/overlay/runtime.rs:4752`), and an exit's re-offer
   reaches the admin row and every peer at once
   ([`overlay-exit-nodes.md`](./overlay-exit-nodes.md#the-offer-follows-the-setup-3562)).
   The rehydrate updates a node only while that node is live: both of its
@@ -175,7 +175,7 @@ together:
   node, and before it builds the netmap or fans the node, a join reads its
   owner's row (the agent's or the tunnel client's) and its org again, on the
   primary, and applies its start's two gates once more
-  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3837`,
+  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3858`,
   called at `:654`). A removed or missing owner row, one that cannot be read,
   or an archived org releases the node through the one writer above, and the
   join sends nothing else. An org that cannot be read admits, as at the start.
@@ -186,7 +186,7 @@ together:
   then releases the device's live node on that machine again, through the same
   writer (`crates/modules/network/src/hooks.rs:85`). It reads the node on the
   primary (`release_overlay_node_for`,
-  `crates/modules/network/src/overlay.rs:2059`) and normally finds none. A
+  `crates/modules/network/src/overlay.rs:2066`) and normally finds none. A
   failure there is logged at `warn` and the removal goes on; its answer stays
   the first release's lease. A tunnel client's removal tombstones its row
   before it releases (`end_tunnel_client`), and an archive sets the org's flag
@@ -254,7 +254,7 @@ WireGuard device, the TUN and every carrier running, one runtime per tenant
 re-attaches it (`OverlayEvent::Reattach`, `:275`) instead of starting another,
 the runtime joins again, and the full netmap the server answers that join with
 is the reconcile: whatever the runtime still holds that the netmap no longer
-lists is pruned (`crates/tunnel-core/src/overlay/runtime.rs:4274`). What the
+lists is pruned (`crates/tunnel-core/src/overlay/runtime.rs:4286`). What the
 device's own peer list says in between is in
 [§8](#the-peer-list-while-the-control-socket-is-down-4367).
 
@@ -1211,7 +1211,48 @@ flowchart TD
   with its `/derp` up (`handle_overlay_relay_request`,
   `crates/modules/network/src/overlay.rs`). A dialer never asks while its `/derp` works,
   so for it the registration is the way out. A report that arrives less than 45 s behind
-  the registration was sent before it, and is not kept.
+  the registration was sent before it: it is not kept, and it ends no pin, whose rest
+  answers the request it came with.
+- **The pin is back with that end's `/derp`** (#5321, `resume_pins`, `overlay.rs`). The
+  end that reported hears nothing of the end of the pin, since a push would take the place
+  of the relay it has just asked for. So it keeps its copy, and goes back to `/derp` on it
+  once its `/derp` is up. The other end therefore gets the pin back once that `/derp` has
+  registered and answered a Ping that the server sent on it: one that registers and carries
+  nothing back brings none.
+  - **After how long:** the first Ping goes out right behind the registration, so after one
+    round trip. Where that Ping or its Pong gets lost, the next one goes 30 s later. The
+    WebSocket layer answers it, in every daemon that dials `/derp`, with the bytes that the
+    Ping carried. Those are the socket's own, so no other Pong counts (`Answer`,
+    `derp.rs`).
+  - **When:** for the rest of its half hour and never longer, and once per pin. Not while
+    either end's report stands, and not while the pair has an org relay session, whose link
+    only a push would take down.
+  - **How:** by the DERP verdict. An agent moves a live relay link by that only once the
+    peer answers over `/derp`. Two seconds after the half hour, both ends get the verdict of
+    their own tier (`restamp_when_over`): an end counts its copy from when that arrived, so
+    the copy runs out one network trip behind the server's pin.
+  - **To an end too old for a verdict:** by the pin itself, to both ends. It names the
+    relay that it was for, which a verdict does not.
+  - **At a join** of either end meanwhile, nothing is pushed: that end may have kept a live
+    relay link, and its netmap has the verdict. Only a pin that was pushed is told of
+    again, as every ordinary one is.
+  - **A relay request that crosses it** has its grant if it came first, with the verdict
+    behind it, and the rest of the pin if it came second.
+- **The last word on a pair is the verdict that stands** (#5321, `push_stamped`,
+  `overlay.rs`). A node's netmap at its join, and the rows that it gets back after a change
+  of its own, take database reads to put together. A pin that comes back or ends meanwhile
+  tells the node before they go out. So the verdicts of such a list are read as it is sent,
+  with no read behind them. A verdict also takes in what the two rows say (addresses,
+  capability), and that is as old as the rest of the list: a peer whose own row changes
+  meanwhile can be in it as it was before, until the next change of either row, 20 minutes
+  at most.
+- **What that leaves.** A pin is the memory of one pod since its start: one that has
+  restarted can neither end a pin nor bring it back, and a `/derp` that registers on the
+  other pod brings back none. Nor does the end of an org relay session: only the next
+  `/derp` that answers does. A second outage of that `/derp` inside the same half hour
+  ends the pin for good. The pair then keeps its relay link while that lives; when it dies,
+  the end that reported goes to `/derp` on its copy, and the other one meets it on its
+  floor, or, with the floor off, behind the first frame it gets from there.
 - **What bounds the asking while a report stands** is the asking end, not the server:
   from its third dead relay link in a row it waits 60, 120, 240 and then 300 s before the
   next request (`relay_death_backoff`, `relay_link.rs`), so about 12 an hour. A peer it
@@ -1348,7 +1389,7 @@ them when the rule is compiled
 ([permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used)).
 Each compile (a node's netmap, a delta fan, the DERP allow table, an org-relay
 decision) reads the org's role ids once and reuses them for every node it resolves
-(`CompileRoles`, `crates/modules/network/src/overlay.rs:2886`), so a role the org
+(`CompileRoles`, `crates/modules/network/src/overlay.rs:2910`), so a role the org
 has deleted, or one of another org, never matches.
 
 When someone is given a role or loses one, or a role is deleted, the org's nodes are
@@ -1502,7 +1543,7 @@ match this node`), and an org-relay grant that needs them is refused.
   - **What is defended.** Per installed peer, the subnets its crypto-router
     entry holds (what install routed, `WgDevice::peer_subnets`, read on the
     select loop at `crates/tunnel-core/src/overlay/runtime.rs:3637` and
-    `crates/tunnel-core/src/overlay/runtime.rs:3847`) that the network map
+    `crates/tunnel-core/src/overlay/runtime.rs:3859`) that the network map
     still approves (`defended_subnets_of`,
     `crates/tunnel-core/src/overlay/runtime/route_guard.rs:138`). An approved
     subnet that no install has routed yet is not defended: an OS route with
@@ -1600,8 +1641,8 @@ match this node`), and an org-relay grant that needs them is refused.
   So the child usually exits before the daemon's run loop has heard the stop,
   and #1867's WARN used to go out on every restart. The daemon now marks its
   stop as the first thing each arm of `run`'s shutdown `select!` does
-  (`roomlerd::note_stopping`, `agents/roomlerd/src/app.rs:6172`, `:6208`,
-  `:6220`). After the child exits, the supervisor waits out the first part of
+  (`roomlerd::note_stopping`, `agents/roomlerd/src/app.rs:6520`, `:6556`,
+  `:6568`). After the child exits, the supervisor waits out the first part of
   the backoff, at most 1 s (`STOP_GRACE`,
   `crates/tunnel-core/src/overlay/netstate.rs:1742`), before it says anything:
 
@@ -2077,7 +2118,7 @@ flowchart TD
 * **The utun's own address** is the one it was brought up with, read once, at
   the bring-up (`SelfDelivery`, `tun.rs:8256`, from `up_with` at
   `tun.rs:6162`). It does not change while the utun lives: a runtime whose
-  netmap names another address exits for a rebuild (`runtime.rs:4239`), and
+  netmap names another address exits for a rebuild (`runtime.rs:4251`), and
   the daemon reuses a utun only for the same address. Each utun hands back only
   its own address; a sibling org's utun hands back its own.
 * **IPv6.** macOS routes the derived IPv6 as a local address, and still, on
@@ -2159,7 +2200,7 @@ Each org's list is now decided by that org's own control socket and runtime (`fn
   `overlay::runtime_alive` (`agents/roomlerd/src/overlay.rs:122`): the tenant's
   runtime slot exists and its event channel is open. The daemon builds its
   LocalAPI state only with that probe (`DaemonState::for_daemon`,
-  `localapi_state.rs:604`, from `agents/roomlerd/src/app.rs:5453`); the
+  `localapi_state.rs:612`, from `agents/roomlerd/src/app.rs:5739`); the
   constructor without one is test-only.
 - **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1088`) is
   additive. Its `since_ms` is when this device lost that socket, stamped by the
@@ -2191,7 +2232,7 @@ Each org's list is now decided by that org's own control socket and runtime (`fn
   `--json` carries the mark on each kept peer, and the desktop app draws a kept
   peer's dot amber ([desktop-companion.md](desktop-companion.md#the-companions-side)).
   A remote-control session's relay-tier cap (`overlay_remote_is_relay_tier`,
-  `agents/roomlerd/src/peer.rs:2353`) and the carrier readers of FR-128 and
+  `agents/roomlerd/src/peer.rs:2334`) and the carrier readers of FR-128 and
   FR-148 read the live carrier instead of an unknown peer: a session on a relay
   stays capped through the outage rather than going uncapped at its next 5 s
   recheck.

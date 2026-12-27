@@ -15,7 +15,10 @@ use crate::{
     extractors::auth::{AuthUser, OptionalAuthUser},
 };
 use roomler_ai_db::models::role::permissions;
-use roomler_ai_services::dao::{base::PaginationParams, invite::CreateInviteParams};
+use roomler_ai_services::dao::{
+    base::{DaoError, PaginationParams},
+    invite::CreateInviteParams,
+};
 
 // ─── Response types ──────────────────────────────────────────────
 
@@ -156,8 +159,13 @@ pub async fn get_invite_info(
 
 /// The roles an invite gives at redemption: those it names that are still
 /// roles of its org, in its order. An invite that names none gives the org's
-/// `member` role. Both redemption paths read it (this route and registration
-/// with an invite code, `auth::auto_accept_invite`).
+/// default role, `member` (`TenantDao::default_role`, by what it was seeded as
+/// and never by its name). Both redemption paths read it (this route and
+/// registration with an invite code, `auth::auto_accept_invite`).
+///
+/// The default role's added bits are the inviter's to give, and are asked
+/// again here (`role::check_grant_default`): the invite names nothing, so the
+/// role may have changed since it was sent. Refused with 409, nothing spent.
 ///
 /// An invite whose named roles are ALL gone is refused with 409 rather than
 /// turned into another grant: falling back to `member` would give the person a
@@ -168,12 +176,27 @@ pub(crate) async fn redeemed_role_ids(
     invite: &roomler_ai_db::models::Invite,
 ) -> Result<Vec<ObjectId>, ApiError> {
     if invite.assign_role_ids.is_empty() {
-        let member_role = state
+        let default_role = state.tenants.default_role(invite.tenant_id).await?;
+        // An inviter who is no longer a member holds nothing. Another failure
+        // is an answer nobody gave, and stays an error.
+        let held = match state
             .tenants
-            .get_role_by_name(invite.tenant_id, "member")
-            .await?;
-        return Ok(vec![member_role.id.ok_or_else(|| {
-            ApiError::Internal("the member role has no _id".to_string())
+            .get_member_permissions(invite.tenant_id, invite.inviter_id)
+            .await
+        {
+            Ok(held) => held,
+            Err(DaoError::NotAMember) => 0,
+            Err(e) => return Err(e.into()),
+        };
+        if super::role::check_grant_default(held, &default_role).is_err() {
+            return Err(ApiError::Conflict(
+                "This invitation gives a role its sender cannot give: ask an administrator of \
+                 the organization for a new invitation"
+                    .to_string(),
+            ));
+        }
+        return Ok(vec![default_role.id.ok_or_else(|| {
+            ApiError::Internal("the default role has no _id".to_string())
         })?]);
     }
     let org = state
@@ -380,7 +403,7 @@ pub async fn create_invite(
     // An invite is a DEFERRED grant — whatever it carries lands on whoever
     // redeems it. Gate it where the intent is written, because at redemption
     // the actor is the invitee, who is granting themselves nothing.
-    super::role::check_grant_roles(&state, tid, held, &assign_role_ids).await?;
+    super::role::check_grant_invite(&state, tid, held, &assign_role_ids).await?;
 
     let expires_in_hours = body.expires_in_hours.or(Some(168)); // default 7 days
 
@@ -448,7 +471,8 @@ pub async fn batch_create_invite(
                 // Same deferred-grant rule as the single-invite route. Reported
                 // per item rather than aborting the batch, matching how this
                 // endpoint already reports a bad role id.
-                if let Err(e) = super::role::check_grant_roles(&state, tid, held, &role_ids).await {
+                if let Err(e) = super::role::check_grant_invite(&state, tid, held, &role_ids).await
+                {
                     results.push(BatchInviteResult {
                         invite: None,
                         error: Some(e.to_string()),
@@ -586,8 +610,8 @@ pub async fn add_member(
     }
 
     let role_ids: Vec<ObjectId> = if body.role_ids.is_empty() {
-        let member_role = state.tenants.get_role_by_name(tid, "member").await?;
-        vec![member_role.id.unwrap()]
+        let default_role = state.tenants.default_role(tid).await?;
+        vec![default_role.id.unwrap()]
     } else {
         body.role_ids
             .iter()

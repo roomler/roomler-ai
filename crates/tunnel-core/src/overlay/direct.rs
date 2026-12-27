@@ -1273,8 +1273,8 @@ fn stun_hostport(url: &str) -> &str {
 
 /// A STUN/TURN name through [`crate::ctl_dns`]. Two rules come with it:
 /// - FR-48: within its TTL a name is not looked up again. A settled node used to
-///   grow ~6.5 UDP sockets/hour, because each `getaddrinfo` pins its resolver
-///   socket to a blocking-pool thread for the life of the process.
+///   grow ~6.5 UDP sockets/hour, when each `getaddrinfo` pinned its resolver
+///   socket to a blocking-pool thread. Since #5364 it goes with the lookup's own.
 /// - #2187: a remembered name never waits on a resolver that has stopped
 ///   answering. These run on the overlay loop, and a dead exit DNS once held it
 ///   for 48 s on a direct-plane rebuild.

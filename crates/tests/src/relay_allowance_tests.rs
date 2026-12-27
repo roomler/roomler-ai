@@ -579,12 +579,32 @@ pub(crate) async fn recv_t(
 /// Join the overlay as a node that rides DERP, with a server-reflexive
 /// address (so its capability verdict is single-relay, not DERP).
 /// `verdicts` = it reads the server's relay verdict; else it is an older
-/// node that honours only a forced-DERP pin.
-pub(crate) async fn join_derp(ws: &mut Ws, seed: u8, verdicts: bool) {
+/// node that honours only a forced-DERP pin. Returns its netmap.
+pub(crate) async fn join_derp(ws: &mut Ws, seed: u8, verdicts: bool) -> serde_json::Value {
+    join_derp_saying(ws, seed, verdicts, serde_json::json!({})).await
+}
+
+/// [`join_derp`], with what else the join says.
+pub(crate) async fn join_derp_saying(
+    ws: &mut Ws,
+    seed: u8,
+    verdicts: bool,
+    more: serde_json::Value,
+) -> serde_json::Value {
+    send_join(ws, seed, verdicts, more).await;
+    let netmap = recv_t(ws, "rc:overlay.netmap", std::time::Duration::from_secs(5))
+        .await
+        .expect("a netmap answers the join");
+    send_srflx(ws, seed).await;
+    netmap
+}
+
+/// The join of [`join_derp_saying`] alone.
+pub(crate) async fn send_join(ws: &mut Ws, seed: u8, verdicts: bool, more: serde_json::Value) {
     use base64::Engine as _;
     use futures::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
-    let join = serde_json::json!({
+    let mut join = serde_json::json!({
         "t": "rc:overlay.join",
         "wg_public_key": base64::engine::general_purpose::STANDARD.encode([seed; 32]),
         "mtu": 1280,
@@ -594,12 +614,19 @@ pub(crate) async fn join_derp(ws: &mut Ws, seed: u8, verdicts: bool) {
         "supports_relay_single": true,
         "supports_server_relay_strategy": verdicts,
     });
+    for (field, value) in more.as_object().into_iter().flatten() {
+        join[field] = value.clone();
+    }
     ws.send(Message::Text(join.to_string().into()))
         .await
         .expect("send join");
-    recv_t(ws, "rc:overlay.netmap", std::time::Duration::from_secs(5))
-        .await
-        .expect("a netmap answers the join");
+}
+
+/// The address report that follows a join: a change of the node's row, which the server
+/// answers with the rows of all its peers.
+pub(crate) async fn send_srflx(ws: &mut Ws, seed: u8) {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
     let srflx = serde_json::json!({
         "t": "rc:overlay.srflx",
         "candidates": [format!("198.51.100.{seed}:41641")],

@@ -345,9 +345,13 @@ pub fn snapshot_in(base: &Path) -> Snapshot {
     if !held_switch_on(LOCK_SITE) {
         return snapshot_at(path);
     }
+    let in_use = std::cell::Cell::new(false);
+    // One deadline for the folders and the lock: the service's host looks here
+    // in each pass of its loop (`PASS_ASKS`).
+    let until = roomler_node_core::no_wait::Deadline::for_a_start();
     let held = || -> Result<Option<SystemTime>, (bool, String)> {
         let not_read = |why: String| (false, why);
-        let Some(folder) = HeldPath::base(base)
+        let Some(folder) = HeldPath::base_until(base, until)
             .and_then(|program_data| program_data.open_dir(LOCK_FOLDER))
             .map_err(|refusal| not_read(refusal.to_string()))?
         else {
@@ -355,8 +359,11 @@ pub fn snapshot_in(base: &Path) -> Snapshot {
         };
         let Some(lock) = folder
             .folder()
-            .file(LOCK_FILE, OpenFor::Read)
-            .map_err(not_read)?
+            .file_until(LOCK_FILE, OpenFor::Read, until)
+            .map_err(|not| {
+                in_use.set(not.held);
+                (not.held, not.why)
+            })?
         else {
             return Ok(None);
         };
@@ -364,7 +371,12 @@ pub fn snapshot_in(base: &Path) -> Snapshot {
             .map(Some)
             .map_err(|e| (true, format!("modified() failed: {e}")))
     };
-    snapshot_of(path, held())
+    let mut snapshot = snapshot_of(path, held());
+    // The lock is there and another program has it open, so when it was written
+    // is not known: as fresh for this look, as one written in the future is, so
+    // that a connected session is never shown as gone.
+    snapshot.fresh |= in_use.get();
+    snapshot
 }
 
 /// The lock at `path`, read by its path.
@@ -424,26 +436,82 @@ fn snapshot_of(path: PathBuf, found: Result<Option<SystemTime>, (bool, String)>)
 mod tests {
     use super::*;
 
-    // EVERY test below that touches the marker takes this lock — five of them.
-    // They share ONE process-wide path and every one of them deletes it, so run
-    // in parallel a `signal_disconnected` from one lands between another's write
-    // and its read, and the read panics with "marker readable after write" — a
-    // failure that says nothing about the code under test. Reproduced on
-    // master: green in isolation, red in the full `--features system-context`
-    // suite.
-    //
-    // ⚠️ The count is not decoration. The first fix guarded the three obvious
-    // writers and the suite STILL failed roughly 1 run in 5, because two more
-    // tests touch the same path — and a single green run had already
-    // "confirmed" it. Do not drop a guard that looks redundant; verify by
-    // running the FULL lane ten times, never a `system_context` filter, which
-    // is the very isolation that hides this.
-    //
-    // Same shape as `encode::RELAY_ENV_LOCK`: one lock, held for the whole test.
-    // `unwrap_or_else(|e| e.into_inner())` because a panic in one test poisons
-    // the mutex, and the next test failing on the poison instead of its own
-    // assertion hides which one actually broke.
-    static MARKER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// A lock of a test's own below a temporary folder, never this computer's:
+    /// a daemon that is installed here may be writing that one.
+    struct OwnLock {
+        base: PathBuf,
+        /// Through the folder it is held below, as a SYSTEM worker writes it on
+        /// Windows. Otherwise by path: everywhere else, and on Windows with
+        /// `ROOMLERD_MACHINE_TREE_HELD=0`.
+        held: bool,
+        _root: tempfile::TempDir,
+    }
+
+    impl OwnLock {
+        /// One by path, and on Windows one held, which seals its folder and
+        /// so takes an elevated token.
+        fn each_way() -> Vec<Self> {
+            let own = |held| {
+                let root = tempfile::tempdir().unwrap();
+                #[cfg(target_os = "windows")]
+                if held {
+                    let base =
+                        roomler_node_core::machine_tree::test_support::program_data(root.path());
+                    return Self {
+                        base,
+                        held,
+                        _root: root,
+                    };
+                }
+                Self {
+                    base: root.path().to_path_buf(),
+                    held,
+                    _root: root,
+                }
+            };
+            let mut ways = vec![own(false)];
+            #[cfg(target_os = "windows")]
+            if roomler_node_core::machine_tree::test_support::elevated_or_skip("a held lock") {
+                ways.push(own(true));
+            }
+            ways
+        }
+
+        fn path(&self) -> PathBuf {
+            #[cfg(target_os = "windows")]
+            {
+                marker_path_in(&self.base)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                self.base.join("lock-folder").join("peer-connected.lock")
+            }
+        }
+
+        fn connected(&self) -> std::io::Result<()> {
+            #[cfg(target_os = "windows")]
+            if self.held {
+                return signal_connected_in(&self.base);
+            }
+            write_by_path(&self.path())
+        }
+
+        fn disconnected(&self) -> std::io::Result<()> {
+            #[cfg(target_os = "windows")]
+            if self.held {
+                return signal_disconnected_in(&self.base);
+            }
+            remove_by_path(&self.path())
+        }
+
+        fn snapshot(&self) -> Snapshot {
+            #[cfg(target_os = "windows")]
+            if self.held {
+                return snapshot_in(&self.base);
+            }
+            snapshot_at(self.path())
+        }
+    }
 
     #[test]
     fn marker_path_is_absolute_under_programdata_or_tmp() {
@@ -467,127 +535,123 @@ mod tests {
 
     #[test]
     fn signal_disconnected_when_missing_is_ok() {
-        let _marker_guard = MARKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Idempotent contract: removing a non-existent marker is
         // not an error. The first signal_disconnected call after
         // worker startup typically hits this path because the
         // previous session's marker was already removed at
         // shutdown.
-        let path = marker_path();
-        let _ = fs::remove_file(&path);
-        assert!(signal_disconnected().is_ok());
+        for lock in OwnLock::each_way() {
+            assert!(!lock.path().exists());
+            assert!(lock.disconnected().is_ok(), "held: {}", lock.held);
+        }
     }
 
     #[test]
     fn signal_connected_writes_non_empty_body() {
-        let _marker_guard = MARKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Regression test for the rc.1/rc.2 bug. Empty-body writes
         // get short-circuited by NTFS so LastWriteTime never advances
         // past the first creation; the supervisor's mtime-based
         // freshness check then goes stale 15 s later regardless of
         // how many successful "writes" happened. The body must
         // genuinely change on every call.
-        if signal_connected().is_err() {
-            eprintln!("skipping — marker dir not writable in this environment");
-            return;
+        for lock in OwnLock::each_way() {
+            lock.connected().expect("written");
+            let bytes = fs::read(lock.path()).expect("marker readable after write");
+            assert!(
+                !bytes.is_empty(),
+                "marker body must be non-empty so NTFS advances LastWriteTime"
+            );
+            // Body should parse as a positive unix timestamp followed by
+            // a newline — locks the format too so a future refactor that
+            // changes it has to update this test alongside.
+            let s = std::str::from_utf8(&bytes).expect("body is utf-8");
+            assert!(s.ends_with('\n'), "body should end with newline; got {s:?}");
+            let trimmed = s.trim_end();
+            let n: u64 = trimmed
+                .parse()
+                .unwrap_or_else(|_| panic!("body must parse as u64; got {trimmed:?}"));
+            // Sanity: the timestamp should be in [now - 60s, now + 60s].
+            let now = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            assert!(
+                n.abs_diff(now) < 60,
+                "marker timestamp should be near now (n={n}, now={now})"
+            );
         }
-        let path = marker_path();
-        let bytes = fs::read(&path).expect("marker readable after write");
-        assert!(
-            !bytes.is_empty(),
-            "marker body must be non-empty so NTFS advances LastWriteTime"
-        );
-        // Body should parse as a positive unix timestamp followed by
-        // a newline — locks the format too so a future refactor that
-        // changes it has to update this test alongside.
-        let s = std::str::from_utf8(&bytes).expect("body is utf-8");
-        assert!(s.ends_with('\n'), "body should end with newline; got {s:?}");
-        let trimmed = s.trim_end();
-        let n: u64 = trimmed
-            .parse()
-            .unwrap_or_else(|_| panic!("body must parse as u64; got {trimmed:?}"));
-        // Sanity: the timestamp should be in [now - 60s, now + 60s].
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        assert!(
-            n.abs_diff(now) < 60,
-            "marker timestamp should be near now (n={n}, now={now})"
-        );
-        let _ = signal_disconnected();
     }
 
     #[test]
     fn signal_connected_advances_mtime_across_calls() {
-        let _marker_guard = MARKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Direct regression for the field bug: two consecutive
-        // signal_connected calls 100ms apart must produce strictly
-        // increasing (or at least non-decreasing) mtimes. The
-        // pre-fix `fs::write(path, b"")` failed this on Windows
-        // NTFS — same content, no mtime advance.
-        if signal_connected().is_err() {
-            eprintln!("skipping — marker dir not writable in this environment");
-            return;
+        // Direct regression for the field bug: a write over an older lock
+        // must leave a newer mtime. The pre-fix `fs::write(path, b"")`
+        // failed this on Windows NTFS — same content, no mtime advance.
+        for lock in OwnLock::each_way() {
+            let written = || fs::metadata(lock.path()).unwrap().modified().unwrap();
+            lock.connected().expect("written");
+            let m1 = written();
+            // 1.1 s so the seconds field of the body changes — the body is
+            // unix-epoch *seconds*, so a sub-second sleep would produce
+            // identical content and we'd hit the same NTFS optimization
+            // we're guarding against.
+            std::thread::sleep(Duration::from_millis(1100));
+            lock.connected().expect("second write");
+            let m2 = written();
+            assert!(
+                m2 > m1,
+                "mtime must advance across heartbeats (m1={m1:?}, m2={m2:?})"
+            );
         }
-        let path = marker_path();
-        let m1 = match fs::metadata(&path).and_then(|m| m.modified()) {
-            Ok(t) => t,
-            Err(_) => {
-                eprintln!("skipping — mtime unreadable on this fs");
-                return;
-            }
-        };
-        // Sleep 1.1s so the seconds field of the body changes — the
-        // body is unix-epoch *seconds*, so a sub-second sleep would
-        // produce identical content and we'd hit the same NTFS
-        // optimization we're guarding against.
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        signal_connected().expect("second write");
-        let m2 = match fs::metadata(&path).and_then(|m| m.modified()) {
-            Ok(t) => t,
-            Err(_) => {
-                eprintln!("skipping — mtime unreadable on this fs");
-                return;
-            }
-        };
-        assert!(
-            m2 >= m1,
-            "mtime must advance across heartbeats (m1={m1:?}, m2={m2:?})"
-        );
-        let _ = signal_disconnected();
     }
 
     #[test]
     fn round_trip_signal_connected_then_is_signaled() {
-        let _marker_guard = MARKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // On the test runner we can write to ProgramData (developer
-        // workstation) or /tmp (Linux CI); fall back to skipping
-        // gracefully if the directory create fails (locked-down CI
-        // or macOS sandbox).
-        if signal_connected().is_err() {
-            eprintln!("skipping — marker dir not writable in this environment");
-            return;
+        for lock in OwnLock::each_way() {
+            lock.connected().expect("written");
+            assert!(lock.snapshot().fresh, "marker fresh after signal_connected");
+            lock.disconnected().expect("removed");
+            let gone = lock.snapshot();
+            assert!(!gone.fresh && !gone.exists, "{gone:?}");
         }
-        assert!(is_signaled(), "marker fresh after signal_connected");
-        assert!(signal_disconnected().is_ok());
-        assert!(!is_signaled(), "marker absent after signal_disconnected");
     }
 
+    /// A worker that stopped without removing its lock stops showing a session
+    /// once the lock is older than [`PRESENCE_MAX_AGE`].
     #[test]
     fn stale_marker_returns_false() {
-        let _marker_guard = MARKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Drop a marker, then artificially backdate via filetimes if
-        // available. Without the filetimes crate we approximate by
-        // checking the contract directly: is_signaled returns false
-        // when the file is missing (proxy for stale).
-        let _ = signal_disconnected();
-        assert!(!is_signaled());
+        for lock in OwnLock::each_way() {
+            lock.connected().expect("written");
+            let old = SystemTime::now() - (PRESENCE_MAX_AGE + Duration::from_secs(2));
+            let file = fs::File::options().write(true).open(lock.path()).unwrap();
+            file.set_modified(old).unwrap();
+            drop(file);
+            let stale = lock.snapshot();
+            assert!(stale.exists && !stale.fresh, "{stale:?}");
+        }
+    }
+
+    /// The lock is there and another program has it open: when it was written
+    /// is not known, and the session it stands for is not taken as over.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_lock_in_use_is_there_and_no_session_is_taken_as_over() {
+        use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join(LOCK_FOLDER);
+        fs::create_dir(&folder).unwrap();
+        let lock = folder.join(LOCK_FILE);
+        fs::write(&lock, b"1\n").unwrap();
+        let _holder = Holder::of(&lock, Kind::Batch);
+        let base = root.path().to_path_buf();
+        let seen = within(Duration::from_secs(8), move || snapshot_in(&base)).expect("it waits");
+        assert!(seen.exists && seen.fresh && seen.age.is_none(), "{seen:?}");
+        assert!(seen.error.is_some_and(|e| e.contains(LOCK_FILE)));
     }
 
     /// FR-145 P3a — the lock below a stand-in `%PROGRAMDATA%` made by
-    /// `machine_tree::test_support`, never this computer's: none of these
-    /// takes `MARKER_LOCK`. Owners and seals take an elevated token.
+    /// `machine_tree::test_support`, never this computer's. Owners and seals
+    /// take an elevated token.
     #[cfg(target_os = "windows")]
     mod below_a_stand_in {
         use super::super::*;

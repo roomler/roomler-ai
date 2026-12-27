@@ -829,7 +829,7 @@ kept a task past its baseline in those 90 runs.
 **A close while a channel is still being taken up (#4103).** The SCTP transport takes up each
 channel the browser opens on a task of its own (`accept_data_channels`,
 `crates/vendored/webrtc/src/sctp_transport/mod.rs:249`), and the loop's body awaits the agent's
-`on_data_channel` handler (`:342`), which awaits in turn (`agents/roomlerd/src/peer.rs:1304`).
+`on_data_channel` handler (`:342`), which awaits in turn (`agents/roomlerd/src/peer.rs:1333`).
 Upstream's stop woke that task with one `notify_waiters()`, which wakes only the waiters of that
 instant and stores nothing, and the loop made its next wait after the body. So a stop that came
 while the task was in its body was lost: the task waited for good, holding the association, the
@@ -892,8 +892,8 @@ RTP sender's `stop()` sets its flag and wakes with one `notify_waiters()`
 (`crates/vendored/webrtc/src/rtp_transceiver/rtp_sender/mod.rs:565-566`). Its RTCP `read`
 never reads the flag, and it makes its second wait after an await (`:593-611`), so a stop
 before the call, or between its two waits, is lost to that read. The agent's RTCP reader
-calls `read_rtcp`, which wraps it, in a loop (`agents/roomlerd/src/peer.rs:818`), but the
-agent's close aborts that task before it closes the peer (`stop_serving`, `:2097-2099`). Once
+calls `read_rtcp`, which wraps it, in a loop (`agents/roomlerd/src/peer.rs:820`), but the
+agent's close aborts that task before it closes the peer (`stop_serving`, `:2061-2063`). Once
 the sender has sent, the read also ends when `stop()` closes the sender's SRTCP stream
 (`crates/vendored/webrtc/src/rtp_transceiver/srtp_writer_future.rs:164-179`). That close ends in webrtc-util's `Buffer::close`, which has
 the same shape: its read checks the flag, lets its lock go, and only then makes its wait
@@ -995,7 +995,7 @@ sequenceDiagram
 ```
 
 The agent drops send futures on purpose. On the control channel, `send_control_notice`
-(`agents/roomlerd/src/peer.rs:6497`) bounds each attempt with a timeout and retries, and the
+(`agents/roomlerd/src/peer.rs:6578`) bounds each attempt with a timeout and retries, and the
 idle warning (`agents/roomlerd/src/session_idle.rs:516`) and the session's `rc:ended`
 (`agents/roomlerd/src/session_table.rs:377`) each have a 2 s budget. Other sends race the
 session's end in a `select!` or die with an aborted pump. A tunnel flow's cancel cuts its
@@ -1065,7 +1065,7 @@ crate's in-memory bridge, with a queue of a few KiB, and close the pair at the e
 | `test_pending_queue_a_pop_split_around_a_drop_frees_at_most_its_chunk` (`:820`) | the race that is left: a `pop` on another thread, held between what it pays and the room it gives back while a drop records its debt and reads the room, leaves at most its own chunk free while the rest is owed; a large message that begins on it and is cut adds one rest, within (1 + races) times the largest message; every later `pop` pays first; the queue drains whole, in order, to rest | uses the fix's accessors |
 
 **CI** runs these in the check "Vendored webrtc-sctp tests", the `webrtc-sctp` entry
-(`.github/workflows/ci.yml:3448`) of the `vendored-tests` job (`:3378`), one of the
+(`.github/workflows/ci.yml:3473`) of the `vendored-tests` job (`:3403`), one of the
 checks the `rust` aggregator needs. The fork is not a workspace member, so no other
 `cargo test` builds it. The entry seeds the fork's standalone build with the workspace's
 `Cargo.lock`, so the tests run against the tokio the agent ships, and skips the two
@@ -1102,7 +1102,7 @@ writer busy. The rule was written before the counted runs, and it and every run 
 | 0.4.222, three runs | 6.4 s | 661,403 to 666,457 B | 4.6 to 4.9 s after the lock, 0.5 to 0.9 s after the cut's end | every later lock and unlock shows within 2 s, on one stream from start to end |
 
 **What a person saw on 0.4.221 was a reconnect, not a chip that stays wrong.** The lock
-notice (`rc:host_locked`, `agents/roomlerd/src/peer.rs:11421`) was lost, and nothing the agent
+notice (`rc:host_locked`, `agents/roomlerd/src/peer.rs:11502`) was lost, and nothing the agent
 sent on the control channel after it was read. On this guest a locked session sends no video.
 The viewer's media watchdog spares only an agent that said it cannot capture or that it waits
 (`ui/src/composables/useRemoteControl.ts:6034`), and no such word could arrive. So it asked
@@ -1114,9 +1114,9 @@ never shows it:
 
 | Condition | Why | Anchor |
 |---|---|---|
-| the video writer is waiting for room in the pending queue | with a wide congestion window the DC pump stops at its own 1 MiB mark first (on a relayed session under `ROOMLERD_INFLIGHT_BUDGET=on`, at the in-flight budget instead, and the mark sheds nothing: [rate-control.md](rate-control.md#the-budget-acts-under-on-d46-b3)) and the queue is empty: a notice then only waits its turn, which was the first cut of every run. A retransmission timeout collapses the window, so the next stall meets a waiting writer | `agents/roomlerd/src/peer.rs:4482`, `:5463`, `crates/vendored/webrtc-sctp/src/association/association_internal.rs:2681` |
-| the stall is in both directions | the viewer's clock probe arrives twice a second. The agent's echo is a send with no timeout: it waits in the full queue and holds the channel's send turn, so the timed notice behind it is cut before it takes a sequence number. With the incoming packets cut too, no probe arrives and nothing covers the notice | `ui/src/composables/useRemoteControl.ts:7652`, `:2293`, `agents/roomlerd/src/peer.rs:12086`, `crates/vendored/webrtc/src/data_channel/mod.rs:403` |
-| the stall outlasts the notice's first attempt | the lock state is polled every 2 s and an attempt has a budget of 2 s, so an attempt can start up to 2 s after the lock and is cut 2 s later | `agents/roomlerd/src/peer.rs:1588`, `:6497`, `agents/roomlerd/src/lock_state.rs:1299` |
+| the video writer is waiting for room in the pending queue | with a wide congestion window the DC pump stops at its own 1 MiB mark first (on a relayed session under `ROOMLERD_INFLIGHT_BUDGET=on`, at the in-flight budget instead, and the mark sheds nothing: [rate-control.md](rate-control.md#the-budget-acts-under-on-d46-b3)) and the queue is empty: a notice then only waits its turn, which was the first cut of every run. A retransmission timeout collapses the window, so the next stall meets a waiting writer | `agents/roomlerd/src/peer.rs:4476`, `:5457`, `crates/vendored/webrtc-sctp/src/association/association_internal.rs:2681` |
+| the stall is in both directions | the viewer's clock probe arrives twice a second. The agent's echo is a send with no timeout: it waits in the full queue and holds the channel's send turn, so the timed notice behind it is cut before it takes a sequence number. With the incoming packets cut too, no probe arrives and nothing covers the notice | `ui/src/composables/useRemoteControl.ts:7652`, `:2293`, `agents/roomlerd/src/peer.rs:12169`, `crates/vendored/webrtc/src/data_channel/mod.rs:403` |
+| the stall outlasts the notice's first attempt | the lock state is polled every 2 s and an attempt has a budget of 2 s, so an attempt can start up to 2 s after the lock and is cut 2 s later | `agents/roomlerd/src/peer.rs:1552`, `:6578`, `agents/roomlerd/src/lock_state.rs:1299` |
 
 A real path failure cuts both directions. The second row is read from the source: two runs on
 0.4.221 with only the agent's outgoing packets cut, and a waiting writer, delivered every
@@ -1440,7 +1440,7 @@ by silence. The wait holds where the stop waits for the loop: the primary org's 
 a stop the daemon decided itself (an update, a rollback, a requested restart) and before
 exit 7. ⚠️ A stop from the operating system (a signal, a service stop) waits 200 ms for
 the loops and then goes on to end the runtime, whatever a loop is still doing
-(`agents/roomlerd/src/app.rs:6214` and `:6225`). No wait in the loop extends that. What
+(`agents/roomlerd/src/app.rs:6562` and `:6573`). No wait in the loop extends that. What
 P5-0 changes there: once the sweep is reached every close starts at once, where before
 each stood behind the one before it.
 
@@ -2205,7 +2205,7 @@ Locked by lib tests in `agents/roomlerd/src/tunnel/client_mgr.rs`:
 `every_way_out_of_the_clients_kept_table_ends_its_session`, beside P1b's three, which hold the path with the switch
 off; in `crates/tunnel-core/src/driver.rs`: `a_request_lost_with_its_socket_does_not_count_toward_the_backstop` and
 `a_timeout_on_the_socket_it_went_out_on_still_counts`. A macOS CI step runs the hub's cells
-(`.github/workflows/ci.yml:1785`). And the integration cells in `crates/tests/src/tunnel_survival_tests.rs`, with both
+(`.github/workflows/ci.yml:1810`). And the integration cells in `crates/tests/src/tunnel_survival_tests.rs`, with both
 switches on (`Switches::On`, `:172`): cell A, `an_in_flight_tunnel_connection_survives_a_rolled_pod` (`:401`), a roll
 with three connections opening as the pod goes down, and cell C,
 `an_in_flight_tunnel_connection_survives_its_clients_control_socket_cycling` (`:495`), in each of which the forward
@@ -2671,7 +2671,7 @@ originator is matched as the person it acts for, its `owner_user_id`:
 | A device opening forwards over its own device socket: `forward --daemon`, a declared route, a supervised SOCKS5 listener ([tunnel-install.md](tunnel-install.md#declared-routes-daemon-supervised--p6)) | the device's owner, as read when the device's socket connected | a role the device's owner holds in the org | `AgentId` = this device; a `TunnelClientId` never matches it | yes |
 
 The roles come from `forward_role_ids` (`crates/modules/network/src/tunnel.rs:1466`),
-through `TenantDao::member_live_role_ids` (`crates/services/src/dao/tenant.rs:868`),
+through `TenantDao::member_live_role_ids` (`crates/services/src/dao/tenant.rs:988`),
 the same read every gate that matches a role makes
 ([permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used)):
 
@@ -2807,7 +2807,7 @@ each once per pass (`Reads`, `flows.rs:606`):
 | What it reads | The flow ends when | The read |
 |---|---|---|
 | a device origin's row | the row is gone, or fleet's rule for a device refuses it: deleted or quarantined (`refusal_reason`, as [step 3b](#a-devices-own-open-is-answered-from-its-own-row-4639) applies it) | one read for every device of the pass, exits and origins (`find_by_ids_on_the_primary`, `crates/services/src/dao/agent.rs:576`) |
-| a tunnel client's row | the row is gone, the admission rule refuses it with the generation its socket was admitted at ([one rule](#one-rule-admits-a-tunnel-client-4574)), or its owner is not a member of its org | `find_any_in_tenant_on_the_primary` (`crates/services/src/dao/tunnel_client.rs:388`); the membership, `is_member_on_the_primary` (`crates/services/src/dao/tenant.rs:646`) |
+| a tunnel client's row | the row is gone, the admission rule refuses it with the generation its socket was admitted at ([one rule](#one-rule-admits-a-tunnel-client-4574)), or its owner is not a member of its org | `find_any_in_tenant_on_the_primary` (`crates/services/src/dao/tunnel_client.rs:388`); the membership, `is_member_on_the_primary` (`crates/services/src/dao/tenant.rs:766`) |
 | the exit's row | the row is gone, deleted or quarantined | the devices' read above |
 | the org's live policies, and the subject, built by the gate's own builder (`forward_subject`, `crates/modules/network/src/tunnel.rs:1567`) | `check_forward_request` (`crates/tunnel-core/src/policy.rs:230`) refuses the flow: its host is longer than 255 bytes, or no live policy admits its subject to that exit, destination and protocol | `list_active_for_tenant_on_the_primary` (`crates/services/src/dao/tunnel_policy.rs:71`) |
 | the owner's roles in that org, only when a live policy names a role | as the row above | `member_live_role_ids_on_the_primary` (`tenant.rs:879`) |
@@ -3323,7 +3323,7 @@ request and answer in `tunnel_enroll.rs`; `a_windows_machine_names_itself_from_t
 |---|---|---|
 | two Linux machines, one name, `HOSTNAME` not set | one row for both | two rows |
 | one Linux machine, `HOSTNAME` set and then not set | two rows | one row |
-| a client from before FR-159, updated and enrolled again (Linux; Windows through the wizard) | a guard, no failing read | the same row; on macOS not read yet |
+| a client from before FR-159, updated and enrolled again (Linux; macOS; Windows through the wizard) | a guard, no failing read | the same row |
 | two machines that shared one row, both enrolled again | one row | two rows, and the first to enroll keeps the old one |
 | two Windows machines with names of their own, one enrolled again | a guard, no failing read | two rows, then two |
 
@@ -3845,11 +3845,11 @@ socket as a lost link, and the client dials again, as after any lost link.
 |---|---|---|
 | The queue | 4,096 frames, and 16 MiB of them, for each socket. tokio allocates its slots 32 at a time as it fills | `OUTBOUND_CAP`, `OUTBOUND_BYTES`, `channel` (`crates/modules/network/src/tunnel/queue.rs:49`, `:60`, `:69`) |
 | The handle | one type for both registries: the overlay's `overlay_nodes_by_id` holds a tunnel client's own, by its id, and the session map `tunnel_clients_by_session` a session's originator's, by the session's id. Its two constructors, one for each kind of connection, set what a full queue does. A push puts its frame on the queue and returns at once, queued, full or closed | `OriginQueue` (`crates/modules/network/src/tunnel/queue.rs:96`), `tunnel_client` (`:227`), `device_origin` (`:247`), `send` (`:279`) |
-| Who pushes | what the session's exit relays; an overlay push to a tunnel-client node; the terminate for each session of an exit whose socket drops | `relay_into` (`crates/modules/network/src/agent_arms.rs:745`), `push_to_client_node` (`crates/modules/network/src/overlay.rs:2484`), `terminate_agent_sessions_now` (`crates/modules/network/src/tunnel.rs:3372`) |
+| Who pushes | what the session's exit relays; an overlay push to a tunnel-client node; the terminate for each session of an exit whose socket drops | `relay_into` (`crates/modules/network/src/agent_arms.rs:745`), `push_to_client_node` (`crates/modules/network/src/overlay.rs:2508`), `terminate_agent_sessions_now` (`crates/modules/network/src/tunnel.rs:3372`) |
 | A tunnel client's full queue | the first push that finds it full (4,096 frames, or a frame past 16 MiB on a queue that holds anything) ends the socket, once: the write side is ended, and the read loop leaves through the teardown a lost link takes. Every later push finds the socket ended. One INFO line names the client, the session when the frame is a session's, and the bound (`full`, `frames` or `bytes`): `a frame for the tunnel-client WS found its queue full; ending it as a lost link` | `ClientEnd::send` (`crates/modules/network/src/tunnel/queue.rs:326`), `ClientEnd::end` (`:357`), the loop's arm for the write side (`crates/modules/network/src/tunnel.rs:363`) |
 | A device origin's full queue | a session a device originates (`Principal::Agent`) has the device's own agent socket's queue, the Hub's (64 frames). A full one drops the frame, as the Hub's own sends to a device do, and the device's socket stays. One WARN line a second at most for each session, with the count since the last: `a frame for a session the device originates found its socket's queue full; dropped` | `DropLine::dropped` (`crates/modules/network/src/tunnel/queue.rs:380`), the handle the agent socket builds (`crates/modules/network/src/agent_socket.rs:301`), `send_to_agent` (`crates/modules/fleet/src/hub.rs:3528-3536`) |
 | A closed queue | the connection has ended or is ending: nothing is queued, and nothing more ends. The relay's line is at DEBUG | `Pushed::Closed` (`crates/modules/network/src/tunnel/queue.rs:127`) |
-| The overlay's count | a push that found a tunnel-client node's queue full counts as `queue_full` in its pass's line, one that found it closed as `not_here` | `Delivery::QueueFull` (`crates/modules/network/src/overlay.rs:2380`) |
+| The overlay's count | a push that found a tunnel-client node's queue full counts as `queue_full` in its pass's line, one that found it closed as `not_here` | `Delivery::QueueFull` (`crates/modules/network/src/overlay.rs:2586`) |
 
 Why these numbers. The largest burst queued for one tunnel client at once: `roomler` holds at most 256 frames for the server (`WS_OUT_CHANNEL_DEPTH`,
 `agents/roomler-cli/src/forward.rs:62`), so at most 256 forward requests go out

@@ -1156,6 +1156,40 @@ async fn the_room_hears_once_that_a_call_nobody_carries_ended() {
     assert_eq!(room_frames(&mut page, 1_000).await, ["room:call_ended"]);
 }
 
+/// The log says which calls this sweep ended, by their rooms' ids: 20 at most,
+/// and how many more there were. An id is all it says of a room, so no name of
+/// one, nor of a person, gets into the log.
+#[tokio::test]
+async fn the_log_names_the_rooms_of_the_calls_nobody_carried() {
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("bootlog").await;
+    let mut rooms = Vec::new();
+    for n in 0..22 {
+        let name = format!("Quarterly {n}");
+        let rid = crate::cluster_tests::start_call_in_new_room(&app, &tenant, &name).await;
+        call_began(&app, &rid, HOUR).await;
+        nobody_serves(&app, &rid).await;
+        rooms.push(rid);
+    }
+
+    let log = roomler_log_capture::Captured::default();
+    let printed = roomler_log_capture::fmt(log.clone()).finish();
+    let sweep = maintenance::end_calls_nobody_carries(conf(&app));
+    let ended = roomler_log_capture::with_default_async(printed, sweep).await;
+    assert_eq!(ended.unwrap(), 22);
+
+    let text = log.saw("calls nobody carries: ended");
+    let line = text
+        .lines()
+        .find(|line| line.contains("calls nobody carries: ended"))
+        .unwrap();
+    let named = rooms.iter().filter(|rid| line.contains(*rid)).count();
+    assert_eq!(named, 20, "the rooms in: {line}");
+    assert!(line.contains("ended=22"), "{line}");
+    assert!(line.contains("more=2"), "{line}");
+    assert!(!line.contains("Quarterly"), "a room's name: {line}");
+}
+
 /// A person is back on a new socket after the sweep read who holds the call and
 /// before it ends it: Redis takes its time to say who serves the media. The old
 /// session, which names no process, still counts them, so the count is as it
@@ -1174,7 +1208,8 @@ async fn a_person_who_is_back_while_the_sweep_waits_for_redis_keeps_the_call() {
     let (_page, id) = connect(&app, admin).await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
-    fwd.delay_next_reply(std::time::Duration::from_millis(1_500));
+    let serves = roomler_ai_api::cluster::directory::media_key(rid);
+    fwd.delay_reply_to(serves, std::time::Duration::from_millis(1_500));
     let state = conf(&app).clone();
     let sweep = tokio::spawn(async move { maintenance::end_calls_nobody_carries(&state).await });
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
@@ -1184,6 +1219,7 @@ async fn a_person_who_is_back_while_the_sweep_waits_for_redis_keeps_the_call() {
 
     assert_eq!(ended.unwrap().unwrap(), 0, "ended under the person");
     assert_eq!(room_call(&app, rid).await, ("in_progress".to_string(), 1));
+    assert_eq!(fwd.delayed(), 1, "the sweep did not wait");
 }
 
 /// Redis does not answer, so nothing says who serves a call: a start ends

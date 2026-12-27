@@ -33,11 +33,17 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 mod exit;
 mod file;
 
 pub use exit::{AtExit, at_exit};
+
+/// How long a last pass is made again over a file that somebody else is at (Windows:
+/// another program has it open), and how often. See [`last_pass`].
+const AT_THE_END: Duration = Duration::from_millis(250);
+const EVERY: Duration = Duration::from_millis(10);
 
 /// Markers delimiting a block this module owns. Anything between them is
 /// ours to rewrite; anything outside is never touched.
@@ -358,7 +364,13 @@ fn write_block(
         let mut wanted = ladders.iter().filter(|l| l.wants && l.path == path);
         wanted.any(|l| l.domain.as_bytes() == d)
     };
-    let because = |what: &str, e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
+    let because = |what: &str, e: io::Error| {
+        let kind = match file::somebody_is_there(&e) {
+            true => io::ErrorKind::ResourceBusy,
+            false => e.kind(),
+        };
+        io::Error::new(kind, format!("{what}: {e}"))
+    };
     let original =
         file::read(path).map_err(|e| because("it could not be read, so nothing was written", e))?;
     let next = with_block(&original, domain, lives, entries)?;
@@ -379,13 +391,36 @@ fn write_block(
 /// Take every block of ours out of the hosts file at `path`: the process ends, and no
 /// organisation wants one any more. For [`exit`], which holds [`LADDERS`].
 fn take_out_all(path: &Path) -> io::Result<()> {
-    let original = file::read(path)?;
-    let next = with_block(&original, "", |_| false, &[])?;
-    if next != original {
-        file::write(path, &original, &next)?;
+    let once = || {
+        let original = file::read(path)?;
+        let next = with_block(&original, "", |_| false, &[])?;
+        if next != original {
+            file::write(path, &original, &next)?;
+        }
+        Ok(())
+    };
+    let mut done = Ok(());
+    last_pass(|| {
+        done = once();
+        done.as_ref().is_err_and(file::somebody_is_there)
+    });
+    if done.is_ok() {
+        exit::holds(path, false);
     }
-    exit::holds(path, false);
-    Ok(())
+    done
+}
+
+/// Make a `pass` that no tick comes after, and make it again while it says that
+/// somebody else is at the file: on Windows, [`EVERY`] so often for at most
+/// [`AT_THE_END`] after the first, whose wait for its turn does not count. Elsewhere
+/// nobody can keep us from the file, so one is all.
+fn last_pass(mut pass: impl FnMut() -> bool) {
+    let mut again = pass() && cfg!(windows);
+    let began = Instant::now();
+    while again && began.elapsed() < AT_THE_END {
+        std::thread::sleep(EVERY);
+        again = pass();
+    }
 }
 
 /// A name a hosts file takes: letters, digits, `-` and `_`, in parts of 1 to 63
@@ -469,6 +504,8 @@ pub struct Ladder {
     wanted: bool,
     /// Is it there?
     ours: Ours,
+    /// The last pass failed because somebody else was at the file.
+    somebody_is_there: bool,
     /// Why the passes since the last good one failed, each reason once: what
     /// the log has said already.
     said: Vec<String>,
@@ -514,6 +551,7 @@ impl Ladder {
             magic_domain,
             wanted: false,
             ours: Ours::Unknown,
+            somebody_is_there: false,
             said: Vec::new(),
             left_out: Vec::new(),
             in_place: false,
@@ -621,7 +659,9 @@ impl Ladder {
     /// A pass runs on every tick while the block is wanted, or its clear is
     /// owed, so a reason it fails for is said once until a pass works again.
     fn pass(&mut self, entries: &[Entry]) -> bool {
-        match write_block(self.id, &self.path, &self.magic_domain, entries) {
+        let done = write_block(self.id, &self.path, &self.magic_domain, entries);
+        self.somebody_is_there = done.as_ref().is_err_and(file::somebody_is_there);
+        match done {
             Ok(way) => {
                 self.ours = if entries.is_empty() {
                     Ours::Gone
@@ -667,8 +707,13 @@ impl Ladder {
     /// of the two on every path: a block that outlives the daemon points names at
     /// addresses nothing is serving, and a recycled overlay address makes that
     /// actively wrong rather than merely dead.
+    ///
+    /// Each try is with [`LADDERS`] free before it.
     pub fn shutdown(&mut self) {
-        self.clear("runtime shutting down");
+        last_pass(|| {
+            self.clear("runtime shutting down");
+            self.somebody_is_there
+        });
     }
 }
 
@@ -685,6 +730,8 @@ mod tests {
     use super::*;
 
     mod at_exit;
+    #[cfg(windows)]
+    mod in_use;
     mod on_disk;
 
     /// The organisation of the cells with one, in the shape the code takes now.

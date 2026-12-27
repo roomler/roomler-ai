@@ -397,17 +397,17 @@ fn permitted_with(cfg: &VirtualDesktopAppsConfig, env: Option<&str>) -> Result<(
 /// The hello advertises `list`/`focus`/`launch` on `Ok` (`encode::caps::detect`
 /// assigns them from [`availability_for`] with the installed config, in the
 /// daemon — never in the caps-probe child, which loads no config); the
-/// `rc:apps.list` reply carries the `Err` as `unavailable`. Both go through
-/// [`availability_for`], so the two can disagree only by TIME — the hello is
-/// a boot-time snapshot (`detect` memoizes it), the reply is live — never by
-/// logic, and never by which process asked.
+/// `rc:apps.list` reply carries the `Err` as `unavailable`. They disagree by
+/// TIME — the hello is a boot-time snapshot (`detect` memoizes it) — and by the
+/// one question it leaves out (#5360): never by which process asked.
 pub fn availability() -> Result<(), Unavailable> {
-    availability_for(&apps_config())
+    permitted(&apps_config())?;
+    backend().map(|_| ())
 }
 
-/// [`availability`] against an explicit config — the seam the hello builder
-/// uses (so its answer is testable without installing a process-global
-/// config) and the one the reply path shares.
+/// [`availability`] as the hello builder asks it, with nobody waiting: where no
+/// X server runs on a Wayland desktop it does not find out, because the question
+/// would start one. Its config is explicit, so testable without a global one.
 pub fn availability_for(cfg: &VirtualDesktopAppsConfig) -> Result<(), Unavailable> {
     permitted(cfg)?;
     #[cfg(target_os = "linux")]
@@ -415,10 +415,10 @@ pub fn availability_for(cfg: &VirtualDesktopAppsConfig) -> Result<(), Unavailabl
         // ⚠️ NOT `env::var_os("DISPLAY").is_some()` any more. That asked
         // whether the DAEMON has a display, which is true only in
         // virtual-desktop mode — so every Wayland host answered
-        // `supported:false` and the feature never engaged. `discover()` keeps
+        // `supported:false` and the feature never engaged. The look keeps
         // that path first and unchanged, then looks for whoever is at the
         // screen.
-        linux::discover().map(|_| ())
+        linux::discover_unasked().map(|_| ())
     }
     #[cfg(target_os = "windows")]
     {

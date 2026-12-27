@@ -5686,6 +5686,189 @@ mod tests {
         );
     }
 
+    /// One end of a pair for the cells below, with `/derp` up and a floor on it. The end
+    /// with the smaller key anchors.
+    struct End {
+        coord: RelayCoordinator,
+        mux: Arc<DerpMux>,
+        asked: mpsc::Receiver<ClientMsg>,
+        peer: ObjectId,
+        /// The other end's row, with the server's verdict on it.
+        row: PeerConfig,
+    }
+
+    impl End {
+        fn new(key: u8, other: u8) -> Self {
+            let (tx, asked) = mpsc::channel(8);
+            let mux = DerpMux::new([key; 32]).0;
+            let mut coord =
+                RelayCoordinator::new(tx, [key; 32], true, vec![], Some(Arc::clone(&mux)));
+            coord.single_relay = true;
+            coord.derp = true;
+            coord.derp_floor = true;
+            coord.server_strategy = true;
+            let row = PeerConfig {
+                supports_derp_floor: true,
+                ..stamped_derp_peer([other; 32])
+            };
+            let peer = ObjectId::new();
+            End {
+                coord,
+                mux,
+                asked,
+                peer,
+                row,
+            }
+        }
+
+        fn stamped(&mut self, verdict: RelayStrategyWire) {
+            self.row.relay_strategy = Some(verdict);
+        }
+
+        fn pinned(&mut self, ttl: Duration) -> Option<ReadyLink> {
+            self.coord.force_derp(self.peer, ttl, None)
+        }
+
+        fn tier(&self) -> RelayStrategy {
+            self.coord.relay_strategy(&self.peer, &self.row)
+        }
+
+        /// A walk of the runtime: ask where nothing is under way, and build what can be.
+        async fn walk(&mut self) -> Option<ReadyLink> {
+            let (peer, row) = (self.peer, self.row.clone());
+            let link = self.coord.maybe_complete(peer, &row);
+            if link.is_some() || self.coord.is_tracking(&peer) {
+                return link;
+            }
+            self.coord.request(peer, row.clone()).await;
+            self.coord.maybe_complete(peer, &row)
+        }
+    }
+
+    /// #5321 — a pair whose pin X's report has ended: X's `/derp` had been down for a
+    /// minute, it asked for a relay and holds its copy of the pin still. Y was told.
+    async fn a_pin_that_x_ended() -> (End, End) {
+        let (mut x, mut y) = (End::new(0x01, 0x02), End::new(0x02, 0x01));
+        for end in [&mut x, &mut y] {
+            assert!(end.pinned(Duration::from_secs(1800)).is_none());
+            assert_eq!(end.tier(), RelayStrategy::Derp);
+        }
+        x.mux.mark_down();
+        x.mux
+            .backdate_down_since(DERP_WS_DOWN_EVIDENCE + Duration::from_secs(1));
+        assert!(x.walk().await.is_none());
+        assert_eq!(next_relay_request(&mut x.asked), Some(true), "X reports");
+        x.stamped(RelayStrategyWire::SingleRelayAnchor);
+        y.stamped(RelayStrategyWire::SingleRelayDialer);
+        assert!(y.pinned(Duration::ZERO).is_none());
+        assert_eq!(x.tier(), RelayStrategy::SingleRelay(true));
+        assert_eq!(
+            y.tier(),
+            RelayStrategy::SingleRelay(false),
+            "one relay link"
+        );
+        (x, y)
+    }
+
+    /// #5321 — X's `/derp` is back inside the half hour of a pin that its report ended. By
+    /// its copy X is back on `/derp`, while Y is on the relay. The server's DERP verdict
+    /// brings the two together and costs neither its live relay link: each asks over
+    /// `/derp` first. A pin of no length to X would not have: what X had under way for the
+    /// relay it builds on `/derp`, alone.
+    #[tokio::test]
+    async fn the_verdict_brings_the_ends_of_an_ended_pin_together() {
+        let (mut x, y) = a_pin_that_x_ended().await;
+        x.mux.mark_up();
+        assert_eq!(x.tier(), RelayStrategy::Derp, "X on its copy");
+        assert_eq!(y.tier(), RelayStrategy::SingleRelay(false), "Y not");
+        assert!(x.coord.pending.contains_key(&x.peer), "X asked for a relay");
+        let link = x.pinned(Duration::ZERO).expect("the wrong way to tell X");
+        assert_eq!(link.relay_kind, RelayKind::Derp);
+
+        let (mut x, mut y) = a_pin_that_x_ended().await;
+        x.mux.mark_up();
+        for end in [&mut x, &mut y] {
+            // The relay link is up at both ends.
+            let anchors = end.coord.my_public_key < end.row.public_key;
+            let role = RelayStrategy::SingleRelay(anchors);
+            end.coord.forget(&end.peer);
+            end.coord.roles.insert(end.peer, role);
+            end.stamped(RelayStrategyWire::Derp);
+            assert_eq!(end.tier(), RelayStrategy::Derp);
+            let (peer, row) = (end.peer, end.row.clone());
+            let probe = end.coord.stamp_to_derp(peer, row, Instant::now());
+            assert_eq!(probe.expect("asks first").relay_kind, RelayKind::Derp);
+            assert_eq!(end.coord.roles.get(&peer), Some(&role), "its link stays");
+        }
+    }
+
+    /// #5321 — the DERP verdict crosses what an end has under way for a relay. A grant that
+    /// is there already goes, and so does one that comes behind it, with the relay address
+    /// that was made for it: both ends build on `/derp`.
+    #[tokio::test]
+    async fn the_verdict_of_a_pin_that_is_back_crosses_a_grant() {
+        let relay = || -> Arc<dyn RelayConn> {
+            let sock = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            sock.set_nonblocking(true).unwrap();
+            let sock = tokio::net::UdpSocket::from_std(sock).unwrap();
+            Arc::new(crate::transport::relay::UdpRelayConn(sock))
+        };
+        for grant_first in [true, false] {
+            let (mut x, mut y) = a_pin_that_x_ended().await;
+            assert!(y.walk().await.is_none());
+            assert!(y.coord.dialing.contains_key(&y.peer), "Y waits for X");
+            let grant = |x: &mut End| x.coord.grant_accept(x.peer, vec![], "pk".into());
+            if grant_first {
+                assert!(grant(&mut x).is_some());
+            }
+            x.mux.mark_up();
+            for end in [&mut x, &mut y] {
+                end.stamped(RelayStrategyWire::Derp);
+                assert!(
+                    end.walk()
+                        .await
+                        .is_some_and(|l| l.relay_kind == RelayKind::Derp)
+                );
+            }
+            assert!(grant(&mut x).is_none(), "nobody waits for it");
+            assert!(x.coord.commit_alloc(x.peer, relay()).await.is_none());
+            assert!(
+                x.coord.advertised.is_empty(),
+                "no address of a relay unused"
+            );
+            for end in [&x, &y] {
+                assert_eq!(end.tier(), RelayStrategy::Derp);
+                assert!(!end.coord.is_tracking(&end.peer));
+            }
+        }
+    }
+
+    /// #5321 — a second outage of X's `/derp` inside one pin: the server does not bring that
+    /// pin back again, so the pair keeps its relay link while it lives. When it dies, X goes
+    /// to `/derp` on its copy. Y meets it there: on its floor, at the walk that finds it
+    /// without a carrier, and with no floor behind X's first frame. A new pin is not needed.
+    #[tokio::test]
+    async fn after_a_second_outage_the_ends_meet_on_the_floor() {
+        let (mut x, mut y) = a_pin_that_x_ended().await;
+        x.mux.mark_up();
+        for end in [&mut x, &mut y] {
+            end.coord.forget(&end.peer);
+        }
+        let link = x.walk().await.expect("X on its copy");
+        assert_eq!(link.relay_kind, RelayKind::Derp);
+        assert_eq!(next_relay_request(&mut x.asked), None, "X asks no more");
+
+        let (peer, row) = (y.peer, y.row.clone());
+        assert!(y.walk().await.is_none(), "no relay address comes from X");
+        assert!(y.coord.dialing.contains_key(&peer));
+        let floor = y.coord.build_floor(peer, &row).expect("Y's floor");
+        assert_eq!(floor.relay_kind, RelayKind::Derp);
+        y.coord.derp_floor = false;
+        y.coord.forget(&peer);
+        assert!(y.coord.build_floor(peer, &row).is_none());
+        assert!(y.coord.follow_peer_to_derp(peer, row).is_some());
+    }
+
     /// P7 — `force_derp` reconciles every coordination slot into `derping`
     /// (and builds when possible), is stamp-only for an untracked peer, and
     /// refuses without a mux.

@@ -43,6 +43,7 @@ on:
       - 'agents/roomlerdw/**'
       - 'agents/roomler-msi-ca/**'
       - 'crates/boot-ops/**'
+      - 'crates/no-wait/**'
       - 'crates/agent-core/src/logging.rs'
       - 'crates/agent-core/src/machine_tree/**'
       - '.github/workflows/installer-smoke.yml'
@@ -92,6 +93,7 @@ on:
       # upgrade: a change to it changes what an update keeps.
       - 'agents/roomler-msi-ca/**'
       - 'crates/boot-ops/**'
+      - 'crates/no-wait/**'
       # FR-169 — writes the installer step's start line, whose words and
       # `console_window` the per-Machine cells below read.
       - 'crates/agent-core/src/logging.rs'
@@ -104,6 +106,8 @@ on:
       - 'agents/roomlerd/src/held_files.rs'
       # #5125 — the release an update leaves alone after it failed there twice.
       - 'agents/roomlerd/src/held_release.rs'
+      # #5330 — what a per-user update deletes in the folder an older package was in.
+      - 'agents/roomlerd/src/old_folder.rs'
       - 'agents/roomlerd/src/updater.rs'
       - 'agents/roomlerd/src/install_detect/**'
       # #5133, #5131 — the service host's look at what waits for the boot (boot_ops.rs, boot_ops/), and its delete by handle.
@@ -3176,6 +3180,19 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+      # #5348 — what the job "windows-two-accounts" below runs on: the per-user MSI of the
+      # FR-133 step and the two helper files of this job. A CI build, unsigned: never ship it.
+      - name: Hand the per-user MSI to the two-accounts job (#5348)
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-smoke-two-accounts${{ github.run_attempt != '1' && format('-attempt-{0}', github.run_attempt) || '' }}
+          path: |
+            ${{ runner.temp }}/fr133/branch-*-peruser.msi
+            ${{ runner.temp }}/pm-cells.ps1
+            ${{ runner.temp }}/installer-run.ps1
+          if-no-files-found: error
+          retention-days: 7
+
       - name: "A standard user's per-user install is that account's to see and to remove (#3331)"
         timeout-minutes: 10
         shell: pwsh
@@ -3221,13 +3238,15 @@ jobs:
 
       # #5122 — what the job "windows-held-files" below runs on: pm-7.msi as built,
       # which its cells make every release of theirs from, and the two helper files
-      # of this job. A CI build, unsigned: never ship it.
-      - name: Hand the per-Machine MSI to the held-file job (#5122)
+      # of this job. #5330 — and the per-user MSI of the FR-133 step, for the job
+      # "windows-old-folder". CI builds, unsigned: never ship them.
+      - name: Hand the MSIs to the held-file and the old-folder job (#5122, #5330)
         uses: actions/upload-artifact@v4
         with:
           name: installer-smoke-held-files${{ github.run_attempt != '1' && format('-attempt-{0}', github.run_attempt) || '' }}
           path: |
             ${{ runner.temp }}/pm-msi/pm-7.msi
+            ${{ runner.temp }}/fr133/branch-*-peruser.msi
             ${{ runner.temp }}/pm-cells.ps1
             ${{ runner.temp }}/installer-run.ps1
           if-no-files-found: error
@@ -3295,6 +3314,43 @@ jobs:
           family: installer-smoke-windows
           key: ${{ steps.seed.outputs.key }}
           exact: ${{ steps.seed.outputs.exact }}
+
+  # #5330 — published per-user packages in a folder chosen by hand, and this build over
+  # them. A job of its own, beside the one below, because the main job is near its limit.
+  windows-old-folder:
+    name: An older per-user package in a folder chosen by hand (windows-latest)
+    needs: windows-msi-install-uninstall
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-smoke-held-files*
+          merge-multiple: true
+          path: ${{ runner.temp }}/held
+      - name: Put the main job's helpers in place, and opt out of the live update channel
+        shell: pwsh
+        run: |
+          $from = Join-Path $env:RUNNER_TEMP 'held'
+          New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'msi-logs') -Force | Out-Null
+          foreach ($item in 'fr133', 'pm-cells.ps1', 'installer-run.ps1') { Move-Item -LiteralPath (Join-Path $from $item) -Destination (Join-Path $env:RUNNER_TEMP $item) }
+          'PM_CELLS=' + (Join-Path $env:RUNNER_TEMP 'pm-cells.ps1') | Out-File -FilePath $env:GITHUB_ENV -Append
+          'INSTALLER_RUN=' + (Join-Path $env:RUNNER_TEMP 'installer-run.ps1') | Out-File -FilePath $env:GITHUB_ENV -Append
+          [Environment]::SetEnvironmentVariable('ROOMLERD_AUTO_UPDATE', '0', 'Machine')
+      - name: "An update takes the older package out of a folder chosen by hand, and nothing else (#5330)"
+        timeout-minutes: 25
+        shell: pwsh
+        run: ./scripts/installer-smoke/old-folder.ps1
+      - name: Upload the old-folder logs
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: old-folder-logs${{ github.run_attempt != '1' && format('-attempt-{0}', github.run_attempt) || '' }}
+          path: ${{ runner.temp }}/msi-logs/
+          retention-days: 7
 
   # #5122 — a program of somebody else's that has roomlerd.exe open without sharing
   # deletes, through updates by the daemon's own updater, a `/passive` run and
@@ -3369,6 +3425,45 @@ jobs:
         with:
           name: held-file-logs${{ github.run_attempt != '1' && format('-attempt-{0}', github.run_attempt) || '' }}
           path: ${{ runner.temp }}/msi-logs/
+          retention-days: 7
+
+  # #5348 — the per-user package on more than one account, and over an older version of the
+  # same account that is still registered. A job of its own because the main job is near its
+  # limit.
+  windows-two-accounts:
+    name: Two accounts, one per-user package (windows-latest)
+    needs: windows-msi-install-uninstall
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-smoke-two-accounts*
+          merge-multiple: true
+          path: ${{ runner.temp }}/two
+      - name: Put the main job's helpers in place, and opt out of the live update channel
+        shell: pwsh
+        run: |
+          $from = Join-Path $env:RUNNER_TEMP 'two'
+          New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'msi-logs') -Force | Out-Null
+          foreach ($item in 'fr133', 'pm-cells.ps1', 'installer-run.ps1') { Move-Item -LiteralPath (Join-Path $from $item) -Destination (Join-Path $env:RUNNER_TEMP $item) }
+          'PM_CELLS=' + (Join-Path $env:RUNNER_TEMP 'pm-cells.ps1') | Out-File -FilePath $env:GITHUB_ENV -Append
+          'INSTALLER_RUN=' + (Join-Path $env:RUNNER_TEMP 'installer-run.ps1') | Out-File -FilePath $env:GITHUB_ENV -Append
+          [Environment]::SetEnvironmentVariable('ROOMLERD_AUTO_UPDATE', '0', 'Machine')
+      - name: "An account's uninstall takes its own per-user package whole (#5348)"
+        timeout-minutes: 35
+        shell: pwsh
+        run: ./scripts/installer-smoke/two-accounts.ps1
+      - name: Upload the two-accounts evidence
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: two-accounts-logs${{ github.run_attempt != '1' && format('-attempt-{0}', github.run_attempt) || '' }}
+          path: ${{ runner.temp }}/msi-logs/
+          if-no-files-found: ignore
           retention-days: 7
 
   # macOS had NO installer coverage at all until rc.454, and the platform
@@ -3890,8 +3985,8 @@ jobs:
           # SAY so.
           test -x /Applications/Roomler.app/Contents/MacOS/roomler-desktop \
             || { echo "::error::the companion .app is missing"; exit 1; }
-          # LSUIElement is what keeps a menu-bar app out of the Dock; without it
-          # the user gets a Dock tile for something that has no main window.
+          # This reads the bundle's mark, not the running app. The mark counts at the launch only: once
+          # up, the app has a Dock icon (docs/desktop-companion.md §10.11; ci.yml's step of #5339 reads that).
           [ "$(plutil -extract LSUIElement raw /Applications/Roomler.app/Contents/Info.plist)" = "true" ] \
             || { echo "::error::the companion is not marked LSUIElement"; exit 1; }
           # A root daemon opens this app for a person with no LaunchAgent of it

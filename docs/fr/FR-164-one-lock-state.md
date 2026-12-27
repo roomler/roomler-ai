@@ -91,13 +91,13 @@ Every caller that asks "is the console locked": what its own documentation says 
 
 | Caller | Reads at | Its question | Before FR-164 | Now | `source=none` |
 |---|---|---|---|---|---|
-| `lock_on_end`'s `auto` (FR-99) | `lock_on_end.rs:479`, through presence (`presence.rs:569`); at a session's start, from its kind's read in flight through presence's tracker (`found_with`, `lock_on_end.rs:496`, P2a) | locked or on the secure desktop (`lock_on_end.rs:49`), and nobody at the computer | the input desktop's name; the raw idle clock | `console_lock_or_secure_desktop`; the idle from presence's tracker (`found_from`, `lock_on_end.rs:432`) | read as locked, so the end locks; the line says `lock=unknown source=none` |
+| `lock_on_end`'s `auto` (FR-99) | `lock_on_end.rs:479`, through presence (`presence.rs:588`); at a session's start, from its kind's read in flight through presence's tracker (`found_with`, `lock_on_end.rs:496`, P2a) | locked or on the secure desktop (`lock_on_end.rs:49`), and nobody at the computer | the input desktop's name; the raw idle clock | `console_lock_or_secure_desktop`; the idle from presence's tracker (`found_from`, `lock_on_end.rs:432`) | read as locked, so the end locks; the line says `lock=unknown source=none` |
 | keep busy's gate (FR-92) | `keep_busy/host_win.rs:88` | the lock screen or a secure desktop (`keep_busy/host_win.rs:84`) | the input desktop's name | `console_lock_or_secure_desktop` (`session_of`, `keep_busy/host_win.rs:50`) | waits as `locked` |
-| presence's sampler (FR-108) | `presence.rs:369` | the secure desktop is up: locked, or the logon screen (`presence.rs:18`, `:72`) | the input desktop's name | `console_lock_or_secure_desktop` | `Locked` (`decided`, `presence.rs:554`); the tracker records no lock (`lock_seen`, `:418`) |
+| presence's sampler (FR-108) | `presence.rs:380` | the secure desktop is up: locked, or the logon screen (`presence.rs:18`, `:72`) | the input desktop's name | `console_lock_or_secure_desktop` | `Locked` (`decided`, `presence.rs:573`); the tracker records no lock (`lock_seen`, `:429`) |
 | display match (FR-108) | through presence (`display_match.rs:1700`) | presence's | presence's | presence's | refuses as `locked`, and waits for the unlock |
 | consent's notice, `rc:consent.pending{host_locked}` (FR-34) | `signaling.rs:5857`, on a task of its own (`tell_if_locked`, `:10438`, P2a) | the console is locked | WTS about the console session, then the input desktop's name (FR-34 P3b) | `console_lock`, through its form for an async caller (`console_lock_soon`, `lock_state.rs:639`) | no notice: it is advisory |
 | the cross-adapter trigger (FR-135 R17) | `system_context/gpu_cross.rs:451` | the console is locked, then its own desktop question | WTS about the console session alone | `console_lock`, then its own desktop question, unchanged | waits, in its own words: `the console's lock cannot be read (source=none)` |
-| the capture path's monitor (M3's Z-path) | `lock_state.rs:1404`, started at `peer.rs:1207` | both questions, a row each (D1) | the input desktop's name | both readings, in `Observed` | a User worker holds on its desktop reading (a probe error stays locked); the SystemContext arm holds nothing and shows no chip |
+| the capture path's monitor (M3's Z-path) | `lock_state.rs:1404`, started at `peer.rs:1224` | both questions, a row each (D1) | the input desktop's name | both readings, in `Observed` | a User worker holds on its desktop reading (a probe error stays locked); the SystemContext arm holds nothing and shows no chip |
 
 Every caller that asks WTS now asks it about the session the device shows. Under the kill switch consent's notice and
 the cross-adapter trigger ask it about the console session again, as they did before FR-164 (`Reading::asks`,
@@ -112,11 +112,11 @@ the cross-adapter child's own bind, and the capture smoke test. Off Windows the 
 
 | Row | Reads | User worker | SystemContext arm | Where |
 |---|---|---|---|---|
-| 7a the "Host locked" overlay | `Observed::holds` (`lock_state.rs:904`) | the console locked, or input not on its desktop, a failed probe included | never: its capture follows the input desktop | `peer.rs:3182`, `:5021` |
+| 7a the "Host locked" overlay | `Observed::holds` (`lock_state.rs:904`) | the console locked, or input not on its desktop, a failed probe included | never: its capture follows the input desktop | `peer.rs:3163`, `:5015` |
 | 7b the input hold | `holds` for the session's own input, `host_holds` (`lock_state.rs:913`) for every other session's | the same; a failed probe holds the session whose read it was, and no other (#3316) | never: its input follows the input desktop | `input/arbiter.rs:1320` (`SessionInput::takes`), `input/held_back.rs:196`; its first line names `source=` (`input/arbiter.rs:1343`) |
-| 7c keyframe edges | `keyframe_edge` (`lock_state.rs:947`) | an edge of either reading | an edge of either reading | `peer.rs:3182`, `:5021`, `:9808` (`encode/kf_policy.rs:233`) |
-| 7d `rc:host_locked`, the viewer's chip | `chip` (`lock_state.rs:922`) | what holds it | the console's lock alone | `peer.rs:1500`, `:1504` |
-| 7e display match's re-decision | `presence_released_since` (`lock_state.rs:985`) | the falling edge of what presence reads: the console locked, or input not on this worker's desktop | the same | `peer.rs:1512`, `display_match.rs:1619` |
+| 7c keyframe edges | `keyframe_edge` (`lock_state.rs:947`) | an edge of either reading | an edge of either reading | `peer.rs:3163`, `:5015`, `:9889` (`encode/kf_policy.rs:233`) |
+| 7d `rc:host_locked`, the viewer's chip | `chip` (`lock_state.rs:922`) | what holds it | the console's lock alone | `peer.rs:1464`, `:1468` |
+| 7e display match's re-decision | `presence_released_since` (`lock_state.rs:985`) | the falling edge of what presence reads: the console locked, or input not on this worker's desktop | the same | `peer.rs:1476`, `display_match.rs:1619` |
 
 The arm is read inside `lock_state` (`system_arm`, `lock_state.rs:1002`), as `peer.rs` reads it. The
 monitor's lines keep their words and fields, and add `console=` and `source=` (`lock_state: monitor starting`,
@@ -201,7 +201,7 @@ the bound.
 `auto`'s "nobody at the computer" is presence's tracker: no person's input for `UNATTENDED_AFTER` (`unattended`,
 `lock_on_end.rs:444`). The tracker leaves out the controller's injected input and keep busy's own moves
 (`Tracker::observe`, `presence.rs:126`), so neither counts as a person's. Presence starts before
-keep busy when the daemon starts (`app.rs:5545`), so the tracker's first reading, which it counts as a
+keep busy when the daemon starts (`app.rs:5831`), so the tracker's first reading, which it counts as a
 person's, comes before any move of keep busy's. No person's input known is never an empty chair, as before.
 
 ### Each decision line names its source
@@ -251,7 +251,7 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
   is read directly at each seed, not through the config bridge, whose values are read once at start, so a set made
   since never reads stale. It reaches only a process whose own environment carries it: on Windows a per-user worker
   does not inherit the service's environment (#3814), so the key is what a lab or field read sets.
-- **Live.** The start seeds it (`app.rs:5537`), and a local `ConfigSet` of the key re-seeds it
+- **Live.** The start seeds it (`app.rs:5823`), and a local `ConfigSet` of the key re-seeds it
   (`localapi_state.rs:1766`). Only a set of that key does, by equality, as `files_dir`'s rule (#2886): a hand
   edit of the file is picked up at the next start, as every key's is. A change is logged (`adopt_from_session`,
   `lock_state.rs:485`).
@@ -324,7 +324,7 @@ is often back within seconds. What the owner sees, and each end in a table:
 | `auto_s_start_reads_the_lock_off_the_runtime_s_threads`, `a_sessions_start_is_taken_once` | `lock_on_end.rs:833`, `:782` | `auto`'s reading at a session's start off Windows (`read_off_runtime`), off the runtime's threads and nothing under `never` or `always`; taken once by the session's start |
 | `auto_s_start_reading_past_its_bound_is_nothing_answered` | `lock_on_end.rs:879` | the bound off Windows: `auto`'s reading past it is nothing answered, so `auto` locks at the end, with one WARN |
 | `keep_busy_waits_on_a_lock_or_a_secure_desktop`, `keep_busy_waits_when_nothing_answers` | `keep_busy/host_win.rs:193`, `:210` | D3, D5 for keep busy |
-| `a_lock_a_secure_desktop_or_no_answer_reads_locked` | `presence.rs:729` | D3, D5 for presence |
+| `a_lock_a_secure_desktop_or_no_answer_reads_locked` | `presence.rs:795` | D3, D5 for presence |
 | `no_code_outside_lock_state_reads_a_raw_probe` | `lock_state.rs:5452` | AC2: the guard |
 | `the_guard_reads_a_comment_only_outside_a_literal` | `lock_state.rs:5411` | AC2: the guard's reader of comments, strings and `#[path]` |
 | `the_guard_reads_each_file_a_line_pulls_in_or_stops` | `lock_state.rs:5338` | AC2: each file a `#[path]` or an `include!` (any of its brackets) pulls in, an attribute read whole on the lines `cargo fmt` wraps it on, whatever whitespace stands between its `#`, `!` and `[`, and a stop at a line the guard cannot read that way or at an attribute still open at the end |
@@ -499,7 +499,7 @@ The reads a WTS that does not answer leaves parked, for P2 (AC8). Before P2a not
 starts: while WTS did not answer, each session's start could leave up to three threads of the blocking pool parked
 (the monitor's first read past its bound, the poll's read after it, which the session's end left in flight, and
 `auto`'s read past its bound), and display match's presence reads (`display_match.rs:1701`) parked threads the same
-way, each through `spawn_blocking`: the 250 ms watcher's (`peer.rs:1620`) and a viewer's request's (`peer.rs:12037`,
+way, each through `spawn_blocking`: the 250 ms watcher's (`peer.rs:1584`) and a viewer's request's (`peer.rs:12120`,
 `:12040`). P2a gives each kind of lock read one read in flight in the process, which every caller of that kind joins
 and waits for its own bound at most, with a ceiling for a read that never returns and a cap on the parked ones (the
 design's bound paragraph, D6). A WTS that never answers so leaves at most 1 + `STALE_CAP` reads in flight per kind,

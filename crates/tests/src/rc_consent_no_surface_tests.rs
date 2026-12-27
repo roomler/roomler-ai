@@ -13,7 +13,7 @@
 use serde_json::json;
 
 use crate::rc_resume_claim_tests::{QUIET, WITHIN, enroll, hello, next_of, one};
-use crate::rc_resume_rejoin_tests::{controller, request, send};
+use crate::rc_resume_rejoin_tests::{open_session, send};
 
 /// The viewer hears the notice at once and once, nothing ends, and the answer
 /// given at the device afterwards starts the session.
@@ -23,9 +23,7 @@ async fn the_viewer_is_told_that_nothing_showed_its_question_and_an_approve_stil
     let seeded = app.seed_tenant("i3962told").await;
     let (agent_id, token) = enroll(&app, &seeded, "i3962-told").await;
     let mut agent = hello(&app, &token, &[], &[]).await;
-    let mut ctl = controller(&app, &seeded.admin.access_token).await;
-    let created = request(&mut ctl, agent_id, None).await;
-    assert_eq!(created["t"], "rc:session.created", "{created}");
+    let (mut ctl, _, created) = open_session(&app, &seeded.admin.access_token, agent_id).await;
     let sid = created["session_id"].clone();
     next_of(&mut agent, "rc:request", WITHIN)
         .await
@@ -67,9 +65,7 @@ async fn a_message_the_server_does_not_know_costs_the_device_nothing() {
     let seeded = app.seed_tenant("i3962old").await;
     let (agent_id, token) = enroll(&app, &seeded, "i3962-old").await;
     let mut agent = hello(&app, &token, &[], &[]).await;
-    let mut ctl = controller(&app, &seeded.admin.access_token).await;
-    let created = request(&mut ctl, agent_id, None).await;
-    assert_eq!(created["t"], "rc:session.created", "{created}");
+    let (mut ctl, _, created) = open_session(&app, &seeded.admin.access_token, agent_id).await;
     let sid = created["session_id"].clone();
     next_of(&mut agent, "rc:request", WITHIN)
         .await
