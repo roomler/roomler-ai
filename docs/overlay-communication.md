@@ -1147,7 +1147,7 @@ flowchart TD
   cannot serve (`derp_servable`, `:887`): the pair takes the tier it would have had
   without the verdict, and its relay requests report `derp_mux_failed`
   (`derp_evidence_failed`, `:947`). A single-relay dialer asks the server for nothing
-  (its anchor does), so it sends one request only to report (`request`, `:1822`). The
+  (its anchor does), so it sends one request only to report (`request`, `:1820`). The
   grant that answers it is dropped, as PR-B2's warm leg drops its own; the re-stamp is
   what moves the anchor back to TURN, and the dialer dials the anchor's relayed address
   as before.

@@ -304,8 +304,8 @@ pub struct RelayCoordinator {
     /// WireGuard to a dead allocation forever (the rc.125→126 field failure).
     /// Each `endpoints` trickle carries every *current* value.
     advertised: HashMap<ObjectId, String>,
-    /// #5312 — a try that ended took its address out of `advertised`, and the server has not
-    /// been told ([`send_owed_list`](Self::send_owed_list)).
+    /// #5312 — [`forget`](Self::forget) took an address out of `advertised`, and the server has
+    /// not been told ([`send_owed_list`](Self::send_owed_list)).
     list_owed: bool,
     /// A cell's relay, in place of the socket of a single-relay dialer.
     #[cfg(test)]
@@ -1031,7 +1031,6 @@ impl RelayCoordinator {
     /// A regrade that ended so leaves the pair as it found it, established on `/derp`. One
     /// that failed books the `strike` of an overruled one, and why: the next needs a reason.
     pub fn beside_lost(&mut self, node_id: &ObjectId, strike: Option<&'static str>) {
-        let out = self.advertised.len();
         if self.is_regrading(node_id) {
             self.forget(node_id);
             self.roles.insert(*node_id, RelayStrategy::Derp);
@@ -1041,7 +1040,6 @@ impl RelayCoordinator {
         } else if !self.is_tracking(node_id) {
             self.forget(node_id);
         }
-        self.list_owed |= self.advertised.len() < out;
     }
 
     /// The pair's relay could not be had: the allocation failed, or the bind at an org
@@ -2825,11 +2823,12 @@ impl RelayCoordinator {
     /// (`wg.remove_peer`) and the underlying allocation closes, we stop
     /// advertising that now-dead address. Without this the next
     /// `OverlayEndpoints` trickle still carries the stale relay and a
-    /// re-joining peer dials it (the rc.125 accumulation bug).
+    /// re-joining peer dials it (the rc.125 accumulation bug). The server hears of it
+    /// at the next tick at the latest ([`send_owed_list`](Self::send_owed_list)).
     pub fn forget(&mut self, node_id: &ObjectId) {
         self.pending.remove(node_id);
         self.allocated.remove(node_id);
-        self.advertised.remove(node_id);
+        self.list_owed |= self.advertised.remove(node_id).is_some();
         self.dialing.remove(node_id);
         self.derping.remove(node_id);
         self.floored.remove(node_id);
@@ -3767,6 +3766,14 @@ mod tests {
             told.push(candidates.len());
         }
         assert_eq!(told, [21, 1], "one a tick");
+        // So does the address of a pair that lost its link, whatever took that.
+        c.advertised.insert(peers[0], "203.0.113.1:50000".into());
+        c.forget(&peers[0]);
+        c.send_owed_list().await;
+        let told = rx.try_recv();
+        assert!(
+            matches!(told, Ok(ClientMsg::OverlayEndpoints { candidates }) if candidates == lan)
+        );
         // One without an address changes nothing, and a re-join tells the server itself.
         c.beside_lost(&peers[0], None);
         c.send_owed_list().await;
