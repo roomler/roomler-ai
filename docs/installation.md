@@ -1388,12 +1388,14 @@ flowchart TD
   | hangs, and its own watchdog ends it | its launcher, as after a crash (below) | 2 s after that end |
   | still runs after 4 min | its task, which the watcher registers again: it starts the daemon 1, 3 and 10 min later | 7 min after that end; if it ends later than that last start, the next sign-in |
 
-  Beside another program's install that runs on (1618), a daemon the watcher starts can leave
-  again at once with exit 75 (`leaves_for_an_install`, `daemon_error.rs`). The record then
-  ends at `running: false`, which is right at that moment, and the starts of the task that
-  `service install` registered bring the daemon back 1, 3 or 10 min after it. The last of them
-  comes when the update's attempt is more than ten minutes old, so that daemon stays, whatever
-  the other install does.
+  Beside another program's install that runs on (1618), the daemon the watcher starts stays:
+  the record it finds says that our update is over (exit code 75, below). Before, each start of
+  the watcher's left again at once. The device was back only by the task's own start, after
+  about three and a half minutes, and the record went on saying that no daemon runs. That is
+  still the order where the record could not be written, or where a person has begun an install
+  of ours since: the starts of the task that `service install` registered then bring the daemon
+  back 1, 3 or 10 min after it. The last of them comes when the update's attempt is more than
+  ten minutes old, so that daemon stays, whatever the other install does.
 - **The rungs run the binary the install laid down** (`--origin-exe`; `UserDaemon::resolve`,
   `post_install.rs:1592`), never the watcher's own image. That is a copy in the staging
   folder, and a task registered from it would name a launcher in `%TEMP%`. The launcher is
@@ -1489,10 +1491,27 @@ flowchart TD
   an install (its mutex, `Global\_MSIExecute`) leaves with 75 before it takes the instance
   lock, so it holds no file the install replaces. The person's log says why: `an install of
   Roomler is running …` (`leave_if_an_install_runs`,
-  `agents/roomlerd/src/daemon_error.rs:367-382`). Either sign alone starts the daemon as
+  `agents/roomlerd/src/daemon_error.rs:377-403`). Either sign alone starts the daemon as
   before. The new task's one-shots start it after the install, and the last, ten minutes
   after the registration, finds the marker stale whatever install still runs: the per-user
   MSI touches the marker in `StopOldDaemon`, before `RegisterAutostart` writes the task.
+- **It stays where that update is over (#5362).** The marker says that an update began, and
+  `last-install.json` how it ended (`last_update_failed`,
+  `agents/roomlerd/src/post_install/failed_lately.rs`). An install that runs after our update
+  has failed is another one's.
+
+  | What the daemon finds beside the install that runs | It |
+  |---|---|
+  | the record says `InstallerFailed`, and the marker is not newer than the start of the watcher that wrote it | stays |
+  | the same, but the marker is newer: another update, or an install of ours by hand that has reached its stop step | leaves with 75 |
+  | the same after a 1603, with a marker not newer than that end: the package had begun, and its own stop step may have written the marker again | stays |
+  | `InProgress`, `Timeout`, `WatcherStopped`, or an update that went through | leaves with 75 |
+  | no record, one that does not read, or a time ahead of the clock | leaves with 75 |
+
+  The marker holds a time and no release, so the two are matched by time, in whole seconds. A
+  daemon that stays does not begin the same update again at once: its first check is the
+  timer's (`first_check_held`, the same file). An install for all users has the service and no
+  task, and its daemon never asks.
 - **`schtasks /End` and sign-out stay final.** `/End` ends the launcher, and the job the
   daemon with it, so nothing is left to restart it. After an exit, the launcher reads
   `SM_SHUTTINGDOWN` and starts nothing into an ending session.

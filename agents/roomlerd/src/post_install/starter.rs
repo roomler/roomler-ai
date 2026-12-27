@@ -27,7 +27,8 @@ use std::time::Duration;
 /// What a daemon may take to leave, by the bounds of its own steps: a viewer that
 /// does not answer (5 s), a control socket that takes no write (15 s), the clean-stop
 /// mark (2 s), the runtime (3 s, `runtime_exit::SHUTDOWN_BUDGET`), the DNS purge (5 s).
-/// Several viewers that do not answer can take it past that, 5 s each.
+/// Several viewers that do not answer can take it past that, 5 s each, and so can a
+/// connection attempt that hangs: up to 30 s, in which it does not hear the order.
 #[cfg(any(target_os = "windows", test))]
 pub(super) const ENDS_WITHIN: Duration = Duration::from_secs(30);
 

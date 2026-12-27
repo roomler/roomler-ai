@@ -136,6 +136,8 @@ mod rolled_back_mode;
 /// check to the timer.
 mod failed_lately;
 pub(crate) use failed_lately::first_check_held;
+#[cfg(target_os = "windows")]
+pub(crate) use failed_lately::last_update_failed;
 
 /// #5362 — the process that started this watcher, which a per-user relaunch waits
 /// for.
@@ -4329,9 +4331,10 @@ mod tests {
         assert_eq!(took, Duration::from_secs(70));
     }
 
-    /// #5362 — beside another program's install that runs on (1618), each daemon
-    /// that is started leaves at once (`daemon_error::leaves_for_an_install`). The
-    /// record is right that none runs, and a one-shot of the task that a rung
+    /// #5362 — each daemon that is started leaves at once
+    /// (`daemon_error::leaves_for_an_install`): an install runs, and this update's
+    /// verdict could not be written, or a person has begun an install of ours since.
+    /// The record is right that none runs, and a one-shot of the task that a rung
     /// registered brings it back after the ladder.
     #[test]
     fn beside_another_install_the_tasks_own_start_comes_after_the_ladder() {
