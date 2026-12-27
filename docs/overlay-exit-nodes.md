@@ -262,9 +262,9 @@ shows on the admin row and in `roomler status`, where the probe's reason does.
 The field rides `rc:overlay.join` (`crates/remote_control/src/signaling.rs:1762`),
 is stored on the node's row as sent (`crates/remote_control/src/models.rs:8034`;
 the rehydrate `$unset`s it for a join that states nothing,
-`crates/services/src/dao/overlay_node.rs:388`), and reaches every client in its
-netmap peer (`crates/remote_control/src/signaling.rs:4265`, `to_netmap_peer`
-`crates/modules/network/src/overlay.rs:3292`). Absent stays absent on every
+`crates/services/src/dao/overlay_node.rs:394`), and reaches every client in its
+netmap peer (`crates/remote_control/src/signaling.rs:4286`, `to_netmap_peer`
+`crates/modules/network/src/overlay.rs:3350`). Absent stays absent on every
 hop: never `null`, never read as `false`.
 
 A client decides with `v6_egress` (`crates/tunnel-core/src/overlay/runtime/route_guard.rs:453`):
@@ -1081,7 +1081,7 @@ client of it would have black-holed.
 - **Approval reaches clients at once; the OFFER needs a re-join.** The approve
   and exit-node toggles re-fan the node to its peers immediately
   (`crates/modules/network/src/routes/overlay_route.rs:356`, `:433`, through
-  `overlay::refan_node`, `crates/modules/network/src/overlay.rs:1642`), so no
+  `overlay::refan_node`, `crates/modules/network/src/overlay.rs:1662`), so no
   client re-joins. What does is the exit node itself: the server refuses to
   approve `/0` on a node that has not advertised it, so set
   `overlay_exit_node_enabled` in its config and let it re-join first.

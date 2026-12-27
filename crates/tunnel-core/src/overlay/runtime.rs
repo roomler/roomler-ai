@@ -4875,6 +4875,7 @@ pub(super) fn rejoin_plan(
     if let Some(candidates) = relay_endpoints {
         plan.push(RejoinStep::Send(Box::new(ClientMsg::OverlayEndpoints {
             candidates,
+            relay_for: Vec::new(),
         })));
     }
     if force_netcheck {
@@ -11237,6 +11238,7 @@ mod tests {
         let relayed = vec!["198.51.100.9:3478".to_string()];
         let endpoints = serde_json::to_value(ClientMsg::OverlayEndpoints {
             candidates: relayed.clone(),
+            relay_for: vec![],
         })
         .unwrap();
 

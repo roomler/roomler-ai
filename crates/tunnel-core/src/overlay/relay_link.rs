@@ -1882,9 +1882,10 @@ impl RelayCoordinator {
 
     async fn send_list(&mut self) {
         let candidates = self.all_endpoints();
-        let sent = self
-            .outbound
-            .send(ClientMsg::OverlayEndpoints { candidates });
+        let sent = self.outbound.send(ClientMsg::OverlayEndpoints {
+            candidates,
+            relay_for: Vec::new(),
+        });
         self.list_owed &= sent.await.is_err();
     }
 
@@ -3579,7 +3580,7 @@ mod tests {
             rx.try_recv(),
             Ok(ClientMsg::OverlayRelayRequest { peer_node_id, .. }) if peer_node_id == node
         ));
-        let Ok(ClientMsg::OverlayEndpoints { candidates }) = rx.try_recv() else {
+        let Ok(ClientMsg::OverlayEndpoints { candidates, .. }) = rx.try_recv() else {
             panic!("expected the endpoints trickle carrying the warm leg");
         };
         assert!(candidates.contains(&"5.9.157.221:12795".to_string()));
@@ -3762,7 +3763,7 @@ mod tests {
             }
         }
         let mut told = Vec::new();
-        while let Ok(ClientMsg::OverlayEndpoints { candidates }) = rx.try_recv() {
+        while let Ok(ClientMsg::OverlayEndpoints { candidates, .. }) = rx.try_recv() {
             told.push(candidates.len());
         }
         assert_eq!(told, [21, 1], "one a tick");
@@ -3772,7 +3773,7 @@ mod tests {
         c.send_owed_list().await;
         let told = rx.try_recv();
         assert!(
-            matches!(told, Ok(ClientMsg::OverlayEndpoints { candidates }) if candidates == lan)
+            matches!(told, Ok(ClientMsg::OverlayEndpoints { candidates, .. }) if candidates == lan)
         );
         // One without an address changes nothing, and a re-join tells the server itself.
         c.beside_lost(&peers[0], None);
