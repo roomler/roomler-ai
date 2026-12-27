@@ -201,6 +201,82 @@ async fn a_session_that_ends_while_its_pump_starts_hands_over_at_once() {
     second.ends().await;
 }
 
+/// What a viewer hears within 2 s of how far its input reaches, and whether it
+/// hears why there is no picture: the open it was told of has run.
+async fn input_answers(heard: &mut UnboundedReceiver<String>) -> (Vec<String>, bool) {
+    let until = tokio::time::Instant::now() + WHILE_STARTING;
+    let (mut answers, mut why) = (Vec::new(), false);
+    while let Ok(Some(message)) = tokio::time::timeout_at(until, heard.recv()).await {
+        why |= message.contains(r#""t":"rc:media-unavailable""#);
+        if message.contains(r#""t":"rc:input-reach""#) {
+            answers.push(message);
+        }
+    }
+    (answers, why)
+}
+
+/// What this device tells a session of its input, or nothing. The cells below
+/// need a device whose input does not reach the desktop. A runner with no X
+/// server is one; a desktop of your own is not (`env -u DISPLAY -u WAYLAND_DISPLAY`).
+fn told_of_its_input() -> Option<String> {
+    let answer = crate::input::reach::told()
+        .filter(|told| told.reach != crate::input::reach::Reach::Full)
+        .map(|told| crate::input::reach::payload(&told));
+    assert!(
+        answer.is_some() || std::env::var_os("CI").is_none(),
+        "this runner's input reaches its desktop: the cell reads nothing"
+    );
+    answer
+}
+
+/// #5337 — the device's input does not reach its desktop. Every viewer of the
+/// picture hears it once: the one whose session runs the pump, the one who
+/// shares it from the start, and the one who comes later. Then the owner
+/// leaves, one of the two who stay takes the pump over and opens the capture
+/// again, and neither hears it a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)]
+async fn every_viewer_of_the_picture_hears_once_how_far_its_input_reaches() {
+    let _serial = crate::media_share::test_serial();
+    let Some(answer) = told_of_its_input() else {
+        eprintln!("skipped: this device's input reaches its desktop");
+        return;
+    };
+    let once = (vec![answer], true);
+    let (mut a, mut b) = tokio::join!(connects(), connects());
+    let owner = one_pump(1, &[&a, &b]).await;
+    let (first, second) = tokio::join!(input_answers(&mut a.heard), input_answers(&mut b.heard));
+    let (runs, shares) = if owner == a.id {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(runs, once, "who runs the pump");
+    assert_eq!(shares, once, "who shares it");
+
+    let mut late = connects().await;
+    assert_eq!(
+        input_answers(&mut late.heard).await,
+        once,
+        "who comes later"
+    );
+
+    let (gone, mut stays) = if owner == a.id { (a, b) } else { (b, a) };
+    gone.ends().await;
+    let next = one_pump(1, &[&stays, &late]).await;
+    assert_ne!(next, owner);
+    // The new owner's open is refused as the first was, and says so to both.
+    let (stayed, came_late) = tokio::join!(
+        input_answers(&mut stays.heard),
+        input_answers(&mut late.heard),
+    );
+    let not_again = (Vec::new(), true);
+    assert_eq!(stayed, not_again, "who stayed knew it already");
+    assert_eq!(came_late, not_again, "so did who came later");
+    stays.ends().await;
+    late.ends().await;
+}
+
 /// The two things a viewer is told as a pump opens on a host with no screen:
 /// that its input reaches nothing, and why there is no picture.
 fn what_an_open_tells() -> (String, String) {

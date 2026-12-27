@@ -1300,7 +1300,7 @@ mod sealed {
         let file = match folder.file(name, OpenFor::Read) {
             Ok(Some(file)) => file,
             Ok(None) => return Ok(Found::Absent),
-            Err(why) => return Ok(Found::Refused(why)),
+            Err(not) => return Ok(Found::Refused(not.why)),
         };
         let path = dir.join(name);
         let judged = file

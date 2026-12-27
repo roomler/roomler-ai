@@ -38,7 +38,7 @@
 //!   writes a temporary file and renames it into place. That run then counts
 //!   as a crash, as each of these ends did before #4292.
 //! - **Bring a config back.** It reads the file with
-//!   `config::read_if_present`, never with `config::load`, which restores a
+//!   `config::read_if_free`, never with `config::load`, which restores a
 //!   missing or unreadable file from its last good copy and writes that copy
 //!   back. A removal that arrives after an uninstall took the file away must
 //!   not put the enrollment back. With nothing to read, nothing is written; the
@@ -283,8 +283,10 @@ pub(crate) fn mark_within(
 
 /// Mark the run clean in the file as it is now.
 fn mark(path: PathBuf) -> Marked {
-    let Some(mut cfg) = config::read_if_present(&path) else {
-        return Marked::NoConfig;
+    let mut cfg = match config::read_if_free(&path) {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => return Marked::NoConfig,
+        Err(e) => return Marked::SaveFailed(format!("{e:#}")),
     };
     if !cfg.last_run_unhealthy {
         return Marked::AlreadyClean;
@@ -603,6 +605,25 @@ mod tests {
             Marked::NoConfig
         );
         assert!(!path.exists(), "the mark must not reinstate the config");
+    }
+
+    /// The config is in use at the end: that is said as a mark that was not saved, never
+    /// as a device with no config, and nothing is written.
+    #[cfg(windows)]
+    #[test]
+    fn a_config_in_use_is_no_missing_config() {
+        use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+        let dir = tempfile::tempdir().unwrap();
+        let path = enrolled(dir.path());
+        start_a_run(&path, NOW);
+        let before = std::fs::read(&path).unwrap();
+        let holder = Holder::of(&path, Kind::Batch);
+        let of = path.clone();
+        let marked = within(Duration::from_secs(10), move || mark(of)).expect("it waits");
+        assert!(matches!(marked, Marked::SaveFailed(_)), "{marked:?}");
+        drop(holder);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(mark(path.clone()), Marked::Clean, "it is free");
     }
 
     /// A live file that does not parse is left for the next start's `load`,

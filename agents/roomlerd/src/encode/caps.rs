@@ -583,6 +583,12 @@ mod child {
         /// #3280 — told to die because a session asked for this host
         /// ([`Try::stop`]). `gone` as for `Hung`.
         Stopped { gone: bool },
+        /// It was not started: another program has our program's file open and
+        /// had not let go of it in time. No child ran, so it says nothing of
+        /// this host: no cell is denied for it, and it is asked again on the
+        /// same row ([`super::Next::InUse`]).
+        #[cfg_attr(not(windows), allow(dead_code))] // nothing there makes one
+        Held,
     }
 
     impl Ending {
@@ -962,6 +968,8 @@ mod child {
         /// It left no report, and any of its runs hung or was cut off, or it spent
         /// its budget. A try is worth making. Never true beside a report.
         pub(super) out_of_time: bool,
+        /// And none of that was time: a run was not started ([`Ending::Held`]).
+        in_use: bool,
         /// A session asked, so it stopped where it was.
         pub(super) stopped: bool,
     }
@@ -997,9 +1005,19 @@ mod child {
                     report: None,
                     denied: retry.denied,
                     out_of_time: ran_short,
+                    in_use: false,
                     stopped: false,
                 };
             };
+            if child.ending == Ending::Held {
+                return BaseOutcome {
+                    report: None,
+                    denied: retry.denied,
+                    out_of_time: true,
+                    in_use: !ran_short,
+                    stopped: false,
+                };
+            }
             ran_short |= ran_out_of_time(&child);
             if matches!(child.ending, Ending::Stopped { .. }) {
                 if learning && child.ending.stuck() {
@@ -1009,6 +1027,7 @@ mod child {
                     report: None,
                     denied: retry.denied,
                     out_of_time: false,
+                    in_use: false,
                     stopped: true,
                 };
             }
@@ -1038,6 +1057,7 @@ mod child {
                     report: Some(report),
                     denied: retry.denied,
                     out_of_time: false,
+                    in_use: false,
                     stopped: false,
                 };
             }
@@ -1046,6 +1066,7 @@ mod child {
                     report: None,
                     denied: retry.denied,
                     out_of_time: ran_short,
+                    in_use: false,
                     stopped: false,
                 };
             }
@@ -1073,6 +1094,7 @@ mod child {
                 report: None,
                 denied: retry.denied,
                 out_of_time: ran_short,
+                in_use: false,
                 stopped: false,
             };
         }
@@ -1146,10 +1168,20 @@ mod child {
         pub(super) cells: Vec<String>,
         /// A `444` or `gpu` child ran out of time.
         pub(super) forms: bool,
+        /// None of it was for want of time: a child was not started, because
+        /// another program had our program open ([`Ending::Held`]).
+        pub(super) in_use: bool,
     }
 
     impl Shortfall {
-        fn of(base: bool, learned: &[LearnedDeny], phases: PhaseGaps) -> Option<Self> {
+        /// `base` and `base_in_use`: [`BaseOutcome`]'s.
+        fn of(
+            base: bool,
+            base_in_use: bool,
+            learned: &[LearnedDeny],
+            phases: PhaseGaps,
+        ) -> Option<Self> {
+            let timed_out = (base && !base_in_use) || phases.timed_out;
             let mut cells: Vec<String> = learned
                 .iter()
                 .filter(|d| d.timed_out)
@@ -1161,6 +1193,7 @@ mod child {
                 }
             }
             (base || phases.forms || !cells.is_empty()).then_some(Shortfall {
+                in_use: (base_in_use || phases.in_use) && !timed_out && cells.is_empty(),
                 base,
                 cells,
                 forms: phases.forms,
@@ -1173,6 +1206,9 @@ mod child {
     struct PhaseGaps {
         forms: bool,
         cells: Vec<String>,
+        /// Why `forms`: a child ran out of time, and a child was not started.
+        timed_out: bool,
+        in_use: bool,
         /// [`Probed::unanswered`].
         unanswered: bool,
     }
@@ -1188,6 +1224,11 @@ mod child {
             self.unanswered |= out_of_time || !fault;
             if let Some(run) = run.filter(|_| out_of_time) {
                 self.forms = true;
+                if run.ending == Ending::Held {
+                    self.in_use = true;
+                } else {
+                    self.timed_out = true;
+                }
                 if let Some(cell) = last_progress(&run.stdout)
                     && !self.cells.contains(&cell)
                 {
@@ -1312,6 +1353,7 @@ mod child {
             report,
             denied: mut learned,
             out_of_time,
+            in_use,
             stopped,
         } = base;
         confirmed(&learned);
@@ -1324,7 +1366,7 @@ mod child {
         let Some(mut report) = report else {
             return Probed {
                 report: None,
-                short: Shortfall::of(out_of_time, &learned, gaps),
+                short: Shortfall::of(out_of_time, in_use, &learned, gaps),
                 learned,
                 unanswered: false,
                 stopped: false,
@@ -1364,6 +1406,10 @@ mod child {
                         "caps probe: 4:4:4 phase reported"
                     );
                     merge_444(&mut report, &ok);
+                }
+                // Said where it was not started, and no cell is to be named for it.
+                None if child.as_ref().is_some_and(|r| r.ending == Ending::Held) => {
+                    gaps.note(child.as_ref());
                 }
                 None if child.as_ref().is_some_and(|r| r.ending == Ending::Clean) => {
                     gaps.note(child.as_ref());
@@ -1421,6 +1467,9 @@ mod child {
                     );
                     report.gpu_input = ok;
                 }
+                None if child.as_ref().is_some_and(|r| r.ending == Ending::Held) => {
+                    gaps.note(child.as_ref());
+                }
                 None if child.as_ref().is_some_and(|r| r.ending == Ending::Clean) => {
                     gaps.note(child.as_ref());
                     tracing::warn!(
@@ -1463,7 +1512,7 @@ mod child {
         let unanswered = gaps.unanswered;
         Probed {
             report: Some(report),
-            short: Shortfall::of(out_of_time, &learned, gaps),
+            short: Shortfall::of(out_of_time, in_use, &learned, gaps),
             learned,
             unanswered,
             stopped: false,
@@ -1471,10 +1520,52 @@ mod child {
     }
 
     /// #3273 — whether a child ended for want of time, rather than with an
-    /// answer or a death of its own: it hung, or its stdout outlasted the bound.
-    /// What it did not say says nothing about the host.
+    /// answer or a death of its own: it hung, it could not be started yet
+    /// ([`Ending::Held`]), or its stdout outlasted the bound. What it did not
+    /// say says nothing about the host.
     pub(super) fn ran_out_of_time(run: &Run) -> bool {
-        matches!(run.ending, Ending::Hung { .. }) || run.cut_off
+        matches!(run.ending, Ending::Hung { .. } | Ending::Held) || run.cut_off
+    }
+
+    /// A child that did not run, for `ending`.
+    fn no_run(ending: Ending) -> Run {
+        Run {
+            ending,
+            stdout: String::new(),
+            cut_off: false,
+            elapsed: std::time::Duration::ZERO,
+        }
+    }
+
+    /// `program` kept open for its start, which then waits for no other program
+    /// that has it open. It is asked for again until [`HELD_WAIT`] has passed or
+    /// a session stops this probe; then no child is started, and this is the run
+    /// that says so.
+    ///
+    /// [`HELD_WAIT`]: crate::post_install::HELD_WAIT
+    #[cfg(windows)]
+    fn kept_for_the_start(
+        this: &Try,
+        program: &std::path::Path,
+    ) -> Result<roomler_node_core::no_wait::Kept, Run> {
+        use roomler_node_core::no_wait::{Deadline, Use, keep};
+        let wait = crate::post_install::HELD_WAIT;
+        let started = std::time::Instant::now();
+        loop {
+            match keep(program, Use::Start, Deadline::for_a_start()) {
+                Ok(kept) => return Ok(kept),
+                Err(_) if (this.stop)() => return Err(no_run(Ending::Stopped { gone: true })),
+                Err(e) if started.elapsed() >= wait => {
+                    tracing::warn!(
+                        program = %program.display(), %e,
+                        "caps probe: another program has our program open, so the probe child \
+                         was not started; this says nothing of the hardware, and it is tried again"
+                    );
+                    return Err(no_run(Ending::Held));
+                }
+                Err(_) => {}
+            }
+        }
     }
 
     /// Spawn one `caps-probe` child with `extra` on top of the recursion
@@ -1483,12 +1574,7 @@ mod child {
     /// spawn.
     fn run_child(this: &Try, list: &[LearnedDeny], extra: &[(&str, String)]) -> Option<Run> {
         if (this.stop)() {
-            return Some(Run {
-                ending: Ending::Stopped { gone: true },
-                stdout: String::new(),
-                cut_off: false,
-                elapsed: std::time::Duration::ZERO,
-            });
+            return Some(no_run(Ending::Stopped { gone: true }));
         }
         let exe = match std::env::current_exe() {
             Ok(p) => p,
@@ -1548,13 +1634,19 @@ mod child {
     }
 
     /// Spawn `cmd` and wait for it ([`wait_for_child`]), within this probe's
-    /// [`Bounds`]. `None` = could not spawn. A caller that spawns a real
+    /// [`Bounds`]. `None` = could not spawn; [`Ending::Held`] = not started, for
+    /// another program has its file open. A caller that spawns a real
     /// `caps-probe` counts it in [`SPAWNS`] first; a test's stand-in does not.
     pub(super) fn run_command(
         this: &Try,
         mut cmd: std::process::Command,
         phase: Option<&str>,
     ) -> Option<Run> {
+        #[cfg(windows)]
+        let kept = match kept_for_the_start(this, std::path::Path::new(cmd.get_program())) {
+            Ok(kept) => kept,
+            Err(not_run) => return Some(not_run),
+        };
         let started = std::time::Instant::now();
         let childp = match cmd.spawn() {
             Ok(c) => c,
@@ -1563,6 +1655,8 @@ mod child {
                 return None;
             }
         };
+        #[cfg(windows)]
+        drop(kept);
         // #3439 — on #3439's loaded guest the first child started 5 to 8 s after
         // the cache miss. Said only when slow, so a field read can tell process
         // creation itself from what came before it.
@@ -2703,8 +2797,9 @@ fn assigned_by_the_daemon(
 /// no viewer says anything about it. `scripts/fr97-caps-census.sh` counts it.
 pub const LEARNED_WORD: &str = "encoder-cells";
 pub const LEARNED_CODE: &str = "learned-deny";
-/// #3280 — the same key's code on a host short of time with no cell to name, so
-/// that one with no hardware says why instead of looking like it has none.
+/// #3280 — the same key's code on a host short of time with no cell to name, or
+/// whose probe could not be started yet, so that one with no hardware says why
+/// instead of looking like it has none. The reason says which.
 pub const SHORT_CODE: &str = "probe-short";
 /// #3439 — and on a host whose first probe has not answered yet, so a row that
 /// came online early says it is still probing rather than that it has no hardware.
@@ -2740,16 +2835,18 @@ fn with_learned_word(
 ) -> AgentCaps {
     use roomler_ai_remote_control::models::Unavailable;
     if learned.is_empty() {
-        if short.is_some() {
-            caps.unavailable.insert(
-                LEARNED_WORD.into(),
-                Unavailable::new(
-                    SHORT_CODE,
-                    "The capability probe ran out of time on this host, so hardware encoders may \
-                     be missing from this answer. A later try with more time, or the next start, \
-                     can bring them back",
-                ),
-            );
+        if let Some(short) = short {
+            let why = if short.in_use {
+                "The capability probe could not be started on this host yet, so hardware encoders \
+                 may be missing from this answer. A later try, or the next start, can bring them \
+                 back"
+            } else {
+                "The capability probe ran out of time on this host, so hardware encoders may be \
+                 missing from this answer. A later try with more time, or the next start, can \
+                 bring them back"
+            };
+            caps.unavailable
+                .insert(LEARNED_WORD.into(), Unavailable::new(SHORT_CODE, why));
         }
         return caps;
     }
@@ -3386,6 +3483,10 @@ const LADDER: [Rung; 5] = [
     rung(24 * 60, 8, 80, 12),
 ];
 
+/// How long the table waits after a try whose child was not started
+/// ([`Next::InUse`]). Such a try was short of no time, so it costs no row.
+const IN_USE_WAIT: Duration = Duration::from_secs(60);
+
 /// #3280 — how often the wait for a quiet host looks.
 const RETRY_TICK: Duration = Duration::from_secs(1);
 /// #3280 — no try starts this soon after a session asked. It may be waiting on a
@@ -3473,6 +3574,10 @@ enum Next {
     /// A session stopped it, so it does not count: the same row again once
     /// nothing has been live or asked for a minute.
     Again,
+    /// Another program had our program open, so a child of it was not started
+    /// and nothing ran out of time: the same row again after [`IN_USE_WAIT`],
+    /// and what the last was short by still stands.
+    InUse,
     /// Still short of time: the next row, with what it was short by.
     Climb(child::Shortfall),
     End(&'static str),
@@ -3515,6 +3620,7 @@ fn weigh(
         // answer, and what the last was short by still stands.
         None if got.report.is_some() => Next::Climb(last.clone()),
         None => Next::End("it left no answer, and not for want of time"),
+        Some(now) if now.in_use => Next::InUse,
         // The signature of a real hang, and another try could hold the GPU for
         // minutes on a host someone may be using. The cost: a host that needs more
         // than the first try's bound for one open loses that one form.
@@ -3528,7 +3634,8 @@ fn weigh(
 
 /// #3280 — climb [`LADDER`] from the first answer's shortfall, one try at a time.
 /// `wait` is told what the table owes and returns when that has passed quietly; a
-/// try a session stopped owes nothing but quiet. Returns why it ended.
+/// try a session stopped owes nothing but quiet, and one that could not start its
+/// child [`IN_USE_WAIT`]. Returns why it ended.
 fn climb(
     first: child::Shortfall,
     mut wait: impl FnMut(Duration),
@@ -3536,15 +3643,16 @@ fn climb(
 ) -> &'static str {
     let mut last = first;
     let mut row = 0;
-    let mut lost = false;
+    // The same row again, and what that owes.
+    let mut again = None;
     while let Some(rung) = LADDER.get(row) {
-        wait(if lost { Duration::ZERO } else { rung.wait });
+        wait(again.take().unwrap_or(rung.wait));
         match attempt(row, &last) {
-            Next::Again => lost = true,
+            Next::Again => again = Some(Duration::ZERO),
+            Next::InUse => again = Some(IN_USE_WAIT),
             Next::Climb(short) => {
                 last = short;
                 row += 1;
-                lost = false;
             }
             Next::End(why) => return why,
         }
@@ -8460,6 +8568,7 @@ mod tests {
                 base: false,
                 cells: vec![cell.to_string()],
                 forms: false,
+                in_use: false,
             })
         );
         assert!(got.learned[0].timed_out && !got.learned[0].confirmed);
@@ -8540,6 +8649,7 @@ mod tests {
                 base: false,
                 cells: vec!["hevc_nvenc:yuv444".to_string()],
                 forms: true,
+                in_use: false,
             })
         );
 
@@ -8563,6 +8673,7 @@ mod tests {
                 base: false,
                 cells: Vec::new(),
                 forms: true,
+                in_use: false,
             }),
             "cut off, with no form to name"
         );
@@ -8595,6 +8706,7 @@ mod tests {
                 base: false,
                 cells: vec!["hevc_nvenc:gpu".to_string()],
                 forms: true,
+                in_use: false,
             })
         );
 
@@ -9052,6 +9164,7 @@ mod tests {
             base: false,
             cells: cells.iter().map(|c| c.to_string()).collect(),
             forms: false,
+            in_use: false,
         }
     }
 
@@ -10382,5 +10495,219 @@ mod tests {
         );
         assert!(!state.answered());
         assert!(waited >= bound, "ended before its bound: {waited:?}");
+    }
+
+    /// A child that was not started: another program has our program open.
+    fn not_started() -> child::Run {
+        child::Run {
+            ending: child::Ending::Held,
+            stdout: String::new(),
+            cut_off: false,
+            elapsed: std::time::Duration::ZERO,
+        }
+    }
+
+    /// The probe child's file is open in another program that does not let go
+    /// of it: the start is not waited for, no child runs, and a session that
+    /// asks ends the asking. Free, the same command runs.
+    #[cfg(windows)]
+    #[test]
+    fn a_probe_child_is_not_started_while_another_program_has_its_file() {
+        use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+        use std::os::windows::process::CommandExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = dir.path().join("child.exe");
+        let cmd = roomler_node_core::appdirs::system32_tool("cmd.exe");
+        std::fs::copy(cmd, &exe).expect("copy");
+        let run = move |asked: bool| {
+            let exe = exe.clone();
+            within(secs(60), move || {
+                let this = child::Try {
+                    bounds: LADDER[0].bounds,
+                    denied: Vec::new(),
+                    stop: &|| asked,
+                    first: false,
+                };
+                let mut cmd = std::process::Command::new(&exe);
+                cmd.args(["/d", "/c", "exit 0"])
+                    .stdout(std::process::Stdio::piped())
+                    .creation_flags(0x0800_0000);
+                child::run_command(&this, cmd, None)
+            })
+            .expect("it waits for the other program")
+            .expect("no failed spawn")
+            .ending
+        };
+        let holder = Holder::of(&dir.path().join("child.exe"), Kind::Batch);
+        assert_eq!(run(false), child::Ending::Held);
+        assert_eq!(run(true), child::Ending::Stopped { gone: true });
+        drop(holder);
+        assert_eq!(run(false), child::Ending::Clean, "control");
+    }
+
+    /// The 4:4:4 child that was not started: what the base child said stands, and
+    /// the forms are asked for again. The answer is not one to keep, for a start
+    /// that finds it would not ask.
+    #[test]
+    fn a_form_child_that_was_not_started_leaves_its_forms_open() {
+        let _fixture = probe_fixture();
+        let (got, _) = probe_scripted(
+            &a_first_probe(),
+            vec![
+                ("base", Some(report_of(nvenc_caps()))),
+                ("444", Some(not_started())),
+            ],
+        );
+        assert!(got.report.is_some() && got.learned.is_empty() && got.unanswered);
+        assert_eq!(
+            got.short,
+            Some(child::Shortfall {
+                base: false,
+                cells: Vec::new(),
+                forms: true,
+                in_use: true,
+            })
+        );
+    }
+
+    /// What was not started is told from what ran out of time, in every phase: a
+    /// child that did run out counts, whichever came first.
+    #[test]
+    fn a_child_that_was_not_started_is_no_want_of_time() {
+        let _fixture = probe_fixture();
+        let hung = || Some(base_hung_in("h264_qsv:yuv420"));
+        let no = || Some(not_started());
+        let base = || Some(report_of(nvenc_caps()));
+        let in_444 = |ending| {
+            Some(child::Run {
+                ending,
+                ..not_started()
+            })
+        };
+        let blind = || in_444(child::Ending::Hung { gone: true });
+        for (what, script, in_use) in [
+            ("base", vec![("base", no())], true),
+            (
+                "base, after a hang",
+                vec![("base", hung()), ("base", no())],
+                false,
+            ),
+            ("444", vec![("base", base()), ("444", no())], true),
+            ("444, hung", vec![("base", base()), ("444", blind())], false),
+            (
+                "444, after a hang in base",
+                vec![("base", hung()), ("base", base()), ("444", no())],
+                false,
+            ),
+        ] {
+            let (got, _) = probe_scripted(&a_later_try(Vec::new()), script);
+            let short = got.short.unwrap_or_else(|| panic!("{what}: complete"));
+            assert_eq!(short.in_use, in_use, "{what}: {short:?}");
+        }
+        // The first probe asks for the software cells too.
+        let script = vec![("base", no()), ("software", no())];
+        let (got, _) = probe_scripted(&a_first_probe(), script);
+        assert!(got.short.is_some_and(|s| s.in_use) && got.report.is_none());
+    }
+
+    /// A try that could not start its child stays on its row, looks again after a
+    /// minute, and keeps what the last was short by: the row's time was not spent.
+    #[test]
+    fn a_try_that_was_not_started_stays_on_its_row() {
+        let last = short_by(&["hevc_nvenc:yuv420"]);
+        let in_use = child::Shortfall {
+            base: true,
+            in_use: true,
+            ..Default::default()
+        };
+        let verdict = weigh(
+            &with_cells(&[QSV]),
+            &[],
+            &last,
+            &got_with(None, Some(in_use.clone())),
+        );
+        let stays = |adopt| Verdict {
+            adopt,
+            next: Next::InUse,
+        };
+        assert_eq!(verdict, stays(false));
+        // What its base child found goes in all the same.
+        let forms = child::Shortfall {
+            base: false,
+            forms: true,
+            ..in_use
+        };
+        let got = got_with(Some(with_cells(&[QSV, NVENC])), Some(forms));
+        assert_eq!(weigh(&with_cells(&[QSV]), &[], &last, &got), stays(true));
+
+        let (mut waits, mut seen) = (Vec::new(), Vec::new());
+        let mut script = vec![
+            Next::InUse,
+            Next::InUse,
+            Next::Again,
+            Next::Climb(short_by(&["b:yuv420"])),
+            Next::End("done"),
+        ]
+        .into_iter();
+        let why = climb(
+            last.clone(),
+            |owed| waits.push(owed),
+            |row, last| {
+                seen.push((row, last.cells.clone()));
+                script.next().expect("a try the case does not expect")
+            },
+        );
+        assert_eq!(why, "done");
+        let minute = secs(60);
+        let next_row = LADDER[1].wait;
+        assert_eq!(waits, [LADDER[0].wait, minute, minute, secs(0), next_row]);
+        assert_eq!(seen[..4], vec![(0, last.cells); 4]);
+        assert_eq!(seen[4], (1, vec!["b:yuv420".to_string()]));
+    }
+
+    /// The answer says that the probe did not start, under the code it has for a
+    /// host whose answer is not whole, and never that it ran out of time.
+    #[test]
+    fn an_answer_with_no_probe_does_not_say_that_time_ran_out() {
+        use roomler_ai_remote_control::models::OsKind;
+        let facts = p0c_facts(OsKind::Windows);
+        let word = |in_use| {
+            let short = child::Shortfall {
+                base: true,
+                in_use,
+                ..Default::default()
+            };
+            let answer = assigned_by_the_daemon(p0c_caps(), &facts, &[], Some(&short));
+            answer.unavailable[LEARNED_WORD].clone()
+        };
+        let (not_started, short) = (word(true), word(false));
+        assert_eq!(
+            (not_started.code.as_str(), short.code.as_str()),
+            (SHORT_CODE, SHORT_CODE)
+        );
+        assert!(short.reason.contains("out of time"), "{}", short.reason);
+        assert!(
+            !not_started.reason.contains("time"),
+            "{}",
+            not_started.reason
+        );
+        assert!(not_started.reason.contains("could not be started"));
+    }
+
+    /// The base child that was not started leaves no answer about the host: no
+    /// cell is denied, no second run is made at once, and a later try asks
+    /// again.
+    #[test]
+    fn a_base_child_that_was_not_started_denies_nothing_and_is_asked_again() {
+        for learning in [true, false] {
+            let got = run_base_scripted(learning, vec![(secs(5), Some(not_started()))]);
+            assert!(!got.reported && !got.stopped && got.out_of_time);
+            assert!(got.learned.is_empty(), "{:?}", got.learned);
+            assert_eq!(got.asked.len(), 1);
+        }
+        let this = a_later_try(Vec::new());
+        let (got, _) = probe_scripted(&this, vec![("base", Some(not_started()))]);
+        assert!(got.report.is_none() && got.short.is_some() && got.learned.is_empty());
+        assert!(!not_started().ending.stuck(), "Media Foundation stays");
     }
 }

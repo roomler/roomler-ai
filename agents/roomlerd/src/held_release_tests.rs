@@ -1039,3 +1039,36 @@ fn the_machines_record_is_for_administrators_to_read() {
     assert!(users_can(&above), "what is above stays");
     assert_eq!(place.records(), failed_times(2));
 }
+
+/// Another program has the record open and does not let go of it when it is asked to: the
+/// record is in use, every hold in it stays, and what is to be written ends too.
+#[cfg(windows)]
+#[test]
+fn a_record_that_nobody_lets_go_of_keeps_every_hold_in_it() {
+    use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = own(dir.path());
+    let path = dir.path().join(FILE);
+    store.rolled_back(N2, "3 crashes");
+    store.failed(&failure(N1, 100));
+    let before = std::fs::read_to_string(&path).expect("read");
+    let limit = Duration::from_secs(30);
+    for kind in Kind::STOP_A_READ {
+        let holder = Holder::of(&path, kind);
+        let of = store.clone();
+        let in_use = within(limit, move || (of.is_in_use(), of.machines_is_closed()));
+        assert_eq!(in_use, Some((true, false)), "{kind:?}");
+        let of = store.clone();
+        let ended = within(limit, move || {
+            of.failed(&failure(N1, 200));
+            of.rolled_back("0.4.258", "3 crashes");
+            of.done_with("0.4.257", "installed");
+            of.found_running("0.4.257");
+        });
+        assert_eq!(ended, Some(()), "{kind:?}: it waits");
+        drop(holder);
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
+        assert!(!store.is_in_use(), "control");
+    }
+    assert_eq!(known(&store.records()), [("0.4.257", 0), ("0.4.256", 1)]);
+}

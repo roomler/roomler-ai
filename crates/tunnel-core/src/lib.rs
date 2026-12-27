@@ -98,6 +98,8 @@ pub mod signaling;
 pub mod signaling_link;
 /// SOCKS5 server + client wire codec — the userspace-mode proxy + mesh chaining.
 pub mod socks5;
+#[cfg(any(windows, feature = "overlay"))]
+mod start;
 pub mod transport;
 /// SOCKS5 UDP ASSOCIATE relay for the tunnel client's userspace mode.
 pub mod udp;
