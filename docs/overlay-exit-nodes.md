@@ -1075,8 +1075,11 @@ client of it would have black-holed.
   Every one of these names resolves before any steer exists (the control WS
   connects before the overlay comes up), so this is a memory rather than a
   second resolver: the lookups still go through the steer, but no caller waits
-  on them. Each runs on a thread of its own, one at a time for a name and its
-  port, so the daemon's stop waits for none of them either (#5364).
+  on them. Each of these lookups runs on a thread of its own, one at a time for a
+  name and its port, so the daemon's stop does not wait for it (#5364). A name that
+  nothing has resolved yet is still handed to the dial itself, which looks it up on
+  the runtime's blocking pool, and so do relay allocation and the HTTP clients. A
+  stop can wait up to 3 s for one of those.
 - **Consent** is currently auto-granted on the agent (see the remote-control
   known issues); an exit node forwards for any approved client in its tenant.
 - **Approval reaches clients at once; the OFFER needs a re-join.** The approve

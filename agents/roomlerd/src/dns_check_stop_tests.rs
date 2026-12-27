@@ -159,10 +159,11 @@ mod tun_kernel_tests {
         alone(
             "an_old_lookup_that_hangs_is_in_nobodys_way",
             |rt, silent| {
-                let old = "server.t5364move.test:443";
+                // The dot at the end: no search domain of the host makes it last longer.
+                let old = "server.t5364move.test.:443";
                 let silent = {
                     drop(silent);
-                    usual_server(Ipv4Addr::LOCALHOST, "options timeout:4 attempts:1")
+                    usual_server(Ipv4Addr::LOCALHOST, "options timeout:3 attempts:1")
                 };
                 let hangs = rt.spawn(ctl_dns::resolve(old));
                 asked_for(&silent, old);
@@ -175,8 +176,8 @@ mod tun_kernel_tests {
                     (found, began.elapsed())
                 };
                 for (name, port) in [
-                    ("server.t5364move.test:3478", 3478),
-                    ("relay.t5364move.test:443", 443),
+                    ("server.t5364move.test.:3478", 3478),
+                    ("relay.t5364move.test.:443", 443),
                 ] {
                     let (found, took) = in_time(name);
                     assert_eq!(found, [SocketAddr::from((there, port))], "{name}");

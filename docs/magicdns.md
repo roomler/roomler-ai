@@ -346,7 +346,12 @@ on a thread of its own (`one_at_a_time`, `crates/tunnel-core/src/os_lookup.rs`)
 and not on the runtime's blocking pool, for which a stop waits up to 3 s (#5364).
 One lookup is in flight for each organization's name at most, so a resolver that
 says nothing for hours holds one thread. A check that finds an older one still out
-waits for it within its own 5 s, and then asks anew. The
+waits for it within its own 5 s, and then asks anew. A lookup that never returns (a
+server that takes a question over TCP and never answers it) keeps its place for five
+minutes, and its thread is then left to it. So after the resolver is well again the
+status can say "not reached" for those five minutes and until the next check: about
+seven minutes from a first failure, and 17 at most, when the checks had already
+slowed down to one in about 15 minutes. The
 ladder reads the latest reading on each tick (`hosts.rs:541`) and counts any
 answer as the DNS rung, as before. The status is stricter: it says `active` only
 when the answer is this node's own address.
