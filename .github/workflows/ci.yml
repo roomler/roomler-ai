@@ -1297,7 +1297,7 @@ jobs:
           grep -q "x11-real: a dismissed prompt left the screen" /tmp/x11-tests.log; grep -q "x11-real: a click on the panel said what its button says" /tmp/x11-tests.log; grep -q "x11-real: a start connected to nothing" /tmp/x11-tests.log; grep -q "x11-real: the kill switch gave back the connection at the start" /tmp/x11-tests.log; grep -q "x11-real: a Wayland question left a display with no Xwayland alone" /tmp/x11-tests.log; grep -q "x11-real: a panel the X server never put up was not said to be up" /tmp/x11-tests.log
           grep -q "x11-real: the panel came up on the display's file" /tmp/x11-tests.log
           grep -q "x11-real: a second server that is not the display's got no panel" /tmp/x11-tests.log
-          grep -q "x11-real: a server that root runs took the panel" /tmp/x11-tests.log
+          grep -q "x11-real: a server that root runs took the panel" /tmp/x11-tests.log; grep -q "x11-real: the panel used the connection that was asked about" /tmp/x11-tests.log
           grep -q "x11-real: the X11 pointer reached the cursor channel" /tmp/x11-tests.log
           grep -q "x11-real: the recorder's pointer read back where it was put" /tmp/x11-tests.log
           grep -q "x11-real: the layouts .* read back, and the switch to de-DE and back took" /tmp/x11-tests.log
@@ -1305,6 +1305,31 @@ jobs:
           grep -q "x11-real: a killed X server came back on" /tmp/x11-tests.log
           grep -q "x11-real: after two vd-keeper exits the desktop on" /tmp/x11-tests.log
           grep -q "x11-real: a killed X server on .* took the orphan of its X client with it" /tmp/x11-tests.log; grep -q "x11-real: probe-target painted cells 7, 12, 1 and 16 where the capture reads them" /tmp/x11-tests.log; grep -q "x11-real: probe-target showed the cursors of cells 7, 12, 1 and 16 as the capture reads them" /tmp/x11-tests.log; grep -q "x11-real: probe-target refuses an Xwayland server behind a bare DISPLAY and runs on Xvfb" /tmp/x11-tests.log
+
+      # #2029 — the built program's own answer to `socket-peer-uid`, which the
+      # consent panel's unit runs (`indicator::x11_server`): the account at the
+      # other end of the socket that is its standard input. Asked about the two
+      # X servers of the step above, whose numbers are root's and `nobody`'s,
+      # and about no socket, where it says nothing and fails.
+      - name: "#2029 — the daemon's program names the account of an X server from its connection"
+        run: |
+          set -euo pipefail
+          cargo build -p roomlerd --features scrap-capture,enigo-input,viewer-indicator-x11,clipboard --message-format=json > /tmp/peer-uid-build.json
+          BIN=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "roomlerd" and .executable != null) | .executable' /tmp/peer-uid-build.json | tail -1)
+          [ -n "$BIN" ] || { echo "::error::no roomlerd binary in the build output"; exit 1; }
+          asked() {
+            python3 -c '
+          import socket, subprocess, sys
+          s = socket.socket(socket.AF_UNIX)
+          s.connect(sys.argv[2])
+          r = subprocess.run([sys.argv[1], "socket-peer-uid"], stdin=s, capture_output=True, text=True, timeout=30)
+          print(r.returncode, r.stdout.encode())' "$BIN" "/tmp/.X11-unix/X$1"
+          }
+          root=$(asked 7078); second=$(asked 7077)
+          echo "root's: $root; the second server's: $second"
+          [ "$root" = "0 b'0\n'" ] && [ "$second" = "0 b'$(id -u nobody)\n'" ] || { echo "::error::it did not name the two accounts"; exit 1; }
+          rc=0; said=$("$BIN" socket-peer-uid < /dev/null) || rc=$?
+          [ "$rc" = 1 ] && [ -z "$said" ] || { echo "::error::no socket: rc $rc, said: $said"; exit 1; }
 
       # #3813 — the real clipboard on X11. A test that writes it replaces what
       # the person at the display had copied, so each such test runs only

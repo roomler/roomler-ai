@@ -88,8 +88,11 @@ impl Outside {
     /// namespace, where `here`, the number read inside it, stands for every
     /// account it does not map. By `by`.
     pub(super) fn uid(&self, connection: &UnixStream, here: u32, by: Instant) -> Answer {
-        let _ = (connection, here, by);
-        Answer::NotAsked
+        if stands_for_root(here, self.overflow_uid, &self.uid_map) {
+            self.ask(connection, by)
+        } else {
+            Answer::NotAsked
+        }
     }
 
     /// Have the person's service manager start this program outside this
@@ -196,7 +199,14 @@ pub(super) fn answer_query() -> bool {
     if args.next().as_deref() != Some(OsStr::new(VERB)) || args.next().is_some() {
         return false;
     }
-    false
+    match uid_behind(std::io::stdin().as_fd()) {
+        Some(uid) => println!("{uid}"),
+        None => {
+            eprintln!("standard input is not a connected Unix socket");
+            std::process::exit(1);
+        }
+    }
+    true
 }
 
 /// The uid at the other end of `socket`, `None` where it is no Unix socket or
