@@ -655,6 +655,10 @@ use win::Inner;
 #[cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
 mod x11;
 
+/// #2029 — whether an X display has a session of this account, from logind.
+#[cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
+mod x11_session;
+
 /// #2029 — the account an X server runs as, read outside this process's user
 /// namespace.
 #[cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]

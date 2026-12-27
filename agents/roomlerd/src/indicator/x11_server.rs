@@ -7,7 +7,8 @@
 //! namespace that maps the person's account and no other, so the kernel names
 //! a server that root runs by the overflow uid there (`nobody`), as it does
 //! every account the namespace has no number for. Where a display manager runs
-//! the X server as root, that server is the session's own all the same.
+//! the X server as root, that server can be the session's own all the same
+//! (`super::x11`, "Whose X server").
 //!
 //! The person's service manager runs outside that namespace. [`Outside`] has
 //! it start one short-lived unit, this same program ([`answer_query`]), with
@@ -24,7 +25,7 @@
 
 #![cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -195,8 +196,7 @@ fn one_uid(text: &str) -> Option<u32> {
 /// whether it was: the uid at the other end of the Unix socket that is its
 /// standard input.
 pub(super) fn answer_query() -> bool {
-    let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(OsStr::new(VERB)) || args.next().is_some() {
+    if !is_the_query(std::env::args_os().skip(1)) {
         return false;
     }
     match uid_behind(std::io::stdin().as_fd()) {
@@ -207,6 +207,12 @@ pub(super) fn answer_query() -> bool {
         }
     }
     true
+}
+
+/// Whether `args` are the unit's whole command line: the verb, and nothing
+/// after it.
+fn is_the_query(mut args: impl Iterator<Item = OsString>) -> bool {
+    args.next().as_deref() == Some(OsStr::new(VERB)) && args.next().is_none()
 }
 
 /// The uid at the other end of `socket`, `None` where it is no Unix socket or
@@ -514,6 +520,25 @@ mod tests {
         assert_eq!(uid_behind(pipe.as_fd()), None, "a pipe");
         let alone = std::os::unix::net::UnixDatagram::unbound().unwrap();
         assert_eq!(uid_behind(alone.as_fd()), None, "no other end");
+    }
+
+    /// The verb is the whole command line, or it is not asked: with a word
+    /// after it, or behind another, the line is the daemon's own to read.
+    #[test]
+    fn the_verb_is_the_whole_command_line() {
+        let asked = |line: &str| is_the_query(line.split_whitespace().map(OsString::from));
+        assert!(asked("socket-peer-uid"));
+        for no in [
+            "",
+            "run",
+            "socket-peer-uid run",
+            "socket-peer-uid socket-peer-uid",
+            "run socket-peer-uid",
+            "socket-peer-uid=0",
+            "Socket-peer-uid",
+        ] {
+            assert!(!asked(no), "{no:?}");
+        }
     }
 
     /// The daemon answers the verb before it parses its command line, reads a

@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 G ROX EOOD
+//! #2029 — the session on an X display, as logind knows it.
+//!
+//! An X server that root runs, as a login screen may start one, is the
+//! session's own where logind names an active X11 session of the daemon's
+//! account on exactly that display (`super::x11`, "Whose X server").
+//! [`Logind`] asks for it at each connect:
+//!
+//! - `loginctl show-user` names the account's sessions and `show-session`
+//!   says of each its type, its state and its display, one `key=value` a line.
+//! - `State=active` counts, not `Active=yes`: a session with no seat reads
+//!   `Active=yes` while it closes, too.
+//! - One read runs at a time, on a thread of its own ([`OneInFlightPerKey`]).
+//!   A question waits for it within the time it has, and a logind that hangs
+//!   holds that one thread and nothing else.
+//! - An answer is a yes or a no. Without one, as on a host with no logind, it
+//!   is not known, and the log says why.
+
+#![cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::Result;
+
+use crate::companion::{loginctl_show, show_field};
+use crate::one_in_flight::{Asked, OneInFlightPerKey};
+
+/// What `loginctl <args>` prints, or why it printed nothing.
+type Loginctl = Arc<dyn Fn(&[&str]) -> Result<String> + Send + Sync>;
+
+/// The reads that run, one for each account and display.
+type Reads = OneInFlightPerKey<(u32, u32), Result<bool, String>>;
+
+/// logind, as the panel asks it.
+pub(super) struct Logind {
+    loginctl: Loginctl,
+    reads: &'static Reads,
+}
+
+impl Logind {
+    /// This host's.
+    pub(super) fn ours() -> Self {
+        static READS: Reads = OneInFlightPerKey::new("x11-session");
+        Self {
+            loginctl: Arc::new(loginctl_show),
+            reads: &READS,
+        }
+    }
+
+    /// Whether `uid` has an active X11 session on `display`, or why that is
+    /// not known by `by`. Nothing is asked once that time is over.
+    pub(super) fn has_session(&self, uid: u32, display: &str, by: Instant) -> Result<bool, String> {
+        const LATE: &str = "logind did not say in time whose session is on it";
+        let Some(number) = number(display) else {
+            return Ok(false);
+        };
+        let left = by.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(LATE.into());
+        }
+        let loginctl = self.loginctl.clone();
+        let read = move || has_session(uid, number, &*loginctl).map_err(|e| format!("{e:#}"));
+        match self.reads.ask_blocking((uid, number), left, read) {
+            Asked::Answer(answer) => answer,
+            Asked::Failed(why) => Err(format!("the read of its session ended: {why}")),
+            Asked::OutOfTime => Err(LATE.into()),
+        }
+    }
+}
+
+/// The number of a display on this host, from its name.
+fn number(display: &str) -> Option<u32> {
+    crate::xwayland::display_number(display)?.parse().ok()
+}
+
+fn has_session(
+    uid: u32,
+    number: u32,
+    loginctl: &dyn Fn(&[&str]) -> Result<String>,
+) -> Result<bool> {
+    let user = loginctl(&["show-user", &uid.to_string()])?;
+    let sessions = show_field(&user, "Sessions").unwrap_or_default();
+    // One that ended since it was named is none.
+    Ok(sessions.split_whitespace().any(|id| {
+        loginctl(&["show-session", id]).is_ok_and(|session| is_on(&session, uid, number))
+    }))
+}
+
+/// Whether `session`, as `loginctl show-session` prints it, is `uid`'s active
+/// X11 session on display `:number`.
+fn is_on(session: &str, uid: u32, number: u32) -> bool {
+    let says = |key: &str, value: &str| show_field(session, key).as_deref() == Some(value);
+    says("User", &uid.to_string())
+        && says("Type", "x11")
+        && says("State", "active")
+        && show_field(session, "Display").and_then(|display| self::number(&display)) == Some(number)
+}
+
+/// A logind stood in, for this module's cells and the panel's.
+#[cfg(test)]
+pub(super) mod stand_in {
+    use super::{Logind, OneInFlightPerKey};
+    use crate::companion::loginctl_did_not_start;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    /// A session: its uid, its type, its state and its display.
+    pub(crate) type Session<'a> = (u32, &'a str, &'a str, &'a str);
+
+    impl Logind {
+        /// A logind that `loginctl` asks as `answers` does.
+        pub(crate) fn that(
+            answers: impl Fn(&[&str]) -> anyhow::Result<String> + Send + Sync + 'static,
+        ) -> Self {
+            Self {
+                loginctl: Arc::new(answers),
+                reads: Box::leak(Box::new(OneInFlightPerKey::new("test-x11-session"))),
+            }
+        }
+
+        /// A logind that has these sessions, `c1` the first, and how often one
+        /// was asked for.
+        pub(crate) fn with(sessions: &[Session<'_>]) -> (Self, Arc<AtomicUsize>) {
+            let sessions: Vec<_> = sessions
+                .iter()
+                .zip(1..)
+                .map(|((uid, kind, state, display), n)| {
+                    // Not on the seat's screen is `online`. One that closes
+                    // still reads `Active=yes` when it has no seat.
+                    let active = if *state == "online" { "no" } else { "yes" };
+                    let text = format!(
+                        "Id=c{n}\nUser={uid}\nName=u{uid}\nVTNr=7\nSeat=seat0\n\
+                         Display={display}\nRemote=no\nService=lightdm\nType={kind}\nClass=user\n\
+                         Active={active}\nState={state}\nIdleHint=no\nLockedHint=no\n"
+                    );
+                    (*uid, format!("c{n}"), text)
+                })
+                .collect();
+            let asked = Arc::new(AtomicUsize::new(0));
+            let count = asked.clone();
+            let logind = Self::that(move |args| {
+                count.fetch_add(1, SeqCst);
+                match args {
+                    ["show-user", uid] => {
+                        let theirs = sessions.iter().filter(|s| s.0.to_string() == *uid);
+                        let ids: Vec<_> = theirs.map(|s| s.1.as_str()).collect();
+                        Ok(format!(
+                            "UID={uid}\nName=u{uid}\nState=active\nSessions={}\nLinger=yes\n",
+                            ids.join(" ")
+                        ))
+                    }
+                    ["show-session", id] => sessions
+                        .iter()
+                        .find(|s| s.1 == *id)
+                        .map(|s| s.2.clone())
+                        .ok_or_else(|| anyhow::anyhow!("No session '{id}' known")),
+                    other => panic!("unexpected loginctl {other:?}"),
+                }
+            });
+            (logind, asked)
+        }
+
+        /// A host with no logind.
+        pub(crate) fn none() -> Self {
+            Self::that(|_| Err(loginctl_did_not_start(std::io::ErrorKind::NotFound.into())))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Logind;
+    use super::stand_in::Session;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    /// What logind says of `display` for uid 1000.
+    fn asked(logind: &Logind, display: &str, within: Duration) -> Result<bool, String> {
+        logind.has_session(1000, display, Instant::now() + within)
+    }
+
+    const SOON: Duration = Duration::from_secs(5);
+
+    /// A display has the account's session where logind names one of that
+    /// uid, of type x11, in the state `active`, on that very number.
+    #[test]
+    fn a_session_counts_by_its_uid_its_type_its_state_and_its_display() {
+        let ours = (1000, "x11", "active", ":0");
+        let rows: [(&str, &[Session<'_>], &str, bool); 16] = [
+            ("the account's", &[ours], ":0", true),
+            ("its display with a screen", &[ours], ":0.0", true),
+            ("its display with a host", &[ours], "unix:0", true),
+            (
+                "the session's with a screen",
+                &[(1000, "x11", "active", ":0.0")],
+                ":0",
+                true,
+            ),
+            (
+                "the second of two",
+                &[(1000, "tty", "active", ""), ours],
+                ":0",
+                true,
+            ),
+            ("no session", &[], ":0", false),
+            (
+                "a session of another uid",
+                &[(1001, "x11", "active", ":0")],
+                ":0",
+                false,
+            ),
+            (
+                "a session of another uid, the account's on another display",
+                &[(1001, "x11", "active", ":0"), (1000, "x11", "active", ":1")],
+                ":0",
+                false,
+            ),
+            (
+                "not on the screen",
+                &[(1000, "x11", "online", ":0")],
+                ":0",
+                false,
+            ),
+            ("closing", &[(1000, "x11", "closing", ":0")], ":0", false),
+            ("opening", &[(1000, "x11", "opening", ":0")], ":0", false),
+            (
+                "of another type",
+                &[(1000, "wayland", "active", ":0")],
+                ":0",
+                false,
+            ),
+            (
+                "a longer number",
+                &[(1000, "x11", "active", ":10")],
+                ":1",
+                false,
+            ),
+            (
+                "a host's display",
+                &[(1000, "x11", "active", "a-host:0")],
+                ":0",
+                false,
+            ),
+            (
+                "with no display",
+                &[(1000, "x11", "active", "")],
+                ":0",
+                false,
+            ),
+            (
+                "a display that is no number",
+                &[ours],
+                "/tmp/.X11-unix/X0",
+                false,
+            ),
+        ];
+        for (whose, sessions, display, has) in rows {
+            let (logind, _) = Logind::with(sessions);
+            assert_eq!(asked(&logind, display, SOON), Ok(has), "{whose}");
+        }
+    }
+
+    /// The session's own `User` is read too, not only the list it is in.
+    #[test]
+    fn a_session_named_for_the_account_says_the_same_of_itself() {
+        let logind = Logind::that(|args| {
+            Ok(match args {
+                ["show-user", "1000"] => "UID=1000\nSessions=c1\n",
+                _ => "Id=c1\nUser=1001\nDisplay=:0\nType=x11\nState=active\n",
+            }
+            .into())
+        });
+        assert_eq!(asked(&logind, ":0", SOON), Ok(false));
+    }
+
+    /// A session that ended between the two reads is none, and the next one is
+    /// still read.
+    #[test]
+    fn a_session_that_ended_since_is_passed_over() {
+        let logind = Logind::that(|args| match args {
+            ["show-user", "1000"] => Ok("UID=1000\nSessions=c1 c2\n".into()),
+            ["show-session", "c2"] => Ok("User=1000\nDisplay=:0\nType=x11\nState=active\n".into()),
+            _ => Err(anyhow::anyhow!("No session 'c1' known")),
+        });
+        assert_eq!(asked(&logind, ":0", SOON), Ok(true));
+    }
+
+    /// Without an answer it is not known, and never a yes or a no: a host with
+    /// no logind, and one that does not answer.
+    #[test]
+    fn without_an_answer_it_is_not_known() {
+        let why = asked(&Logind::none(), ":0", SOON).unwrap_err();
+        assert!(why.contains("loginctl is not installed"), "{why}");
+        let bus = "Failed to connect to bus: Connection refused";
+        let logind = Logind::that(move |_| Err(anyhow::anyhow!(bus)));
+        assert_eq!(asked(&logind, ":0", SOON), Err(bus.into()));
+        let logind = Logind::that(|_| panic!("a read that ends with no answer"));
+        let why = asked(&logind, ":0", SOON).unwrap_err();
+        assert!(why.contains("a read that ends with no answer"), "{why}");
+    }
+
+    /// A logind that hangs holds no caller past its time and one thread for
+    /// all of them. Nothing is asked once the time is over, and logind is
+    /// asked anew when it answers again.
+    #[test]
+    fn a_logind_that_hangs_holds_nobody_past_their_time() {
+        let (answer, wait) = mpsc::channel::<()>();
+        let (wait, asks) = (Mutex::new(wait), Arc::new(AtomicUsize::new(0)));
+        let count = asks.clone();
+        let logind = Logind::that(move |args| {
+            count.fetch_add(1, SeqCst);
+            let _ = wait.lock().unwrap().recv();
+            Ok(match args {
+                ["show-user", _] => "Sessions=c1\n",
+                _ => "User=1000\nDisplay=:0\nType=x11\nState=active\n",
+            }
+            .into())
+        });
+        const TIME: Duration = Duration::from_millis(200);
+        for _ in 0..3 {
+            let began = Instant::now();
+            let why = asked(&logind, ":0", TIME).unwrap_err();
+            assert!(why.contains("in time"), "{why}");
+            let took = began.elapsed();
+            assert!(took >= TIME - Duration::from_millis(20), "{took:?}");
+            assert!(took < TIME + Duration::from_secs(1), "{took:?}");
+        }
+        assert_eq!(asks.load(SeqCst), 1, "one read runs at a time");
+        drop(answer);
+        assert_eq!(asked(&logind, ":0", SOON), Ok(true));
+        let before = asks.load(SeqCst);
+        assert!(asked(&logind, ":0", Duration::ZERO).is_err());
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(asks.load(SeqCst), before, "asked after its time");
+    }
+}
