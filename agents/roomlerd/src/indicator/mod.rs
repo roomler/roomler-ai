@@ -655,7 +655,7 @@ use win::Inner;
 #[cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
 mod x11;
 
-/// #2029 — whether an X display has a session of this account, from logind.
+/// #2029 — whether an X display has a session, this account's or anyone's, from logind.
 #[cfg(all(target_os = "linux", feature = "viewer-indicator-x11"))]
 mod x11_session;
 

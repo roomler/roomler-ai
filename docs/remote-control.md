@@ -4946,7 +4946,7 @@ daemon had last started. Now the display is looked at when a question is asked
   | One that names a host (`ssh -X`) | where that person is also signed in at this machine's own screen: the companion there, then the notification. Else `roomlerd consent` alone answers, because neither of the two comes up |
   | A container with a root daemon, on the host's X socket or on an X server of its own | `roomlerd consent` alone: a container has no login session, and without one there is no companion and no notification either |
   | A root daemon, as the system service runs it: no `DISPLAY` (`roomlerd.service` sets none) | the companion |
-  | A root daemon with a `DISPLAY` set by hand (its service's environment file, or a start from a desktop's terminal) | the panel where root runs that X server and the session on it is the active one; else the companion |
+  | A root daemon with a `DISPLAY` set by hand (its service's environment file, or a start from a desktop's terminal) | the panel where root runs that X server and the session on it is the active one; else the companion. With no login session on the machine (an X server that a system unit starts), neither it nor the notification comes up: `roomlerd consent` alone |
 
   Where the per-user unit runs in a user namespace of its own
   ([`installation.md`](installation.md), "The sandbox is best-effort for a user
