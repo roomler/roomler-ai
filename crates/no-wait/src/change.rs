@@ -762,6 +762,8 @@ mod tests {
             .expect("our own SID")
             .to_owned();
         let grant = format!("*{me}:(OI)(CI){rights}");
+        // A new folder may come with entries of its own, as on CI's runner.
+        icacls(dir.path(), &["/reset"]);
         icacls(dir.path(), &["/inheritance:r", "/grant:r", &grant]);
         dir
     }

@@ -1261,6 +1261,8 @@ mod in_use {
         let root = tempfile::tempdir().unwrap();
         // It may make files there, and not delete those of others.
         let mine = format!("*{}:(OI)(CI)M", me());
+        // A new folder may come with entries of its own, as on CI's runner.
+        assert!(icacls(root.path(), &["/reset"]));
         assert!(icacls(root.path(), &["/inheritance:r", "/grant:r", &mine]));
         let held = base_of(root.path());
         let mut there = Vec::new();
