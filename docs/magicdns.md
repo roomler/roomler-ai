@@ -340,7 +340,13 @@ Since #1363 the probe is one task that the ladder and the status share
 (`OsProbe`, `crates/tunnel-core/src/overlay/dns_probe.rs:257`), and while the
 hosts rung is switched on it keeps the ladder's cadence: one lookup a minute.
 It never runs on the runtime loop, because a host whose DNS drops queries
-rather than refusing them holds `getaddrinfo` for the whole 5 s timeout. The
+rather than refusing them holds `getaddrinfo` for the whole 5 s timeout, and
+longer: the timeout ends the wait, and nothing can end the call. So the lookup is
+on a thread of its own (`one_at_a_time`, `crates/tunnel-core/src/os_lookup.rs`)
+and not on the runtime's blocking pool, for which a stop waits up to 3 s (#5364).
+One lookup is in flight for each organization's name at most, so a resolver that
+says nothing for hours holds one thread. A check that finds an older one still out
+waits for it within its own 5 s, and then asks anew. The
 ladder reads the latest reading on each tick (`hosts.rs:541`) and counts any
 answer as the DNS rung, as before. The status is stricter: it says `active` only
 when the answer is this node's own address.
