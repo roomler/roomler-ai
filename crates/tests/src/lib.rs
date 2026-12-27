@@ -481,6 +481,8 @@ mod redis_subscriber_tests;
 #[cfg(test)]
 mod relay_allowance_tests;
 #[cfg(test)]
+mod relay_pin_tests;
+#[cfg(test)]
 mod relay_region_tests;
 #[cfg(test)]
 mod remote_control_tests;
