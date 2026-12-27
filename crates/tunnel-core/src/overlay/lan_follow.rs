@@ -65,11 +65,17 @@ pub(crate) struct Kind {
 /// read, the route decides ([`addresses`]).
 #[cfg(target_os = "linux")]
 pub(crate) fn kind(name: &str) -> Kind {
+    kind_in(std::path::Path::new("/sys/class/net"), name)
+}
+
+/// [`kind`], with the interfaces' files below `net`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn kind_in(net: &std::path::Path, name: &str) -> Kind {
     // ARPHRD_ETHER (Wi-Fi too) and ARPHRD_INFINIBAND.
     const LAN: [&str; 2] = ["1", "32"];
     // "unknown" is what a dummy or a driver without the notion says.
     const DEAD: [&str; 3] = ["down", "lowerlayerdown", "notpresent"];
-    let of = std::path::Path::new("/sys/class/net").join(name);
+    let of = net.join(name);
     let is = |what: &str, one_of: &[&str]| {
         let says = std::fs::read_to_string(of.join(what)).ok()?;
         Some(one_of.contains(&says.trim()))
@@ -170,20 +176,24 @@ pub(crate) struct Left {
     /// All addresses without a socket while one beside them had its own: those
     /// worth one, and the others. `None` before the first such look.
     beside: Option<Lan>,
-    /// Since when none has one.
+    /// Since when there are some and none has one.
     since: Option<Instant>,
+    /// There are none, and that was said.
+    gone: bool,
 }
 
 impl Left {
-    /// How long an address may be gone (a lease that ran out, `netplan apply`)
-    /// before one that stood unbound beside it takes over. A bind in that gap
-    /// would leave out the one that comes back, and that would be a mere gain.
+    /// How long an address that stood unbound beside another one is there alone
+    /// before it takes over: the other may be back in a moment (a lease that
+    /// ran out, `netplan apply`). A bind in that gap would leave it out, and
+    /// as it comes back it would be a mere gain. The time in which the host has
+    /// no address at all does not count: a router that starts anew takes both.
     pub(crate) const GAP: Duration = Duration::from_secs(10);
 
     /// The look at `now`: the host has `lan`, and sockets on `has_socket`.
     pub(crate) fn look(&mut self, has_socket: &[Ipv4Addr], lan: &Lan, now: Instant) -> Look {
         if lan.worth.iter().any(|ip| has_socket.contains(ip)) {
-            self.since = None;
+            (self.since, self.gone) = (None, false);
             let without = |of: &[Ipv4Addr]| -> Vec<Ipv4Addr> {
                 let of = of.iter().filter(|ip| !has_socket.contains(ip));
                 of.copied().collect()
@@ -200,15 +210,16 @@ impl Left {
                 Look::StayBeside(worth)
             };
         }
-        let first = self.since.is_none();
-        let since = *self.since.get_or_insert(now);
         if lan.worth.is_empty() {
-            return if first && self.beside.is_some() {
-                Look::Gone
-            } else {
+            self.since = None;
+            let said = std::mem::replace(&mut self.gone, true);
+            return if said || self.beside.is_none() {
                 Look::Stay
+            } else {
+                Look::Gone
             };
         }
+        let since = *self.since.get_or_insert(now);
         let stood_beside = |ip| {
             let beside = self.beside.as_ref();
             beside.is_some_and(|b| b.worth.contains(ip) || b.other.contains(ip))
@@ -219,6 +230,13 @@ impl Left {
             Duration::ZERO // one that is new here, or one that had a socket
         })
     }
+}
+
+/// What is left at `now` of a wait of `spacing` that began at `since`.
+pub(crate) fn rest(since: Option<Instant>, spacing: Duration, now: Instant) -> Duration {
+    since.map_or(Duration::ZERO, |t| {
+        spacing.saturating_sub(now.saturating_duration_since(t))
+    })
 }
 
 /// How often a changed address may bind the sockets anew: at once, then not
@@ -247,16 +265,16 @@ impl Default for Pace {
 impl Pace {
     /// The longest a host whose addresses never rest is made to wait.
     pub(crate) const SLOWEST: Duration = Duration::from_secs(300);
+    /// The wait where the pace has no reason: behind the last rebuild on a host
+    /// without any socket, for the pace is there for the carriers, and this
+    /// rebuild cuts none. Only the first try has it: one that got no socket
+    /// either goes by the pace. Also until the next look while a rebuild runs.
+    pub(crate) const SOON: Duration = Duration::from_secs(5);
 
     /// How long a rebuild for a changed address still has to wait at `now`.
     /// `any` is when the last rebuild for whatever reason ended.
     pub(crate) fn wait(&self, any: Option<Instant>, now: Instant) -> Duration {
-        let left = |since: Option<Instant>, spacing: Duration| {
-            since.map_or(Duration::ZERO, |t| {
-                spacing.saturating_sub(now.saturating_duration_since(t))
-            })
-        };
-        left(self.last, self.spacing).max(left(any, REBUILD_COOLDOWN))
+        rest(self.last, self.spacing, now).max(rest(any, REBUILD_COOLDOWN, now))
     }
 
     /// A rebuild for a changed address starts at `now`.
@@ -522,6 +540,10 @@ mod tests {
             (vec![a, b], Look::Stay),
             (vec![], Look::Gone),
             (vec![], Look::Stay),
+            (vec![b], Look::Bind(Left::GAP)),
+            (vec![], Look::Stay),
+            (vec![a, b], Look::Stay),
+            (vec![], Look::Gone),
             (vec![a, b], Look::Stay),
             (vec![a, b, c], Look::StayBeside(vec![b, c])),
             (vec![a], Look::Stay),
@@ -560,14 +582,40 @@ mod tests {
         );
     }
 
-    /// #5336 — the kernel's words of an interface that is not there: the route
-    /// decides then. The loopback is no LAN.
-    #[cfg(target_os = "linux")]
+    /// #5336 — what the kernel's files of an interface say. The words are those
+    /// of a Linux 6 kernel; the kernel test (`runtime.rs`) reads real ones. One
+    /// that cannot be read is left to the route.
     #[test]
-    fn an_interface_that_cannot_be_read_is_left_to_the_route() {
-        let unknown = kind("no-such-nic0");
-        assert_eq!(unknown, VIRTUAL);
-        assert!(!kind("lo").lan);
+    fn the_kind_of_an_interface_is_read_from_the_kernels_files() {
+        let net = std::env::temp_dir().join(format!("lan-follow-{}", std::process::id()));
+        for (name, kind, state, holds) in [
+            ("card", "1", "up", "device"),
+            ("silent", "1", "unknown", "device"),
+            ("bridge", "1", "up", "bridge"),
+            ("ib", "32", "up", "device"),
+            ("tap", "1", "up", "tun_flags"),
+            ("tun", "65534", "unknown", "tun_flags"),
+            ("lo", "772", "unknown", "queues"),
+            ("pulled", "1", "down", "device"),
+            ("peerless", "1", "lowerlayerdown", "queues"),
+        ] {
+            let of = net.join(name);
+            std::fs::create_dir_all(of.join(holds)).unwrap();
+            std::fs::write(of.join("type"), format!("{kind}\n")).unwrap();
+            std::fs::write(of.join("operstate"), format!("{state}\n")).unwrap();
+        }
+        let found = |name: &str| kind_in(&net, name);
+        for card in ["card", "silent", "ib"] {
+            assert_eq!(found(card), CARD, "{card}");
+        }
+        for tunnel in ["tap", "tun", "lo"] {
+            assert_eq!(found(tunnel), TUNNEL, "{tunnel}");
+        }
+        assert_eq!(found("bridge"), VIRTUAL);
+        assert_eq!(found("pulled"), DEAD);
+        assert!(!found("peerless").up);
+        assert_eq!(found("not there"), VIRTUAL);
+        let _ = std::fs::remove_dir_all(&net);
     }
 
     /// The rebuilds of `hours` on a host that gets a new address every

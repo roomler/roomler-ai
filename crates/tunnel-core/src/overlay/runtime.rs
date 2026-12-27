@@ -10007,6 +10007,8 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(14)).await;
         assert_eq!(binds(), (2, [1, 1]), "the same address came back");
         ip("addr del 198.51.100.4/24 dev up0");
+        // Its look is over before the next change, which nobody hears.
+        tokio::time::sleep(Duration::from_secs(2)).await;
         println!("3. another one beside it, and the first gone for 4 s and back: no bind");
 
         // The monitor's own child ends, and the address changes meanwhile.
@@ -10043,7 +10045,7 @@ mod tests {
         assert!(plane.view().is_none(), "a socket without an address");
         ip("addr add 192.0.2.9/24 dev up0
             route add default via 192.0.2.1");
-        let took = bound("192.0.2.9", 75).await;
+        let took = bound("192.0.2.9", 20).await;
         println!("6. an address comes, and there is no socket at all: {took:?}");
     }
 
