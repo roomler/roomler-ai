@@ -2242,17 +2242,16 @@
                  greyed button with no tooltip was the one place that reason
                  could not reach. The entry shows for `list` (a desktop was
                  there at hello time) and for `status` (the agent will answer
-                 honestly either way). -->
+                 honestly either way). `status` alone is also what a device says
+                 that did not ask, because on Wayland the question would start an
+                 X server (#5360): the hint then says what a click does, and
+                 gives no reason. -->
             <v-btn
-              v-if="agentSupportsApps"
+              v-if="appsButton.shown"
               block
               variant="tonal"
               prepend-icon="mdi-apps"
-              :title="
-                agentAppsCaps.includes('list')
-                  ? 'List, focus or launch apps on the controlled host'
-                  : 'Remote apps were not available when roomlerd on this device announced itself — open to see why'
-              "
+              :title="appsButton.hint"
               class="mb-2"
               @click="openAppsDialog(); settingsOpen = false"
             >
@@ -2735,6 +2734,7 @@ import {
   thisDevicesFromPick,
 } from '@/composables/useRemoteControl'
 import { offersBreakGlass } from '@/composables/breakGlass'
+import { remoteAppsButton } from '@/composables/remoteAppsButton'
 import { createLatest } from '@/composables/remoteDirListing'
 import {
   PICKER_CHROMAS,
@@ -5387,10 +5387,10 @@ const agentSupportsBrowse = computed(() => agentFilesCaps.value.includes('browse
 // `unavailable: {code, reason}`. The entry shows for either and the DIALOG
 // carries the truth, because the hello is a boot-time snapshot: `list`
 // missing from it can mean nobody had logged in yet when the daemon started,
-// and only the live reply can say.
-const agentAppsCaps = computed<string[]>(() => agent.value?.capabilities?.apps ?? [])
-const agentSupportsApps = computed(
-  () => agentAppsCaps.value.includes('list') || agentAppsCaps.value.includes('status'),
+// or that it did not ask, because the question would start an X server
+// (#5360), and only the live reply can say.
+const appsButton = computed(() =>
+  remoteAppsButton(agent.value?.capabilities?.apps ?? []),
 )
 const agentSupportsDownload = computed(() =>
   agentFilesCaps.value.includes('download') || agentFilesCaps.value.includes('download-folder')

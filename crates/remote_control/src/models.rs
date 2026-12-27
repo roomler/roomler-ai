@@ -579,8 +579,8 @@ pub struct AgentCaps {
     ///   `unavailable: {code, reason}` when there is no desktop to manage.
     ///   Advertised whenever the platform has a backend, so the viewer can
     ///   show WHY rather than hide the button. ⚠️ The hello is a boot-time
-    ///   snapshot: `status` without `list` can simply mean nobody had logged
-    ///   in yet when the daemon started; only the live reply can say.
+    ///   snapshot: `status` without `list` can mean nobody had logged in yet, or
+    ///   that the daemon did not ask (#5360); only the live reply can say.
     ///
     /// Empty / unset (older agents, macOS) → the browser hides the Apps menu.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
