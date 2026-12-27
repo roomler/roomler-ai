@@ -153,6 +153,11 @@ async fn claim_missing(
         }
         Ok(ClaimOutcome::Foreign(raw)) => match OwnerRecord::parse(&raw) {
             Some(rec) if rec.pod_id != state.pod.pod_id => MediaRoute::Remote(rec.pod_id),
+            // #5325 — another join of this very process won it, and its room may
+            // not be open yet. Both open it: `create_room` keeps the first.
+            Some(_) if !dir.is_foreign(&raw) => MediaRoute::Local {
+                create: !state.handover.begun(),
+            },
             // Our own stale record won the race window — rare; the next
             // attempt (UI retry / rejoin) prunes it via resolve.
             _ => MediaRoute::Local { create: false },

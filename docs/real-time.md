@@ -271,7 +271,7 @@ sequenceDiagram
 |---|---|---|
 | 3 s a step | `ANSWER_WITHIN`, `media/answer.rs:37`; asked in `Question::answer` (`:131`) | A page waits 10 s for an answer (`stores/ws.ts:949` `waitForMessage`), and a join's first track waits for two steps in a row, its transport's connect and the produce. For a person who is alone in the call both and the way there and back fit. With others there, a consume and a view report can be ahead of them, which is 12 s if the worker answers none of the four: the page's own wait ends first, and it says so in its own words |
 | 120 s for a late answer | `LATE_WITHIN`, `media/answer.rs:46` | A request given up is not taken back, because the worker may still run it: its task waits on, and drops what comes, which closes it. After 120 s the task lets go, or a request that is never answered would keep a transport's ports for the life of the process; what comes even later stays in the worker until its transport or its router closes, and a router for good |
-| 5 s on the bus | `forward_media_cmd`, `media_cluster.rs:232` | A command forwarded to the pod that serves the call waits longer than that pod waits for its worker. At the bus's usual 2 s a live pod with a slow worker was taken for a dead one, and lost its claim on the call. A view report keeps the 2 s: one that is lost costs no claim, and the next one follows |
+| 5 s on the bus | `forward_media_cmd`, `media_cluster.rs:237` | A command forwarded to the pod that serves the call waits longer than that pod waits for its worker. At the bus's usual 2 s a live pod with a slow worker was taken for a dead one, and lost its claim on the call. A view report keeps the 2 s: one that is lost costs no claim, and the next one follows |
 | 5 s for the leave | `LEAVE_WAIT_MS`, `ConferenceView.vue:746` | The Join button waits for the leave of a join that failed, so that a leave that arrives late does not end the next join. Past 5 s the page takes a new socket (`stores/ws.ts:345` `forceRedial`): the server ends the old connection's part of the call at its close, the next join waits for the new connection's id, and the late leave does not name that one. Only while the person is still on that page: from another one they can be joining another call on this socket, or be in a remote-control session signalled over it |
 
 The page ends its wait for the command that `request` names (`stores/conference.ts:487`
@@ -415,6 +415,7 @@ sequenceDiagram
 | Stopping comes first | `media_cluster.rs` `Handover::begun`, read by `claim_missing`, `handle_media_cmd_rpc` and `refresh_media_claims_once` | The pod goes on serving until its process ends: its listener until `shutdown_cleanup` returns, its sockets, its bus and its loops up to 3 s more. A forwarded join, a `call/start`, a join on a socket of its own and the claim refresh each brought a released room back to it, under a claim that then named a dead pod for up to 30 s. So it marks itself as stopping before it releases anything, and none of the four claims a room after that |
 | A join that still reaches it | `handle_media_cmd_rpc`, `forward_media_cmd` | The other pod may have read the claim just before its release. The stopping pod refuses the forwarded join and names no owner; the pod that asked removes that record and serves the join itself. A join that was under way is finished, and its person is told afterwards |
 | The claim, then the word | `hand_over_rooms` | Room by room. A page joins again the moment it is told, and would land on the stopping pod while the claim still names it |
+| Two people told at once | `claim_missing` | Their joins can both read that nobody holds the claim. One wins it, and the other one, which finds this very process as the owner, opens the room as well: `create_room` keeps the first. It used to be answered "Room does not exist" and to wait 10 s for its next try |
 | Who is told | `tell_moved` | Each connection of the room whose socket is on another pod, once. Not those on the pod's own sockets: with the word, their page would join on the socket that is about to end, wait 10 s there for an answer, and join again on the next one. Without it, it is back about 3 s after the socket's end |
 | What the page asks for | `stores/conference.ts` `rejoinOnce` | The media alone, when the call and its session are on the socket the page still has: the room took nothing else with it. `call/start` and `call/join` go to the pod the organisation is pinned to, often the stopping one. It answers 502 for a moment, and a page that waited for them left the call over it. If the join of the media gets no answer, the page sends both and joins once more |
 | A first join on its way | `joinRoom`, `movedWhileJoining` | The page listens for the word from the start of its join. One that comes before the join is done is followed right after it |
@@ -429,10 +430,11 @@ socket ends. The people on the crashed pod's sockets come back by themselves, as
 
 **Tests.** `crates/tests/src/media_handover_tests.rs`: the word and the next join on the pod
 that stays, the order of claim and word as Redis sees it, nobody told twice and nobody on the
-pod's own sockets, a join that reaches the stopping pod, one that was under way, the ways a room
-could come back, 200 rooms, and a Redis that does not answer.
+pod's own sockets, a join that reaches the stopping pod, one that was under way, two people who
+join at once, the ways a room could come back, 200 rooms, and a Redis that does not answer.
 `ui/src/__tests__/stores/conferenceRejoin.spec.ts`: the media alone, the session as well when the
-socket changed, a call that ended meanwhile, a room that is nowhere, and a first join on its way.
+socket changed, a call that ended meanwhile, a room that is nowhere, a person who leaves in that moment, and a
+first join on its way.
 
 ### A call left in progress with nobody in it (#5048)
 
@@ -559,7 +561,7 @@ flowchart LR
 
 | Command | Requires | Checked |
 |---|---|---|
-| `media:join` | What `call/join` checks: a member of the **room's** tenant (read from the room, never from the frame), the room's visibility, and an open call session for **this** connection, or one with no connection id (an older client). A session opened for another socket of the same person does not count | `media_gate.rs:114` `admit_join`, the session by `dao/room.rs:1127` `has_open_call_session`. Before placement (`ws_media.rs:169`), so a refused join claims no room and builds no router, and again on the pod that seats the connection, the owner of a forwarded join (`media_cluster.rs:1126`) |
+| `media:join` | What `call/join` checks: a member of the **room's** tenant (read from the room, never from the frame), the room's visibility, and an open call session for **this** connection, or one with no connection id (an older client). A session opened for another socket of the same person does not count | `media_gate.rs:114` `admit_join`, the session by `dao/room.rs:1127` `has_open_call_session`. Before placement (`ws_media.rs:169`), so a refused join claims no room and builds no router, and again on the pod that seats the connection, the owner of a forwarded join (`media_cluster.rs:1131`) |
 | every other `media:*` | This connection's seat in the room's media, as this user: a participant entry that only an admitted join creates | `media_gate.rs:151` `seat`, by `room_manager.rs:1086` `holds_seat`, in `dispatch_media_local` (`ws_media.rs:281`) on the pod that runs the command, so a forwarded command is checked at the owner, where the seats are |
 
 - The handlers take the gate's proof, a `JoinPass` or a `Seat`, never a bare room, user or
@@ -623,7 +625,7 @@ sequenceDiagram
 
 - The seats close on the pod that holds them (`revoke.rs:355` `withdraw_seats_here`), reached
   over the bus as `media.withdraw_seats` when it is the other pod (`revoke.rs:316`,
-  `media_cluster.rs:1026`). A withdrawal that does not reach that pod (no answer within the
+  `media_cluster.rs:1031`). A withdrawal that does not reach that pod (no answer within the
   bus deadline, or no bus on this pod) is not taken to mean the pod is gone: it may be alive
   and serving the call. It is a warning with the org, the room, the person and the pod
   (`alert = membership_seat_unreached`), conference's hook still answers `Ok` so the hooks
@@ -938,7 +940,7 @@ sequenceDiagram
   seat or its router (`ws_media.rs:500`, `call.rs:63`), and a room that is gone takes an
   empty router with it.
 - **One teardown.** Whatever finds a deleted room's call ends it in `close_room_here`
-  (`media_cluster.rs:515`), the way `call/end` ends a call: every seat's transports,
+  (`media_cluster.rs:520`), the way `call/end` ends a call: every seat's transports,
   producers and consumers close, the router goes and the claim is released. The release
   waits at most `CLAIM_RELEASE_BOUND`, 2 s: a Redis link lost without a reset parks a
   command with no answer, and the people are told all the same, while the record's own
@@ -949,7 +951,7 @@ sequenceDiagram
   member list went too, so the connections to tell come from the call's media, and they are
   told wherever their sockets are (`send_to_connection_routed`).
 - **The other pod.** A delete that reaches the pod not serving the call asks the one serving
-  it over the bus: `media.close_room` with `reason: "room_deleted"` (`media_cluster.rs:437`
+  it over the bus: `media.close_room` with `reason: "room_deleted"` (`media_cluster.rs:442`
   `close_room_everywhere`, handled at `:1042`). The hook awaits one directory read, at most
   one request whose reply waits at most `RPC_DEADLINE`, 2 s
   (`crates/core/src/cluster/bus.rs:42`), a second read and a release when no reply comes,
@@ -964,7 +966,7 @@ sequenceDiagram
   delete answered says how long it took.
 - **The pod serving the call ends it on its own** when no word of the delete reached it: the
   hook failed, its request was lost, or a pod whose code ends no call served the delete. Its
-  reconcile (`end_calls_of_rooms_gone`, `media_cluster.rs:765`), a loop of its own every
+  reconcile (`end_calls_of_rooms_gone`, `media_cluster.rs:770`), a loop of its own every
   `MEDIA_REFRESH_SECS` = 10 s (`:1078`), apart from the claim heartbeat so that neither
   waits for the other, reads the documents of the rooms it serves media for, and a room
   with no document in `MISSES_TO_END` = 2 reads in a row (`:741`) is gone: its call ends
@@ -975,10 +977,10 @@ sequenceDiagram
   still carries `deleted_at` has a document, and its call is left alone. The reconcile runs
   on every pod, whether or not it has a cluster directory.
 - **The delete answers 200 whatever the hook says**, since the room is gone. When the pod
-  serving the call could not be reached (`RoomClose::NotReached`, `media_cluster.rs:417`),
+  serving the call could not be reached (`RoomClose::NotReached`, `media_cluster.rs:422`),
   the hook fails, the delete logs it as an error with the org and the room, and that pod
   ends the call itself as above. When no reply comes in time, the claim is read again
-  (`media_cluster.rs:474`): a claim gone with the media means that pod closed the call and
+  (`media_cluster.rs:479`): a claim gone with the media means that pod closed the call and
   answered late, and nothing failed (`RoomClose::Owner` with no seats); a claim that still
   names it, as a crashed pod's does until its record runs out, is pruned and stays a
   failure. Every holder of `room_removed` runs even when one before it fails

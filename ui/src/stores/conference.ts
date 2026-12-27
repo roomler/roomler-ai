@@ -1046,6 +1046,7 @@ export const useConferenceStore = defineStore('conference', () => {
 
     const { useRoomStore } = await import('./rooms')
     const rooms = useRoomStore()
+    if (left()) return false
     let session = mediaAlone
     let mine: msTypes.Transport | null = null
     // The person left (or the server ended the call) while this ran: undo
