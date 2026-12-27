@@ -94,7 +94,7 @@ engineering lives:
 1. It reads the list of releases from `roomler.ai`, whichever server the device is enrolled with, and downloads the package from GitHub. An allow-list needs [these hosts](/docs/reference/ports-and-firewall/#allow-listing-by-hostname).
 2. It verifies the **publisher signature**: Authenticode on Windows, GPG against a key pinned inside the binary on Linux and macOS.
 3. It checks that the version **inside** the signed artifact matches what the manifest claimed — so a tampered manifest cannot point a "new" release at a genuinely-signed older build.
-4. It installs, restarts, and **rolls back** if the new version crash-loops.
+4. It installs and restarts. If the new version crashes three times within 10 minutes, a Linux or macOS device goes back to the last version that ran well there. A Windows device stays on the new version until the next release, because the installer refuses an older version over a newer one.
 :::
 
 :::warning A checksum alone would prove nothing here

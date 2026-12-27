@@ -25,7 +25,7 @@ accordingly.
 1. **The signature is valid** — Authenticode on Windows; GPG against a key **pinned inside the binary** on Linux and macOS.
 2. **The publisher is us** — the signer must name **G ROX LTD**.
 3. **The artifact's own version matches what the release claimed.**
-4. Only then does it install — and it **rolls back** if the new version crash-loops.
+4. Only then does it install. If the new version crash-loops, a Linux or macOS device goes back to the last version that ran well there; a Windows device stays on it until the next release.
 :::
 
 Each of those exists because of a specific attack, and each is worth
