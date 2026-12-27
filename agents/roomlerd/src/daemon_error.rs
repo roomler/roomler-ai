@@ -142,10 +142,10 @@ impl std::error::Error for ConfigDoesNotLoad {}
 
 /// #4023 — a worker's crash record for the error its `run` ended with. `record`
 /// writes it, with the summary it always had (`worker exit: ` and the whole
-/// chain), for every error but [`NoConfig`], even under a context. That one is
-/// the device's state and not a crash: one line says why, and nothing is
-/// recorded. The exit code is the caller's and stays what it was. On Windows
-/// `record` is the crash recorder (`app.rs`, `record_worker_exit_failure`).
+/// chain), for every error but [`NoConfig`], [`MachineHeld`], [`ConfigInUse`] and
+/// [`InstallInFlight`], even under a context. Those are the device's state and not
+/// a crash: one line says why, and nothing is recorded. The exit code stays. On
+/// Windows `record` is the crash recorder (`app.rs`, `record_worker_exit_failure`).
 pub fn record_worker_exit(err: &anyhow::Error, record: impl FnOnce(&str)) {
     if let Some(no_config) = err.downcast_ref::<NoConfig>() {
         tracing::info!(
@@ -162,7 +162,7 @@ pub fn record_worker_exit(err: &anyhow::Error, record: impl FnOnce(&str)) {
         );
         return;
     }
-    if err.downcast_ref::<ConfigInUse>().is_some() {
+    if err.is::<ConfigInUse>() || err.is::<InstallInFlight>() {
         tracing::info!(error = %format!("{err:#}"), "worker exit: no crash record is written");
         return;
     }
@@ -536,7 +536,7 @@ mod tests {
 
 #[cfg(test)]
 mod worker_exit_tests {
-    use super::{NoConfig, record_worker_exit};
+    use super::{InstallInFlight, NoConfig, record_worker_exit};
     use std::path::Path;
 
     /// What `f` logs, as the daemon's log file writes it.
@@ -596,6 +596,27 @@ mod worker_exit_tests {
                 format!("worker exit: {}", NoConfig::at(path)),
             ]
         );
+    }
+
+    /// #5373 — the per-user task's daemon that leaves for an install in flight is no
+    /// crash: one line says why it leaves, and no record is written, under a context
+    /// too. An error that only says the same words still has its record.
+    #[test]
+    fn a_daemon_that_leaves_for_an_install_records_no_crash() {
+        let mut written: Vec<String> = Vec::new();
+        let bare = anyhow::Error::from(InstallInFlight);
+        let under_a_context = anyhow::Error::from(InstallInFlight).context("starting the daemon");
+        for err in [bare, under_a_context] {
+            let log = logged(|| record_worker_exit(&err, |s| written.push(s.to_owned())));
+            assert!(written.is_empty(), "{written:?}");
+            assert_eq!(log.lines().count(), 1, "{log}");
+            assert!(log.contains("no crash record is written"), "{log}");
+            assert!(log.contains("an install of Roomler is running"), "{log}");
+        }
+
+        let same_words = anyhow::anyhow!("{InstallInFlight}");
+        record_worker_exit(&same_words, |s| written.push(s.to_owned()));
+        assert_eq!(written, [format!("worker exit: {InstallInFlight}")]);
     }
 }
 
