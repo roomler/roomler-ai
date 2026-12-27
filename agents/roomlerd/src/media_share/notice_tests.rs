@@ -8,6 +8,9 @@
 //! the companion's "Being viewed" banner comes up as soon as one row of it is
 //! not `asking` (`wants_banner` in `agents/roomler-desktop/src/main.rs`).
 
+// The guard only serializes the registry tests, as in `tests`.
+#![allow(clippy::await_holding_lock)]
+
 use super::tests::sink;
 use super::*;
 use crate::capture::{CaptureArm, OnOpenWait, OpenWait, WaitFor};
@@ -136,6 +139,7 @@ impl Viewer {
     }
 
     /// Whether its page hears a message of this type within a second.
+    #[cfg(all(target_os = "linux", feature = "portal-capture"))]
     async fn hears(&mut self, wanted: &str) -> bool {
         let (_, heard) = self.heard.as_mut().expect("it listens");
         let until = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -371,25 +375,21 @@ async fn another_wait_or_a_refusal_ends_the_mark() {
     let (first, second) = (device.connects("first"), device.connects("second"));
     let owner = Pipeline::register(key, first.id);
     let follower = second.joins(key);
-    let ends: [(&str, fn(&Pipeline)); 2] = [
-        ("the screen is locked now", |owner| {
-            owner.tell_waiting(OpenWait {
-                why: WaitFor::Unlock,
-                ..DIALOG
-            });
-        }),
-        ("no capture", |owner| {
+    for refused in [false, true] {
+        owner.tell_waiting(DIALOG);
+        assert_eq!(device.asking(), ["second"], "refused: {refused}");
+        if refused {
             owner.tell_unavailable(&crate::capture::CaptureUnavailable::new(
                 crate::capture::CaptureUnavailableCode::NoDisplay,
                 "no desktop session",
             ));
-        }),
-    ];
-    for (how, end) in ends {
-        owner.tell_waiting(DIALOG);
-        assert_eq!(device.asking(), ["second"], "{how}");
-        end(&owner);
-        assert_eq!(device.asking(), NOBODY, "{how}");
+        } else {
+            owner.tell_waiting(OpenWait {
+                why: WaitFor::Unlock,
+                ..DIALOG
+            });
+        }
+        assert_eq!(device.asking(), NOBODY, "refused: {refused}");
     }
     drop((follower, owner));
 }
