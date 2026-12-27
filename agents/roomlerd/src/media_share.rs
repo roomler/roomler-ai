@@ -5643,6 +5643,9 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod notice_tests;
+
 /// FR-167 R8 part 1 (#5008, M6) — the kept FR-80 notice, for the encode
 /// stage's shell tests.
 #[cfg(all(test, any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
