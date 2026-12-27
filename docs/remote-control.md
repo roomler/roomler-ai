@@ -1219,9 +1219,9 @@ flowchart TD
     W --> B["rc:agent.hello, and each rc:agent.heartbeat<br/>on which the word changed"]
     B --> C[("the server keeps it<br/>with the device's caps")]
     C --> Q{"ROOMLER__RC__GUI_WORKER_READ"}
-    Q -- "off, the default" --> N["no answer carries the word,<br/>and ?gui_worker= is a 400"]
-    Q -- "on, as in production" --> R["the device list: the row's word,<br/>and the ?gui_worker= filter"]
-    Q -- "on, as in production" --> O["gui_workers in the org's<br/>and the platform's overview"]
+    Q -- "off" --> N["no answer carries the word,<br/>and ?gui_worker= is a 400"]
+    Q -- "on, the default" --> R["the device list: the row's word,<br/>and the ?gui_worker= filter"]
+    Q -- "on, the default" --> O["gui_workers in the org's<br/>and the platform's overview"]
     R --> P{"a Mac that is online<br/>and says not-attached?"}
     P -- "yes" --> H["the chip:<br/>screen worker not attached: why"]
     P -- "no" --> E["no chip"]
@@ -1307,8 +1307,8 @@ The heartbeat's caps line logs the word as `gui_worker`
 
 ⚠️ **The word is a claim by the host, like `desktop`.** No session decision,
 consent check, permission or ACL reads it. The server reads it only while
-`ROOMLER__RC__GUI_WORKER_READ` is on (FR-157 P2). It is off by default, and on in
-production since 2026-12-26. An older server drops the key.
+`ROOMLER__RC__GUI_WORKER_READ` is on (FR-157 P2): by default since the release after
+0.4.262, in production since 2026-12-26. An older server drops the key.
 
 **Read in the field** on 0.4.262 (2026-12-27, two lab Macs, both virtual
 machines), from the server's device list and the page:
