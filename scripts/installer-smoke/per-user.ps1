@@ -61,8 +61,6 @@ function New-FailingBuild([string]$version, [string]$name) {
   New-Build $version $name @("UPDATE ``CustomAction`` SET ``Type``=$($type -band -bnot 64), ``Target``='no-such-verb' WHERE ``Action``='RegisterAutostart'")
 }
 
-# This script's own account, for the cells that need a daemon.
-function Get-Me { [pscustomobject]@{ Name = $env:USERNAME; Password = $null; Sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } }
 $see = @'
 $d = "$env:LOCALAPPDATA\Programs\Roomler"
 $exe = "$d\roomlerd.exe"
@@ -177,3 +175,80 @@ function Update($who, [string]$label, [string]$msi, [string]$sum) {
 }
 function Uninstall($who, [string]$label, [string]$msi) { Test-Gone $label (Invoke-TheirMsi $who $label '/x' $msi '') }
 function Get-State($who, [string]$label) { Invoke-Person $who $label '' }
+
+# An older version that an update could not remove: its package is gone from this
+# computer (docs/installation.md, "When a per-user upgrade fails"). Hands back what
+# brings it back.
+function Hide-Package($who, [string]$msi) {
+  $version = Get-MsiValue $msi "SELECT ``Value`` FROM ``Property`` WHERE ``Property``='ProductVersion'"
+  $cached = Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\$($who.Sid)\Products" |
+    ForEach-Object { Get-ItemProperty "$($_.PSPath)\InstallProperties" -ErrorAction SilentlyContinue } | Where-Object DisplayVersion -eq $version | ForEach-Object LocalPackage
+  if (-not $cached) { throw "no package of $version is kept for $($who.Name)" }
+  foreach ($file in $cached, $msi) { Move-Item -LiteralPath $file -Destination "$file.away" }
+  $cached, $msi
+}
+function Show-Package([string[]]$files) { foreach ($file in $files) { Move-Item -LiteralPath "$file.away" -Destination $file } }
+# A copy of a published package for one cell, which may take it away.
+function Copy-Package([string]$msi) {
+  $path = "$share\cell-$script:cell-$(Split-Path $msi -Leaf)"
+  Copy-Item -LiteralPath $msi -Destination $path
+  $path
+}
+# The update with an older version that stays registered: what the cells behind it need.
+function Update-KeepingOlder($who, [string]$label, [string]$old, [string]$msi, [string]$sum) {
+  $files = Hide-Package $who $old
+  $state = Update $who $label $msi $sum
+  if (@($state.Records.Versions).Count -lt 2) { throw "${label}: the older version did not stay registered, so this cell proves nothing" }
+  $files
+}
+
+# --- a running daemon, on this script's own account ---
+# Nothing answers on this port, so the daemon retries and stays up, and it looks for no
+# release.
+$me = [pscustomobject]@{ Name = $env:USERNAME; Password = $null; Sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+$folder = "$env:LOCALAPPDATA\Programs\Roomler"
+$config = Join-Path $env:APPDATA 'roomler\roomler\config'
+$env:ROOMLERD_AUTO_UPDATE = '0'
+[Environment]::SetEnvironmentVariable('ROOMLERD_AUTO_UPDATE', '0', 'Machine')
+function Get-Daemon { @(Get-CimInstance Win32_Process -Filter "Name='roomlerd.exe'" -OperationTimeoutSec 60 | Where-Object { $_.ExecutablePath -like "$folder\*" -and $_.CommandLine -match ' run( |$)' }) }
+$logs = "$env:LOCALAPPDATA\roomler\roomler\data\logs"
+function Start-Daemon([string]$label, [switch]$Ephemeral) {
+  New-Item -ItemType Directory -Force -Path $config | Out-Null
+  $none = "0" * 24
+  @('server_url = "http://localhost:9"', 'agent_token = "smoke"', "agent_id = `"$none`"", "tenant_id = `"$none`"",
+    'machine_id = "smoke"', 'machine_name = "smoke"', "ephemeral = $("$Ephemeral".ToLowerInvariant())") | Set-Content -Encoding ascii -Path (Join-Path $config 'config.toml')
+  Start-Process -FilePath "$folder\roomlerdw.exe" -ArgumentList 'run', '--supervisor', 'task'
+  Start-Sleep -Seconds 45
+  $up = @(Get-Daemon)
+  if ($up.Count -ne 1) { throw "${label}: want one daemon, found $($up.Count): this cell proves nothing" }
+  $up[0]
+}
+# The daemon after a run of the installer: $old is gone within 30 s, and one new daemon is
+# up within 150 s. A number alone is not $old: Windows gives it to the next process.
+function Test-Daemon([string]$label, $old) {
+  $clock = [Diagnostics.Stopwatch]::StartNew(); $left = $null
+  do {
+    $still = Get-CimInstance Win32_Process -Filter "ProcessId=$($old.ProcessId)" -OperationTimeoutSec 60 | Where-Object CreationDate -eq $old.CreationDate
+    if (-not $still -and $null -eq $left) { $left = [int]$clock.Elapsed.TotalSeconds }
+    $up = @(Get-Daemon | Where-Object CreationDate -ne $old.CreationDate)
+    if ($up -and $null -ne $left) { break }
+    Start-Sleep -Seconds 3
+  } while ($clock.Elapsed.TotalSeconds -lt 150)
+  $took = [int]$clock.Elapsed.TotalSeconds
+  $task = Get-ScheduledTask -TaskName "Roomler-$($me.Sid)" -ErrorAction SilentlyContinue | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue
+  Write-Host "${label}: the old daemon left after $(if ($null -eq $left) { 'more than 150' } else { $left }) s, $($up.Count) new one(s) after $took s; the task last ran $($task.LastRunTime), result $($task.LastTaskResult), next $($task.NextRunTime)"
+  if ($null -eq $left -or $left -gt 30) { Add-Wrong "${label}: the old daemon runs on" }
+  if ($up.Count -ne 1) { Add-Wrong "${label}: want one new daemon, found $($up.Count)" }
+}
+# What an ephemeral device's daemon said of itself when it was stopped: it stays, or it
+# asked the server to remove it (nothing answers here, so that fails).
+function Get-LastWord($daemon) {
+  $said = Get-ChildItem $logs -File -ErrorAction SilentlyContinue | Where-Object LastWriteTime -ge $daemon.CreationDate |
+    Select-String -SimpleMatch 'ephemeral device NOT unenrolling', 'ephemeral device unenrolled itself', 'ephemeral self-unenroll failed'
+  if ($said | Where-Object Line -match 'unenrolled itself|self-unenroll failed') { 'leaves' } elseif ($said) { 'stays' } else { 'nothing' }
+}
+function Remove-Daemon([string]$label, [string]$msi) {
+  $null = Invoke-TheirMsi $me $label '/x' $msi ''
+  Get-Process roomlerd, roomlerdw, roomler-desktop -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $config, $logs -Recurse -Force -ErrorAction SilentlyContinue
+}

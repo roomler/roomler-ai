@@ -1602,6 +1602,17 @@ flowchart LR
   that is installed: it is one folder. Measured with a trial package that had only new ones.
 - `install_detect::upgrade_codes`'s tests hold the sixteen Guids and what is in each component.
 
+**The older version's removal stops the daemon.** It runs the older package's own steps, which stop the
+account's daemon and delete its one task. The installed version keeps its files, but its daemon is down
+and does not come back at the next sign-in, and an ephemeral device removes itself.
+
+- `roomlerd sweep-old-versions` puts that right itself (`agents/roomlerd/src/version_sweep.rs`): it records
+  an upgrade before each removal, so an ephemeral device stays, and registers the task again afterwards,
+  which starts the daemon within a minute. Where it cannot write that record, it leaves the older version
+  and says so. An ephemeral device that is stopped for good within ten minutes of it is left to the
+  server's cleanup.
+- After a removal by hand (`msiexec /x`), run `roomlerd service install`.
+
 **Two accounts on one version.** `InstallExecute` is in the package only in an update.
 
 **Which package has to have it.** An uninstall runs the table of the version that is installed, and an

@@ -22,32 +22,6 @@ $branch = $Build
 $issue = '#5348, one package for more than one account'
 . "$PSScriptRoot\per-user.ps1"
 
-# An older version that an update could not remove: its package is gone from this
-# computer (docs/installation.md, "When a per-user upgrade fails"). Hands back what
-# brings it back.
-function Hide-Package($who, [string]$msi) {
-  $version = Get-MsiValue $msi "SELECT ``Value`` FROM ``Property`` WHERE ``Property``='ProductVersion'"
-  $cached = Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\$($who.Sid)\Products" |
-    ForEach-Object { Get-ItemProperty "$($_.PSPath)\InstallProperties" } | Where-Object DisplayVersion -eq $version | ForEach-Object LocalPackage
-  if (-not $cached) { throw "no package of $version is kept for $($who.Name)" }
-  foreach ($file in $cached, $msi) { Move-Item -LiteralPath $file -Destination "$file.away" }
-  $cached, $msi
-}
-function Show-Package([string[]]$files) { foreach ($file in $files) { Move-Item -LiteralPath "$file.away" -Destination $file } }
-# A copy of a published package for one cell, which may take it away.
-function Copy-Package([string]$msi) {
-  $path = "$share\cell-$script:cell-$(Split-Path $msi -Leaf)"
-  Copy-Item -LiteralPath $msi -Destination $path
-  $path
-}
-# The update with an older version that stays registered: what the cells behind it need.
-function Update-KeepingOlder($who, [string]$label, [string]$old, [string]$msi, [string]$sum) {
-  $files = Hide-Package $who $old
-  $state = Update $who $label $msi $sum
-  if ($state.Records.Users -lt 2) { throw "${label}: the older version did not stay registered, so this cell proves nothing" }
-  $files
-}
-
 $policyWas = Enable-UserInstalls
 Disable-RestartManager
 $p261 = Save-Published '0.4.261'
@@ -94,7 +68,7 @@ try {
     Show-Package (Update-KeepingOlder $one 'sweep-2-update' $old $new $sums[$new])
     $state = Invoke-Person $one 'sweep-3-older-out' '& "$env:LOCALAPPDATA\Programs\Roomler\roomlerd.exe" sweep-old-versions --flavour peruser; "EXIT $LASTEXITCODE"'
     if ($state.Records.Versions -contains '0.4.261') { throw 'sweep-3-older-out: 0.4.261 is still registered: this cell proves nothing' }
-    Test-Whole 'sweep-3-older-out' $state $sums[$new] -NoTask
+    Test-Whole 'sweep-3-older-out' $state $sums[$new]
     Uninstall $one 'sweep-4-uninstall' $new
   }
 
@@ -171,35 +145,37 @@ try {
     Write-Host "READ after a failed update, the next one and its uninstall: exit $($state.Exit), folder $($state.Folder), PATH $(@($state.Path).Count), shortcut $($state.Shortcut), registered '$($state.Records.Versions -join ', ')'"
   }
 
-  # A running daemon, on this script's own account. Nothing answers on this port, so the
-  # daemon retries and stays up, and it looks for no release.
-  $me = Get-Me
-  $folder = "$env:LOCALAPPDATA\Programs\Roomler"
-  $config = Join-Path $env:APPDATA 'roomler\roomler\config'
-  $env:ROOMLERD_AUTO_UPDATE = '0'
-  [Environment]::SetEnvironmentVariable('ROOMLERD_AUTO_UPDATE', '0', 'Machine')
-  function Get-Daemon { @(Get-CimInstance Win32_Process -Filter "Name='roomlerd.exe'" -OperationTimeoutSec 60 | Where-Object { $_.ExecutablePath -like "$folder\*" -and $_.CommandLine -match ' run( |$)' }) }
-  function Start-Daemon([string]$label) {
-    New-Item -ItemType Directory -Force -Path $config | Out-Null
-    $none = "0" * 24
-    @('server_url = "http://localhost:9"', 'agent_token = "smoke"', "agent_id = `"$none`"", "tenant_id = `"$none`"",
-      'machine_id = "smoke"', 'machine_name = "smoke"') | Set-Content -Encoding ascii -Path (Join-Path $config 'config.toml')
-    Start-Process -FilePath "$folder\roomlerdw.exe" -ArgumentList 'run', '--supervisor', 'task'
-    Start-Sleep -Seconds 45
-    $up = @(Get-Daemon)
-    if ($up.Count -ne 1) { throw "${label}: want one daemon, found $($up.Count): this cell proves nothing" }
-    $up[0]
+  # On this script's own account.
+  # The device is ephemeral: it removes itself when its daemon is stopped, except in an
+  # update. The record of one that the update just before left would answer for the removal.
+  function Start-KeepingOlder([string]$label) {
+    $old = Copy-Package $p261
+    Install-First $me "$label-1-published" $old $sums[$p261]
+    Show-Package (Update-KeepingOlder $me "$label-2-update" $old $new $sums[$new])
+    $was = Start-Daemon "$label-3" -Ephemeral
+    Remove-Item -LiteralPath "$logs\update-attempt" -ErrorAction SilentlyContinue
+    $old, $was
   }
-  # The daemon after a run of the installer: not $old, and up within 150 s.
-  function Test-Daemon([string]$label, $old) {
-    if (Get-Process -Id $old.ProcessId -ErrorAction SilentlyContinue | Where-Object ProcessName -eq 'roomlerd') { Add-Wrong "${label}: the old daemon runs on" }
-    $clock = [Diagnostics.Stopwatch]::StartNew()
-    do { $up = @(Get-Daemon | Where-Object ProcessId -ne $old.ProcessId); if ($up) { break }; Start-Sleep -Seconds 3 } while ($clock.Elapsed.TotalSeconds -lt 150)
-    $task = Get-ScheduledTask -TaskName "Roomler-$($me.Sid)" -ErrorAction SilentlyContinue | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue
-    Write-Host "${label}: $($up.Count) daemon(s) after $([int]$clock.Elapsed.TotalSeconds) s; the task last ran $($task.LastRunTime), result $($task.LastTaskResult), next $($task.NextRunTime)"
-    if ($up.Count -ne 1) { Add-Wrong "${label}: want one new daemon, found $($up.Count)" }
+  Invoke-Cell 'sweep-old-versions over a running daemon' {
+    $old, $was = Start-KeepingOlder 'keeps'
+    $state = Invoke-Person $me 'keeps-4-older-out' '& "$env:LOCALAPPDATA\Programs\Roomler\roomlerd.exe" sweep-old-versions; "EXIT $LASTEXITCODE"'
+    if ($state.Records.Versions -contains '0.4.261') { throw 'keeps-4-older-out: 0.4.261 is still registered: this cell proves nothing' }
+    Test-Whole 'keeps-4-older-out' $state $sums[$new]
+    Test-Daemon 'keeps-4-older-out' $was
+    $word = Get-LastWord $was
+    if ($word -ne 'stays') { Add-Wrong "keeps-4-older-out: want an ephemeral device that stays, its daemon said: $word" }
   }
-  function Stop-Everything { Get-Process roomlerd, roomlerdw, roomler-desktop -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
+  Remove-Daemon 'keeps-5-out' $new
+  # The control: the published package's own steps, with nothing of this build before them.
+  Invoke-Cell 'the older version removed by hand, over a running daemon' {
+    $old, $was = Start-KeepingOlder 'hand'
+    $state = Invoke-TheirMsi $me 'hand-4-older-out' '/x' $old ''
+    Test-Whole 'hand-4-older-out' $state $sums[$new] -NoTask
+    $word = Get-LastWord $was
+    if ($word -ne 'leaves') { throw "hand-4-older-out: want an ephemeral device that leaves, its daemon said: $word. The cell before proves nothing" }
+    if (Get-Daemon) { throw 'hand-4-older-out: a daemon runs, so docs/installation.md says too much' }
+  }
+  Remove-Daemon 'hand-5-out' $new
   foreach ($from in $p262, $new) {
     $to = if ($from -eq $new) { $later } else { $new }
     $name = "daemon-$([IO.Path]::GetFileNameWithoutExtension($from))"
@@ -219,9 +195,7 @@ try {
       Test-Whole "$name-5-fails" $state $sums[$to]
       Test-Daemon "$name-5-fails" $old
     }
-    $null = Invoke-TheirMsi $me "$name-6-out" '/x' $to ''
-    Stop-Everything
-    Remove-Item -LiteralPath $config -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Daemon "$name-6-out" $to
   }
 } finally {
   Restore-UserInstalls $policyWas
