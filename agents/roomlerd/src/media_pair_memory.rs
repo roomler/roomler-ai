@@ -92,6 +92,19 @@ impl PairFacts {
         all.get(&session_id).and_then(Weak::upgrade)
     }
 
+    /// #5337 — whether two live sessions may be of one viewer: they have one
+    /// name, and are not known to be two users. `false` while a name is not
+    /// known. Two people of one name can read as one until both users are.
+    pub fn one_viewer(a: ObjectId, b: ObjectId) -> bool {
+        let (Some(a), Some(b)) = (Self::of(a), Self::of(b)) else {
+            return false;
+        };
+        let users = (a.user.get(), b.user.get());
+        a.name.get().is_some_and(|name| !name.is_empty())
+            && a.name.get() == b.name.get()
+            && !matches!(users, (Some(a), Some(b)) if a != b)
+    }
+
     /// The controlling user, from `rc:request`. Set once.
     pub fn set_user(&self, user: ObjectId) {
         let _ = self.user.set(user.to_hex());
@@ -764,6 +777,38 @@ mod tests {
         drop(found);
         drop(facts);
         assert!(PairFacts::of(id).is_none());
+    }
+
+    /// #5337 — two sessions read as one viewer's by their name, unless their users
+    /// are known to be two; a name that is not known, or empty, reads as nobody's.
+    #[test]
+    fn two_sessions_of_one_name_are_one_viewers_unless_their_users_differ() {
+        let ids = [(); 4].map(|()| ObjectId::new());
+        let [first, again, other, unnamed] = ids;
+        let facts = [
+            PairFacts::named(first, "One person"),
+            PairFacts::named(again, "One person"),
+            PairFacts::named(other, "Another"),
+            PairFacts::register(unnamed),
+        ];
+        assert!(PairFacts::one_viewer(first, again), "no user is known yet");
+        assert!(!PairFacts::one_viewer(first, other));
+        for nobody in [unnamed, ObjectId::new()] {
+            assert!(!PairFacts::one_viewer(first, nobody));
+            assert!(!PairFacts::one_viewer(nobody, nobody));
+        }
+        let user = ObjectId::parse_str(USER).unwrap();
+        facts[0].set_user(user);
+        assert!(PairFacts::one_viewer(first, again), "one user is known");
+        facts[1].set_user(user);
+        assert!(PairFacts::one_viewer(first, again));
+        let third = ObjectId::new();
+        let its = PairFacts::named(third, "One person");
+        its.set_user(ObjectId::new());
+        assert!(!PairFacts::one_viewer(first, third), "two people, one name");
+        let empty = [ObjectId::new(), ObjectId::new()];
+        let _empty = empty.map(|id| PairFacts::named(id, ""));
+        assert!(!PairFacts::one_viewer(empty[0], empty[1]));
     }
 
     /// Today's tag is formed from the overlay's answer exactly as the pump

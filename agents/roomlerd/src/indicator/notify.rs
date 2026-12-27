@@ -921,8 +921,7 @@ mod parent {
     }
 
     /// FR-93 P6g — what the person at the screen does with the notification of
-    /// `session`. **Disconnect** ends that session and no other: each viewer has
-    /// a notification of their own (#5337). A close is noted in `closed`.
+    /// `session`: **Disconnect** ends it, and a close is noted in `closed`.
     fn answer_of_the_viewed(
         session: ObjectId,
         registry: crate::rc_sessions::RcSessionRegistry,
@@ -999,10 +998,11 @@ mod parent {
         with_viewings(|v| v.remove(session));
     }
 
-    /// Two viewers, and a notification for each. The session helper is stood in
-    /// by `sh`: its notification is a file, up until its stdin closes.
+    /// Each session that sees the picture has its own notice on the screen. The
+    /// session helper is stood in by `sh`: its notification is a file, up until
+    /// its stdin closes.
     #[cfg(test)]
-    mod two_viewers_tests {
+    mod viewed_tests {
         use super::*;
         use crate::rc_sessions::{RcSessionRegistry, Via};
         use std::path::{Path, PathBuf};
@@ -1047,10 +1047,9 @@ mod parent {
             false
         }
 
-        /// Each notification's Disconnect ends the session it is about, and
-        /// the other viewer goes on.
+        /// Disconnect ends the session that the notification is about.
         #[test]
-        fn each_disconnect_ends_the_session_of_its_own_notification() {
+        fn disconnect_ends_the_session_of_its_notification() {
             let (registry, [first, second], mut orders) = registry();
             let closed = || Arc::new(AtomicBool::new(false));
             let mut on_first = answer_of_the_viewed(first, registry.clone(), closed());
@@ -1058,18 +1057,16 @@ mod parent {
             let press = Said::Action(DISCONNECT.to_string());
             on_second(&press);
             assert_eq!(orders.try_recv().ok(), Some((second, Via::Notification)));
-            assert!(orders.try_recv().is_err(), "the first viewer goes on");
+            assert!(orders.try_recv().is_err());
             on_first(&press);
             assert_eq!(orders.try_recv().ok(), Some((first, Via::Notification)));
             assert!(orders.try_recv().is_err());
         }
 
-        /// The first viewer's session ends, and its notification goes with it.
-        /// The second one's stays up, also when their session takes the pump
-        /// over and says again that it is viewing: there is no second one. It
-        /// goes with their own session.
+        /// A notification goes with its session, and said again it stays the one
+        /// that is up.
         #[test]
-        fn who_stays_keeps_their_notification_when_the_other_leaves() {
+        fn a_notification_goes_with_its_session() {
             let (registry, [first, second], _orders) = registry();
             let dir = tempfile::tempdir().expect("a folder");
             let (of_first, of_second) = (
@@ -1077,14 +1074,14 @@ mod parent {
                 put_up_for(second, dir.path()),
             );
             viewing_ended(&first);
-            assert!(soon(|| !of_first.exists()), "the one who left");
+            assert!(soon(|| !of_first.exists()));
             viewing(second, registry);
             assert!(
                 with_viewings(|v| matches!(v.get(&second), Some(Viewing::Live(_)))),
                 "the one that is up stands for this session"
             );
             std::thread::sleep(Duration::from_millis(200));
-            assert!(of_second.exists(), "the one who stays");
+            assert!(of_second.exists());
             viewing_ended(&second);
             assert!(soon(|| !of_second.exists()));
         }

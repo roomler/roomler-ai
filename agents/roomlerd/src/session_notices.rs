@@ -13,8 +13,7 @@
 //!   viewed" banner stays away until it is answered;
 //! - how far the session's input reaches (`rc:input-reach`, FR-93 P1), and what
 //!   its viewer was told of it last, so nobody is told the same twice;
-//! - the notice at the screen that this session is viewing, with its own
-//!   Disconnect (FR-93 P6g).
+//! - its own notice on the screen (FR-93 P6g).
 //!
 //! Both data-channel dispatchers in `peer.rs` make a session's
 //! [`SessionNotices`] before it joins a pipeline or owns one, and hold it for as
@@ -38,8 +37,9 @@ type ControlDc = Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>;
 /// The sessions whose media task runs. Weak: only the dispatcher keeps one.
 ///
 /// ⚠️ Lock order: a pipeline's lock, then this one, then a session's [`Told`],
-/// then the list of the `asking` marks. Nothing here waits, sends or calls out
-/// while it holds one of them.
+/// then the list of the `asking` marks. Nothing here waits, sends or asks the
+/// desktop while it holds one of them. The one thing it starts under a `Told` is
+/// the task that sends an answer, so that a newer answer finds it to stop.
 static LIVE: LazyLock<Mutex<HashMap<ObjectId, Weak<State>>>> = LazyLock::new(Mutex::default);
 
 /// One session's notices, held by its dispatcher. Its drop is the end of the
@@ -190,39 +190,46 @@ pub(crate) fn input_reaches(session: ObjectId, reach: &InputReach) {
     if told.ended || told.reach.as_ref() == Some(reach) {
         return;
     }
+    told.reach = Some(reach.clone());
+    let sending = tokio::spawn(send(
+        Arc::downgrade(&state),
+        state.control_dc.clone(),
+        state.sends_for,
+        reach.clone(),
+    ));
+    // An older answer still on its way would come after this one.
+    if let Some(older) = told.sending.replace(sending.abort_handle()) {
+        older.abort();
+    }
+    drop(told);
     warn!(
         session_id = %session,
         reach = reach.reach.wire(),
         reason = %reach.reason,
         "input: this session's input will not reach the whole desktop; telling the controller"
     );
-    told.reach = Some(reach.clone());
-    let (reach, control_dc) = (reach.clone(), state.control_dc.clone());
-    let sends_for = state.sends_for;
-    let session = Arc::downgrade(&state);
-    let sending = tokio::spawn(async move {
-        let sent = crate::peer::send_control_notice(
-            &control_dc,
-            &crate::input::reach::payload(&reach),
-            Duration::from_millis(500),
-            sends_for,
-            Duration::from_secs(2),
-        )
-        .await;
-        if sent {
-            return;
+}
+
+/// Sends the session's viewer this answer, again until the control channel
+/// takes it, for `sends_for` at the most.
+async fn send(session: Weak<State>, control_dc: ControlDc, sends_for: Duration, reach: InputReach) {
+    let sent = crate::peer::send_control_notice(
+        &control_dc,
+        &crate::input::reach::payload(&reach),
+        Duration::from_millis(500),
+        sends_for,
+        Duration::from_secs(2),
+    )
+    .await;
+    if sent {
+        return;
+    }
+    // Not told after all: the next pipeline this session is on may.
+    if let Some(state) = session.upgrade() {
+        warn!(session_id = %state.session, "input-reach notice never reached the controller");
+        let mut told = state.told();
+        if told.reach.as_ref() == Some(&reach) {
+            told.reach = None;
         }
-        // Not told after all: the next pipeline this session is on may.
-        if let Some(state) = session.upgrade() {
-            warn!(session_id = %state.session, "input-reach notice never reached the controller");
-            let mut told = state.told();
-            if told.reach.as_ref() == Some(&reach) {
-                told.reach = None;
-            }
-        }
-    });
-    // An older answer still on its way would come after this one.
-    if let Some(older) = told.sending.replace(sending.abort_handle()) {
-        older.abort();
     }
 }
