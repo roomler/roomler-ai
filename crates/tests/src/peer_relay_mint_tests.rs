@@ -217,22 +217,23 @@ async fn wait_mint_row(app: &TestApp, seeded: &SeededTenant) -> Value {
 }
 
 /// Three nodes on one tenant: `a` asks, `b` is the peer, `r` may relay.
-struct Rig {
-    app: TestApp,
+pub(crate) struct Rig {
+    pub(crate) app: TestApp,
     seeded: SeededTenant,
-    a: Ws,
-    b: Ws,
-    r: Ws,
-    a_node: String,
-    b_node: String,
+    pub(crate) a: Ws,
+    pub(crate) b: Ws,
+    pub(crate) r: Ws,
+    pub(crate) a_node: String,
+    pub(crate) b_node: String,
     r_node: String,
     r_agent: String,
+    pub(crate) a_token: String,
 }
 
 impl Rig {
     /// `relay_rpc` = whether the relay's hello advertises `relay-server`;
     /// `a_primary` = what `a`'s join says about its org.
-    async fn up(slug: &str, relay_rpc: bool, a_primary: Option<bool>) -> Self {
+    pub(crate) async fn up(slug: &str, relay_rpc: bool, a_primary: Option<bool>) -> Self {
         let app = TestApp::spawn().await;
         let seeded = app.seed_tenant(slug).await;
         let (a_agent, a_tok) = enroll(&app, &seeded, &format!("{slug}-a")).await;
@@ -261,11 +262,12 @@ impl Rig {
             b_node,
             r_node,
             r_agent,
+            a_token: a_tok,
         }
     }
 
     /// Everything a mint needs: org on, relay approved, gate-2 grant.
-    async fn arm(&mut self) -> String {
+    pub(crate) async fn arm(&mut self) -> String {
         set_mode(&self.app, &self.seeded, "on").await;
         assert_eq!(
             approve(&self.app, &self.seeded, &self.r_agent, true).await,

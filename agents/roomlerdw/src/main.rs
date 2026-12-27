@@ -61,6 +61,9 @@
 //!   Windows' error number (#5098, [`ends::no_daemon`]): 127000005 is error 5.
 //! * A damaged `roomlerd.exe` fails the start at once, with no dialog, whoever
 //!   started the launcher ([`with_no_error_dialog`]).
+//! * It never waits for another program that has `roomlerd.exe` or a library
+//!   beside it open: it asks for them for [`ASKS_FOR`], and then the start has
+//!   failed, with Windows' error 32 ([`keep_the_daemon`]).
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -114,11 +117,54 @@ struct Launcher {
     clock: std::time::Instant,
 }
 
+/// How long a start asks for `roomlerd.exe` and its libraries, all together,
+/// while another program has one of them open. An installer's step has this one
+/// start; the daemon's run has its backoff too.
+#[cfg(windows)]
+const ASKS_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The runtime libraries both packages put beside `roomlerd.exe`, which its
+/// import table names. `wintun.dll` is not one of them: the daemon opens that
+/// one itself, before it loads it.
+#[cfg(windows)]
+const LIBRARIES: [&str; 3] = ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
+
+/// The daemon's file, kept open for the start that follows, and its libraries,
+/// for as long as the daemon runs. One that is held past `limit` is a sharing
+/// violation: `ends::no_daemon` has a code for an error with a number.
+#[cfg(windows)]
+fn keep_the_daemon(
+    daemon: &std::path::Path,
+    limit: std::time::Duration,
+) -> std::io::Result<(roomler_no_wait::Kept, roomler_no_wait::KeptOpen)> {
+    use roomler_no_wait::{Deadline, Use, is_held, keep, keep_open};
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    let until = Deadline::after(limit);
+    let folder = daemon.parent().unwrap_or(daemon);
+    keep(daemon, Use::Start, until)
+        .and_then(|program| Ok((program, keep_open(folder, &LIBRARIES, until)?)))
+        .map_err(|e| {
+            if is_held(&e) {
+                std::io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32)
+            } else {
+                e
+            }
+        })
+}
+
+/// A daemon that was started, and its libraries, open in this process until it
+/// has ended.
+#[cfg(windows)]
+struct Started {
+    daemon: std::process::Child,
+    _libraries: roomler_no_wait::KeptOpen,
+}
+
 #[cfg(windows)]
 impl ends::Seam for Launcher {
-    type Daemon = std::process::Child;
+    type Daemon = Started;
 
-    fn spawn(&mut self) -> std::io::Result<std::process::Child> {
+    fn spawn(&mut self) -> std::io::Result<Started> {
         use std::os::windows::io::AsRawHandle;
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
@@ -132,7 +178,10 @@ impl ends::Seam for Launcher {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let daemon = with_no_error_dialog(|| command.spawn())?;
+        let (program, libraries) = keep_the_daemon(&self.daemon, ASKS_FOR)?;
+        let daemon = with_no_error_dialog(|| command.spawn());
+        drop(program);
+        let daemon = daemon?;
         if let Some(job) = self.job {
             // A daemon that is already gone refuses this, and `wait` answers for it.
             // SAFETY: both handles are valid and owned here for the whole call.
@@ -143,11 +192,14 @@ impl ends::Seam for Launcher {
                 );
             }
         }
-        Ok(daemon)
+        Ok(Started {
+            daemon,
+            _libraries: libraries,
+        })
     }
 
-    fn wait(&mut self, mut daemon: std::process::Child) -> i32 {
-        match daemon.wait() {
+    fn wait(&mut self, mut started: Started) -> i32 {
+        match started.daemon.wait() {
             Ok(status) => status.code().unwrap_or(1),
             Err(_) => 1,
         }
@@ -568,5 +620,138 @@ mod tests {
             assert_eq!(host.ran(), 2, "{value:?}");
         }
         assert_eq!(ends::SUPERVISE_ENV, "ROOMLERDW_SUPERVISE");
+    }
+
+    /// Our program never waits for another program that has a file open: a start
+    /// asks for the daemon's file, and has failed then with the code of a sharing
+    /// violation. One that is let go of in time is started, and its file is
+    /// nobody's while it runs. The daemon is a copy of this test program here.
+    #[cfg(windows)]
+    #[test]
+    fn a_daemon_in_use_is_not_waited_for() {
+        use roomler_no_wait::test_support::{Holder, Kind, within};
+
+        let dir = std::env::temp_dir().join(format!("roomlerdw-in-use-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let daemon = dir.join("daemon.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &daemon).unwrap();
+        let launch = |daemon: std::path::PathBuf| {
+            within(super::ASKS_FOR + 20 * SEC, move || {
+                let args = vec!["--list".into()];
+                let mut launcher = super::Launcher {
+                    daemon,
+                    args: args.clone(),
+                    job: None,
+                    clock: std::time::Instant::now(),
+                };
+                ends::launch(&args, None, &mut launcher)
+            })
+        };
+        for kind in Kind::STOP_A_READ {
+            let holder = Holder::of(&daemon, kind);
+            let code = launch(daemon.clone());
+            drop(holder);
+            assert_eq!(code, Some(127_000_032), "{kind:?}");
+        }
+        let gone = Holder::of(&daemon, Kind::Batch).lets_go(SEC);
+        assert_eq!(launch(daemon.clone()), Some(0));
+        gone.join().unwrap();
+        let missing = dir.join("missing.exe");
+        assert_eq!(launch(missing), Some(127_000_002));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The daemon of the test below: it runs for as long as there is a file
+    /// `wait` beside it, and says with `runs` that it does.
+    #[cfg(windows)]
+    #[test]
+    fn runs_until_it_is_told_to_end() {
+        let me = std::env::current_exe().unwrap();
+        let wait = me.with_file_name("wait");
+        let end = std::time::Instant::now() + 60 * SEC;
+        while wait.exists() && std::time::Instant::now() < end {
+            std::fs::write(me.with_file_name("runs"), "").unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The libraries beside the daemon are asked for as its own file is, by the
+    /// same deadline, and are nobody's for as long as it runs.
+    #[cfg(windows)]
+    #[test]
+    fn a_library_in_use_is_not_waited_for() {
+        use roomler_no_wait::test_support::{Holder, Kind, within};
+
+        let dir = std::env::temp_dir().join(format!("roomlerdw-library-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let daemon = dir.join("daemon.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &daemon).unwrap();
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        for library in super::LIBRARIES {
+            std::fs::copy(system.join("System32").join(library), dir.join(library)).unwrap();
+        }
+        let launch = |args: &[&str]| {
+            let args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+            let daemon = daemon.clone();
+            within(super::ASKS_FOR + 60 * SEC, move || {
+                let mut launcher = super::Launcher {
+                    daemon,
+                    args: args.clone(),
+                    job: None,
+                    clock: std::time::Instant::now(),
+                };
+                let began = std::time::Instant::now();
+                (ends::launch(&args, None, &mut launcher), began.elapsed())
+            })
+        };
+        for library in super::LIBRARIES {
+            for kind in Kind::STOP_A_READ {
+                let holder = Holder::of(&dir.join(library), kind);
+                let (code, after) = launch(&["--list"]).expect("it waits");
+                drop(holder);
+                assert_eq!(code, 127_000_032, "{library} {kind:?}");
+                assert!(after < super::ASKS_FOR + 2 * SEC, "{library} {after:?}");
+            }
+        }
+        let gone = Holder::of(&dir.join(super::LIBRARIES[0]), Kind::Batch).lets_go(SEC);
+        assert_eq!(launch(&["--list"]).expect("it waits").0, 0);
+        gone.join().unwrap();
+
+        std::fs::write(dir.join("wait"), "").unwrap();
+        let taken = |library: &str| Holder::with(&dir.join(library), Kind::Batch, 0x80, 7).is_ok();
+        std::thread::scope(|scope| {
+            let run = scope.spawn(|| launch(&["--exact", "tests::runs_until_it_is_told_to_end"]));
+            let end = std::time::Instant::now() + 30 * SEC;
+            while !dir.join("runs").exists() && std::time::Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let runs = dir.join("runs").exists();
+            let theirs = super::LIBRARIES.map(taken);
+            std::fs::remove_file(dir.join("wait")).unwrap();
+            assert!(runs, "the daemon never ran");
+            assert_eq!(theirs, [false; 3], "while it runs");
+            assert_eq!(run.join().unwrap().expect("it waits").0, 0);
+        });
+        for library in super::LIBRARIES {
+            drop(Holder::of(&dir.join(library), Kind::Batch));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What is kept is what both packages put there.
+    #[cfg(windows)]
+    #[test]
+    fn the_libraries_are_those_of_both_packages() {
+        for package in [
+            include_str!("../../roomlerd/wix/main.wxs"),
+            include_str!("../../roomlerd/wix-perMachine/main.wxs"),
+        ] {
+            let packed: Vec<&str> = package
+                .split("<File Id='crt_")
+                .skip(1)
+                .filter_map(|file| file.split("Name='").nth(1)?.split('\'').next())
+                .collect();
+            assert_eq!(packed, super::LIBRARIES);
+        }
     }
 }

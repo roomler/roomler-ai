@@ -41,6 +41,7 @@ use super::hosts as dns_hosts;
 use super::netmap::{PeerConfig, peer_config_from_netmap};
 use super::relay_link::{ReadyLink, RelayCoordinator, RelayKind};
 use super::tun::TunIo;
+
 use super::wg::{
     Carrier, QUIC_BUILD_TIMEOUT, QUIC_UPGRADE_DEADLINE, QUIC_UPGRADE_RETRY_GAP, WG_OVERHEAD,
     WgDevice, overlay_quic_enabled,
@@ -60,9 +61,11 @@ use roomler_ai_remote_control::signaling::{ClientMsg, IceServer, NetmapPeer, Ove
 mod establish;
 mod follow;
 mod inbound;
+mod relay_try;
 mod route_guard;
 
 use establish::*;
+use relay_try::*;
 // Path-compat re-export: `tun.rs` purge names these as
 // `crate::overlay::runtime::SPLIT_DEFAULT_V4`/`_V6`.
 use route_guard::*;
@@ -399,6 +402,13 @@ struct Installed {
     /// FR-139 — a `/derp` frame of the peer's came while a direct probe had the
     /// slot a follow needs (`start_owed_follows`).
     follow_owed: bool,
+    /// #5312 — on a `/derp` link: the two addresses of the relay link that is tried
+    /// beside it (`runtime/relay_try.rs`). An exit-node client must reach that relay by its
+    /// own way out while the try goes on, not only once the link is installed.
+    trying: Option<(Option<SocketAddr>, SocketAddr)>,
+    /// #5312 — a relay link that took a `/derp` link's place when the peer answered on it
+    /// ([`Self::fresh_from_derp`]).
+    over_derp: bool,
     /// The `Rpf(NoRoute)` subset of [`Self::rx_denied`] — sources NO installed
     /// peer owns, whose replies this node cannot route back (the multi-org
     /// wrong-source signature). Snapshotted beside it.
@@ -507,8 +517,16 @@ impl Installed {
             follow_asked: None,
             data_asked: None,
             follow_owed: false,
+            trying: None,
+            over_derp: false,
             tier,
         }
+    }
+
+    /// #5312 — it took a `/derp` link's place a moment ago. The two ends do not go over at
+    /// the same instant, so a `/derp` frame of the peer's is no proof yet that it left.
+    fn fresh_from_derp(&self) -> bool {
+        self.over_derp && self.since.elapsed() < PROMOTE_FOLLOW_GRACE
     }
 }
 
@@ -624,14 +642,26 @@ fn warn_if_slow(stage: &'static str, t0: Instant) {
     }
 }
 
-/// rc.211 — a finished OFF-LOOP QUIC-over-TURN carrier build (see
-/// [`RelayBuildQueue`]). `quic: None` = the QUIC handshake failed/timed out →
-/// the commit installs the link's already-built raw relay carrier (today's
-/// fallback semantics, unchanged — just no longer blocking the loop).
+/// rc.211 — a report of an OFF-LOOP QUIC-over-TURN carrier build (see
+/// [`RelayBuildQueue`]). `OverlayRuntime::settle_built` acts on it.
 struct BuiltRelay {
     epoch: u64,
     link: ReadyLink,
-    quic: Option<Arc<Carrier>>,
+    /// When the link was ready: for an end that owns the TURN address, long before
+    /// anybody dials it.
+    ready: Instant,
+    what: Built,
+}
+
+/// What a build has to say.
+enum Built {
+    /// The carrier to go on. `None`: the link's own raw one, which was built with it
+    /// (the QUIC handshake failed, or the link never asks for one).
+    Carrier(Option<Arc<Carrier>>),
+    /// #5312 — the link was ready `RelayTry::derp_mute` ago, beside a `/derp` link.
+    Overdue,
+    /// #5312 — nobody met it in its whole window.
+    Unanswered,
 }
 
 /// P2 (rc.211 + rc.218 merged) — epoch-token ABA bookkeeping for OFF-LOOP work,
@@ -1373,6 +1403,8 @@ pub struct OverlayRuntime {
     /// ([`follow_mbb_enabled`](crate::overlay::direct::follow_mbb_enabled), read
     /// once at construction).
     follow_mbb: bool,
+    /// #5312 — how a relay link is tried beside a `/derp` link that carries.
+    relay_try: RelayTry,
     /// #3618 — the sweep asks before it gives a carrier up that never brought data
     /// ([`data_proof_enabled`](crate::overlay::direct::data_proof_enabled), read once
     /// at construction).
@@ -1604,6 +1636,7 @@ impl OverlayRuntime {
             disco_paths: std::sync::Mutex::new(Vec::new()),
             tick_late_ms: std::sync::atomic::AtomicU64::new(0),
             follow_mbb: crate::overlay::direct::follow_mbb_enabled(),
+            relay_try: RelayTry::from_env(),
             data_proof: crate::overlay::direct::data_proof_enabled(),
             #[cfg(test)]
             test_netmap_stall_ms: Arc::default(),
@@ -1646,6 +1679,7 @@ impl OverlayRuntime {
             disco_paths: std::sync::Mutex::new(Vec::new()),
             tick_late_ms: std::sync::atomic::AtomicU64::new(0),
             follow_mbb: crate::overlay::direct::follow_mbb_enabled(),
+            relay_try: RelayTry::from_env(),
             data_proof: crate::overlay::direct::data_proof_enabled(),
             #[cfg(test)]
             test_netmap_stall_ms: Arc::default(),
@@ -2172,14 +2206,12 @@ impl OverlayRuntime {
             self.netstack_socks.is_some(),
         )
         .await;
-        if let Some(why) = &offer.withheld {
-            warn!(reason = %why,
-                "overlay: route offer WITHHELD (no /0, no subnet route advertised): this host cannot forward or NAT for its peers");
-        }
+        log_withheld(&offer);
         // #3562 — the probe is not the outcome. From here the tracker holds
         // the offer: the setup after the first netmap, and each retry of a
         // failed one, may withdraw or restore it. An exit states that it does
-        // not serve IPv6 until its own setup says it does.
+        // not serve IPv6 until its own setup says it does. A host that could
+        // not be asked yet is asked again by the loop: the join does not wait.
         let mut offer_tracker = super::nat::OfferTracker::new(
             offer,
             crate::env::flag("EXIT_V6_STATEMENT", true),
@@ -2346,7 +2378,7 @@ impl OverlayRuntime {
                     &mut subnet_router,
                     super::nat::SubnetRouterGuard::inert(&nat_if_name, &nat_cidrs),
                 );
-                let _ = tokio::task::spawn_blocking(move || drop(failed)).await;
+                let _ = crate::start::blocking(move || drop(failed)).await;
             }
             // Nothing but the first join has been advertised yet (srflx,
             // relays and the netcheck come later), so the re-join alone brings
@@ -2520,8 +2552,8 @@ impl OverlayRuntime {
         // Phase 2 MagicDNS — if the tenant set a domain, run a local split-DNS
         // resolver bound to our overlay IP:53, point the OS at it for that
         // domain, and keep the resolver's name→IP map synced with the netmap.
-        // `None` when MagicDNS is off. `_dns_os_guard` reverts the OS DNS config
-        // on runtime exit (WS disconnect / shutdown).
+        // `None` when MagicDNS is off. `dns_zone` reverts the OS DNS config on
+        // runtime exit (WS disconnect / shutdown).
         // P5/Phase2 DNS. Compute the upstream once — the resolver's forward target
         // AND (when MagicDNS is off) the exit-DNS catch-all target. `dns_magic` is
         // the normalised suffix, `None` when MagicDNS is off.
@@ -2537,7 +2569,9 @@ impl OverlayRuntime {
             .filter(|d| !d.is_empty());
         // #5308 — port 53 of our address, or a Mac's own two.
         let (dns_at, dns_hand_over) = dns::resolver_at(self_v4, dns_upstream, tun.dns_hand_over());
-        let mut _dns_os_guard: Option<dns::DnsOsGuard> = None;
+        // While the steer is still to be made (an earlier DNS change is at work, or
+        // its program was not started) the tick makes it (#3291).
+        let mut dns_zone = dns::ZoneSteer::default();
         // P5 S4b — did the local resolver actually bind? Only meaningful when
         // MagicDNS is on (else exit-DNS steers the public upstream directly). Gates
         // the "." steer so we never point the OS at a dead resolver (→ a total DNS
@@ -2634,8 +2668,11 @@ impl OverlayRuntime {
             // don't resolve via the OS (SOCKS DOMAIN resolution still
             // works), surfaced below as `os_steer_active=false`.
             if dns_bound {
-                _dns_os_guard =
-                    Some(dns::configure_os(dns_at, &magic_domain, tun.os_name().as_deref()).await);
+                let link = tun.os_name();
+                // No exit is routed through yet.
+                dns_zone
+                    .make(dns_at, &magic_domain, link.as_deref(), false)
+                    .await;
             } else {
                 tracing::warn!(
                     %magic_domain, bind = %dns_at,
@@ -2664,7 +2701,7 @@ impl OverlayRuntime {
                     self_v4,
                     dns_probe::Cadence::Ladder,
                 ));
-            } else if dns_probe_on && _dns_os_guard.as_ref().is_some_and(|g| g.active()) {
+            } else if dns_probe_on && dns_zone.active() {
                 dns_probe = Some(dns_probe::OsProbe::spawn(
                     magic_domain.clone(),
                     self_v4,
@@ -2684,12 +2721,11 @@ impl OverlayRuntime {
         self.dns_status = dns_magic.clone().map(|magic_domain| DnsStatus {
             magic_domain,
             resolver_bound: dns_bound,
-            os_steer_active: _dns_os_guard.as_ref().is_some_and(|g| g.active()),
+            os_steer_active: dns_zone.active(),
+            os_steer_due: dns_bound && dns_zone.is_put_off(),
             upstream: dns_upstream.to_string(),
             answer_aaaa: crate::env::node_env("DNS_AAAA").as_deref() != Some("0"),
-            os_steer_bypassed: _dns_os_guard
-                .as_ref()
-                .and_then(|g| g.bypassed().map(str::to_string)),
+            os_steer_bypassed: dns_zone.bypassed().map(str::to_string),
             probe: Some(dns_probe::Reading::idle(dns_probe_on).to_wire()),
             hosts_fallback: false,
         });
@@ -2699,6 +2735,9 @@ impl OverlayRuntime {
         let mut dns_bound_seen = dns_bound;
 
         let mut fallback = tokio::time::interval(FALLBACK_TICK);
+        // #3291 — a purge of the start is still at work, so no DNS change begins. The
+        // loop does not wait for it: its end pulls the tick that makes them.
+        let mut dns_waits = dns::changes_wait();
         // netstate PR-2 — subscribe to the process-wide network monitor
         // (typed deltas replace the P4 string feed; ONE OS registration per
         // process, see `netstate`). `None` (either kill-switch off /
@@ -2908,6 +2947,7 @@ impl OverlayRuntime {
             dns_magic_domain: dns_magic,
             dns_target: Some(dns_target),
             dns_bound,
+            dns_zone_stands: dns_zone.active(),
             socks5_port: self.netstack_socks,
             ..Default::default()
         };
@@ -3007,9 +3047,9 @@ impl OverlayRuntime {
         }));
 
         // ⚠️ #5255 — behind the reader and the pump, and behind the first install.
-        // This puts the default route into the adapter and then waits for a DNS
-        // change, minutes on a busy PC: until the adapter is read, everything the
-        // PC sends to the internet is lost in it.
+        // This puts the default route into the adapter and then makes a DNS change,
+        // whose programs run for minutes on a busy PC: until the adapter is read,
+        // everything the PC sends to the internet is lost in it.
         self.reconcile_exit_routing(&mut wg, &tun, &by_node, &current_peers, &mut exit_state)
             .await;
 
@@ -3030,10 +3070,11 @@ impl OverlayRuntime {
         // failed guard's revert finishes before the retry adds rules (WinNAT
         // skips an identical prefix, pf reuses the anchor's name). The netmap
         // never runs setup, so a host that keeps failing never re-joins on it.
+        // The same clock asks a host again that could not be asked at the start.
         let mut nat_retry_tick = tokio::time::interval(std::time::Duration::from_secs(5));
         nat_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut nat_task: Option<
-            tokio::task::JoinHandle<(super::nat::SubnetRouterGuard, super::nat::SetupOutcome)>,
+            tokio::task::JoinHandle<(super::nat::SubnetRouterGuard, super::nat::Retried)>,
         > = None;
         let mut pending_revert: Option<tokio::task::JoinHandle<()>> = None;
 
@@ -3055,18 +3096,19 @@ impl OverlayRuntime {
         // off-loop.
         loop {
             tokio::select! {
-                // #3562 — retry a failed setup once its backoff is due.
-                _ = nat_retry_tick.tick(), if nat_task.is_none() && offer_tracker.withdrawn() => {
+                // #3562 — retry a failed setup once its backoff is due, and ask
+                // a host again that was not asked.
+                _ = nat_retry_tick.tick(), if nat_task.is_none() && offer_tracker.tries_again() => {
                     if offer_tracker.retry_due(Instant::now()) {
                         let revert = pending_revert.take();
                         let ifn = nat_if_name.clone();
                         let cidrs = nat_cidrs.clone();
-                        let routes = offer_tracker.serve_routes().to_vec();
-                        nat_task = Some(tokio::spawn(async move {
+                        let (routes, asked) = offer_tracker.to_try();
+                        nat_task = Some(crate::start::spawned(async move {
                             if let Some(r) = revert {
                                 let _ = r.await;
                             }
-                            super::nat::enable(&ifn, &cidrs, &routes).await
+                            super::nat::try_again(&ifn, &cidrs, &routes, asked).await
                         }));
                     }
                 }
@@ -3076,28 +3118,22 @@ impl OverlayRuntime {
                 // once, followed by what the server's rehydrate wipes.
                 res = async { nat_task.as_mut().expect("guarded by is_some").await }, if nat_task.is_some() => {
                     nat_task = None;
-                    let (guard, outcome) = match res {
+                    let (guard, retried) = match res {
                         Ok(done) => done,
                         Err(e) => (
                             super::nat::SubnetRouterGuard::inert(&nat_if_name, &nat_cidrs),
-                            super::nat::SetupOutcome {
-                                v4: Err(super::nat::SetupFailure {
-                                    step: super::nat::SetupStep::Task,
-                                    detail: e.to_string(),
-                                }),
-                                v6: false,
-                            },
+                            offer_tracker.unfinished(e.to_string()),
                         ),
                     };
                     let changed =
-                        offer_tracker.on_setup(&outcome, Instant::now(), rand::random::<f64>());
+                        offer_tracker.on_retry(retried, Instant::now(), rand::random::<f64>());
                     if offer_tracker.withdrawn() {
-                        pending_revert = Some(tokio::task::spawn_blocking(move || drop(guard)));
+                        pending_revert = Some(crate::start::blocking(move || drop(guard)));
                     } else {
                         // The guard it replaces is inert (retries run only
-                        // while withdrawn); dropped off-loop all the same.
+                        // while nothing is offered); dropped off-loop all the same.
                         let old = std::mem::replace(&mut subnet_router, guard);
-                        drop(tokio::task::spawn_blocking(move || drop(old)));
+                        drop(crate::start::blocking(move || drop(old)));
                     }
                     if changed {
                         self.mirror_offer(&offer_tracker);
@@ -3109,7 +3145,7 @@ impl OverlayRuntime {
                             &srflx_advertised,
                             srflx_my_nat.clone(),
                             super::dialer::advertised_dialer_ok(),
-                            relay.as_ref().map(|r| r.all_endpoints()),
+                            relay.as_mut().map(|r| r.rejoin_endpoints()),
                             netcheck_enabled && !netcheck_pending,
                         );
                         if !self
@@ -3134,16 +3170,15 @@ impl OverlayRuntime {
                 built = built_rx.recv() => {
                     if let Some(built) = built {
                         let t_arm = Instant::now();
-                        if relay_bq.take_if_current(&built.link.node_id, built.epoch) && current_peers.contains_key(&built.link.node_id) {
-                            let BuiltRelay { link, quic, .. } = built;
-                            self.install_built(&mut wg, &mut by_node, &tun, link, quic).await;
+                        if self.settle_built(
+                            &mut wg, &mut by_node, &mut relay, &tun, &current_peers,
+                            &mut upgrade_probes, &mut relay_bq, built,
+                        ).await {
                             // Same tail as a synchronous relay install: a new
                             // coturn worker may need an exit exemption, and the
                             // LocalAPI view must reflect the new carrier.
                             self.reconcile_exit_routing(&mut wg, &tun, &by_node, &current_peers, &mut exit_state).await;
                             self.publish_view(&self_ip, &by_node, &current_peers, &upgrade_probes, exit_node_status(self.exit_node.as_deref(), &exit_state), &wg);
-                        } else {
-                            debug!(peer = %built.link.node_id, "overlay: dropping stale off-loop carrier build (peer removed/superseded mid-build)");
                         }
                         warn_if_slow("arm:relay_build_commit", t_arm);
                     }
@@ -3255,7 +3290,7 @@ impl OverlayRuntime {
                                     }
                                     None => {
                                         warn!(peer = %done.node_id, "overlay relay: off-loop allocate failed — dropping coordination (re-requested next tick)");
-                                        r.forget(&done.node_id);
+                                        r.relay_failed(&done.node_id);
                                     }
                                 }
                             }
@@ -3309,6 +3344,12 @@ impl OverlayRuntime {
                         warn_if_slow("arm:org_bind_commit", t_arm);
                     }
                 },
+                // The start's purge has ended: the DNS changes that were put off for
+                // it are the tick's, and it comes now.
+                _ = dns::changes_go_on(), if dns_waits => {
+                    dns_waits = false;
+                    fallback.reset_immediately();
+                }
                 // rc.136 — direct→relay fallback sweep. A DIRECT carrier whose
                 // handshake never completes (or dies mid-session) means the LAN
                 // path only LOOKED viable (same subnet) but isn't actually
@@ -3350,25 +3391,26 @@ impl OverlayRuntime {
                     let came_back = bound_now && !dns_bound_seen;
                     dns_bound_seen = bound_now;
                     let mut steered_late = false;
-                    if _dns_os_guard.is_none()
-                        && let Some(rx) = dns_bound_rx.as_mut()
-                        && *rx.borrow_and_update()
-                        && let Some(magic_domain) = exit_state.dns_magic_domain.clone()
-                    {
-                        info!(%magic_domain, "magicdns: resolver bound late — steering the OS now");
-                        _dns_os_guard = Some(
-                            dns::configure_os(dns_at, &magic_domain, tun.os_name().as_deref()).await,
-                        );
+                    if bound_now {
                         // The exit-DNS "." steer is gated on the same fact.
                         exit_state.dns_bound = true;
-                        steered_late = true;
+                    }
+                    if bound_now
+                        && dns_zone.is_due()
+                        && let Some(magic_domain) = exit_state.dns_magic_domain.clone()
+                    {
+                        let (link, exit) = (tun.os_name(), exit_state.dns_steered);
+                        steered_late =
+                            dns_zone.make(dns_at, &magic_domain, link.as_deref(), exit).await;
+                        exit_state.dns_zone_stands = dns_zone.active();
                         // #1363 — the steer changed what the OS does: measure
                         // it, now that it is written. A probe started here
                         // waits its settle time first.
                         match dns_probe.as_ref() {
+                            _ if !steered_late => {}
                             Some(p) => p.kick(),
                             None if dns_probe_on
-                                && _dns_os_guard.as_ref().is_some_and(|g| g.active()) =>
+                                && dns_zone.active() =>
                             {
                                 dns_probe = Some(dns_probe::OsProbe::spawn(
                                     magic_domain.clone(),
@@ -3394,12 +3436,14 @@ impl OverlayRuntime {
                         dns_probe::refresh_status(
                             st,
                             bound_now,
-                            _dns_os_guard.as_ref().is_some_and(|g| g.active()),
-                            _dns_os_guard.as_ref().and_then(|g| g.bypassed()),
+                            dns_zone.active(),
+                            dns_zone.bypassed(),
                             &dns_reading,
                             dns_ladder.as_ref().is_some_and(dns_hosts::Ladder::is_active),
                         );
+                        st.os_steer_due = bound_now && dns_zone.is_put_off();
                     }
+                    dns_waits = dns::changes_wait();
                     // FR-19 P4b — expire org-relay sessions past their lifetime
                     // and spawn the binds `request` decided on since the last
                     // pass (a bind is a network round trip: never on-loop).
@@ -3413,6 +3457,7 @@ impl OverlayRuntime {
                             let epoch = org_q.stamp(job.node_id);
                             spawn_org_bind(job, label, epoch, org_q.tx.clone());
                         }
+                        r.send_owed_list().await;
                     }
                     // P8 — resume-from-suspend: wall-vs-monotonic skew across
                     // the tick means the host slept. Every installed carrier is
@@ -3567,7 +3612,7 @@ impl OverlayRuntime {
                     // a type, not a bool: see `ForcedPoke`.
                     self.sweep_carrier_health(
                         &mut wg, &mut by_node, &mut relay, &tun,
-                        &mut relay_refresh_cooldown, &current_peers,
+                        &mut relay_refresh_cooldown, &mut relay_bq, &current_peers,
                         if std::mem::take(&mut netchange_poke_due) {
                             ForcedPoke::AddrIface
                         } else {
@@ -3872,7 +3917,7 @@ impl OverlayRuntime {
                                 let t0 = Instant::now();
                                 self.sweep_carrier_health(
                                     &mut wg, &mut by_node, &mut relay, &tun,
-                                    &mut relay_refresh_cooldown, &current_peers,
+                                    &mut relay_refresh_cooldown, &mut relay_bq, &current_peers,
                                     ForcedPoke::Major,
                                 ).await;
                                 warn_if_slow("sweep_carrier_health(net-change)", t0);
@@ -4269,7 +4314,7 @@ impl OverlayRuntime {
                             &srflx_advertised,
                             srflx_my_nat.clone(),
                             super::dialer::advertised_dialer_ok(),
-                            relay.as_ref().map(|r| r.all_endpoints()),
+                            relay.as_mut().map(|r| r.rejoin_endpoints()),
                             false,
                         );
                         if self
@@ -4646,6 +4691,11 @@ impl OverlayRuntime {
                             // stale AllocDone must not resurrect a TURN link
                             // inside the forced window.
                             alloc_q.invalidate(&peer_node_id);
+                            // #5312 — nor a relay link that is tried beside `/derp`.
+                            self.end_try_for_pin(
+                                &peer_node_id, &mut wg, &mut by_node, r,
+                                &mut upgrade_probes, &mut relay_bq,
+                            ).await;
                             let mut link = r.force_derp(peer_node_id, Duration::from_millis(ttl_ms), derp_url.as_deref());
                             // rc.222 — stamp-only + an INSTALLED TURN relay for
                             // the pair: tear it down NOW and rebuild under the
@@ -4717,6 +4767,9 @@ impl OverlayRuntime {
         // deleted); S3.5 adds the process::exit + boot-reconciler paths (A2).
         self.teardown_exit_routing(&mut wg, &tun, &by_node, &current_peers, &mut exit_state)
             .await;
+        if exit_state.dns_steered {
+            dns::unsteer_later();
+        }
 
         // #3562 — a setup retry or a revert still running finishes before the
         // runtime returns: what a retry set up is reverted by its own guard,
@@ -4724,7 +4777,7 @@ impl OverlayRuntime {
         if let Some(t) = nat_task.take()
             && let Ok((guard, _)) = t.await
         {
-            let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+            let _ = crate::start::blocking(move || drop(guard)).await;
         }
         if let Some(r) = pending_revert.take() {
             let _ = r.await;
@@ -4846,9 +4899,23 @@ pub(super) fn rejoin_plan(
     plan
 }
 
+/// FR-97 P0b — say that the host offers nothing, and why: it cannot serve, or it could
+/// not be asked yet.
+fn log_withheld(offer: &super::nat::RouteOffer) {
+    let Some(why) = &offer.withheld else { return };
+    if offer.unasked.is_empty() {
+        warn!(reason = %why,
+            "overlay: route offer WITHHELD (no /0, no subnet route advertised): this host cannot forward or NAT for its peers");
+    } else {
+        warn!(reason = %why, routes = ?offer.unasked,
+            "overlay: no route is offered yet: this host was not asked whether it can forward and NAT for its peers; it is asked again");
+    }
+}
+
 /// #3562 — say what the exit setup made of the offer.
 fn log_offer_change(t: &super::nat::OfferTracker) {
     match &t.offer().withheld {
+        Some(_) if !t.withdrawn() => log_withheld(t.offer()),
         Some(why) => warn!(reason = %why, exit_serves_v6 = ?t.exit_serves_v6(),
             "overlay: route offer WITHDRAWN (no /0, no subnet route advertised): the exit setup failed; it is retried with a backoff"),
         None => info!(routes = ?t.offer().routes, exit_serves_v6 = ?t.exit_serves_v6(),
@@ -5435,6 +5502,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::No,
         )
@@ -5536,6 +5604,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::No,
         )
@@ -5621,6 +5690,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::No,
         )
@@ -5638,6 +5708,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::Major,
         )
@@ -5662,6 +5733,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::AddrIface,
         )
@@ -6121,6 +6193,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::Major,
         )
@@ -6201,6 +6274,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::No,
         )
@@ -6224,6 +6298,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::No,
         )
@@ -6272,6 +6347,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::No,
         )
@@ -6373,6 +6449,7 @@ mod tests {
                     &mut self.relay,
                     &self.tun,
                     &mut self.cooldown,
+                    &mut test_relay_bq(),
                     &self.peers,
                     ForcedPoke::No,
                 )
@@ -6545,6 +6622,55 @@ mod tests {
             assert!(g.on_derp.try_recv().is_err(), "{cell}: nothing sent");
             assert_eq!(g.asked_for_a_relay(), asks, "{cell}");
         }
+    }
+
+    /// #5321 — /derp never connects after the start: once the start's mux reads down, the
+    /// floors it was given go with the next sweep, none takes their place, and the request
+    /// for a relay reports it. The registration that comes after all brings the floor back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_whose_derp_never_connects_takes_its_floors_back() {
+        let mut g = GiveUp::new().await;
+        g.walk("test").await;
+        assert_eq!(g.on(), Some(Some(RelayKind::Derp)), "floored at birth");
+        g.asked_for_a_relay();
+
+        g.mux.down_unless_registered(Duration::from_millis(20));
+        for _ in 0..400 {
+            if !g.mux.is_alive() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!g.mux.is_alive(), "it reads down");
+        // The bound is a minute in the field, and that is what the report asks for.
+        g.mux.backdate_down_since(Duration::from_secs(60));
+        let pk = g.theirs.public.to_bytes();
+        assert!(g.wg.poke_handshake(&pk), "the next packet to the peer");
+        for _ in 0..200 {
+            g.sweep().await;
+            if g.on().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(g.on(), None, "and no floor in its place");
+        let reports: Vec<bool> = std::iter::from_fn(|| g.to_server.try_recv().ok())
+            .filter_map(|m| match m {
+                ClientMsg::OverlayRelayRequest {
+                    derp_mux_failed, ..
+                } => Some(derp_mux_failed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reports, [true], "one request, and it says why");
+
+        g.mux.mark_up();
+        g.walk("test").await;
+        assert_eq!(
+            g.on(),
+            Some(Some(RelayKind::Derp)),
+            "it connected after all"
+        );
     }
 
     /// A peer that goes offline on its `/derp` floor is an everyday event: the
@@ -7754,6 +7880,7 @@ mod tests {
                 initiated: true,
                 local: None,
                 follow: None,
+                beside: None,
             },
         );
         (rt, wg, tun_mock, by_node, upgrade_probes, nid, pk)
@@ -8252,6 +8379,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::No,
         )
@@ -8343,6 +8471,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::No,
         )
@@ -8429,6 +8558,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::No,
         )
@@ -8447,6 +8577,7 @@ mod tests {
             &mut relay,
             &tun,
             &mut relay_refresh,
+            &mut test_relay_bq(),
             &current_peers,
             ForcedPoke::No,
         )
@@ -9128,6 +9259,7 @@ mod tests {
             initiated: true,
             local: None,
             follow: None,
+            beside: None,
         };
         probes.insert(r, dummy_probe());
         probes.insert(d, dummy_probe());
@@ -10405,6 +10537,529 @@ mod tests {
         }
     }
 
+    /// #3291 — a purge of the start is still at work. The loop goes on beside it, no
+    /// DNS change begins, and the exit's comes as soon as the purge has ended, not
+    /// with the next tick.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_does_not_wait_for_a_purge_and_steers_as_soon_as_it_ends() {
+        static PURGES: dns::PurgeGate = dns::PurgeGate::new();
+        let (purge_ends, purge) = std::sync::mpsc::channel::<()>();
+        PURGES.run_within(Duration::ZERO, move || {
+            let _ = purge.recv();
+        });
+        let (runs, asked) = crate::start::stand_ins::each_runs();
+        let programs = move || asked.lock().unwrap().clone();
+
+        let (a, b) = (WgKeypair::generate(), WgKeypair::generate());
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let far = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let (near, dst) = (sock.local_addr().unwrap(), far.local_addr().unwrap());
+        let (mut exit, _at_the_exit) = WgDevice::new(b.secret.clone());
+        exit.add_peer(a.public.to_bytes(), IP_A, Carrier::direct(far, near), false);
+        let (out, mut out_rx) = mpsc::channel::<ClientMsg>(16);
+        let (evt, evt_rx) = mpsc::channel::<OverlayEvent>(16);
+        let (tun, _from_the_pc, _to_the_pc) = MockTun::new();
+        let tf: TunFactory = Box::new(move |_, _, _| Ok(tun.clone() as Arc<dyn TunIo>));
+        let links = Arc::new(LoopbackLinks { sock, dst });
+        let rt = OverlayRuntime::new(a, out, links, tf, 1280)
+            .with_exit_node(Some("exit".into()), vec![]);
+        let run = dns::PURGES.scope(&PURGES, rt.run(evt_rx, vec![]));
+        let run = tokio::spawn(crate::start::STAND_IN.scope(runs, run));
+        let _ = out_rx.recv().await;
+        let first = OverlayEvent::Netmap {
+            self_ip: "100.64.0.1".into(),
+            network: net(),
+            peers: vec![NetmapPeer {
+                name: "exit".into(),
+                routes: vec!["0.0.0.0/0".into()],
+                ..peer(&b, "100.64.0.2")
+            }],
+        };
+        let later = OverlayEvent::NetmapDelta {
+            upserts: vec![],
+            removes: vec![],
+        };
+        for (what, event) in [("the first netmap", first), ("a later one", later)] {
+            evt.send(event).await.unwrap();
+            let t0 = Instant::now();
+            while evt.capacity() < evt.max_capacity() {
+                assert!(t0.elapsed() < Duration::from_secs(3), "{what} waits");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // The first tick and the first reconcile are behind this.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert!(programs().is_empty(), "beside the purge: {:?}", programs());
+
+        purge_ends.send(()).unwrap();
+        let t0 = Instant::now();
+        while programs().is_empty() {
+            let ended = run.is_finished();
+            assert!(t0.elapsed() < Duration::from_secs(1), "ended: {ended}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        run.abort();
+        let _ = run.await;
+    }
+
+    /// The program that asks the host whether it can serve is in use as the node starts.
+    /// The node joins without its routes and says so. Once that program is free the host
+    /// is asked again: at its yes the setup runs and a join offers the routes, at its no
+    /// a join says why, and in both cases nothing restarts.
+    #[cfg(target_os = "windows")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)] // the routers' statics, for this test alone
+    async fn a_route_offer_that_could_not_be_checked_follows_by_itself() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        async fn next_join(out: &mut mpsc::Receiver<ClientMsg>) -> (Vec<String>, Option<String>) {
+            let joins = async {
+                loop {
+                    if let ClientMsg::OverlayJoin {
+                        advertised_routes,
+                        route_offer_withheld,
+                        ..
+                    } = out.recv().await.expect("the runtime ended")
+                    {
+                        return (advertised_routes, route_offer_withheld);
+                    }
+                }
+            };
+            let joined = tokio::time::timeout(Duration::from_secs(10), joins).await;
+            joined.expect("no join came")
+        }
+        static PURGES: dns::PurgeGate = dns::PurgeGate::new();
+        let _alone = crate::overlay::nat::owed_tests::alone();
+        let configured = vec!["10.9.0.0/24".to_string()];
+        for can_serve in [true, false] {
+            let held = Arc::new(AtomicBool::new(true));
+            let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let stand_in: crate::start::StandIn = {
+                let (held, asked) = (held.clone(), asked.clone());
+                Arc::new(move |command| {
+                    let args = command.get_args().map(|a| a.to_string_lossy());
+                    let line = args.collect::<Vec<_>>().join(" ");
+                    let probe = line.contains("Get-CimClass");
+                    asked.lock().unwrap().push(line);
+                    if held.load(Ordering::SeqCst) {
+                        return Err(roomler_no_wait::Held.into());
+                    }
+                    use std::os::windows::process::ExitStatusExt as _;
+                    let no = probe && !can_serve;
+                    Ok(std::process::Output {
+                        status: std::process::ExitStatus::from_raw(no.into()),
+                        stdout: Vec::new(),
+                        stderr: if no {
+                            b"Invalid class".to_vec()
+                        } else {
+                            vec![]
+                        },
+                    })
+                })
+            };
+            let count = |what: &str| {
+                let asked = asked.lock().unwrap();
+                asked.iter().filter(|a| a.contains(what)).count()
+            };
+
+            let (a, b) = (WgKeypair::generate(), WgKeypair::generate());
+            let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let dst = sock.local_addr().unwrap();
+            let (out, mut out_rx) = mpsc::channel::<ClientMsg>(64);
+            let (evt, evt_rx) = mpsc::channel::<OverlayEvent>(16);
+            let (tun, _from_the_pc, _to_the_pc) = MockTun::new();
+            let tf: TunFactory = Box::new(move |_, _, _| Ok(tun.clone() as Arc<dyn TunIo>));
+            let links = Arc::new(LoopbackLinks { sock, dst });
+            let rt = OverlayRuntime::new(a, out, links, tf, 1280)
+                .with_advertised_routes(configured.clone());
+            let run = dns::PURGES.scope(&PURGES, rt.run(evt_rx, vec![]));
+            let run = tokio::spawn(crate::start::STAND_IN.scope(stand_in, run));
+
+            let (routes, why) = next_join(&mut out_rx).await;
+            assert!(routes.is_empty(), "nothing that was not asked for");
+            let why = why.expect("it says why");
+            assert!(why.contains("in use") && !why.contains("Home"), "{why}");
+            assert_eq!(count(""), 1, "one question, and no setup");
+
+            held.store(false, Ordering::SeqCst);
+            let netmap = OverlayEvent::Netmap {
+                self_ip: "100.64.0.1".into(),
+                network: net(),
+                peers: vec![peer(&b, "100.64.0.2")],
+            };
+            evt.send(netmap).await.unwrap();
+            let (routes, why) = next_join(&mut out_rx).await;
+            if can_serve {
+                assert_eq!((routes, why), (configured.clone(), None));
+                assert_eq!((count("Get-CimClass"), count("New-NetNat")), (2, 1));
+            } else {
+                let why = why.expect("it says why");
+                assert!(routes.is_empty() && why.contains("Invalid class"), "{why}");
+                assert_eq!(count(""), 2, "no setup");
+            }
+            drop(evt);
+            let ends = tokio::time::timeout(Duration::from_secs(10), run);
+            assert!(ends.await.is_ok_and(|ran| ran.is_ok()), "it does not end");
+            assert_eq!(
+                count("Remove-NetNat"),
+                usize::from(can_serve),
+                "its own end"
+            );
+        }
+    }
+
+    /// A runtime ends with its exit's DNS steer in, and what takes that out is in use
+    /// then: a thread takes it out as soon as it can, and no DNS change begins before.
+    #[cfg(target_os = "windows")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_steer_that_outlives_its_runtime_is_taken_out_later() {
+        static PURGES: dns::PurgeGate = dns::PurgeGate::new();
+        use crate::start::{STAND_IN, StandIn, WAITS};
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stand_in: StandIn = {
+            let (asked, held) = (asked.clone(), held.clone());
+            Arc::new(move |command| {
+                let args = command.get_args().map(|a| a.to_string_lossy());
+                let line = args.collect::<Vec<_>>().join(" ");
+                asked.lock().unwrap().push(line);
+                if held.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(roomler_no_wait::Held.into());
+                }
+                Ok(std::process::Output {
+                    status: Default::default(),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            })
+        };
+        let count = |what: &str| {
+            let asked = asked.lock().unwrap();
+            asked.iter().filter(|a| a.contains(what)).count()
+        };
+        async fn until(what: &str, there: impl Fn() -> bool) {
+            let t0 = Instant::now();
+            while !there() {
+                assert!(t0.elapsed() < Duration::from_secs(10), "{what}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        let (a, b) = (WgKeypair::generate(), WgKeypair::generate());
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let dst = sock.local_addr().unwrap();
+        let (out, mut out_rx) = mpsc::channel::<ClientMsg>(16);
+        let (evt, evt_rx) = mpsc::channel::<OverlayEvent>(16);
+        let (tun, _from_the_pc, _to_the_pc) = MockTun::new();
+        let tf: TunFactory = Box::new(move |_, _, _| Ok(tun.clone() as Arc<dyn TunIo>));
+        let links = Arc::new(LoopbackLinks { sock, dst });
+        let rt = OverlayRuntime::new(a, out, links, tf, 1280)
+            .with_exit_node(Some("exit".into()), vec![]);
+        let run = dns::PURGES.scope(&PURGES, rt.run(evt_rx, vec![]));
+        let run = STAND_IN.scope(stand_in, run);
+        let run = tokio::spawn(WAITS.scope(Duration::from_millis(5), run));
+        let _ = out_rx.recv().await;
+        let netmap = OverlayEvent::Netmap {
+            self_ip: "100.64.0.1".into(),
+            network: net(),
+            peers: vec![NetmapPeer {
+                name: "exit".into(),
+                routes: vec!["0.0.0.0/0".into()],
+                ..peer(&b, "100.64.0.2")
+            }],
+        };
+        evt.send(netmap).await.unwrap();
+        until("the steer", || count("Add-DnsClientNrptRule") > 0).await;
+
+        // Its own try of the end, and those of the thread.
+        held.store(true, std::sync::atomic::Ordering::SeqCst);
+        let before = count("Remove-DnsClientNrptRule");
+        drop(evt);
+        let ends = tokio::time::timeout(Duration::from_secs(10), run);
+        assert!(ends.await.is_ok(), "the runtime's end waits");
+        until("later tries", || {
+            count("Remove-DnsClientNrptRule") > before + 3
+        })
+        .await;
+        let waits = dns::PURGES.sync_scope(&PURGES, dns::changes_wait);
+        assert!(waits, "a DNS change begins beside it");
+        held.store(false, std::sync::atomic::Ordering::SeqCst);
+        until("the end of it", || {
+            !dns::PURGES.sync_scope(&PURGES, dns::changes_wait)
+        })
+        .await;
+        let all = count("Remove-DnsClientNrptRule");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(count("Remove-DnsClientNrptRule"), all, "once is enough");
+    }
+
+    /// The exit is gone and its DNS steer could not be taken out: it stays known, and
+    /// the next reconcile takes it out.
+    #[cfg(target_os = "windows")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dns_steer_that_stays_is_taken_out_by_a_later_reconcile() {
+        static PURGES: dns::PurgeGate = dns::PurgeGate::new();
+        use crate::start::STAND_IN;
+        use crate::start::stand_ins::{each_runs, none_starts};
+        let kp = WgKeypair::generate();
+        let (out_tx, _out_rx) = mpsc::channel::<ClientMsg>(16);
+        let tun = ExemptionTun::new();
+        let tf: TunFactory = {
+            let m = tun.clone();
+            Box::new(move |_, _, _| Ok(m.clone() as Arc<dyn TunIo>))
+        };
+        let id = exit_oid(0x35);
+        let rt = OverlayRuntime::new_relay(kp.clone(), out_tx, tf, 1280)
+            .with_exit_node(Some(id.to_hex()), vec![]);
+        let (mut wg, _tun_rx) = WgDevice::new(kp.secret.clone());
+        let dev: Arc<dyn TunIo> = tun.clone();
+        let peers = HashMap::from([(id, exit_np(id, "exit-a", vec!["0.0.0.0/0".into()]))]);
+        let ip = Ipv4Addr::new(100, 64, 0, 1);
+        let with_exit = HashMap::from([(
+            id,
+            Installed::base([7u8; 32], ip, DirectTier::Lan, Instant::now()),
+        )]);
+        let gone = HashMap::new();
+        let mut st = ExitRoutingState {
+            dns_target: Some(std::net::SocketAddrV4::new(ip, 53)),
+            ..Default::default()
+        };
+        let steps = [
+            // Not started: the routes are in, and the steer is tried again.
+            (false, &with_exit, (true, false)),
+            (true, &with_exit, (true, true)),
+            // The exit goes: the routes with it, the steer not yet.
+            (false, &gone, (false, true)),
+            (false, &gone, (false, true)),
+            (true, &gone, (false, false)),
+        ];
+        for (n, (runs, by_node, want)) in steps.into_iter().enumerate() {
+            let (stand_in, asked) = if runs { each_runs() } else { none_starts() };
+            st.dns_again.over();
+            let step = rt.reconcile_exit_routing(&mut wg, &dev, by_node, &peers, &mut st);
+            dns::PURGES
+                .scope(&PURGES, STAND_IN.scope(stand_in, step))
+                .await;
+            assert_eq!((st.split_default_installed, st.dns_steered), want, "{n}");
+            let asked = asked.lock().unwrap().join("\n");
+            assert!(asked.contains("DnsClientNrptRule"), "{n}: {asked}");
+            assert_eq!(st.dns_again.due(Instant::now()), runs, "{n}");
+        }
+    }
+
+    /// What `resolvectl` has of each link: its servers and its domains.
+    #[cfg(target_os = "linux")]
+    type Links = Arc<std::sync::Mutex<std::collections::BTreeMap<String, [Vec<String>; 2]>>>;
+
+    /// A stand-in for `resolvectl`: a write replaces what the link had, as there. The
+    /// `refused` of them, from 0 on, end with an error and change nothing.
+    #[cfg(target_os = "linux")]
+    fn links_of_resolved(refused: &'static [usize]) -> (crate::start::StandIn, Links) {
+        use std::os::unix::process::ExitStatusExt as _;
+        let (links, nth) = (Links::default(), std::sync::Mutex::new(0));
+        let theirs = links.clone();
+        let stand_in: crate::start::StandIn = Arc::new(move |command| {
+            assert_eq!(command.get_program(), "resolvectl");
+            let args = command.get_args().map(|a| a.to_string_lossy().into_owned());
+            let args: Vec<String> = args.collect();
+            let mut nth = nth.lock().unwrap();
+            let no = refused.contains(&nth);
+            *nth += 1;
+            if !no {
+                let mut links = theirs.lock().unwrap();
+                let link = links.entry(args[1].clone()).or_default();
+                match args[0].as_str() {
+                    "dns" => link[0] = args[2..].to_vec(),
+                    "domain" => link[1] = args[2..].to_vec(),
+                    "revert" => *link = Default::default(),
+                    other => panic!("{other}"),
+                }
+            }
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(i32::from(no) << 8),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        });
+        (stand_in, links)
+    }
+
+    /// An exit client of the zone `a.invalid` on a Linux host: its zone's steer and its
+    /// exit's, on the one link they share.
+    #[cfg(target_os = "linux")]
+    struct ExitClient {
+        rt: OverlayRuntime,
+        wg: WgDevice,
+        dev: Arc<dyn TunIo>,
+        peers: HashMap<ObjectId, NetmapPeer>,
+        by_node: HashMap<ObjectId, Installed>,
+        zone: dns::ZoneSteer,
+        st: ExitRoutingState,
+        links: Links,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl ExitClient {
+        const RESOLVER: std::net::SocketAddrV4 =
+            std::net::SocketAddrV4::new(Ipv4Addr::new(100, 64, 0, 1), 53);
+
+        fn new(links: Links) -> Self {
+            let kp = WgKeypair::generate();
+            let (out_tx, _out_rx) = mpsc::channel::<ClientMsg>(16);
+            let tf: TunFactory = Box::new(|_, _, _| Ok(ExemptionTun::new() as Arc<dyn TunIo>));
+            let id = exit_oid(0x35);
+            let rt = OverlayRuntime::new_relay(kp.clone(), out_tx, tf, 1280)
+                .with_exit_node(Some(id.to_hex()), vec![]);
+            let (wg, _tun_rx) = WgDevice::new(kp.secret.clone());
+            let ip = Ipv4Addr::new(100, 64, 0, 2);
+            let on = Installed::base([7u8; 32], ip, DirectTier::Lan, Instant::now());
+            Self {
+                rt,
+                wg,
+                dev: ExemptionTun::new(),
+                peers: HashMap::from([(id, exit_np(id, "exit-a", vec!["0.0.0.0/0".into()]))]),
+                by_node: HashMap::from([(id, on)]),
+                zone: dns::ZoneSteer::default(),
+                st: ExitRoutingState {
+                    dns_magic_domain: Some("a.invalid".into()),
+                    dns_target: Some(Self::RESOLVER),
+                    dns_bound: true,
+                    ..Default::default()
+                },
+                links,
+            }
+        }
+
+        /// The zone's steer, as the loop makes it.
+        async fn zone(&mut self) -> bool {
+            let (link, exit) = (Some("roomler0"), self.st.dns_steered);
+            let make = self.zone.make(Self::RESOLVER, "a.invalid", link, exit);
+            let made = make.await;
+            self.st.dns_zone_stands = self.zone.active();
+            made
+        }
+
+        /// The exit's. Returns whether the status says that it stands.
+        async fn exit(&mut self) -> bool {
+            let (wg, st) = (&mut self.wg, &mut self.st);
+            let step =
+                self.rt
+                    .reconcile_exit_routing(wg, &self.dev, &self.by_node, &self.peers, st);
+            step.await;
+            exit_node_status(Some("exit-a"), &self.st).is_some_and(|s| s.dns_steered)
+        }
+
+        fn link(&self) -> [Vec<String>; 2] {
+            let links = self.links.lock().unwrap();
+            links.get("roomler0").cloned().unwrap_or_default()
+        }
+
+        /// What stands on the link: our resolver with `domains`, or nothing.
+        fn is(&self, domains: &[&str]) {
+            let server: &[&str] = match domains {
+                [] => &[],
+                _ => &["100.64.0.1"],
+            };
+            assert_eq!(self.link(), [server, domains]);
+        }
+    }
+
+    /// A Linux link has one list of domains, and a write replaces it. A purge of the
+    /// start puts the zone's steer off and ends before the loop's first tick, so the
+    /// exit's comes first: it stands by itself, the zone's keeps it, as does a second one
+    /// of the zone, and each goes alone.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_zones_steer_behind_the_exits_keeps_every_name_on_the_exit() {
+        static PURGES: dns::PurgeGate = dns::PurgeGate::new();
+        let (purge_ends, purge) = std::sync::mpsc::channel::<()>();
+        PURGES.run_within(Duration::ZERO, move || {
+            let _ = purge.recv();
+        });
+        let (stand_in, links) = links_of_resolved(&[]);
+        let steps = async {
+            let mut c = ExitClient::new(links);
+            assert!(!c.zone().await, "put off");
+            assert!(!c.exit().await, "nor the exit's, and the status says so");
+            assert!(c.st.split_default_installed);
+            c.is(&[]);
+            purge_ends.send(()).unwrap();
+            let go_on = tokio::time::timeout(Duration::from_secs(5), dns::changes_go_on());
+            go_on.await.expect("the purge ends");
+
+            assert!(c.exit().await);
+            c.is(&["~a.invalid", "~."]);
+            assert!(c.zone().await);
+            c.is(&["~a.invalid", "~."]);
+            let link = Some("roomler0");
+            let again = dns::configure_os(ExitClient::RESOLVER, "a.invalid", link, true);
+            let _again = again.await.expect("no purge runs");
+            c.is(&["~a.invalid", "~."]);
+            // Another organisation's link is not the exit's.
+            let mut other = dns::ZoneSteer::default();
+            let link = Some("roomler0-0a1b");
+            let make = other.make(ExitClient::RESOLVER, "b.invalid", link, true);
+            assert!(make.await);
+            let theirs = c.links.lock().unwrap()["roomler0-0a1b"][1].clone();
+            assert_eq!(theirs, ["~b.invalid"]);
+
+            c.by_node.clear();
+            assert!(!c.exit().await);
+            c.is(&["~a.invalid"]);
+            c.zone = Default::default();
+            c.is(&[]);
+        };
+        let steps = crate::start::STAND_IN.scope(stand_in, steps);
+        dns::PURGES.scope(&PURGES, steps).await;
+    }
+
+    /// The zone's steer was refused for good: the exit's stands all the same, with its
+    /// own server, and leaves nothing on the link when it goes.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_zones_steer_that_is_refused_keeps_no_name_from_the_exit() {
+        static PURGES: dns::PurgeGate = dns::PurgeGate::new();
+        let (stand_in, links) = links_of_resolved(&[0]);
+        let steps = async {
+            let mut c = ExitClient::new(links);
+            assert!(c.zone().await, "answered");
+            assert!(!c.zone.active() && !c.zone.is_due());
+            c.is(&[]);
+            assert!(c.exit().await);
+            c.is(&["~a.invalid", "~."]);
+            c.by_node.clear();
+            assert!(!c.exit().await);
+            c.is(&[]);
+        };
+        let steps = crate::start::STAND_IN.scope(stand_in, steps);
+        dns::PURGES.scope(&PURGES, steps).await;
+    }
+
+    /// The exit's steer is two programs, with MagicDNS off as well. After a first one that
+    /// is not done the second is not started, for it would send every name to a link with
+    /// no server. A second one that is not done leaves a server behind, and that goes with
+    /// the exit though nothing was said to be steered.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_part_of_the_exits_steer_goes_with_the_exit() {
+        static PURGES: dns::PurgeGate = dns::PurgeGate::new();
+        let refused: [(&'static [usize], &[&str]); 2] = [(&[0], &[]), (&[1], &["100.64.0.1"])];
+        for (refused, server) in refused {
+            let (stand_in, links) = links_of_resolved(refused);
+            let steps = async {
+                let mut c = ExitClient::new(links);
+                c.st.dns_magic_domain = None;
+                assert!(!c.exit().await, "{refused:?}");
+                assert_eq!(c.link(), [server, &[]], "{refused:?}");
+                c.by_node.clear();
+                assert!(!c.exit().await);
+                c.is(&[]);
+            };
+            let steps = crate::start::STAND_IN.scope(stand_in, steps);
+            dns::PURGES.scope(&PURGES, steps).await;
+        }
+    }
+
     /// #5253 — a packet the device does not take is one lost packet, not the
     /// end of the inbound path. A Linux TUN whose link is down refuses every
     /// write (EIO) and takes them again once it is up; a full Wintun ring
@@ -10608,6 +11263,20 @@ mod tests {
         assert!(set.contains(&"5.9.157.226".parse::<IpAddr>().unwrap())); // relay_dst
         // Exactly the 3 server (2×A + 1×AAAA) + 2 relay IPs; direct added nothing.
         assert_eq!(set.len(), 5);
+
+        // #5312 — a relay link that is tried beside a `/derp` one: both of its workers,
+        // and not the `/derp` link's own placeholders.
+        let own = "127.1.2.3:5".parse().unwrap();
+        let mut on_derp = inst(false, Some((own, own)));
+        on_derp.trying = Some((
+            Some("203.0.113.75:1".parse().unwrap()),
+            "198.51.100.227:2".parse().unwrap(),
+        ));
+        by_node.insert(exit_oid(3), on_derp);
+        let set = exit_exemption_set(&server, &by_node);
+        assert!(set.contains(&"203.0.113.75".parse::<IpAddr>().unwrap()));
+        assert!(set.contains(&"198.51.100.227".parse::<IpAddr>().unwrap()));
+        assert_eq!(set.len(), 7);
     }
 
     /// Phase A never-self-wedge: a PUBLIC-DIRECT carrier's peer IP MUST be
@@ -10795,13 +11464,15 @@ mod tests {
         st.dns_steered = true;
         let d = exit_node_status(Some("fleet-host-1"), &st).unwrap();
         assert!(d.active && d.dns_steered);
-        // Not active → dns_steered is never reported true (masked like v6).
+        assert!(!d.dns_steer_stays);
+        // Not active → dns_steered is never reported true (masked like v6). A steer
+        // that is still there is said on its own.
         st.split_default_installed = false;
-        assert!(
-            !exit_node_status(Some("fleet-host-1"), &st)
-                .unwrap()
-                .dns_steered
-        );
+        let gone = exit_node_status(Some("fleet-host-1"), &st).unwrap();
+        assert!(!gone.dns_steered && gone.dns_steer_stays);
+        st.dns_steered = false;
+        let gone = exit_node_status(Some("fleet-host-1"), &st).unwrap();
+        assert!(!gone.dns_steer_stays);
     }
 
     /// FR-97 P0c-3 — measured 2026-10-17 on a netstack exit client: its SOCKS5

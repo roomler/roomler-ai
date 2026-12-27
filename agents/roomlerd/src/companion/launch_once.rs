@@ -550,20 +550,23 @@ fn platform_worker_launch(
 /// `service install` asks too, and its environment does not name the switch.
 /// One that cannot be read (`None`) counts as SystemContext on, so a person's
 /// config never decides on a guess.
+///
+/// The one error is a config that another program has open: neither "none" nor its
+/// defaults are to be written anywhere for it.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn worker_config(
     machine: &std::path::PathBuf,
     service_env: Option<&[(String, String)]>,
     service_runs: impl FnOnce(&Path) -> bool,
     person: impl FnOnce() -> Option<std::path::PathBuf>,
-) -> Option<crate::config::AgentConfig> {
+) -> anyhow::Result<Option<crate::config::AgentConfig>> {
     let system_context = service_env
         .is_none_or(|env| crate::companion::switch_in(Some(env), "ENABLE_SYSTEM_SWAP", false));
     if system_context {
         if !service_runs(machine) {
-            return None;
+            return Ok(None);
         }
-        let own = crate::config::read_if_present(machine);
+        let own = crate::config::read_if_free(machine)?;
         if own.is_none() {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
@@ -573,12 +576,15 @@ fn worker_config(
                 )
             });
         }
-        return own;
+        return Ok(own);
     }
-    if let Some(cfg) = crate::config::read_if_present(machine) {
-        return Some(cfg);
+    if let Some(cfg) = crate::config::read_if_free(machine)? {
+        return Ok(Some(cfg));
     }
-    crate::config::read_if_present(&person()?)
+    match person() {
+        Some(path) => crate::config::read_if_free(&path),
+        None => Ok(None),
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -591,6 +597,7 @@ mod windows {
     use crate::win_service::{companion_spawn, environment, supervisor};
     use roomler_node_core::companion_autostart::FIRST_RUN_ARG;
     use roomler_node_core::machine_tree::{MachineTree, Switches};
+    use roomler_node_core::no_wait::Deadline;
 
     fn sibling_companion() -> Option<std::path::PathBuf> {
         let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
@@ -603,7 +610,7 @@ mod windows {
     /// readable, or, with SystemContext on, one the service would not run.
     pub(crate) fn scm_worker_config(
         token: Option<&supervisor::OwnedHandle>,
-    ) -> Option<crate::config::AgentConfig> {
+    ) -> anyhow::Result<Option<crate::config::AgentConfig>> {
         worker_config(
             &crate::config::machine_global_config_path(),
             environment::read_service_env().ok().as_deref(),
@@ -652,7 +659,10 @@ mod windows {
         }
         let session = supervisor::active_console_session_id();
         let token = session.and_then(|sid| supervisor::query_user_token(sid).ok().flatten());
-        let cfg = scm_worker_config(token.as_ref());
+        // One in use: this look waits as with none, and leaves the login start alone.
+        let read = scm_worker_config(token.as_ref());
+        let known = read.is_ok();
+        let cfg = read.unwrap_or(None);
         let exe = sibling_companion();
         let mut facts = LaunchFacts {
             marker_present: false,
@@ -667,7 +677,7 @@ mod windows {
         };
         // The EXE may appear mid-install (the wizard places it after
         // enrolling): keep the machine's Run value in step while waiting.
-        if facts.companion_present {
+        if facts.companion_present && known {
             crate::companion::sync_machine_autostart_logged(facts.autostart_enabled);
         }
         let mut decision = decide(&facts);
@@ -682,8 +692,9 @@ mod windows {
             // SAFETY: `token` is a live user token from WTSQueryUserToken,
             // held for the duration of the call. `spawn_in_session` passes
             // bInheritHandles = FALSE and attaches winsta0\default.
+            let until = Deadline::for_a_start();
             let child =
-                unsafe { supervisor::spawn_in_session(token.raw(), exe, &[FIRST_RUN_ARG]) }?;
+                unsafe { supervisor::spawn_in_session(token.raw(), exe, &[FIRST_RUN_ARG], until) }?;
             tracing::info!(
                 pid = child.pid,
                 "companion launch-once: started in the console session"
@@ -717,7 +728,8 @@ mod windows {
             let exe = exe
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("no companion path"))?;
-            let pid = companion_spawn::spawn_detached_no_inherit(exe, &[FIRST_RUN_ARG])?;
+            let until = Deadline::for_a_start();
+            let pid = companion_spawn::spawn_detached_no_inherit(exe, &[FIRST_RUN_ARG], until)?;
             tracing::info!(pid, "companion launch-once: started (no inherited handles)");
             Ok(())
         });
@@ -919,6 +931,7 @@ mod tests {
                         Some(person.clone())
                     },
                 )
+                .unwrap()
             };
             assert!(read().is_none(), "{env:?}: the machine is not enrolled yet");
             assert!(!asked.get(), "{env:?}: SYSTEM does not open the person's");
@@ -943,7 +956,7 @@ mod tests {
                 assert_eq!(path, machine, "asked about the machine's config");
                 runs
             };
-            worker_config(&machine, Some(&env), service_runs, || Some(person.clone()))
+            worker_config(&machine, Some(&env), service_runs, || Some(person.clone())).unwrap()
         };
         assert!(read(false).is_none(), "the service would not run it");
         assert!(!read(true).expect("it would").companion_autostart);
@@ -961,7 +974,7 @@ mod tests {
             asked.set(true);
             Some(person.clone())
         };
-        let read = || worker_config(&machine, Some(&env), |_| true, persons);
+        let read = || worker_config(&machine, Some(&env), |_| true, persons).unwrap();
         std::fs::write(&machine, "not to be read").unwrap();
         assert!(read().is_none(), "nothing is decided");
         assert!(!asked.get(), "and SYSTEM does not open the person's");
@@ -996,12 +1009,44 @@ mod tests {
         let (_dir, machine, person) = an_older_per_user_install();
         let env = system_context("0");
         let never = |_: &Path| unreachable!("the service runs the person's");
-        let read = || worker_config(&machine, Some(&env), never, || Some(person.clone()));
+        let read = || worker_config(&machine, Some(&env), never, || Some(person.clone())).unwrap();
         assert!(!read().expect("the person's").companion_autostart);
         crate::config::save(&machine, &crate::config::test_fixture()).unwrap();
         assert!(read().expect("the machine's own").companion_autostart);
         let none = person.with_extension("none");
-        assert!(worker_config(&none, Some(&env), never, || None).is_none());
+        assert!(
+            worker_config(&none, Some(&env), never, || None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// The device's switch for the login start is off, and its config is in use: that is
+    /// said as in use, never as a device with none, whose login start is on.
+    #[cfg(windows)]
+    #[test]
+    fn a_config_in_use_is_not_a_device_with_none() {
+        use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+        let (_dir, machine, person) = an_older_per_user_install();
+        for (at, runs) in [(&machine, "1"), (&person, "0")] {
+            if at == &machine {
+                std::fs::copy(&person, &machine).unwrap();
+            } else {
+                std::fs::remove_file(&machine).unwrap();
+            }
+            let read = || {
+                let (machine, person) = (machine.clone(), person.clone());
+                let env = system_context(runs);
+                within(std::time::Duration::from_secs(8), move || {
+                    worker_config(&machine, Some(&env), |_| true, || Some(person))
+                })
+                .expect("it waits for the other program")
+            };
+            let holder = Holder::of(at, Kind::Batch);
+            assert!(crate::config::is_in_use(&read().unwrap_err()), "{at:?}");
+            drop(holder);
+            assert!(!read().unwrap().expect("a config").companion_autostart);
+        }
     }
 
     #[test]

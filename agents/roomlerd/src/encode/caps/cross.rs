@@ -152,6 +152,8 @@ pub(super) fn from_run(run: Option<child::Run>, source: Source) -> ChildRun {
         } => Ended::Killed(status.clone()),
         Ending::Hung { .. } => Ended::OutOfTime,
         Ending::Stopped { .. } => Ended::Stopped,
+        // Nothing is cached of it, so the next session asks again.
+        Ending::Held => Ended::NotSpawned("another program has our program open".into()),
     };
     ChildRun {
         ended,
@@ -883,5 +885,17 @@ mod tests {
             said.contains(SERVICE_ROOT_CHECKED),
             "the child ran the case: {said}"
         );
+    }
+
+    /// A child that was not started because another program has our program
+    /// open is one that never ran: nothing is kept of it.
+    #[test]
+    fn a_child_that_was_not_started_leaves_nothing() {
+        let held = child::Run {
+            ending: Ending::Held,
+            ..stopped()
+        };
+        let run = from_run(Some(held), Source::Duplicate);
+        assert!(matches!(run.ended, Ended::NotSpawned(_)), "{run:?}");
     }
 }

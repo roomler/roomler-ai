@@ -14,6 +14,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 use super::ours::{EXIT_DNS_NRPT_TAG, Left};
+use crate::start::Step;
 
 const ZONE: &str = "zone-5223.invalid";
 /// The resolver a rule of this suite names.
@@ -212,10 +213,7 @@ async fn the_start_after() -> Met {
 
     // In order: nothing on record, and a DNS change waits for nothing.
     let nothing = super::adopt_handed_over_purges();
-    assert_eq!(
-        (nothing, super::EXIT_DNS_PURGES.wait_idle()),
-        (vec![], None)
-    );
+    assert_eq!((nothing, super::changes_wait()), (vec![], false));
 
     killed_amid_its_changes(&marks).await;
     let both_ended = || there("clear-ended") && there("add-ended");
@@ -235,11 +233,15 @@ async fn the_start_after() -> Met {
         "{STORED} | Set-Content -Path '{}'",
         first.to_str().expect("a path in UTF-8")
     );
-    let args = ["powershell", "-NoProfile", "-Command", &list];
-    assert!(super::run_cmd(args.map(String::from).into()).await);
+    let args = ["powershell", "-NoProfile", "-Command", &list].map(String::from);
+    let beside = super::run_cmd(args.clone().into()).await;
+    assert_eq!(beside, Step::NotStarted, "not beside the slow programs");
+    super::changes_go_on().await;
+    assert_eq!(super::run_cmd(args.into()).await, Step::Done);
     let waited = from.elapsed();
     let first_change_finds = std::fs::read_to_string(&first).expect("its list");
-    let guard = super::configure_os(AT_LOCALHOST, NEXT, None).await;
+    let guard = super::configure_os(AT_LOCALHOST, NEXT, None, false).await;
+    let guard = guard.expect("nothing is in flight");
     assert!(guard.active(), "the setup took");
     say(&format!(
         "the next start went on after {} us, its first DNS change had run after {} ms, with \
@@ -403,7 +405,8 @@ async fn a_rule_of_ours_is_known_and_another_programs_stays() {
     assert!(took < Duration::from_millis(500), "no powershell: {took:?}");
 
     // A zone's, by the daemon's own setup.
-    let guard = super::configure_os(AT_LOCALHOST, ZONE, None).await;
+    let guard = super::configure_os(AT_LOCALHOST, ZONE, None, false).await;
+    let guard = guard.expect("nothing is in flight");
     assert!(guard.active(), "the setup took");
     // As in a process that ends with no destructor.
     std::mem::forget(guard);
@@ -473,7 +476,8 @@ async fn a_rule_of_ours_is_known_and_another_programs_stays() {
 
     // The daemon stops with a zone set. Its setup clears by namespace, so the
     // rule another program had for it is gone.
-    let guard = super::configure_os(AT_LOCALHOST, ZONE, None).await;
+    let guard = super::configure_os(AT_LOCALHOST, ZONE, None, false).await;
+    let guard = guard.expect("nothing is in flight");
     assert!(guard.active(), "the setup took");
     assert_eq!(super::exit_dns_left(), Left::Zones);
     assert_eq!(stored(), with_zone);
@@ -482,12 +486,13 @@ async fn a_rule_of_ours_is_known_and_another_programs_stays() {
     super::note_stopping();
     let from = Instant::now();
     drop(guard);
-    let late = super::configure_os(AT_LOCALHOST, "late-5223.invalid", None).await;
+    let late = super::configure_os(AT_LOCALHOST, "late-5223.invalid", None, false).await;
     let took = from.elapsed();
     say(&format!(
         "a zone's end and a setup after the stop took {} us",
         took.as_micros()
     ));
+    let late = late.expect("refused, not put off");
     assert!(!late.active(), "no setup begins after the stop");
     assert_eq!(super::exit_dns_left(), Left::Zones, "left to the purge");
     assert_eq!(stored(), with_zone, "neither changed a rule");

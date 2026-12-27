@@ -25,7 +25,7 @@ The rest of the design follows from taking that sentence seriously.
 
 Everything is P2P over the session's existing `control` data channel — no
 server change, and the server never sees a window title. `peer.rs` routes three
-envelopes to `apps::handle_control_message` (`agents/roomlerd/src/peer.rs:12166`),
+envelopes to `apps::handle_control_message` (`agents/roomlerd/src/peer.rs:12249`),
 runs it on `spawn_blocking` because every backend shells out or calls FFI, and
 sends the returned reply back on the same channel. The request/reply shape and
 the id correlation are `rc:logs-fetch`'s.
@@ -136,7 +136,7 @@ Four rules the session arm enforces, each paid for somewhere:
   where an Xvfb the daemon owns could not (`linux.rs:377`).
 
 The same `loginctl` walk serves FR-27's consent companion and FR-45's capture
-helper (`agents/roomlerd/src/companion.rs:5265`) — one copy on purpose, because
+helper (`agents/roomlerd/src/companion.rs:7293`) — one copy on purpose, because
 a compositor that reports its session differently should break all three in
 the same place.
 
@@ -224,6 +224,11 @@ caps-probe child (§4.3).
 | **session gone by click time** (advertised at hello, user logged out) | `list · focus · launch` | bare `supported:false`; the entry greyed out with no tooltip | **NO** | reason in the dialog; the entry is never disabled |
 | **per-window capture** (P4, `ROOMLERD_WINDOW_CAPTURE=1`) | not a capability on this wire | the portal shows a picker on the host; unanswered, the helper times out and the capture cascade falls through | the *capture* reason travels as FR-80's `rc:media-unavailable` only if every later arm fails too | out of scope here; see [`linux-capture.md`](linux-capture.md#7-configuration) |
 
+Since [#5360](https://github.com/roomler/roomler-ai/issues/5360) the hello of a
+Wayland session says `list · focus · launch` only where an X server of that session
+already ran when the daemon started; else `status` alone, whatever a click then
+finds (§4.3).
+
 Two numbers from the audit's denominator, read from the server rather than an
 exec sweep (an exec sweep reaches only what is online): on 0.4.102 **every**
 Linux and Windows device advertised `list · focus · launch`; both macOS rows
@@ -310,14 +315,24 @@ restart changes it. That is why P6 added a fourth value:
   `unavailable` when there is not. Advertised whenever the platform has a
   backend (`apps::has_backend`, `mod.rs:449`), independent of what the host
   was doing at boot.
+- **Not asked** ([#5360](https://github.com/roomler/roomler-ai/issues/5360)): the
+  question is `wmctrl -m`, a connection to the person's X display, and on GNOME
+  Wayland the first connection starts an Xwayland that then stays until sign-out. A
+  daemon that nobody uses must not start one, so for a Wayland session the hello
+  tries each display (`loginctl`'s own, then `:0` and `:1`) only where `/proc` shows
+  its X server (`linux.rs`, `discover_unasked`). Where that leaves none, the hello
+  says `status` alone and the daemon's log says why, once: `apps: not asked: …` with
+  the displays. An X11 session is asked as before, and so is every click.
 - The viewer shows the *Remote apps* entry for `list` **or** `status`
-  (`ui/src/views/remote/RemoteControl.vue:5316` `agentSupportsApps`), never disables it, and lets
+  (`ui/src/composables/remoteAppsButton.ts`), never disables it, and
+  without `list` its hint says what a click does and gives no reason: the word is the
+  same for a device that could not and for one that was not asked. It lets
   the **dialog** carry the truth from the live reply: the list, the caveats,
   or the reason (`useRemoteControl.ts:12008`, the `apps_list_reply` arm). A greyed button with no tooltip
   was the one place a reason could not reach.
-- 🔑 **`availability_for()` is the single source for both** (`mod.rs:411`): the
-  hello's `list` and the reply's `unavailable` come from one function, so they
-  can disagree only by *time*, never by logic — **and never by which process
+- 🔑 **One walk for both** (`linux.rs`, `discover_with`): the hello's `list`
+  (`availability_for`, `mod.rs:411`) and the reply's `unavailable` differ by *time*
+  and by the one question the hello leaves out — **never by which process
   asked.** ⚠️ The review of #1667 found that claim false on a caps-cache
   **miss**: `cached_or_probed` returns the caps-probe *child's* struct
   wholesale there, and the child loads no config, so an apps block inside
@@ -542,7 +557,7 @@ is still in its file (`scripts/code-map-audit.sh`).
 | File | Owns |
 |---|---|
 | `agents/roomlerd/src/apps/mod.rs` | the wire types (`Coverage`, `MissingTool`, `Unavailable` with `code` and `reason`), the `WindowManager` trait, the env floor (`APPS_ENV`, `permitted`), `availability` and `availability_for`, `has_backend`, `backend`, `handle_control_message` and the pure `dispatch` seam, the three reply builders (`build_list_reply`, `build_focus_reply`, `build_launch_reply`), `unavailable_reply`, `resolve_app`, the `wmctrl`/tmux parsers and `classify_title`, the macOS listing (`QuartzWindow`, `quartz_listing`) and the Terminal script (`terminal_script`) |
-| `agents/roomlerd/src/apps/linux.rs` | `Target`, `LinuxWm::cmd` and the privilege drop, `on_path` and `HELPERS`, `coverage`, `list`, `focus`, `launch`, `discover` and its test seam `discover_with`, `refused`, `Probe` and `probe`, `find_xauthority`; #4100: `spawn_detached`, which asks the virtual desktop who starts an X client, and `spawn_error`, the failure's text on both paths |
+| `agents/roomlerd/src/apps/linux.rs` | `Target`, `LinuxWm::cmd` and the privilege drop, `on_path` and `HELPERS`, `coverage`, `list`, `focus`, `launch`, `discover` and its test seam `discover_with`, `discover_unasked` for the hello (#5360), `refused`, `Probe` and `probe`, `find_xauthority`; #4100: `spawn_detached`, which asks the virtual desktop who starts an X client, and `spawn_error`, the failure's text on both paths |
 | `agents/roomlerd/src/apps/windows.rs` | `EnumWindows` (through `enum_proc`), `coverage`, `list`, `focus`, `launch` |
 | `agents/roomlerd/src/apps/macos.rs` | FR-97 P2c: the window server's list (`quartz_windows`), the AX focus (`ax_window`, `MacWm::focus`), the launcher (`run_launcher`) and the Terminal script (`write_script`, `person_temp_dir`), `availability` (a window-server session or `no_session`). Its pure halves are in `mod.rs`: `QuartzWindow`, `quartz_listing`, `quartz_title`, `parse_quartz_window_id`, `terminal_script`, `terminal_script_name`, and the env floor (`APPS_ENV`, `apps_switched_off`, `permitted`) |
 | `agents/roomlerd/src/delegate.rs` · `signaling.rs` · `macos_supervisor.rs` | FR-97 P2c on a supervised Mac: `effective_apps` (the worker's words), the hello and heartbeat that carry them, and `WORKER_ENV_FORWARD`'s `APPS` |
@@ -553,5 +568,6 @@ is still in its file (`scripts/code-map-audit.sh`).
 | `crates/remote_control/src/models.rs` | `AgentCaps::apps` and its known values |
 | `crates/agent-core/src/apps_config.rs` · `config_surface.rs` | the `[virtual_desktop_apps]` shapes (`VirtualDesktopAppsConfig`); the config-surface keys (`virtual_desktop_apps`, `window_capture`) |
 | `ui/src/composables/useRemoteControl.ts` | the parsers (`parseAppsListReply`, `parseAppsUnavailable`), the request path (`sendAppsRequest`, `refreshApps`), the reply arm (`apps_list_reply`), the no-reason wording (`APPS_UNAVAILABLE_NO_REASON`) |
-| `ui/src/views/remote/RemoteControl.vue` | the *Remote apps* entry (gated by `agentSupportsApps`) and the dialog (`appsDialog`) |
+| `ui/src/composables/remoteAppsButton.ts` | when the *Remote apps* entry shows, and its hint (`remoteAppsButton`) |
+| `ui/src/views/remote/RemoteControl.vue` | the *Remote apps* entry (gated by `remoteAppsButton`) and the dialog (`appsDialog`) |
 | `ui/src/__tests__/composables/useRemoteControl.spec.ts` | the wire-format locks, including the `missing_tools` test that is red on the pre-P6 parser |

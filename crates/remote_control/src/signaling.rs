@@ -3658,8 +3658,8 @@ pub enum ServerMsg {
     OverlayForceDerp {
         #[serde(with = "oid_hex")]
         peer_node_id: ObjectId,
-        /// How long the pin lasts, in ms (server-side TTL mirrored so both
-        /// ends expire together).
+        /// How long the pin lasts, in ms (the server's TTL, so both ends expire
+        /// together). `0` ends the one this end holds (#5321).
         ttl_ms: u64,
         /// Multi-region DERP: the REGIONAL relay both ends must dial for this
         /// pair (server-computed from the pair's relay homes, pushed

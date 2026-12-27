@@ -550,16 +550,28 @@ impl DnsOsGuard {
 ///
 /// #5308 — only macOS is told the port. Windows' rules and resolved's links
 /// are given an address, and there the resolver is always on 53.
-pub async fn configure_os(
+///
+/// An error where nothing has happened, and why ([`Step::is_due`]): a purge or a DNS
+/// change of the start before is still running ([`changes_wait`]), or on Windows the
+/// program was not started. The caller makes it later.
+///
+/// `exit_steered`: the exit's catch-all stands ([`steer_default_dns`]). Only Linux is
+/// told, for there both are the settings of one link.
+pub(crate) async fn configure_os(
     resolver: SocketAddrV4,
     magic_domain: &str,
     link: Option<&str>,
-) -> DnsOsGuard {
+    exit_steered: bool,
+) -> Result<DnsOsGuard, Step> {
     #[cfg(target_os = "linux")]
     let link_owned = link.unwrap_or(DNS_IF_NAME).to_string();
     #[cfg(not(target_os = "linux"))]
     let link_owned = link.unwrap_or_default().to_string();
-    let active = setup_os(resolver, magic_domain, &link_owned).await;
+    let set = setup_os(resolver, magic_domain, &link_owned, exit_steered).await;
+    if set.is_due() {
+        return Err(set);
+    }
+    let active = set == Step::Done;
     if active {
         info!(%resolver, domain = %magic_domain, link = %link_owned, "magicdns: OS split-DNS configured");
     }
@@ -572,11 +584,70 @@ pub async fn configure_os(
              names resolve only if that resolver forwards the domain"
         );
     }
-    DnsOsGuard {
+    Ok(DnsOsGuard {
         magic_domain: magic_domain.to_string(),
         link: link_owned,
         active,
         bypassed,
+    })
+}
+
+/// The steer of a runtime's zone ([`configure_os`]): made once, and until then tried
+/// again. `Drop` reverts it.
+#[derive(Default)]
+pub(crate) struct ZoneSteer {
+    guard: Option<DnsOsGuard>,
+    /// The last try's program does not start, whoever has its file.
+    cannot_start: bool,
+    again: crate::start::Again,
+}
+
+impl ZoneSteer {
+    /// Make it. Returns whether that has been done, whatever came of it.
+    pub(crate) async fn make(
+        &mut self,
+        resolver: SocketAddrV4,
+        magic_domain: &str,
+        link: Option<&str>,
+        exit_steered: bool,
+    ) -> bool {
+        match configure_os(resolver, magic_domain, link, exit_steered).await {
+            Ok(guard) => {
+                self.guard = Some(guard);
+                self.again.over();
+                true
+            }
+            Err(why) => {
+                self.cannot_start = why == Step::CannotStart;
+                // Beside a purge it has no time to wait: the loop hears its end.
+                if !changes_wait() {
+                    let now = std::time::Instant::now();
+                    self.again.not_started(now, why.dns_waits());
+                }
+                if self.again.first() {
+                    info!(%magic_domain, "magicdns: the OS steer is still to be made; it is tried again");
+                }
+                false
+            }
+        }
+    }
+
+    /// Whether a try is to be made now.
+    pub(crate) fn is_due(&self) -> bool {
+        self.guard.is_none() && self.again.due(std::time::Instant::now()) && !changes_wait()
+    }
+
+    /// Whether it is on its way: not made yet, and nothing says that it cannot be.
+    pub(crate) fn is_put_off(&self) -> bool {
+        self.guard.is_none() && !self.cannot_start
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.guard.as_ref().is_some_and(DnsOsGuard::active)
+    }
+
+    pub(crate) fn bypassed(&self) -> Option<&str> {
+        self.guard.as_ref()?.bypassed()
     }
 }
 
@@ -633,23 +704,41 @@ fn os_resolver_bypass() -> Option<String> {
     None
 }
 
+/// Windows — takes the rules out for a magic domain's namespace.
 #[cfg(target_os = "windows")]
-async fn setup_os(resolver: SocketAddrV4, magic_domain: &str, _link: &str) -> bool {
+fn zone_out(magic_domain: &str) -> String {
+    format!(
+        "Get-DnsClientNrptRule | Where-Object {{ $_.Namespace -eq '.{magic_domain}' }} | \
+         Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue"
+    )
+}
+
+/// Windows — takes the exit node's catch-all rule out.
+#[cfg(target_os = "windows")]
+fn catch_all_out() -> String {
+    format!(
+        "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{EXIT_DNS_NRPT_TAG}' }} | \
+         Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue"
+    )
+}
+
+#[cfg(target_os = "windows")]
+async fn setup_os(resolver: SocketAddrV4, magic_domain: &str, _link: &str, _exit: bool) -> Step {
     let resolver_ip = resolver.ip();
     // NRPT split-DNS: only `*.<domain>` queries go to our resolver; everything
     // else stays on the system resolvers. Idempotent-ish — clear a stale rule
     // for this namespace first.
     let ns = format!(".{magic_domain}");
-    let _ = run_cmd(vec![
+    let cleared = run_cmd(vec![
         "powershell".into(),
         "-NoProfile".into(),
         "-Command".into(),
-        format!(
-            "Get-DnsClientNrptRule | Where-Object {{ $_.Namespace -eq '{ns}' }} | \
-             Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue"
-        ),
+        zone_out(magic_domain),
     ])
     .await;
+    if cleared.is_due() {
+        return cleared;
+    }
     run_cmd(vec![
         "powershell".into(),
         "-NoProfile".into(),
@@ -662,48 +751,59 @@ async fn setup_os(resolver: SocketAddrV4, magic_domain: &str, _link: &str) -> bo
 }
 
 #[cfg(target_os = "linux")]
-async fn setup_os(resolver: SocketAddrV4, magic_domain: &str, link: &str) -> bool {
-    let resolver_ip = resolver.ip();
+async fn setup_os(resolver: SocketAddrV4, magic_domain: &str, link: &str, exit: bool) -> Step {
     // systemd-resolved: point THIS ORG'S overlay link at our resolver and
     // mark `<domain>` a routing-only domain (`~`) so only it resolves here.
     // Per-link on purpose: sibling orgs steer their own links, so N zones
     // coexist (resolvectl REPLACES a link's settings — the shared-link
     // variant made the second org clobber the first).
-    let a = run_cmd(vec![
-        "resolvectl".into(),
-        "dns".into(),
-        link.into(),
-        resolver_ip.to_string(),
-    ])
-    .await;
-    let b = run_cmd(vec![
-        "resolvectl".into(),
-        "domain".into(),
-        link.into(),
-        format!("~{magic_domain}"),
-    ])
-    .await;
-    a && b
+    let exit = exit && link == DNS_IF_NAME;
+    set_link(link, resolver.ip(), Some(magic_domain), exit).await
+}
+
+/// The whole of a link's DNS: its server, the zone that is ours and, with `exit`, every
+/// other name (`~.`). A write replaces what the link had, so the zone's steer and the
+/// exit's each say all of it: whichever comes last, nothing of the other is lost.
+#[cfg(target_os = "linux")]
+async fn set_link(link: &str, server: &Ipv4Addr, zone: Option<&str>, exit: bool) -> Step {
+    let resolvectl = |what: &str| vec!["resolvectl".to_string(), what.into(), link.into()];
+    let mut dns = resolvectl("dns");
+    dns.push(server.to_string());
+    // Names are sent to a link only with a server that is ours.
+    match run_cmd(dns).await {
+        Step::Done => {}
+        not => return not,
+    }
+    let mut domain = resolvectl("domain");
+    domain.extend(zone.map(|zone| format!("~{zone}")));
+    domain.extend(exit.then(|| "~.".to_string()));
+    run_cmd(domain).await
 }
 
 /// FR-97 P1c — a supplemental resolver for `<domain>` at our resolver, on the
 /// SCDynamicStore (see [`scdns`]). Per utun, so sibling orgs' zones coexist.
 #[cfg(target_os = "macos")]
-async fn setup_os(resolver: SocketAddrV4, magic_domain: &str, link: &str) -> bool {
+async fn setup_os(resolver: SocketAddrV4, magic_domain: &str, link: &str, _exit: bool) -> Step {
     if !scdns::enabled() {
-        return false;
+        return Step::Refused;
     }
-    scdns::set(
+    let set = scdns::set(
         scdns::split_key(link),
         resolver,
         vec![magic_domain.to_string()],
-    )
-    .await
+    );
+    done(set.await)
+}
+
+/// A change that no program makes.
+#[cfg(target_os = "macos")]
+fn done(done: bool) -> Step {
+    if done { Step::Done } else { Step::Refused }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-async fn setup_os(_resolver: SocketAddrV4, _magic_domain: &str, _link: &str) -> bool {
-    false
+async fn setup_os(_resolver: SocketAddrV4, _domain: &str, _link: &str, _exit: bool) -> Step {
+    Step::Refused
 }
 
 impl Drop for DnsOsGuard {
@@ -713,39 +813,32 @@ impl Drop for DnsOsGuard {
         }
         #[cfg(target_os = "windows")]
         {
-            use std::os::windows::process::CommandExt;
-            // FR-169 — a console of its own with no window, whatever console
-            // this process has.
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let ns = format!(".{}", self.magic_domain);
             // #5223 — as the daemon stops, this ran inside the runtime's budget
             // and past it: a `powershell` a zone, 3.7 to 4.7 s on two PCs. The
             // exit's own purge removes the rule.
-            let Some(_running) = ours::CHANGES.begin() else {
-                info!(domain = %self.magic_domain, "magicdns: the exit removes the OS split-DNS rule (#5223)");
-                return;
-            };
-            let _ = run_change(
-                std::process::Command::new("powershell")
-                    .args([
-                        "-NoProfile",
-                        "-Command",
-                        &format!(
-                            "Get-DnsClientNrptRule | Where-Object {{ $_.Namespace -eq '{ns}' }} | \
-                             Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue"
-                        ),
-                    ])
-                    .creation_flags(CREATE_NO_WINDOW),
-            );
+            match take_out(&zone_out(&self.magic_domain)) {
+                None => {
+                    info!(domain = %self.magic_domain, "magicdns: the exit removes the OS split-DNS rule (#5223)");
+                    return;
+                }
+                Some(Err(e)) => {
+                    warn!(
+                        domain = %self.magic_domain, %e,
+                        "magicdns: the OS split-DNS rule is still to be taken out; this is tried again"
+                    );
+                    take_out_later(zone_out(&self.magic_domain));
+                    return;
+                }
+                Some(Ok(())) => {}
+            }
         }
         #[cfg(target_os = "linux")]
         {
             // Revert exactly the link WE configured — a sibling org's guard
             // must never be able to strip this org's steering (the shared
             // hard-coded link made either teardown revert both zones).
-            let _ = std::process::Command::new("resolvectl")
-                .args(["revert", &self.link])
-                .output();
+            let mut revert = crate::start::system_command("resolvectl");
+            let _ = crate::start::output_kept(revert.args(["revert", &self.link]));
         }
         #[cfg(target_os = "macos")]
         scdns::remove(&scdns::split_key(&self.link));
@@ -753,84 +846,194 @@ impl Drop for DnsOsGuard {
     }
 }
 
-/// Run an OS command off the reactor; `true` on exit 0, else logs stderr.
+/// Windows — run the rules' `script` in this thread. `None` once the process ends,
+/// which leaves the rules to the exit's purge; an error where the program was not
+/// started, so the rule is still there.
+#[cfg(target_os = "windows")]
+fn take_out(script: &str) -> Option<std::io::Result<()>> {
+    let mut powershell = crate::start::system_command("powershell");
+    powershell.args(["-NoProfile", "-Command", script]);
+    Some(run_change(&mut powershell)?.map(drop))
+}
+
+/// Windows — [`take_out`] for a rule whose owner is gone, tried until its program has
+/// run or the process ends, on a thread of its own. It counts as a purge in flight, so
+/// no DNS change made meanwhile can lose its rule to it. It ends, and says so, at the
+/// third error in a row that is no file in use, and at the first one where there is no
+/// thread to be had. The exit's purge, or the next start's, has the rule where this
+/// never ran.
+#[cfg(target_os = "windows")]
+fn take_out_later(script: String) {
+    const ERRORS: u32 = 3;
+    let purges = purges();
+    let work = crate::start::for_a_thread(move |own_thread: bool, waits| {
+        let mut errors = 0;
+        while !purges.has_given_up() {
+            let e = match take_out(&script) {
+                None => return,
+                Some(Ok(_)) => {
+                    info!("magicdns: the OS DNS rule that was still there is taken out now");
+                    return;
+                }
+                Some(Err(e)) => e,
+            };
+            errors = if roomler_no_wait::is_held(&e) {
+                0
+            } else {
+                errors + 1
+            };
+            if errors == ERRORS || !own_thread {
+                warn!(%e, "magicdns: an OS DNS rule of ours stays: what takes it out does not start; the next start looks for it again");
+                return;
+            }
+            waits(Duration::from_secs(1));
+        }
+    });
+    if let Some(work) = work {
+        purges.tries_within(Duration::ZERO, work);
+    }
+}
+
+/// The exit node's catch-all rule is still there as its runtime ends
+/// ([`unsteer_default_dns`] was not started): it goes as soon as it can.
+pub(crate) fn unsteer_later() {
+    #[cfg(target_os = "windows")]
+    take_out_later(catch_all_out());
+}
+
+/// The purges that every DNS change of this process keeps clear of.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn purges() -> &'static PurgeGate {
+    #[cfg(test)]
+    if let Ok(theirs) = PURGES.try_with(|p| *p) {
+        return theirs;
+    }
+    &EXIT_DNS_PURGES
+}
+
+#[cfg(all(test, any(target_os = "windows", target_os = "linux")))]
+tokio::task_local! {
+    /// A test's own purges, in place of this process's.
+    pub(crate) static PURGES: &'static PurgeGate;
+}
+
+/// #3291 — a purge of ours, or a DNS change of the start before, is still running. A
+/// DNS change made now is [`Step::NotStarted`], for that one could take its rule out
+/// again. [`changes_go_on`] says when it can be made.
+pub(crate) fn changes_wait() -> bool {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    return purges().busy();
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    false
+}
+
+/// Ends as soon as no DNS change waits any more ([`changes_wait`]).
+pub(crate) async fn changes_go_on() {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    purges().idle().await;
+}
+
+/// Run an OS command off the reactor and say what became of it; logs stderr.
 ///
-/// #3291 — every DNS change goes through here, and each waits first for an
+/// #3291 — every DNS change goes through here, and none is made beside an
 /// exit-DNS purge that is still running ([`purge_exit_dns_within`]): a purge
-/// that ended after a steer would delete the steer.
-///
-/// #5098 — on Windows in a console of its own with no window, whatever console
-/// this process has.
+/// that ended after a steer would delete the steer. It is not started then, and
+/// nobody waits here: the overlay's loop is among the callers.
 ///
 /// #5223 — on Windows none starts once the process ends ([`note_stopping`]).
 ///
 /// #5236 — and one that runs then is on the next start's record ([`run_change`]).
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-async fn run_cmd(args: Vec<String>) -> bool {
-    tokio::task::spawn_blocking(move || {
-        let waited = EXIT_DNS_PURGES.wait_idle();
-        #[cfg(target_os = "windows")]
-        let Some(_running) = ours::CHANGES.begin() else {
-            return false;
-        };
-        if let Some(waited) = waited {
-            info!(
-                waited_ms = waited.as_millis() as u64,
-                "dns: nothing holds this DNS change any more; it goes on (#3291)"
-            );
+async fn run_cmd(args: Vec<String>) -> Step {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// The last of these programs did not start. Said once, and once that it is over.
+    static DO_NOT_START: AtomicBool = AtomicBool::new(false);
+    let purges = purges();
+    if purges.busy() {
+        return Step::NotStarted;
+    }
+    crate::start::blocking(move || {
+        // Asked here again: one may have begun since.
+        if purges.busy() {
+            return Step::NotStarted;
         }
         let prog = args[0].clone();
-        let mut cmd = std::process::Command::new(&prog);
+        let mut cmd = crate::start::system_command(&prog);
         cmd.args(&args[1..]);
         #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        #[cfg(target_os = "windows")]
-        let ran = run_change(&mut cmd);
+        let Some(ran) = run_change(&mut cmd) else {
+            return Step::Refused;
+        };
         #[cfg(not(target_os = "windows"))]
-        let ran = cmd.output();
+        let ran = crate::start::output_kept(&mut cmd);
+        if ran.is_ok() && DO_NOT_START.swap(false, Ordering::SeqCst) {
+            info!(%prog, "magicdns: the OS-config command starts again");
+        }
         match ran {
-            Ok(o) if o.status.success() => true,
+            Ok(o) if o.status.success() => Step::Done,
             Ok(o) => {
                 warn!(%prog, stderr = %String::from_utf8_lossy(&o.stderr).trim(),
                     "magicdns: OS-config command failed");
-                false
+                Step::Refused
             }
             Err(e) => {
-                warn!(%prog, %e, "magicdns: OS-config command spawn failed");
-                false
+                if !DO_NOT_START.swap(true, Ordering::SeqCst) {
+                    warn!(%prog, %e, "magicdns: OS-config command spawn failed");
+                }
+                not_started(&e)
             }
         }
     })
     .await
-    .unwrap_or(false)
+    .unwrap_or(Step::Refused)
+}
+
+/// What a DNS change is whose program did not start with `e`.
+#[cfg(target_os = "windows")]
+fn not_started(e: &std::io::Error) -> Step {
+    if roomler_no_wait::is_held(e) {
+        Step::NotStarted
+    } else {
+        Step::CannotStart
+    }
+}
+
+/// A host without that program, today and tomorrow.
+#[cfg(target_os = "linux")]
+fn not_started(_e: &std::io::Error) -> Step {
+    Step::Refused
 }
 
 /// #5236 — [`Command::output`] for a change of Windows' DNS rules, with its
 /// program on the next start's record while it runs, as an exit's purge is: this
 /// process can end first, and a program that ended late would then delete the rule
 /// the next start sets. An entry whose program has ended says nothing, and goes
-/// with the next one written or at the next start.
+/// with the next one written or at the next start. Started as [`crate::start`]
+/// says. `None` once the process ends (#5223): nothing is started then.
 ///
 /// [`Command::output`]: std::process::Command::output
 #[cfg(target_os = "windows")]
-fn run_change(cmd: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+fn run_change(cmd: &mut std::process::Command) -> Option<std::io::Result<std::process::Output>> {
     use std::process::Stdio;
-    let child = cmd
-        .stdin(Stdio::null())
+    #[cfg(test)]
+    if let Some(answer) = crate::start::stand_in(cmd) {
+        return Some(answer);
+    }
+    let _running = ours::CHANGES.begin()?;
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let child = match crate::start::spawn_kept(cmd) {
+        Ok(child) => child,
+        Err(e) => return Some(Err(e)),
+    };
     handoff::record_change(&child);
     // The stop can have begun since this one was let through, and have read the
     // record before its entry was on it.
     if ours::CHANGES.stopping() {
         purge_behind_running_changes();
     }
-    child.wait_with_output()
+    Some(child.wait_with_output())
 }
 
 /// #5236 — a purge of its own, as this process ends, for what a DNS change adds whose
@@ -854,13 +1057,14 @@ fn purge_behind_running_changes() -> Vec<u32> {
         return Vec::new();
     };
     let script = format!("{wait}{}", ours::purge_script());
-    match spawn_powershell(&script) {
-        Some(child) if handoff::hand_over(&child) => pids,
-        Some(mut child) => {
+    // One start's time and no longer: the rest of the stop begins behind this.
+    match spawn_powershell(&script, roomler_no_wait::Deadline::for_a_start()) {
+        Ok(child) if handoff::hand_over(&child) => pids,
+        Ok(mut child) => {
             let _ = child.kill();
             Vec::new()
         }
-        None => Vec::new(),
+        Err(_) => Vec::new(),
     }
 }
 
@@ -884,31 +1088,26 @@ fn purge_behind_running_changes() -> Vec<u32> {
 // physical link's `DefaultRoute=yes` (which is only the no-match fallback) — no
 // physical-link demotion needed.
 
+use crate::start::Step;
 #[cfg(target_os = "windows")]
 use ours::{EXIT_DNS_NRPT_TAG, ZONE_NRPT_TAG};
 
 /// Steer the default ("." catch-all) namespace at `target`. `magic_domain`:
 /// `Some` = MagicDNS on (keep the P2 suffix split, just add `~.`); `None` =
-/// MagicDNS off (point roomler0's own DNS at `target`). Best-effort — `false`
-/// when the OS tool is unavailable (surfaced via `dns_steered=false`). Reverted
+/// MagicDNS off (point roomler0's own DNS at `target`). Best-effort: anything but
+/// [`Step::Done`] shows as `dns_steered=false`. Reverted
 /// by [`unsteer_default_dns`] / [`purge_exit_dns`]. #5308 — as in
 /// [`configure_os`], only macOS is told `target`'s port.
 #[cfg(target_os = "windows")]
-pub async fn steer_default_dns(target: SocketAddrV4, _magic_domain: Option<&str>) -> bool {
+pub(crate) async fn steer_default_dns(target: SocketAddrV4, _magic_domain: Option<&str>) -> Step {
     let target = target.ip();
     // Idempotent: drop any stale roomler catch-all (tag-scoped) then add ours.
     // The `.`-root namespace is NRPT's catch-all; the P2 `.<domain>` rule is more
     // specific and still wins for overlay names.
-    let _ = run_cmd(vec![
-        "powershell".into(),
-        "-NoProfile".into(),
-        "-Command".into(),
-        format!(
-            "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{EXIT_DNS_NRPT_TAG}' }} | \
-             Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue"
-        ),
-    ])
-    .await;
+    let cleared = unsteer_default_dns(None).await;
+    if cleared.is_due() {
+        return cleared;
+    }
     run_cmd(vec![
         "powershell".into(),
         "-NoProfile".into(),
@@ -921,44 +1120,16 @@ pub async fn steer_default_dns(target: SocketAddrV4, _magic_domain: Option<&str>
 }
 
 #[cfg(target_os = "linux")]
-pub async fn steer_default_dns(target: SocketAddrV4, magic_domain: Option<&str>) -> bool {
-    let target = target.ip();
-    match magic_domain {
-        // MagicDNS on: roomler0's DNS is already `self_v4` (== target) from the P2
-        // suffix config. ADD `~.` so ALL names route to the local resolver (an
-        // explicit `~.` is the best-match routing domain, beating the physical
-        // link's DefaultRoute), while `~<domain>` keeps winning for overlay names.
-        Some(domain) => {
-            run_cmd(vec![
-                "resolvectl".into(),
-                "domain".into(),
-                DNS_IF_NAME.into(),
-                format!("~{domain}"),
-                "~.".into(),
-            ])
-            .await
-        }
-        // MagicDNS off: no local resolver. Point roomler0's own DNS at the public
-        // upstream and make it the default route; the query to `target` is
-        // captured by the split-default and egresses via the exit.
-        None => {
-            let a = run_cmd(vec![
-                "resolvectl".into(),
-                "dns".into(),
-                DNS_IF_NAME.into(),
-                target.to_string(),
-            ])
-            .await;
-            let b = run_cmd(vec![
-                "resolvectl".into(),
-                "domain".into(),
-                DNS_IF_NAME.into(),
-                "~.".into(),
-            ])
-            .await;
-            a && b
-        }
-    }
+pub(crate) async fn steer_default_dns(target: SocketAddrV4, magic_domain: Option<&str>) -> Step {
+    // MagicDNS on: `target` is the local resolver. `~.` routes ALL names to it (an
+    // explicit `~.` is the best-match routing domain, beating the physical link's
+    // DefaultRoute), while `~<domain>` keeps winning for overlay names. The zone's own
+    // steer may be still to come, so this one does not build on it.
+    //
+    // MagicDNS off: no local resolver. roomler0's own DNS is the public upstream and
+    // the default route; the query to `target` is captured by the split-default and
+    // egresses via the exit.
+    set_link(DNS_IF_NAME, target.ip(), magic_domain, true).await
 }
 
 /// FR-97 P1c — the catch-all: `SupplementalMatchDomains = [""]` makes our
@@ -970,37 +1141,37 @@ pub async fn steer_default_dns(target: SocketAddrV4, magic_domain: Option<&str>)
 /// `/etc/resolv.conf`. So port 53 of our address has to answer beside
 /// [`RESOLVER_PORT`] ([`super::dns_hand_over`]).
 #[cfg(target_os = "macos")]
-pub async fn steer_default_dns(target: SocketAddrV4, _magic_domain: Option<&str>) -> bool {
+pub(crate) async fn steer_default_dns(target: SocketAddrV4, _magic_domain: Option<&str>) -> Step {
     if !scdns::enabled() {
-        return false;
+        return Step::Refused;
     }
-    scdns::set(scdns::EXIT_KEY.to_string(), target, vec![String::new()]).await
+    let set = scdns::set(scdns::EXIT_KEY.to_string(), target, vec![String::new()]);
+    done(set.await)
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-pub async fn steer_default_dns(_target: SocketAddrV4, _magic_domain: Option<&str>) -> bool {
-    false
+pub(crate) async fn steer_default_dns(_target: SocketAddrV4, _magic_domain: Option<&str>) -> Step {
+    Step::Refused
 }
 
 /// Revert [`steer_default_dns`]. `magic_domain` `Some` restores the P2 suffix-only
 /// routing domain (drops `~.`); `None` reverts the link entirely (no P2 config to
-/// preserve). Windows removes the tagged catch-all rule. Best-effort.
+/// preserve: MagicDNS is off, or the zone's own steer does not stand). Windows removes
+/// the tagged catch-all rule. Best-effort; after a step that [`Step::is_due`] the steer
+/// is still there.
 #[cfg(target_os = "windows")]
-pub async fn unsteer_default_dns(_magic_domain: Option<&str>) -> bool {
+pub(crate) async fn unsteer_default_dns(_magic_domain: Option<&str>) -> Step {
     run_cmd(vec![
         "powershell".into(),
         "-NoProfile".into(),
         "-Command".into(),
-        format!(
-            "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq '{EXIT_DNS_NRPT_TAG}' }} | \
-             Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue"
-        ),
+        catch_all_out(),
     ])
     .await
 }
 
 #[cfg(target_os = "linux")]
-pub async fn unsteer_default_dns(magic_domain: Option<&str>) -> bool {
+pub(crate) async fn unsteer_default_dns(magic_domain: Option<&str>) -> Step {
     match magic_domain {
         Some(domain) => {
             run_cmd(vec![
@@ -1024,15 +1195,14 @@ pub async fn unsteer_default_dns(magic_domain: Option<&str>) -> bool {
 
 /// FR-97 P1c — withdraw the catch-all; the MagicDNS zone stays.
 #[cfg(target_os = "macos")]
-pub async fn unsteer_default_dns(_magic_domain: Option<&str>) -> bool {
-    tokio::task::spawn_blocking(|| scdns::remove(scdns::EXIT_KEY))
-        .await
-        .unwrap_or(false)
+pub(crate) async fn unsteer_default_dns(_magic_domain: Option<&str>) -> Step {
+    let removed = tokio::task::spawn_blocking(|| scdns::remove(scdns::EXIT_KEY));
+    done(removed.await.unwrap_or(false))
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-pub async fn unsteer_default_dns(_magic_domain: Option<&str>) -> bool {
-    false
+pub(crate) async fn unsteer_default_dns(_magic_domain: Option<&str>) -> Step {
+    Step::Refused
 }
 
 /// P5 S4b crash-safety (A2) — synchronously drop the exit-node catch-all steer.
@@ -1058,7 +1228,7 @@ pub fn purge_exit_dns() {
         return;
     }
     #[cfg(any(target_os = "windows", target_os = "linux"))]
-    run_exit_dns_purge();
+    let _ = run_exit_dns_purge();
     // macOS (FR-97 P1c): nothing to purge. Every key is a TEMPORARY value of
     // this process's session, so configd removes it when the process ends,
     // whatever the exit — and a new process starts with none of ours.
@@ -1094,12 +1264,78 @@ pub fn note_stopping() -> Vec<u32> {
 /// #5223 — on Windows in the next start's record while it runs, as one handed
 /// over: this process can end first (a stop's host ends it after 8 s, a crash),
 /// and a late purge would then delete the rule that start sets.
+///
+/// An error of its start alone.
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-fn run_exit_dns_purge() {
-    if let Some(mut child) = spawn_exit_dns_purge() {
-        #[cfg(target_os = "windows")]
-        handoff::hand_over(&child);
-        let _ = child.wait();
+fn run_exit_dns_purge() -> std::io::Result<()> {
+    let mut child = spawn_exit_dns_purge(PURGE_ASKS)?;
+    #[cfg(target_os = "windows")]
+    handoff::hand_over(&child);
+    let _ = child.wait();
+    Ok(())
+}
+
+/// The start's second look for our DNS rules, once the program of a change that an
+/// earlier start left has ended ([`adopt_handed_over_purges`]). What it finds goes as at
+/// the first look: the program is asked for until it runs or the process ends, and the
+/// log says that it is tried again, or that it did not start.
+#[cfg(target_os = "windows")]
+fn purge_what_a_change_left(own_thread: bool) {
+    let ends = || EXIT_DNS_PURGES.has_given_up();
+    purge_what_is_left(own_thread, exit_dns_left, run_exit_dns_purge, ends);
+}
+
+/// [`purge_what_a_change_left`], with the look, what runs the purge and whether the
+/// process ends given.
+#[cfg(target_os = "windows")]
+fn purge_what_is_left(
+    own_thread: bool,
+    look: impl FnOnce() -> ours::Left,
+    run: impl FnMut() -> std::io::Result<()>,
+    ends: impl Fn() -> bool,
+) {
+    if say_left(look()) != ours::Left::Nothing {
+        tries_of_a_purge(own_thread, run, ends);
+    }
+}
+
+/// How long a purge asks for its program (Windows). The next start looks for our
+/// rules again, whatever became of an exit's.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+const PURGE_ASKS: Duration = Duration::from_secs(2);
+
+/// [`run_exit_dns_purge`] at a start, on the thread that is there for it
+/// ([`PurgeGate::tries_within`]): it asks for its program until it has it, or the
+/// process ends. Every DNS change of this start waits for it and needs that program
+/// too, and a stale rule must go. With no `own_thread` it asks once, in the start.
+#[cfg(target_os = "windows")]
+fn run_a_starts_purge(own_thread: bool) {
+    let ends = || EXIT_DNS_PURGES.has_given_up();
+    tries_of_a_purge(own_thread, run_exit_dns_purge, ends);
+}
+
+/// [`run_a_starts_purge`], with what runs it and whether the process ends given.
+#[cfg(target_os = "windows")]
+fn tries_of_a_purge(
+    own_thread: bool,
+    run: impl FnMut() -> std::io::Result<()>,
+    ends: impl Fn() -> bool,
+) {
+    let mut said = false;
+    let ran = crate::start::until_it_runs(
+        run,
+        || !own_thread || ends(),
+        |e| {
+            said = true;
+            warn!(%e, "dns: the purge of our DNS rules has not started, it is tried again");
+        },
+    );
+    match ran {
+        Ok(()) if said => info!("dns: the purge of our DNS rules has run now"),
+        Err(e) if !own_thread || !roomler_no_wait::is_held(&e) => {
+            warn!(%e, "dns: the purge of our DNS rules does not start");
+        }
+        _ => {}
     }
 }
 
@@ -1128,41 +1364,41 @@ fn say_left(left: ours::Left) -> ours::Left {
     left
 }
 
-/// #3440 — the purge's child, with null stdio (#3291). `None` when it cannot
-/// be started, which [`purge_exit_dns`] has always ignored.
+/// #3440 — the purge's child, with null stdio (#3291). An error when it cannot
+/// be started, which [`purge_exit_dns`] has always ignored. `asks`: for how long
+/// it asks for its program.
 #[cfg(target_os = "windows")]
-fn spawn_exit_dns_purge() -> Option<std::process::Child> {
-    spawn_powershell(&ours::purge_script())
+fn spawn_exit_dns_purge(asks: Duration) -> std::io::Result<std::process::Child> {
+    spawn_powershell(
+        &ours::purge_script(),
+        roomler_no_wait::Deadline::after(asks),
+    )
 }
 
 /// The same on Linux: the link reverted.
 #[cfg(target_os = "linux")]
-fn spawn_exit_dns_purge() -> Option<std::process::Child> {
-    let mut cmd = std::process::Command::new("resolvectl");
-    cmd.args(["revert", DNS_IF_NAME]);
-    spawn_unread(cmd)
+fn spawn_exit_dns_purge(_asks: Duration) -> std::io::Result<std::process::Child> {
+    let mut cmd = crate::start::system_command("resolvectl");
+    unread(cmd.args(["revert", DNS_IF_NAME])).spawn()
 }
 
+/// `script` in a `powershell` whose start is as [`crate::start`] says, asking for
+/// the program until `until`.
 #[cfg(target_os = "windows")]
-fn spawn_powershell(script: &str) -> Option<std::process::Child> {
-    use std::os::windows::process::CommandExt;
-    // FR-169 — a console of its own with no window, whatever console this
-    // process has.
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut cmd = std::process::Command::new("powershell");
-    cmd.args(["-NoProfile", "-Command", script]);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    spawn_unread(cmd)
+fn spawn_powershell(
+    script: &str,
+    until: roomler_no_wait::Deadline,
+) -> std::io::Result<std::process::Child> {
+    let mut cmd = crate::start::system_command("powershell");
+    roomler_no_wait::spawn_kept(unread(cmd.args(["-NoProfile", "-Command", script])), until)
 }
 
 /// `cmd` with null stdio: it may outlive this process (#3291).
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-fn spawn_unread(mut cmd: std::process::Command) -> Option<std::process::Child> {
+fn unread(cmd: &mut std::process::Command) -> &mut std::process::Command {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()
 }
 
 /// #3291 — [`purge_exit_dns`] for a start, which waits for it for at most
@@ -1175,7 +1411,7 @@ fn spawn_unread(mut cmd: std::process::Command) -> Option<std::process::Child> {
 ///
 /// Past `wait` the caller goes on and the purge keeps running on a thread of
 /// its own until it ends, however long that takes: a stale `.`-root rule still
-/// goes. Until then every DNS change made through [`run_cmd`] waits for it, so a
+/// goes. Until then no DNS change made through [`run_cmd`] begins, so a
 /// late purge can never delete a steer made after it began.
 ///
 /// #5223 — on Windows a start with no rule of ours there starts nothing, and one
@@ -1187,11 +1423,13 @@ pub fn purge_exit_dns_within(wait: Duration) -> bool {
         let Some(wait) = left.wait(wait) else {
             return true;
         };
-        EXIT_DNS_PURGES.run_within(wait, run_exit_dns_purge) || left == ours::Left::Zones
+        EXIT_DNS_PURGES.tries_within(wait, run_a_starts_purge) || left == ours::Left::Zones
     }
     #[cfg(target_os = "linux")]
     {
-        EXIT_DNS_PURGES.run_within(wait, run_exit_dns_purge)
+        EXIT_DNS_PURGES.run_within(wait, || {
+            let _ = run_exit_dns_purge();
+        })
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
@@ -1238,10 +1476,11 @@ pub fn purge_exit_dns_before_exit(wait: Duration, say_look: bool) -> bool {
         let Some(wait) = left.wait(wait) else {
             return true;
         };
-        let Some(mut child) = spawn_exit_dns_purge() else {
+        let from = std::time::Instant::now();
+        let Ok(mut child) = spawn_exit_dns_purge(wait.min(PURGE_ASKS)) else {
             return true;
         };
-        if handoff::ended_within(&child, wait) {
+        if handoff::ended_within(&child, wait.saturating_sub(from.elapsed())) {
             return true;
         }
         if handoff::hand_over(&child) {
@@ -1266,7 +1505,7 @@ pub fn purge_exit_dns_before_exit(wait: Duration, say_look: bool) -> bool {
 /// #5236 — a DNS change that outlived its process counts as well, until
 /// [`handoff::CHANGE_WAIT`] after its program began. It may have added a rule after
 /// this start's own look at the store, one that nothing of this start knows of. So
-/// once it has ended, [`purge_exit_dns`] looks again. That is still in flight: every
+/// once it has ended, `purge_what_a_change_left` looks again. That is still in flight: every
 /// DNS change of this start comes after it, so it can only find what an earlier start
 /// left. A stop in between does not call it off for as long as this process lives:
 /// the exit's own look may have come too early as well, and a purge started here is
@@ -1282,8 +1521,8 @@ pub fn adopt_handed_over_purges() -> Vec<u32> {
         handoff::adopt()
             .into_iter()
             .map(|(entry, process)| {
-                EXIT_DNS_PURGES.run_within(Duration::ZERO, move || {
-                    handoff::see_out(entry, &process, purge_exit_dns);
+                EXIT_DNS_PURGES.tries_within(Duration::ZERO, move |own_thread| {
+                    handoff::see_out(entry, &process, || purge_what_a_change_left(own_thread));
                 });
                 entry.pid
             })
@@ -1326,10 +1565,9 @@ mod handoff {
     /// one of the start before. Unloaded it ends within 3 s. On a guest under full
     /// load a purge took 45 s (#3440) and 158.68 s (#3291), and both ended with the
     /// load, so neither is a ceiling. The bound is a choice, not a measured one: how
-    /// long the overlay may stay down for such a program. The bring-up waits for its
-    /// DNS change, so the whole overlay of every organisation waits, not the names
-    /// alone. Without a bound a program that never ends would keep it down for as
-    /// long as it is there, a restart of the daemon included.
+    /// long this start's names may go unresolved for such a program. The overlay
+    /// itself does not wait. Without a bound a program that never ends would keep them
+    /// so for as long as it is there, a restart of the daemon included.
     pub(super) const CHANGE_WAIT: Duration = Duration::from_secs(120);
 
     #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -1915,8 +2153,8 @@ mod handoff {
     }
 }
 
-/// #3291 — the exit-DNS purges still running on a thread of their own. Every
-/// DNS change made through [`run_cmd`] waits for them.
+/// #3291 — the exit-DNS purges still running on a thread of their own. No DNS
+/// change made through [`run_cmd`] begins beside them.
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 static EXIT_DNS_PURGES: PurgeGate = PurgeGate::new();
 
@@ -1924,26 +2162,53 @@ static EXIT_DNS_PURGES: PurgeGate = PurgeGate::new();
 /// A purge counts from before its thread starts until it ends, so no DNS change
 /// can slip in between.
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
-struct PurgeGate {
+pub(crate) struct PurgeGate {
     in_flight: std::sync::Mutex<u32>,
-    ended: std::sync::Condvar,
+    ended: tokio::sync::Notify,
     /// #5223 — nobody waits any more: the process ends.
     given_up: std::sync::atomic::AtomicBool,
+    /// A test's, for which there is no thread to be had.
+    #[cfg(test)]
+    no_thread: bool,
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
 impl PurgeGate {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             in_flight: std::sync::Mutex::new(0),
-            ended: std::sync::Condvar::new(),
+            ended: tokio::sync::Notify::const_new(),
             given_up: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            no_thread: false,
         }
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    const fn without_threads() -> Self {
+        let mut gate = Self::new();
+        gate.no_thread = true;
+        gate
     }
 
     /// Run `purge` on a thread of its own and wait for it for up to `wait`.
     /// Returns whether it ended within `wait`. A purge that panics still ends.
-    fn run_within(&'static self, wait: Duration, purge: impl FnOnce() + Send + 'static) -> bool {
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn run_within(
+        &'static self,
+        wait: Duration,
+        purge: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        self.tries_within(wait, |_| purge())
+    }
+
+    /// `run_within` for a `purge` that tries again. It is told whether the thread is
+    /// its own: with none to be had it runs here, where it has one try.
+    pub(crate) fn tries_within(
+        &'static self,
+        wait: Duration,
+        purge: impl FnOnce(bool) + Send + 'static,
+    ) -> bool {
         /// Counts the purge out when it ends, however it ends.
         struct Ends(&'static PurgeGate);
         impl Drop for Ends {
@@ -1956,24 +2221,27 @@ impl PurgeGate {
         let purge = Arc::new(std::sync::Mutex::new(Some(purge)));
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let theirs = Arc::clone(&purge);
-        let spawned = std::thread::Builder::new()
-            .name("exit-dns-purge".into())
-            .spawn(move || {
-                let ends = Ends(self);
-                let purge = theirs.lock().unwrap_or_else(|e| e.into_inner()).take();
-                if let Some(purge) = purge {
-                    purge();
-                }
-                drop(ends);
-                let _ = done_tx.send(());
-            });
-        if spawned.is_err() {
+        let work = move || {
+            let ends = Ends(self);
+            let purge = theirs.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(purge) = purge {
+                purge(true);
+            }
+            drop(ends);
+            let _ = done_tx.send(());
+        };
+        let thread = std::thread::Builder::new().name("exit-dns-purge".into());
+        #[cfg(test)]
+        let spawned = !self.no_thread && thread.spawn(work).is_ok();
+        #[cfg(not(test))]
+        let spawned = thread.spawn(work).is_ok();
+        if !spawned {
             // No thread to run it on: run it here, unbounded, as before. The
             // purge is load-bearing and the bound is not.
             let _ends = Ends(self);
             let purge = purge.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(purge) = purge {
-                purge();
+                purge(false);
             }
             return true;
         }
@@ -1983,28 +2251,36 @@ impl PurgeGate {
         )
     }
 
-    /// Wait until no purge is in flight. Returns how long that took, or
-    /// `None` when none was. Not once the process ends ([`Self::give_up`]).
+    /// Wait in this thread until no purge is in flight. How long that took, or `None`
+    /// where none was.
+    #[cfg(all(test, target_os = "windows"))]
     fn wait_idle(&self) -> Option<Duration> {
-        let given_up = || self.given_up.load(std::sync::atomic::Ordering::SeqCst);
-        if *self.lock() == 0 || given_up() {
+        let from = std::time::Instant::now();
+        if !self.busy() {
             return None;
         }
-        // Not under the lock: a line can wait for whatever reads stdout, and a
-        // watchdog's exit takes the lock ([`Self::give_up`]).
-        info!(
-            "dns: an exit-DNS purge, or a DNS change of the start before, is still running; DNS \
-             changes wait for it (#3291)"
-        );
-        let from = std::time::Instant::now();
-        let mut in_flight = self.lock();
-        while *in_flight > 0 && !given_up() {
-            in_flight = self
-                .ended
-                .wait(in_flight)
-                .unwrap_or_else(|e| e.into_inner());
-        }
+        let waits = tokio::runtime::Builder::new_current_thread().build();
+        waits.expect("a runtime").block_on(self.idle());
         Some(from.elapsed())
+    }
+
+    /// Whether a purge is in flight. Not once the process ends ([`Self::give_up`]):
+    /// no DNS change begins then.
+    fn busy(&self) -> bool {
+        *self.lock() > 0 && !self.given_up.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Ends as soon as this is not [`Self::busy`].
+    async fn idle(&self) {
+        loop {
+            // Listening before the look, so an end between the two is heard.
+            let mut ended = std::pin::pin!(self.ended.notified());
+            ended.as_mut().enable();
+            if !self.busy() {
+                return;
+            }
+            ended.await;
+        }
     }
 
     /// #5223 — the process ends, and the caller lets no change start any more:
@@ -2014,13 +2290,19 @@ impl PurgeGate {
         let _in_flight = self.lock();
         self.given_up
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        self.ended.notify_all();
+        self.ended.notify_waiters();
+    }
+
+    /// Whether [`Self::give_up`] was called.
+    #[cfg(target_os = "windows")]
+    fn has_given_up(&self) -> bool {
+        self.given_up.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn end(&self) {
         let mut in_flight = self.lock();
         *in_flight = in_flight.saturating_sub(1);
-        self.ended.notify_all();
+        self.ended.notify_waiters();
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, u32> {
@@ -2219,6 +2501,10 @@ pub(super) mod upstream;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The resolver a steer of these tests names.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    const AT: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 53);
 
     /// FR-97 P3h — which hosts' resolvers reach systemd-resolved, from the
     /// files the fleet census read (2026-10-19).
@@ -2692,39 +2978,218 @@ mod tests {
     }
 
     /// #3291 — a purge past its bound: the start goes on, the purge still runs
-    /// to its end, and a DNS change made meanwhile waits for that end.
-    #[test]
-    fn a_purge_past_its_bound_still_ends_and_dns_changes_wait_for_it() {
+    /// to its end, and a DNS change made meanwhile is not started, and says so at
+    /// once. The end of the purge says when it can be.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_purge_past_its_bound_still_ends_and_no_dns_change_begins_beside_it() {
         static GATE: PurgeGate = PurgeGate::new();
         let (release, held) = std::sync::mpsc::channel::<()>();
-        let order = Arc::new(std::sync::Mutex::new(Vec::<&str>::new()));
-
-        let purge_order = Arc::clone(&order);
         let ended_in_time = GATE.run_within(Duration::from_millis(50), move || {
             held.recv().unwrap();
-            purge_order.lock().unwrap().push("the purge ended");
         });
         assert!(!ended_in_time, "past its bound, the caller goes on");
 
-        let change_order = Arc::clone(&order);
-        let change = std::thread::spawn(move || {
-            let waited = GATE.wait_idle();
-            change_order.lock().unwrap().push("the DNS change");
-            waited
-        });
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(
-            order.lock().unwrap().is_empty(),
-            "a DNS change waits while the purge runs"
-        );
+        let (runs, asked) = crate::start::stand_ins::each_runs();
+        let at = AT;
+        let changes = async {
+            let zone = async { configure_os(at, "a.invalid", None, false).await.err() };
+            let zone = tokio::time::timeout(Duration::from_secs(5), zone);
+            assert_eq!(zone.await, Ok(Some(Step::NotStarted)), "still to be made");
+            assert_eq!(steer_default_dns(at, None).await, Step::NotStarted);
+            assert_eq!(unsteer_default_dns(None).await, Step::NotStarted);
+            assert!(changes_wait() && asked.lock().unwrap().is_empty());
 
-        release.send(()).unwrap();
-        assert!(change.join().unwrap().is_some(), "the change waited");
-        assert_eq!(
-            *order.lock().unwrap(),
-            ["the purge ended", "the DNS change"]
-        );
-        assert_eq!(GATE.wait_idle(), None, "nothing is left in flight");
+            let go_on = tokio::time::timeout(Duration::from_millis(200), changes_go_on());
+            assert!(go_on.await.is_err(), "the purge still runs");
+            let go_on = tokio::time::timeout(Duration::from_secs(5), changes_go_on());
+            let (go_on, ()) = tokio::join!(go_on, async { release.send(()).unwrap() });
+            assert!(go_on.is_ok(), "its end is heard");
+            assert!(!changes_wait());
+            assert_eq!(steer_default_dns(at, None).await, Step::Done);
+        };
+        let changes = crate::start::STAND_IN.scope(runs, changes);
+        PURGES.scope(&GATE, changes).await;
+    }
+
+    /// A zone's steer beside a purge of the start: nothing is asked for and it reads as
+    /// put off, and it is made as soon as the purge has ended, with no wait of its own.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_zones_steer_is_put_off_beside_a_purge_and_then_made() {
+        static GATE: PurgeGate = PurgeGate::new();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        GATE.run_within(Duration::ZERO, move || {
+            let _ = held.recv();
+        });
+        let (runs, asked) = crate::start::stand_ins::each_runs();
+        let steer = async {
+            let mut zone = ZoneSteer::default();
+            assert!(!zone.make(AT, "a.invalid", None, false).await);
+            assert!(zone.is_put_off() && !zone.active());
+            assert!(!zone.is_due(), "not beside the purge");
+            assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+            release.send(()).unwrap();
+            let go_on = tokio::time::timeout(Duration::from_secs(5), changes_go_on());
+            assert!(go_on.await.is_ok());
+            assert!(zone.is_due(), "at once");
+            assert!(zone.make(AT, "a.invalid", None, false).await);
+            assert!(zone.active() && !zone.is_put_off() && !zone.is_due());
+            assert_eq!(asked.lock().unwrap().len(), 2, "{asked:?}");
+        };
+        let steer = crate::start::STAND_IN.scope(runs, steer);
+        PURGES.scope(&GATE, steer).await;
+    }
+
+    /// In use, the zone's program is asked for again, and the status says so. Not
+    /// there, the steer reads as the failure it is, and is tried again all the same.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn a_zones_steer_that_cannot_start_reads_as_failed() {
+        use crate::start::stand_ins::{each_runs, none_is_there, none_starts};
+        static GATE: PurgeGate = PurgeGate::new();
+        let mut zone = ZoneSteer::default();
+        for (stand_in, made, put_off) in [
+            (none_starts().0, false, true),
+            (none_is_there().0, false, false),
+            (none_starts().0, false, true),
+            (each_runs().0, true, false),
+        ] {
+            let make = zone.make(AT, "a.invalid", None, false);
+            let make = PURGES.scope(&GATE, crate::start::STAND_IN.scope(stand_in, make));
+            assert_eq!(make.await, made);
+            assert_eq!((zone.is_put_off(), zone.active()), (put_off, made));
+            assert!(!zone.is_due(), "not at once");
+        }
+        let (runs, _) = each_runs();
+        crate::start::STAND_IN.sync_scope(runs, || PURGES.sync_scope(&GATE, || drop(zone)));
+    }
+
+    /// A change whose program was not started has not happened: a zone's setup gives
+    /// no guard, and none of its later programs is asked for.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn a_dns_change_whose_program_did_not_start_is_still_to_be_made() {
+        use crate::start::stand_ins::{none_is_there, none_starts};
+        static GATE: PurgeGate = PurgeGate::new();
+        let at = AT;
+        // In use, it is waited for. Not there, it reads as the failure it is.
+        for ((none, asked), want) in [
+            (none_starts(), Step::NotStarted),
+            (none_is_there(), Step::CannotStart),
+        ] {
+            let changes = async {
+                assert_eq!(
+                    configure_os(at, "a.invalid", None, false).await.err(),
+                    Some(want)
+                );
+                assert_eq!(steer_default_dns(at, None).await, want);
+                assert_eq!(unsteer_default_dns(None).await, want);
+            };
+            let changes = crate::start::STAND_IN.scope(none, changes);
+            PURGES.scope(&GATE, changes).await;
+            assert_eq!(asked.lock().unwrap().len(), 3, "{asked:?}");
+        }
+    }
+
+    /// A zone's rule that its guard could not take out is taken out by a thread, which
+    /// counts as a purge in flight until its program has run. An error that passes does
+    /// not end it, and three of them in a row do.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn a_zones_rule_that_stays_is_taken_out_later() {
+        use crate::start::stand_ins::{
+            each_runs, fails_with, held_for, none_is_there, none_starts,
+        };
+        use crate::start::{STAND_IN, WAITS};
+        static GATE: PurgeGate = PurgeGate::new();
+        let each = Duration::from_millis(1);
+        let ends = |stand_in| {
+            let guard = DnsOsGuard {
+                magic_domain: "a.invalid".into(),
+                link: String::new(),
+                active: true,
+                bypassed: None,
+            };
+            let end = || PURGES.sync_scope(&GATE, || drop(guard));
+            WAITS.sync_scope(each, || STAND_IN.sync_scope(stand_in, end));
+        };
+        let idle = || tokio::time::timeout(Duration::from_secs(20), GATE.idle());
+        // The first is the guard's own.
+        for ((stand_in, asked), asks) in [
+            (each_runs(), 1),
+            (held_for(4), 5),
+            (fails_with(&[true, false, false]), 4),
+            (fails_with(&[true, false, false, true, false, false]), 7),
+            (none_is_there(), 4),
+        ] {
+            ends(stand_in);
+            assert!(idle().await.is_ok(), "{asks}");
+            let asked = asked.lock().unwrap();
+            assert_eq!(asked.len(), asks, "{asked:?}");
+            assert!(asked.iter().all(|a| a.contains(".a.invalid")), "{asked:?}");
+        }
+        ends(none_starts().0);
+        assert!(GATE.busy(), "in use for good: still to be taken out");
+        GATE.give_up();
+    }
+
+    /// With no thread to be had, what tries again has one try in its caller, which goes
+    /// on: a rule that outlives its runtime, and the purge of a start.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn with_no_thread_to_be_had_there_is_one_try() {
+        use crate::start::stand_ins::held_for;
+        use crate::start::{STAND_IN, WAITS};
+        static GATE: PurgeGate = PurgeGate::without_threads();
+        let (held, asked) = held_for(5);
+        WAITS.sync_scope(Duration::from_millis(1), || {
+            STAND_IN.sync_scope(held, || PURGES.sync_scope(&GATE, unsteer_later));
+        });
+        assert_eq!(asked.lock().unwrap().len(), 1, "{asked:?}");
+        assert!(!GATE.busy());
+
+        let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let theirs = runs.clone();
+        let ended = GATE.tries_within(Duration::ZERO, move |own_thread| {
+            let run = || match theirs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0..5 => Err(roomler_no_wait::Held.into()),
+                _ => Ok(()),
+            };
+            tries_of_a_purge(own_thread, run, || false);
+        });
+        assert!(ended && !GATE.busy());
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// What a DNS change of the start before may have left goes as at the first look: on
+    /// a thread of its own the purge is run until it has its program, or the process
+    /// ends, and without one it has one try. Where nothing is left none runs.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn what_a_change_left_is_purged_as_at_the_first_look() {
+        use ours::Left;
+        let runs = |left: Left, own_thread: bool, held: u32, ends_after: u32| {
+            let runs = std::cell::Cell::new(0);
+            let run = || {
+                runs.set(runs.get() + 1);
+                match runs.get() <= held {
+                    true => Err(roomler_no_wait::Held.into()),
+                    false => Ok(()),
+                }
+            };
+            purge_what_is_left(own_thread, || left, run, || runs.get() >= ends_after);
+            runs.get()
+        };
+        let unsure = || Left::Unsure("the store does not open".into());
+        assert_eq!(runs(Left::Nothing, true, 0, u32::MAX), 0);
+        for left in [Left::Zones, Left::CatchAll, unsure()] {
+            let said = format!("{left:?}");
+            assert_eq!(runs(left.clone(), true, 0, u32::MAX), 1, "{said}: free");
+            assert_eq!(runs(left.clone(), true, 4, u32::MAX), 5, "{said}: in use");
+            assert_eq!(runs(left.clone(), true, 4, 3), 3, "{said}: the end");
+            assert_eq!(runs(left, false, 4, u32::MAX), 1, "{said}: no thread");
+        }
     }
 
     /// #3291 — a purge that ends within its bound is waited for, as before the
@@ -2738,31 +3203,23 @@ mod tests {
             purge_ran.store(true, std::sync::atomic::Ordering::SeqCst);
         }));
         assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(GATE.wait_idle(), None);
+        assert!(!GATE.busy());
     }
 
-    /// #5223 — a stop while a DNS change waits for a slow purge: the change no
-    /// longer waits, and neither does a later one. The purge goes on.
-    #[test]
-    fn a_stop_holds_no_dns_change_behind_a_slow_purge() {
+    /// #5223 — a stop while a DNS change waits for a slow purge: nobody waits for it
+    /// any longer. The purge goes on.
+    #[tokio::test]
+    async fn a_stop_holds_no_dns_change_behind_a_slow_purge() {
         static GATE: PurgeGate = PurgeGate::new();
         let (release, held) = std::sync::mpsc::channel::<()>();
         assert!(!GATE.run_within(Duration::ZERO, move || {
             let _ = held.recv();
         }));
-        let (went_on, goes_on) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            for _ in 0..2 {
-                let _ = went_on.send(GATE.wait_idle().is_some());
-            }
-        });
-        let went = goes_on.recv_timeout(Duration::from_millis(300));
-        assert!(went.is_err(), "the control: it waits for the purge");
-        GATE.give_up();
-        let went = goes_on.recv_timeout(Duration::from_secs(10));
-        assert_eq!(went, Ok(true), "the one that waited goes on");
-        let went = goes_on.recv_timeout(Duration::from_secs(10));
-        assert_eq!(went, Ok(false), "a later one does not wait");
+        let waits = tokio::time::timeout(Duration::from_millis(300), GATE.idle());
+        assert!(waits.await.is_err(), "the control: it waits for the purge");
+        let waits = tokio::time::timeout(Duration::from_secs(10), GATE.idle());
+        let (went_on, ()) = tokio::join!(waits, async { GATE.give_up() });
+        assert!(went_on.is_ok() && !GATE.busy());
         assert_eq!(*GATE.lock(), 1, "the purge still runs");
         release.send(()).unwrap();
     }
@@ -2773,7 +3230,7 @@ mod tests {
     fn a_purge_that_panics_holds_no_dns_change() {
         static GATE: PurgeGate = PurgeGate::new();
         assert!(GATE.run_within(Duration::from_secs(10), || { panic!("the purge failed") }));
-        assert_eq!(GATE.wait_idle(), None);
+        assert!(!GATE.busy());
     }
 }
 

@@ -58,6 +58,7 @@ use std::io::ErrorKind;
 #[cfg(feature = "scrap-capture")]
 use std::time::{Duration, Instant};
 
+use roomler_node_core::no_wait::{self, Deadline};
 use windows_sys::Win32::Foundation::{
     CloseHandle, FALSE, GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
@@ -165,7 +166,8 @@ fn run_winlogon_token() -> Result<()> {
     let probe_out = std::env::temp_dir().join("roomlerd-probe-winlogon-token.txt");
     let _ = std::fs::remove_file(&probe_out); // best-effort wipe stale data
     let cmdline = format!(
-        "cmd.exe /c \"whoami /user >\"{}\" 2>&1 && whoami /priv >>\"{}\" 2>&1\"",
+        "\"{}\" /c \"whoami /user >\"{}\" 2>&1 && whoami /priv >>\"{}\" 2>&1\"",
+        no_wait::windows_tool("cmd.exe").display(),
         probe_out.display(),
         probe_out.display()
     );
@@ -364,6 +366,8 @@ unsafe fn spawn_with_token(token: HANDLE, cmdline: &str) -> Result<ChildResult> 
     si.wShowWindow = 0; // SW_HIDE
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
+    let _kept = no_wait::keep_program_of(cmdline, Deadline::for_a_start())
+        .context("the command was not started")?;
     // SAFETY: `wide` outlives the call; pointers we pass as null are
     // documented-as-OK by Microsoft.
     let ok = unsafe {

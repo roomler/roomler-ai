@@ -36,6 +36,8 @@
 // FR-27: unconditional now — `ensure_running` has a real body on every
 // platform, where before this module was Windows-only.
 use anyhow::{Context, Result};
+#[cfg(target_os = "windows")]
+use roomler_node_core::no_wait::{self, Deadline};
 
 /// FR-84 D6 — the one-shot post-install launch: its decision table and the
 /// marker that makes it one-shot.
@@ -709,7 +711,9 @@ pub(crate) fn too_old_here() -> Option<tunnel_core::localapi::CompanionTooOld> {
 /// #3908 — [`too_old_to_connect`] for the companion in `dir`, by the version
 /// [`known_beside`] knows for it now. `None` for `dir`: no folder of its own
 /// to look in, so a tray of unknown version. With no EXE there is no tray to
-/// refuse, and nothing is read.
+/// refuse, and nothing is read. A version nobody can read for now, because
+/// another program has the marker, is not one that is too old: nothing is
+/// reported.
 #[cfg(target_os = "windows")]
 fn too_old_beside(
     dir: Option<&std::path::Path>,
@@ -720,9 +724,11 @@ fn too_old_beside(
     let (exe_present, version) = match dir {
         Some(dir) => {
             let present = dir.join(DESKTOP_EXE).try_exists().unwrap_or(true);
-            let version = present
-                .then(|| known_beside(dir, own, versions).version)
-                .flatten();
+            let version = if present {
+                known_beside(dir, own, versions)?.version
+            } else {
+                None
+            };
             (present, version)
         }
         None => (true, None),
@@ -744,12 +750,22 @@ fn pipe_refuses_old_companions() -> bool {
     })
 }
 
-/// The version marker beside this daemon, as read; `None` when it cannot be.
+/// What the version marker at `marker` reads; `None` when it cannot be read.
+/// An error: another program has it open and has not let go by `until`, so
+/// what it says is not known, which is not the same as no marker.
 #[cfg(target_os = "windows")]
-fn sibling_marker() -> Option<String> {
-    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    std::fs::read_to_string(dir.join(VERSION_MARKER)).ok()
+fn marker_now(marker: &std::path::Path, until: Deadline) -> std::io::Result<Option<String>> {
+    match no_wait::read_to_string(marker, until) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if no_wait::is_held(&e) => Err(e),
+        Err(_) => Ok(None),
+    }
 }
+
+/// How long a look on a blocking thread asks for a version marker that another
+/// program has open. Under [`LOOK_WAIT`], so that the look ends by itself.
+#[cfg(target_os = "windows")]
+const MARKER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// #3850 — how long a refresh waits for what it reads beside the daemon (the
 /// marker, and the EXE's version resource) on a blocking thread. Both are
@@ -764,13 +780,25 @@ const LOOK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 #[cfg(target_os = "windows")]
 async fn sibling_version() -> Option<String> {
     let read = tokio::task::spawn_blocking(|| {
-        let marker = sibling_marker();
-        let exe = sibling_desktop();
-        known_version(env!("CARGO_PKG_VERSION"), marker.as_deref(), || {
-            exe.as_deref().and_then(exe_version)
-        })
+        let exe = sibling_desktop()?;
+        version_for_the_retry(
+            &exe,
+            env!("CARGO_PKG_VERSION"),
+            Deadline::after(MARKER_WAIT),
+        )
     });
     tokio::time::timeout(LOOK_WAIT, read).await.ok()?.ok()?
+}
+
+/// [`sibling_version`] of the companion at `exe`. While another program has
+/// its marker past `until`, by the EXE's own version alone; while one has the
+/// EXE, by the marker alone.
+#[cfg(target_os = "windows")]
+fn version_for_the_retry(exe: &std::path::Path, own: &str, until: Deadline) -> Option<String> {
+    let marker = marker_now(&exe.with_file_name(VERSION_MARKER), until);
+    known_version(own, marker.ok().flatten().as_deref(), || {
+        exe_version(exe, until).ok().flatten()
+    })
 }
 
 /// #3908 — what the companion EXE beside this daemon states in its own
@@ -778,29 +806,38 @@ async fn sibling_version() -> Option<String> {
 /// `roomler status` ([`too_old_here`]) and the heartbeat
 /// ([`installed_version`]). One for the process, shared by both.
 #[cfg(target_os = "windows")]
-static EXE_VERSIONS: ExeVersions = ExeVersions::new("companion-ver", exe_version);
+static EXE_VERSIONS: ExeVersions = ExeVersions::new("companion-ver", exe_version_beside);
 
 /// #3908 — the EXE's version as its last read stated it, for the files that
 /// read was made for ([`Stamp`]), and the read itself ([`exe_version`] in the
 /// daemon): on a thread of its own, one at a time
 /// ([`crate::one_in_flight::OneInFlight`]), waited for by nobody. A read that
 /// hangs (a filter driver holding the EXE) holds that one thread however
-/// often the readers ask, and they answer from the marker meanwhile.
+/// often the readers ask, and they answer from the marker meanwhile. A read
+/// that ends with an error (another program has the EXE) read nothing: no
+/// answer is kept for those files, and the next ask starts a read again.
 #[cfg(target_os = "windows")]
 struct ExeVersions {
-    read: fn(&std::path::Path) -> Option<String>,
+    read: fn(&std::path::Path) -> std::io::Result<Option<String>>,
     /// The last read's answer and the files it was made for. Locked only to
     /// look at it or to replace it, never across a read.
     last: std::sync::Mutex<Option<(Stamp, Option<String>)>>,
+    /// The version [`known_beside`] last answered with the marker read, and
+    /// the files it was for: its answer while another program has the marker.
+    answered: std::sync::Mutex<Option<(Stamp, Option<String>)>>,
     reads: crate::one_in_flight::OneInFlight<()>,
 }
 
 #[cfg(target_os = "windows")]
 impl ExeVersions {
-    const fn new(thread_name: &'static str, read: fn(&std::path::Path) -> Option<String>) -> Self {
+    const fn new(
+        thread_name: &'static str,
+        read: fn(&std::path::Path) -> std::io::Result<Option<String>>,
+    ) -> Self {
         Self {
             read,
             last: std::sync::Mutex::new(None),
+            answered: std::sync::Mutex::new(None),
             reads: crate::one_in_flight::OneInFlight::new(thread_name),
         }
     }
@@ -838,12 +875,37 @@ impl ExeVersions {
             if self.stated_for(&stamp).is_some() {
                 return;
             }
-            let stated = read(&exe);
+            let Ok(stated) = read(&exe) else {
+                return;
+            };
             *self
                 .last
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((stamp, stated));
         });
+    }
+
+    /// The companion's version while another program has its marker: the last
+    /// answer, when the files are still those it was for; else what the EXE
+    /// states, as [`Self::now`] has it; else the last answer all the same.
+    /// `None`: not known.
+    fn while_marker_held(
+        &'static self,
+        dir: &std::path::Path,
+        files: &Stamp,
+    ) -> Option<Option<String>> {
+        let answered = self
+            .answered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match answered {
+            Some((read_for, version)) if read_for == *files => Some(version),
+            answered => match self.now(dir).flatten() {
+                Some(stated) => Some(Some(stated)),
+                None => answered.map(|(_, version)| version),
+            },
+        }
     }
 
     /// Once the read running now, if any, has ended: a test's folder is
@@ -897,16 +959,37 @@ struct BesideNow {
 /// EXE states, as `versions` read it for the files there now; else the
 /// marker's own words. With no answer for those files yet, the marker's
 /// words, not settled, and the read starts.
+///
+/// ⚠️ The marker is asked for once, and another program that has it open is
+/// not waited for: the answer is then [`ExeVersions::while_marker_held`]'s, not
+/// settled. `None`: not known, which is neither "no marker" nor "too old".
 #[cfg(target_os = "windows")]
-fn known_beside(dir: &std::path::Path, own: &str, versions: &'static ExeVersions) -> BesideNow {
-    let marker = std::fs::read_to_string(dir.join(VERSION_MARKER)).ok();
+fn known_beside(
+    dir: &std::path::Path,
+    own: &str,
+    versions: &'static ExeVersions,
+) -> Option<BesideNow> {
+    // Before the marker is read: files that change meanwhile have another.
+    let files = Stamp::of(dir);
+    let Ok(marker) = marker_now(&dir.join(VERSION_MARKER), Deadline::one_ask()) else {
+        return versions
+            .while_marker_held(dir, &files)
+            .map(|version| BesideNow {
+                version,
+                settled: false,
+            });
+    };
     let mut settled = true;
     let version = known_version(own, marker.as_deref(), || {
         let stated = versions.now(dir);
         settled = stated.is_some();
         stated.flatten()
     });
-    BesideNow { version, settled }
+    *versions
+        .answered
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((files, version.clone()));
+    Some(BesideNow { version, settled })
 }
 
 /// #3850 — the version the EXE at `exe` states in its own version resource
@@ -916,9 +999,27 @@ fn known_beside(dir: &std::path::Path, own: &str, versions: &'static ExeVersions
 /// not resolved, and it is freed on every path out. Through kernel32 alone,
 /// which the daemon already imports: `GetFileVersionInfoW` would add
 /// `version.dll` to what the SYSTEM service loads. `None` when it states
-/// none or cannot be read.
+/// none or cannot be read. An error: another program has it open past `until`,
+/// so what it states is not known.
 #[cfg(target_os = "windows")]
-fn exe_version(exe: &std::path::Path) -> Option<String> {
+fn exe_version(exe: &std::path::Path, until: Deadline) -> std::io::Result<Option<String>> {
+    // Open here across the mapping, which opens it again.
+    let kept = no_wait::keep(exe, no_wait::Use::Start, until)?;
+    let stated = mapped_version(exe);
+    drop(kept);
+    Ok(stated)
+}
+
+/// [`exe_version`] for the readers that wait for nobody, on the thread that
+/// reads for them ([`ExeVersions`]).
+#[cfg(target_os = "windows")]
+fn exe_version_beside(exe: &std::path::Path) -> std::io::Result<Option<String>> {
+    exe_version(exe, Deadline::after(MARKER_WAIT))
+}
+
+/// The read of [`exe_version`].
+#[cfg(target_os = "windows")]
+fn mapped_version(exe: &std::path::Path) -> Option<String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
     use windows_sys::Win32::System::LibraryLoader::{
@@ -988,19 +1089,34 @@ fn exe_version(exe: &std::path::Path) -> Option<String> {
 /// on a blocking thread. When the EXE is this version and only its marker says
 /// otherwise, an earlier swap could not write the marker: it is written again,
 /// once a pass, and nothing is swapped either way.
+///
+/// An error: another program has the marker open past `until`, or the EXE where
+/// the answer needs it. The pass ends there: a swap has to write the one and
+/// replace the other, with the tray stopped.
 #[cfg(target_os = "windows")]
-fn look_beside(own: &'static str, dest: &std::path::Path, marker: &std::path::Path) -> Installed {
-    let recorded = std::fs::read_to_string(marker).ok();
+fn look_beside(
+    own: &'static str,
+    dest: &std::path::Path,
+    marker: &std::path::Path,
+    until: Deadline,
+) -> std::io::Result<Installed> {
+    let recorded = marker_now(marker, until)?;
+    let mut held = None;
     let found = installed_state(own, dest.exists(), recorded.as_deref(), || {
-        exe_version(dest)
+        exe_version(dest, until).unwrap_or_else(|e| {
+            held = Some(e);
+            None
+        })
     });
+    if let Some(e) = held {
+        return Err(e);
+    }
     if found
         == (Installed::Current {
             by_its_version: true,
         })
     {
-        let wrote = std::fs::write(marker, format!("{own}\n")).map_err(|e| e.to_string());
-        match MARKER_WRITES.wrote(wrote) {
+        match MARKER_WRITES.wrote(write_the_marker(marker, own, until)) {
             None => tracing::info!(
                 version = own,
                 recorded = recorded
@@ -1014,7 +1130,18 @@ fn look_beside(own: &'static str, dest: &std::path::Path, marker: &std::path::Pa
             line => log_marker_line(line, marker, own),
         }
     }
-    found
+    Ok(found)
+}
+
+/// The version marker, written to say `version`. The words of an error are for
+/// [`MarkerWrites::wrote`].
+#[cfg(target_os = "windows")]
+fn write_the_marker(
+    marker: &std::path::Path,
+    version: &str,
+    until: Deadline,
+) -> std::result::Result<(), String> {
+    no_wait::write(marker, format!("{version}\n").as_bytes(), until).map_err(|e| e.to_string())
 }
 
 /// #3850 — the line for a write of the version marker ([`MarkerWrites`]).
@@ -1057,21 +1184,77 @@ pub async fn launch_once_after_install(owner: LaunchOwner) {
 /// and the installed EXE (the self-heal), then run the post-install launcher.
 #[cfg(target_os = "windows")]
 pub async fn scm_host_startup() {
-    let on = tokio::task::spawn_blocking(scm_companion_autostart).await; // may wait on a file
-    sync_machine_autostart_logged(on.unwrap_or(true));
-    launch_once_after_install(LaunchOwner::ScmHost).await;
+    let launch = launch_once_after_install(LaunchOwner::ScmHost);
+    host_startup_with(
+        scm_companion_autostart,
+        sync_machine_autostart_logged,
+        launch,
+    )
+    .await;
+}
+
+/// [`scm_host_startup`], with its steps given. The config can be a person's own, and
+/// another program may have it open for a while: past the first look the
+/// login start is a task of its own, and the launcher and what the host does after it go
+/// on.
+#[cfg(any(target_os = "windows", test))]
+async fn host_startup_with(
+    switch: impl Fn() -> Result<bool> + Copy + Send + 'static,
+    sync: impl FnOnce(bool) + Send + 'static,
+    launch: impl Future<Output = ()>,
+) {
+    // `switch` may wait for a file.
+    let look = move || async move {
+        let read = tokio::task::spawn_blocking(switch).await;
+        read.unwrap_or(Ok(true))
+    };
+    match look().await {
+        Ok(on) => sync(on),
+        // The switch may be off, and what is written here stands for every account.
+        Err(e) => {
+            tracing::warn!(
+                error = %format!("{e:#}"),
+                "companion: the config is in use: the login start stays as it is until the \
+                 config can be read"
+            );
+            tokio::spawn(async move {
+                let began = tokio::time::Instant::now();
+                loop {
+                    tokio::time::sleep(switch_looks_again(began.elapsed())).await;
+                    if let Ok(on) = look().await {
+                        return sync(on);
+                    }
+                }
+            });
+        }
+    }
+    launch.await;
+}
+
+/// How long after a look at a config in use the host looks again: a program that has it
+/// open for a moment is met by the first minute's looks, and one that stays costs a look
+/// a minute.
+#[cfg(any(target_os = "windows", test))]
+fn switch_looks_again(since: std::time::Duration) -> std::time::Duration {
+    let minute = std::time::Duration::from_secs(60);
+    if since < minute {
+        std::time::Duration::from_secs(5)
+    } else {
+        minute
+    }
 }
 
 /// The device's `companion_autostart` as the SCM host can see it: from the
 /// config the worker uses (machine-global, else the console user's without
 /// SystemContext, #3803); ON when none is readable yet (a fresh install before
-/// enrollment).
+/// enrollment). An error while another program has it open.
 #[cfg(target_os = "windows")]
-pub fn scm_companion_autostart() -> bool {
+pub fn scm_companion_autostart() -> Result<bool> {
     use crate::win_service::supervisor;
     let token = supervisor::active_console_session_id()
         .and_then(|sid| supervisor::query_user_token(sid).ok().flatten());
-    launch_once::scm_worker_config(token.as_ref()).is_none_or(|c| c.companion_autostart)
+    let cfg = launch_once::scm_worker_config(token.as_ref())?;
+    Ok(cfg.is_none_or(|c| c.companion_autostart))
 }
 
 /// FR-84 D6 — `HKLM\…\Run\Roomler Desktop`: present iff the device switch is
@@ -1111,7 +1294,8 @@ fn sync_login_autostart(
     else {
         return;
     };
-    let desired = desired_run_value(companion_autostart, &exe, exe.exists(), opted_out);
+    let installed = tray_is_installed(&exe);
+    let desired = desired_run_value(companion_autostart, &exe, installed, opted_out);
     match sync_value(
         hive,
         WINDOWS_RUN_SUBKEY,
@@ -1124,6 +1308,23 @@ fn sync_login_autostart(
             tracing::warn!(?hive, error = %e, "companion login start (Run value): could not update")
         }
     }
+}
+
+/// Whether the desktop app is installed as `exe`. A swap ([`FsSwap`]) moves the EXE aside
+/// for a moment, and the login start can be written beside it: the copy moved aside
+/// counts. The EXE is looked for once more after it, for the swap can have ended between
+/// the two looks.
+#[cfg(target_os = "windows")]
+fn tray_is_installed(exe: &std::path::Path) -> bool {
+    let is_aside = |e: std::fs::DirEntry| {
+        let name = e.file_name();
+        name.to_str().is_some_and(|n| is_aside_name(n, OLD_SUFFIX))
+    };
+    let aside = || {
+        let folder = exe.parent().and_then(|d| std::fs::read_dir(d).ok());
+        folder.is_some_and(|d| d.flatten().any(is_aside))
+    };
+    exe.exists() || aside() || exe.exists()
 }
 
 /// FR-84 D6 — remove the Run value an uninstall leaves behind (`Ok(true)` =
@@ -1215,7 +1416,8 @@ pub(crate) enum TrayVerdict {
     /// The tray is not up: no companion on this host, nobody at the screen,
     /// or a start that failed. The road is not asked.
     NotUp,
-    /// #3962 — the tray's start gave no answer in its wait, and goes on: the
+    /// #3962 — the tray's start gave no answer in its wait, and goes on, or its
+    /// program was in use: the
     /// tray may come up after this and show the question. Read as
     /// [`Self::NotUp`] by all but [`Self::may_yet_show`]. The road is not
     /// asked.
@@ -1300,6 +1502,15 @@ async fn tray_up() -> TrayVerdict {
                  email/push consent"
             );
             (TrayVerdict::NotUp, ENSURE_COOLDOWN)
+        }
+        // A question that joined the start late has this answer inside its own wait. For
+        // it too the tray may come up: whoever has the file open can let go any moment.
+        Ok(EnsureOutcome::InUse) => {
+            tracing::warn!(
+                asks_again_in = ?ENSURE_RETRY_AFTER_ERROR,
+                "could not start the desktop companion: another program has its file open"
+            );
+            (TrayVerdict::Late, ENSURE_RETRY_AFTER_ERROR)
         }
         Err(e) => {
             tracing::warn!(
@@ -1693,7 +1904,10 @@ fn installed_beside(dir: &std::path::Path, own: &str, versions: &'static ExeVers
             settled: true,
         };
     }
-    known_beside(dir, own, versions)
+    known_beside(dir, own, versions).unwrap_or(BesideNow {
+        version: None,
+        settled: false,
+    })
 }
 
 /// macOS: `CFBundleShortVersionString` out of the app bundle's `Info.plist`.
@@ -2004,6 +2218,9 @@ enum EnsureOutcome {
     Started,
     /// No companion ships for this platform / this install shape.
     Unsupported,
+    /// Another program had the tray's program open for as long as the start asked for it.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    InUse,
 }
 
 /// #3855, #3858 — the tray's start for a prompt, off the async worker, on
@@ -2162,6 +2379,7 @@ fn installed_desktop() -> Result<Option<std::path::PathBuf>> {
 fn started_outcome(start: TrayStart) -> Result<EnsureOutcome> {
     match start {
         TrayStart::Started { .. } => Ok(EnsureOutcome::Started),
+        TrayStart::InUse(_) => Ok(EnsureOutcome::InUse),
         not_started => Err(anyhow::anyhow!("{}", not_started.describe())),
     }
 }
@@ -3337,6 +3555,29 @@ mod tray_start_tests {
         }));
         rx.recv_timeout(bound)
             .map_err(|_| format!("no answer within {bound:?}"))
+    }
+
+    /// A question that joined a start late has that start's own end inside its wait. A
+    /// tray whose program stayed in use is late for it too, as for the question that
+    /// began the start. One that failed is not.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_tray_in_use_is_late_for_a_question_that_joined_its_start() {
+        let rt = runtime();
+        for (end, reads) in [
+            (TrayStart::InUse("x".into()), TrayVerdict::Late),
+            (TrayStart::Failed("x".into()), TrayVerdict::NotUp),
+        ] {
+            let (held, ran) = (Held::default(), Ran::default());
+            let mut taken = steps(None, &held, &ran);
+            taken.start =
+                Arc::new(move |_: RespawnContext, _: &std::path::Path, _: &[&str]| end.clone());
+            let (tx, rx) = std::sync::mpsc::channel();
+            rt.spawn(asking(StandIn::new(taken), async move {
+                let _ = tx.send(tray_up().await);
+            }));
+            assert_eq!(rx.recv_timeout(RUNS_WITHIN), Ok(reads));
+        }
     }
 
     /// #3884 — a start that ran out of its wait goes on on its thread, and
@@ -7005,7 +7246,7 @@ pub(crate) struct GraphicalSession {
 /// ⚠️ Ids are NOT numeric — logind hands out `c1`, `c2` for greeter sessions —
 /// so they stay strings.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn session_ids(list_output: &str) -> Vec<&str> {
+pub(crate) fn session_ids(list_output: &str) -> Vec<&str> {
     list_output
         .lines()
         .filter_map(|l| l.split_whitespace().next())
@@ -7130,7 +7371,7 @@ pub(crate) fn is_login_screen(answer: &Result<GraphicalSession>) -> bool {
 /// line and stable across systemd releases (see [`session_ids`]). `None`
 /// when absent or empty.
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
-fn show_field(text: &str, key: &str) -> Option<String> {
+pub(crate) fn show_field(text: &str, key: &str) -> Option<String> {
     text.lines()
         .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
         .map(|v| v.trim().to_string())
@@ -7174,7 +7415,7 @@ pub(crate) fn seat0_uid() -> Result<u32> {
 
 /// `loginctl <args> --no-pager`'s output, or why there is none.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn loginctl_show(args: &[&str]) -> Result<String> {
+pub(crate) fn loginctl_show(args: &[&str]) -> Result<String> {
     let out = std::process::Command::new("loginctl")
         .args(args)
         .arg("--no-pager")
@@ -7393,7 +7634,9 @@ async fn refresh_inner(respawn: RespawnContext) -> Result<Option<SwapOutcome>> {
     // the async worker, LOOK_WAIT at most.
     let look = {
         let (dest, marker) = (dest.clone(), marker.clone());
-        tokio::task::spawn_blocking(move || look_beside(own_version, &dest, &marker))
+        tokio::task::spawn_blocking(move || {
+            look_beside(own_version, &dest, &marker, Deadline::after(MARKER_WAIT))
+        })
     };
     let found = tokio::time::timeout(LOOK_WAIT, look)
         .await
@@ -7403,7 +7646,8 @@ async fn refresh_inner(respawn: RespawnContext) -> Result<Option<SwapOutcome>> {
                  {LOOK_WAIT:?}"
             )
         })?
-        .context("reading the installed companion's version")?;
+        .context("reading the installed companion's version")?
+        .context("reading the installed companion's version, in its marker or its EXE")?;
     let Installed::Stale {
         recorded,
         its_version,
@@ -7447,6 +7691,7 @@ async fn refresh_inner(respawn: RespawnContext) -> Result<Option<SwapOutcome>> {
             marker,
             version: own_version,
             respawn,
+            asks: crate::post_install::HELD_WAIT,
         };
         swap(&mut ops, &TRAY_LOST)
     })
@@ -7799,8 +8044,22 @@ pub(crate) enum TrayStart {
     /// more: its person signed out since, so there is nobody to start it for.
     /// No process was created.
     SignedOut,
+    /// Another program has the tray's program open, so it was not started; and why.
+    InUse(String),
     /// The start failed, and why (`CreateProcessAsUserW … (err 5)`).
     Failed(String),
+}
+
+#[cfg(target_os = "windows")]
+impl TrayStart {
+    /// What a start that ended with `e` came to.
+    fn not_made(e: &anyhow::Error) -> Self {
+        let why = format!("{e:#}");
+        match no_wait::comes_from_held(e) {
+            true => Self::InUse(why),
+            false => Self::Failed(why),
+        }
+    }
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -7817,7 +8076,7 @@ impl TrayStart {
             Self::SignedOut => {
                 "nobody is signed in to that session any more, so none was started".to_string()
             }
-            Self::Failed(e) => e.clone(),
+            Self::InUse(e) | Self::Failed(e) => e.clone(),
         }
     }
 }
@@ -8089,12 +8348,31 @@ struct FsSwap {
     marker: std::path::PathBuf,
     version: &'static str,
     respawn: RespawnContext,
+    /// How long a step asks for a file that another program has open. Past it
+    /// the step has failed, with the file as it was, and the next pass tries.
+    asks: std::time::Duration,
+}
+
+#[cfg(target_os = "windows")]
+impl FsSwap {
+    fn until(&self) -> Deadline {
+        Deadline::after(self.asks)
+    }
 }
 
 #[cfg(target_os = "windows")]
 impl SwapOps for FsSwap {
     fn stage(&mut self) -> Result<()> {
-        let _ = std::fs::remove_file(&self.new);
+        let until = self.until();
+        // The copy makes its file: one an earlier swap left goes first.
+        match no_wait::remove_by_path(&self.new, until) {
+            Err(e) if no_wait::is_held(&e) => {
+                return Err(e).context("removing the copy an earlier swap left");
+            }
+            _ => {}
+        }
+        let _kept = no_wait::keep(&self.staged, no_wait::Use::Copy, until)
+            .context("reading the new desktop EXE")?;
         std::fs::copy(&self.staged, &self.new)
             .map(|_| ())
             .context("copying the new desktop EXE beside the installed one")
@@ -8106,29 +8384,32 @@ impl SwapOps for FsSwap {
         // A copy an earlier swap left is usually free by now. One that is not
         // (a tray that would not stop still runs from it, a scanner holds it)
         // refuses a delete and a replace onto it alike: the next free name.
+        let until = self.until();
         let aside = free_aside_name(&self.old, |p| {
-            !p.exists() || std::fs::remove_file(p).is_ok()
+            !p.exists() || no_wait::remove_by_path(p, until).is_ok()
         })
         .context("no free name to move the desktop EXE aside to")?;
-        std::fs::rename(&self.dest, &aside).context("renaming the desktop EXE aside")?;
+        no_wait::rename_by_path(&self.dest, &aside, self.until())
+            .context("renaming the desktop EXE aside")?;
         self.aside = Some(aside);
         Ok(())
     }
     fn promote_new(&mut self) -> Result<()> {
-        std::fs::rename(&self.new, &self.dest).context("renaming the new desktop EXE into place")
+        no_wait::rename_by_path(&self.new, &self.dest, self.until())
+            .context("renaming the new desktop EXE into place")
     }
     fn restore_old(&mut self) -> Result<()> {
         let Some(aside) = self.aside.take() else {
             return Ok(());
         };
-        if let Err(e) = std::fs::rename(&aside, &self.dest) {
+        if let Err(e) = no_wait::rename_by_path(&aside, &self.dest, self.until()) {
             self.aside = Some(aside);
             return Err(e).context("renaming the old desktop EXE back into place");
         }
         Ok(())
     }
     fn discard_new(&mut self) {
-        let _ = std::fs::remove_file(&self.new);
+        let _ = no_wait::remove_by_path(&self.new, self.until());
     }
     fn running(&mut self) -> Vec<RunningTray> {
         crate::win_service::companion_procs::find(&self.dest)
@@ -8149,8 +8430,7 @@ impl SwapOps for FsSwap {
     fn write_marker(&mut self) {
         // #3850 — a write that fails is said once (the passes after it go by
         // the EXE's own version, and do not swap it again).
-        let wrote =
-            std::fs::write(&self.marker, format!("{}\n", self.version)).map_err(|e| e.to_string());
+        let wrote = write_the_marker(&self.marker, self.version, self.until());
         log_marker_line(MARKER_WRITES.wrote(wrote), &self.marker, self.version);
     }
     fn respawn(&self) -> RespawnContext {
@@ -8164,13 +8444,14 @@ impl SwapOps for FsSwap {
         // short retries, then the next swap's sweep.
         if let Some(aside) = &self.aside {
             for _ in 0..3 {
-                if std::fs::remove_file(aside).is_ok() || !aside.exists() {
+                if no_wait::remove_by_path(aside, Deadline::one_ask()).is_ok() || !aside.exists() {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
         }
         // The copies earlier swaps left, best-effort.
+        let until = self.until();
         let Some(entries) = self.dest.parent().and_then(|d| std::fs::read_dir(d).ok()) else {
             return;
         };
@@ -8180,7 +8461,7 @@ impl SwapOps for FsSwap {
                 .to_str()
                 .is_some_and(|name| is_aside_name(name, OLD_SUFFIX))
             {
-                let _ = std::fs::remove_file(entry.path());
+                let _ = no_wait::remove_by_path(&entry.path(), until);
             }
         }
     }
@@ -8233,23 +8514,31 @@ pub(crate) fn desktop_running_in_session(session: u32) -> bool {
     })
 }
 
+/// How long the refresh's start of the tray asks for its program while another
+/// program has that open: the file was put there a moment ago, and nothing
+/// waits for this start ([`RESPAWN_WAIT`]).
+#[cfg(target_os = "windows")]
+const RESPAWN_ASKS: std::time::Duration = crate::post_install::HELD_WAIT;
+
 /// Start the tray at `dest` with `args`: from a service, into the console
 /// session as its person; from the person's own daemon, a plain detached
 /// start. Says what came of it and logs nothing: the caller's line does
 /// (#3824).
 #[cfg(target_os = "windows")]
 fn start_desktop(respawn: RespawnContext, dest: &std::path::Path, args: &[&str]) -> TrayStart {
+    let until = Deadline::after(RESPAWN_ASKS);
     match respawn {
         // FR-84 D6 / #1035 — NOT `std::process::Command`: that passes
         // `bInheritHandles = TRUE`, and a companion lives for months holding
         // whatever this daemon had marked inheritable at the spawn instant.
         RespawnContext::UserSession => {
-            match crate::win_service::companion_spawn::spawn_detached_no_inherit(dest, args) {
+            match crate::win_service::companion_spawn::spawn_detached_no_inherit(dest, args, until)
+            {
                 Ok(pid) => TrayStart::Started {
                     pid,
                     session: crate::win_service::companion_spawn::own_session_id(),
                 },
-                Err(e) => TrayStart::Failed(format!("{e:#}")),
+                Err(e) => TrayStart::not_made(&e),
             }
         }
         RespawnContext::SystemService => {
@@ -8261,13 +8550,14 @@ fn start_desktop(respawn: RespawnContext, dest: &std::path::Path, args: &[&str])
                 Ok(Some(token)) => {
                     // SAFETY: `token` is a live user token from
                     // WTSQueryUserToken, held for the duration of the call.
-                    let child = unsafe { supervisor::spawn_in_session(token.raw(), dest, args) };
+                    let child =
+                        unsafe { supervisor::spawn_in_session(token.raw(), dest, args, until) };
                     match child {
                         Ok(child) => TrayStart::Started {
                             pid: child.pid,
                             session: Some(session),
                         },
-                        Err(e) => TrayStart::Failed(format!("{e:#}")),
+                        Err(e) => TrayStart::not_made(&e),
                     }
                 }
                 Ok(None) => TrayStart::NobodySignedIn,
@@ -8284,16 +8574,17 @@ fn start_desktop(respawn: RespawnContext, dest: &std::path::Path, args: &[&str])
 #[cfg(target_os = "windows")]
 fn start_desktop_in_session(session: u32, dest: &std::path::Path, args: &[&str]) -> TrayStart {
     use crate::win_service::supervisor;
+    let until = Deadline::after(RESPAWN_ASKS);
     match supervisor::query_session_user_token(session) {
         Ok(Some(token)) => {
             // SAFETY: `token` is a live user token from WTSQueryUserToken,
             // held for the duration of the call.
-            match unsafe { supervisor::spawn_in_session(token.raw(), dest, args) } {
+            match unsafe { supervisor::spawn_in_session(token.raw(), dest, args, until) } {
                 Ok(child) => TrayStart::Started {
                     pid: child.pid,
                     session: Some(session),
                 },
-                Err(e) => TrayStart::Failed(format!("{e:#}")),
+                Err(e) => TrayStart::not_made(&e),
             }
         }
         Ok(None) => TrayStart::SignedOut,
@@ -8323,9 +8614,12 @@ fn start_tray_at(
 /// `CreateProcessAsUserW`) takes tens to a few hundred milliseconds, more with
 /// endpoint protection looking at it; no caller waits on the refresh, so the
 /// wait is generous, and a start that hangs past it holds one thread for its
-/// session while the next session's start goes ahead.
+/// session while the next session's start goes ahead. What the start asks for its
+/// program ([`RESPAWN_ASKS`]) is half of it.
 #[cfg(target_os = "windows")]
 const RESPAWN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(target_os = "windows")]
+const _: () = assert!(RESPAWN_ASKS.as_secs() * 2 <= RESPAWN_WAIT.as_secs());
 
 /// #3844 — the refresh's starts of the tray in flight, at most one per place
 /// ([`TrayRestart::at`]), each on a thread named `tray-respawn`
@@ -9690,14 +9984,15 @@ mod version_resource_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let copy = dir.path().join("roomler-desktop.exe");
         std::fs::copy(system32.join("cmd.exe"), &copy).expect("copy cmd.exe");
-        let stated = super::exe_version(&copy).expect("cmd.exe states its version");
+        let read = |exe: &std::path::Path| super::exe_version_beside(exe).expect("nobody has it");
+        let stated = read(&copy).expect("cmd.exe states its version");
         assert!(stated.starts_with("10.0."), "{stated}");
         std::fs::remove_file(&copy).expect("the read freed the file");
 
         let text = dir.path().join("roomler-desktop.exe");
         std::fs::write(&text, "not a program").expect("write");
-        assert_eq!(super::exe_version(&text), None);
-        assert_eq!(super::exe_version(&dir.path().join("missing.exe")), None);
+        assert_eq!(read(&text), None);
+        assert_eq!(read(&dir.path().join("missing.exe")), None);
     }
 }
 
@@ -9717,6 +10012,8 @@ mod beside_version_tests {
         BesideNow, DESKTOP_EXE, ExeVersions, MIN_COMPANION_VERSION, Stamp, VERSION_MARKER,
         installed_beside, known_version, too_old_beside,
     };
+    use roomler_node_core::no_wait::Deadline;
+    use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
     use std::path::{Path, PathBuf};
     use std::sync::PoisonError;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -9732,6 +10029,11 @@ mod beside_version_tests {
     /// How long a test waits for a read of the EXE to land.
     const LAND: Duration = Duration::from_secs(20);
 
+    /// What the EXE at `exe`, which nobody else has open, states.
+    fn stated(exe: &Path) -> Option<String> {
+        super::exe_version_beside(exe).expect("nobody has it")
+    }
+
     /// A folder as a system install has the companion beside the daemon: its
     /// EXE and its version marker, read through a cache of the folder's own.
     /// Removed on every path: once no read runs, with its marker writable
@@ -9742,7 +10044,7 @@ mod beside_version_tests {
     }
 
     impl Beside {
-        fn new(read: fn(&Path) -> Option<String>) -> Self {
+        fn new(read: fn(&Path) -> std::io::Result<Option<String>>) -> Self {
             Self {
                 dir: tempfile::tempdir().expect("tempdir"),
                 versions: Box::leak(Box::new(ExeVersions::new("test-exe-ver", read))),
@@ -9900,7 +10202,7 @@ mod beside_version_tests {
     /// version: what the refresh reads from the same files.
     #[test]
     fn a_read_only_old_marker_beside_a_current_exe_reads_as_the_exe() {
-        let beside = Beside::new(super::exe_version);
+        let beside = Beside::new(super::exe_version_beside);
         let exe = beside.exe(&resource(&[("FileVersion", OWN), ("ProductVersion", OWN)]));
         beside.read_only_marker(&format!("{OLD}\n"));
 
@@ -9909,7 +10211,7 @@ mod beside_version_tests {
 
         let marker = std::fs::read_to_string(beside.path().join(VERSION_MARKER)).ok();
         assert_eq!(
-            known_version(OWN, marker.as_deref(), || super::exe_version(&exe)).as_deref(),
+            known_version(OWN, marker.as_deref(), || stated(&exe)).as_deref(),
             Some(OWN),
             "what the refresh reads"
         );
@@ -9921,9 +10223,9 @@ mod beside_version_tests {
     #[test]
     fn a_marker_naming_this_version_reads_as_today() {
         static READS: AtomicUsize = AtomicUsize::new(0);
-        fn counted(exe: &Path) -> Option<String> {
+        fn counted(exe: &Path) -> std::io::Result<Option<String>> {
             READS.fetch_add(1, SeqCst);
-            super::exe_version(exe)
+            super::exe_version_beside(exe)
         }
         let beside = Beside::new(counted);
         let exe = beside.exe(&resource(&[("ProductVersion", OLD)]));
@@ -9958,9 +10260,9 @@ mod beside_version_tests {
             ("garbage", vec![0xFFu8; 64]),
             ("cut short", good[..good.len() / 2].to_vec()),
         ] {
-            let beside = Beside::new(super::exe_version);
+            let beside = Beside::new(super::exe_version_beside);
             let exe = beside.exe(&res);
-            assert_eq!(super::exe_version(&exe), None, "{what}: states no version");
+            assert_eq!(stated(&exe), None, "{what}: states no version");
 
             beside.read_only_marker(&format!("{OLD}\n"));
             assert_eq!(beside.settled(), settled(OLD), "{what}");
@@ -10003,7 +10305,7 @@ mod beside_version_tests {
             *OPEN.lock().unwrap_or_else(PoisonError::into_inner) = true;
             OPENED.notify_all();
         }
-        fn held(exe: &Path) -> Option<String> {
+        fn held(exe: &Path) -> std::io::Result<Option<String>> {
             BEGAN.fetch_add(1, SeqCst);
             let gate = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
             drop(
@@ -10011,7 +10313,7 @@ mod beside_version_tests {
                     .wait_while(gate, |open| !*open)
                     .unwrap_or_else(PoisonError::into_inner),
             );
-            super::exe_version(exe)
+            super::exe_version_beside(exe)
         }
         /// Opens the gate as the test ends, before its folder goes, so a
         /// failed assertion leaves no read held.
@@ -10069,9 +10371,9 @@ mod beside_version_tests {
     #[test]
     fn a_read_that_ends_while_a_caller_looks_is_not_made_again() {
         static READS: AtomicUsize = AtomicUsize::new(0);
-        fn counted(exe: &Path) -> Option<String> {
+        fn counted(exe: &Path) -> std::io::Result<Option<String>> {
             READS.fetch_add(1, SeqCst);
-            super::exe_version(exe)
+            super::exe_version_beside(exe)
         }
         let beside = Beside::new(counted);
         beside.exe(&resource(&[("ProductVersion", EARLIER)]));
@@ -10097,7 +10399,7 @@ mod beside_version_tests {
     /// keep the version read before the swap for the process's life.
     #[test]
     fn an_exe_swapped_under_a_marker_that_cannot_be_written_is_read_again() {
-        let beside = Beside::new(super::exe_version);
+        let beside = Beside::new(super::exe_version_beside);
         beside.exe(&resource(&[("ProductVersion", EARLIER)]));
         beside.read_only_marker(&format!("{OLD}\n"));
         assert_eq!(beside.settled(), settled(EARLIER));
@@ -10111,6 +10413,430 @@ mod beside_version_tests {
 
         assert_eq!(beside.settled(), settled(OWN));
         assert_eq!(beside.too_old(), None);
+    }
+
+    /// What an answer that waits for nobody may take on a busy runner.
+    const AT_ONCE: Duration = Duration::from_secs(3);
+
+    impl Beside {
+        /// The marker, open in another program that does not let go of it.
+        fn marker_held(&self, kind: Kind) -> Holder {
+            Holder::of(&self.path().join(VERSION_MARKER), kind)
+        }
+
+        /// [`Self::installed`] and [`Self::too_old`], each [`AT_ONCE`].
+        fn both_at_once(&self) -> (BesideNow, Option<CompanionTooOld>) {
+            let (dir, versions) = (self.path().to_path_buf(), self.versions);
+            within(AT_ONCE, move || {
+                let installed = installed_beside(&dir, OWN, versions);
+                (installed, too_old_beside(Some(&dir), OWN, true, versions))
+            })
+            .expect("the heartbeat and `status` wait for nobody")
+        }
+    }
+
+    /// The marker open in another program: the heartbeat and `status` answer
+    /// at once, with the version they last read for these files. Not settled,
+    /// so the heartbeat asks again.
+    #[test]
+    fn a_held_marker_answers_as_it_last_read() {
+        for kind in Kind::STOP_A_READ {
+            for (marker, too_old) in [(OWN, None), (OLD, Some(OLD))] {
+                let beside = Beside::new(|_| Ok(None));
+                beside.exe(&resource(&[("ProductVersion", EARLIER)]));
+                beside.read_only_marker(&format!("{marker}\n"));
+                assert_eq!(beside.settled(), settled(marker), "before");
+
+                let holder = beside.marker_held(kind);
+                let (installed, reported) = beside.both_at_once();
+                assert_eq!(installed.version.as_deref(), Some(marker), "{kind:?}");
+                assert!(!installed.settled, "{kind:?}");
+                let reported = reported.and_then(|r| r.installed);
+                assert_eq!(reported.as_deref(), too_old, "{kind:?}");
+
+                drop(holder);
+                assert_eq!(beside.installed(), settled(marker), "{kind:?}, let go");
+            }
+        }
+    }
+
+    /// Held since before the first read, beside an EXE that states no
+    /// version: the version is not known, and a tray of a version nobody read
+    /// is not reported as too old.
+    #[test]
+    fn a_marker_held_from_the_start_never_makes_the_tray_too_old() {
+        let beside = Beside::new(|_| Ok(None));
+        beside.exe(&resource(&[("ProductVersion", OWN)]));
+        beside.read_only_marker(&format!("{OWN}\n"));
+        let holder = beside.marker_held(Kind::Batch);
+        for _ in 0..3 {
+            let not_known = BesideNow {
+                version: None,
+                settled: false,
+            };
+            assert_eq!(beside.both_at_once(), (not_known, None));
+            beside.versions.drained();
+        }
+        drop(holder);
+        assert_eq!(beside.installed(), settled(OWN));
+    }
+
+    /// Held, and the EXE is not the one the last answer was for, or there was
+    /// none: what the EXE states, once it is read.
+    #[test]
+    fn a_held_marker_goes_by_the_exe_that_is_there_now() {
+        let beside = Beside::new(super::exe_version_beside);
+        beside.exe(&resource(&[("ProductVersion", OLD)]));
+        beside.read_only_marker(&format!("{OLD}\n"));
+        assert_eq!(beside.settled(), settled(OLD));
+
+        let _holder = beside.marker_held(Kind::Batch);
+        beside.exe(&resource(&[("ProductVersion", OWN)]));
+        let _ = beside.both_at_once();
+        beside.versions.drained();
+        let (installed, too_old) = beside.both_at_once();
+        assert_eq!(installed.version.as_deref(), Some(OWN));
+        assert_eq!(too_old, None);
+    }
+
+    /// A refresh pass over a held marker ends with that, and never as "no
+    /// marker", which would swap the EXE. It asks until its deadline, so a
+    /// program that lets go is waited for.
+    #[test]
+    fn a_refresh_pass_ends_at_a_held_marker() {
+        let beside = Beside::new(|_| Ok(None));
+        let exe = beside.exe(&resource(&[("ProductVersion", OLD)]));
+        beside.read_only_marker(&format!("{OWN}\n"));
+        let look = |limit: Duration| {
+            let (exe, marker) = (exe.clone(), beside.path().join(VERSION_MARKER));
+            within(limit + AT_ONCE, move || {
+                super::look_beside(OWN, &exe, &marker, Deadline::after(limit))
+            })
+            .expect("the pass ends")
+        };
+        let holder = beside.marker_held(Kind::Batch);
+        let e = look(Duration::from_millis(100)).expect_err("the marker is held");
+        assert!(super::no_wait::is_held(&e), "{e}");
+        let gone = holder.lets_go(Duration::from_millis(100));
+        assert_eq!(
+            look(Duration::from_secs(5)).expect("let go"),
+            super::Installed::Current {
+                by_its_version: false
+            }
+        );
+        gone.join().expect("the holder");
+    }
+
+    /// An EXE that is this version beside a marker that says another, and that
+    /// one open in another program: the pass ends with what it found. The marker
+    /// is written by a later pass.
+    #[test]
+    fn a_held_marker_is_written_by_a_later_pass() {
+        let beside = Beside::new(|_| Ok(None));
+        let exe = beside.exe(&resource(&[("ProductVersion", OWN)]));
+        beside.read_only_marker(&format!("{OLD}\n"));
+        beside.writable_marker();
+        let marker = beside.path().join(VERSION_MARKER);
+        let look = || {
+            let (exe, marker) = (exe.clone(), marker.clone());
+            let found = within(AT_ONCE, move || {
+                super::look_beside(OWN, &exe, &marker, Deadline::one_ask())
+            });
+            found.expect("the pass ends").expect("both are read")
+        };
+        let by_its_version = super::Installed::Current {
+            by_its_version: true,
+        };
+        // A read goes through beside this one, a write does not.
+        let holder = Holder::of(&marker, Kind::Filter);
+        assert_eq!(look(), by_its_version);
+        drop(holder);
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            format!("{OLD}\n")
+        );
+        assert_eq!(look(), by_its_version);
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            format!("{OWN}\n")
+        );
+    }
+
+    /// The retry's read over a held marker ends, with the EXE's own version.
+    #[test]
+    fn the_retry_goes_by_the_exe_while_the_marker_is_held() {
+        let beside = Beside::new(|_| Ok(None));
+        let exe = beside.exe(&resource(&[("ProductVersion", OWN)]));
+        beside.read_only_marker(&format!("{OLD}\n"));
+        let _holder = beside.marker_held(Kind::Rwh);
+        let read = within(AT_ONCE, move || {
+            super::version_for_the_retry(&exe, OWN, Deadline::after(Duration::from_millis(100)))
+        });
+        assert_eq!(read.expect("the read ends").as_deref(), Some(OWN));
+    }
+
+    /// The EXE open in another program: what it states is not known, which is
+    /// not "states none".
+    #[test]
+    fn a_held_exe_states_nothing_for_now() {
+        for kind in Kind::STOP_A_READ {
+            let beside = Beside::new(super::exe_version_beside);
+            let exe = beside.exe(&resource(&[("ProductVersion", OWN)]));
+            let holder = Holder::of(&exe, kind);
+            let read = {
+                let exe = exe.clone();
+                within(AT_ONCE, move || {
+                    super::exe_version(&exe, Deadline::one_ask())
+                })
+            };
+            let e = read.expect("no wait").expect_err("it is held");
+            assert!(super::no_wait::is_held(&e), "{kind:?}: {e}");
+            drop(holder);
+            assert_eq!(stated(&exe).as_deref(), Some(OWN), "{kind:?}, let go");
+        }
+    }
+
+    /// The marker of an earlier version beside an EXE that is held: the
+    /// refresh pass ends there, and never as "states none", which would swap
+    /// the EXE. The retry goes by the marker.
+    #[test]
+    fn a_refresh_pass_ends_at_a_held_exe() {
+        let beside = Beside::new(|_| Ok(None));
+        let exe = beside.exe(&resource(&[("ProductVersion", OWN)]));
+        beside.read_only_marker(&format!("{OLD}\n"));
+        let _holder = Holder::of(&exe, Kind::Batch);
+        let (dest, marker) = (exe.clone(), beside.path().join(VERSION_MARKER));
+        let looked = within(AT_ONCE, move || {
+            super::look_beside(OWN, &dest, &marker, Deadline::one_ask())
+        });
+        let e = looked.expect("the pass ends").expect_err("the EXE is held");
+        assert!(super::no_wait::is_held(&e), "{e}");
+        let retry = within(AT_ONCE, move || {
+            super::version_for_the_retry(&exe, OWN, Deadline::one_ask())
+        });
+        assert_eq!(retry.expect("the read ends").as_deref(), Some(OLD));
+    }
+
+    /// A read of the EXE that found it held keeps no answer: the marker's
+    /// words stand in, not settled, and the EXE is read once it is free.
+    #[test]
+    fn a_held_exe_is_read_again_once_it_is_free() {
+        let beside = Beside::new(|exe| super::exe_version(exe, Deadline::one_ask()));
+        let exe = beside.exe(&resource(&[("ProductVersion", OWN)]));
+        beside.read_only_marker(&format!("{OLD}\n"));
+        let holder = Holder::of(&exe, Kind::Rwh);
+        for _ in 0..2 {
+            let (installed, _) = beside.both_at_once();
+            assert_eq!(installed.version.as_deref(), Some(OLD));
+            assert!(!installed.settled, "the EXE is not read yet");
+            beside.versions.drained();
+        }
+        drop(holder);
+        assert_eq!(beside.settled(), settled(OWN));
+    }
+
+    /// `status` is answered while another program has the marker, and so is
+    /// what is asked after it: through the real pipe server.
+    #[test]
+    fn status_is_answered_while_the_marker_is_held() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        use tunnel_core::localapi::{FlowInfo, LocalApiState, NodeStatus, PeerInfo};
+        /// What `DaemonState::status` does for `companion_too_old`.
+        struct Asked(PathBuf, &'static ExeVersions);
+        impl LocalApiState for Asked {
+            fn status(&self) -> NodeStatus {
+                let _ = too_old_beside(Some(&self.0), OWN, true, self.1);
+                serde_json::from_str(
+                    r#"{"node_id":"n","name":"n","version":"0","mode":"service","connected":true}"#,
+                )
+                .expect("a status")
+            }
+            fn peers(&self) -> Vec<PeerInfo> {
+                Vec::new()
+            }
+            fn flows(&self) -> Vec<FlowInfo> {
+                Vec::new()
+            }
+        }
+        /// Not dropped with tasks that wait: that would wait for them.
+        struct Runtime(Option<tokio::runtime::Runtime>);
+        impl Drop for Runtime {
+            fn drop(&mut self) {
+                if let Some(rt) = self.0.take() {
+                    rt.shutdown_background();
+                }
+            }
+        }
+        let beside = Beside::new(|_| Ok(None));
+        beside.exe(&resource(&[("ProductVersion", OWN)]));
+        beside.read_only_marker(&format!("{OWN}\n"));
+        let state: &'static Asked = Box::leak(Box::new(Asked(
+            beside.path().to_path_buf(),
+            beside.versions,
+        )));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let rt = Runtime(Some(rt));
+        let ask = |line: &'static str| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            rt.0.as_ref().expect("runs").spawn(async move {
+                let (client, server) = tokio::io::duplex(65536);
+                tokio::spawn(async move {
+                    let _ = tunnel_core::localapi::serve_connection(server, state).await;
+                });
+                let (read, mut write) = tokio::io::split(client);
+                write.write_all(line.as_bytes()).await.expect("asks");
+                let mut said = String::new();
+                let mut read = tokio::io::BufReader::new(read);
+                read.read_line(&mut said).await.expect("an answer");
+                let _ = tx.send(said);
+            });
+            rx
+        };
+        const STATUS: &str = "{\"t\":\"status\"}\n";
+        const PEERS: &str = "{\"t\":\"peers\"}\n";
+        assert!(ask(STATUS).recv_timeout(LAND).is_ok(), "nobody holds it");
+
+        let _holder = beside.marker_held(Kind::Batch);
+        assert!(ask(STATUS).recv_timeout(AT_ONCE).is_ok(), "`status`");
+        assert!(ask(PEERS).recv_timeout(AT_ONCE).is_ok(), "`peers` after");
+    }
+}
+
+/// The service host's start-up beside a config that another program keeps open: only the
+/// login start waits for it.
+#[cfg(test)]
+mod host_startup_tests {
+    use super::host_startup_with;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_config_in_use_holds_up_the_login_start_alone() {
+        static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        static FREE: AtomicBool = AtomicBool::new(false);
+        static SYNCED: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+        let switch = || {
+            LOOKS.fetch_add(1, SeqCst);
+            if FREE.load(SeqCst) {
+                return Ok(false);
+            }
+            anyhow::bail!("in use")
+        };
+        let after = async |wait| {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            LOOKS.load(SeqCst)
+        };
+        let began = tokio::time::Instant::now();
+        let sync = |on| SYNCED.lock().unwrap().push(on);
+        let up = host_startup_with(switch, sync, async {});
+        let up = tokio::time::timeout(Duration::from_secs(3600), up).await;
+        assert!(up.is_ok(), "the launcher and the refresh wait for the file");
+        assert_eq!(began.elapsed(), Duration::ZERO);
+
+        assert_eq!(after(62).await, 13, "each 5 s for a minute");
+        assert_eq!(after(600).await, 23, "then once a minute");
+        assert!(SYNCED.lock().unwrap().is_empty(), "nothing is written yet");
+        FREE.store(true, SeqCst);
+        assert_eq!(after(600).await, 24, "and no more once it is known");
+        assert_eq!(*SYNCED.lock().unwrap(), [false]);
+    }
+}
+
+/// The refresh's start of the tray, whose file was put there a moment ago and
+/// may still be open in another program.
+#[cfg(all(test, target_os = "windows"))]
+mod start_again_tests {
+    use super::{RESPAWN_WAIT, RespawnContext, TrayStart, start_again};
+    use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+    use std::time::Duration;
+
+    #[test]
+    fn the_tray_is_started_once_its_new_file_is_free() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let system = std::env::var("SystemRoot").expect("the Windows folder");
+        let app = |name: &str| {
+            let exe = dir.path().join(name);
+            std::fs::copy(format!(r"{system}\System32\PING.EXE"), &exe).expect("copy");
+            exe
+        };
+        let start = |exe: std::path::PathBuf| {
+            within(RESPAWN_WAIT + Duration::from_secs(5), move || {
+                let once = &["-n", "1", "127.0.0.1"];
+                start_again(RespawnContext::UserSession, &exe, None, once)
+            })
+            .expect("an answer")
+        };
+        let exe = app("roomler-desktop.exe");
+        let gone = Holder::of(&exe, Kind::Batch).lets_go(Duration::from_secs(2));
+        let started = start(exe);
+        gone.join().expect("the holder");
+        assert!(matches!(started, TrayStart::Started { .. }), "{started:?}");
+
+        // One that stays there is said, and nothing is started.
+        let exe = app("in-use.exe");
+        let _holder = Holder::of(&exe, Kind::Batch);
+        match start(exe) {
+            TrayStart::InUse(why) => assert!(why.contains("another program"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The tray's start for a question, whose program another program has open for a moment:
+/// the tray comes up inside the time the question has for it, so nothing is told to the
+/// viewer. One that stays in use is late, which is not "nothing can show it" (#3962): a
+/// start that failed would be that, and is told at once.
+#[cfg(all(test, target_os = "windows"))]
+mod start_for_a_question_tests {
+    use super::*;
+    use roomler_node_core::no_wait::test_support::{Holder, Kind};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn a_tray_in_use_is_asked_for_while_the_question_waits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let system = std::env::var("SystemRoot").expect("the Windows folder");
+        let start = |name: &str, held_for: Duration| {
+            let exe = dir.path().join(name);
+            // It ends at once: it does not know the arguments the tray is given.
+            std::fs::copy(format!(r"{system}\System32\PING.EXE"), &exe).expect("copy");
+            let holder = Holder::of(&exe, Kind::Batch).lets_go(held_for);
+            let steps = TraySteps {
+                running: Arc::new(|| false),
+                path: Arc::new(move || Ok(Some(exe.clone()))),
+                context: Arc::new(|| RespawnContext::UserSession),
+                start: Arc::new(start_desktop),
+            };
+            let starts: &'static TrayStarts = Box::leak(Box::new(TrayStarts::new("tray-start")));
+            let rt = tokio::runtime::Runtime::new().expect("a runtime");
+            let began = std::time::Instant::now();
+            let started = rt.block_on(starts.start(steps, TRAY_START_WAIT)).answer;
+            let took = began.elapsed();
+            holder.join().expect("the holder");
+            (started, took)
+        };
+        // Longer than one ask of a start (`Deadline::for_a_start`), and with most of the
+        // question's wait left once the file is free, for a PC that is busy.
+        let held_for = Duration::from_millis(600);
+        let (started, took) = start("soon-free.exe", held_for);
+        let by = if took < TRAY_START_WAIT {
+            "by fault: the start gave up while the question still waited"
+        } else {
+            "by load: the start took all the time the question has"
+        };
+        assert!(
+            matches!(started, Ok(EnsureOutcome::Started)),
+            "{by}; {took:?}, and the file was free after {held_for:?}: {started:?}"
+        );
+        let (late, _) = start("in-use.exe", TRAY_START_WAIT + Duration::from_millis(500));
+        let late = late.expect_err("it is in use");
+        assert!(late.is::<StartNotAnswered>(), "{late:#}");
     }
 }
 
@@ -11552,5 +12278,190 @@ mod session_walk_tests {
             Err(NoGraphicalSession::Answered(NOBODY.into())),
             "logind's own words when nobody is there"
         );
+    }
+}
+
+/// The swap's own steps on files, each beside another program that has one of
+/// them open: no step waits for it, and one that did not go through has left
+/// what was there.
+#[cfg(all(test, target_os = "windows"))]
+mod swap_files_tests {
+    use super::*;
+    use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// What a step may take on a busy runner, with the three tries of
+    /// `remove_old` in it.
+    const AT_ONCE: Duration = Duration::from_secs(10);
+
+    /// A folder as the swap finds it: a new EXE downloaded, an old one
+    /// installed. `more`: files besides, each holding its own name.
+    fn folder(more: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("a folder");
+        for name in ["staged.exe", DESKTOP_EXE].iter().chain(more) {
+            std::fs::write(dir.path().join(name), name).expect("write a file");
+        }
+        dir
+    }
+
+    fn swap_in(dir: &Path) -> FsSwap {
+        FsSwap {
+            staged: dir.join("staged.exe"),
+            dest: dir.join(DESKTOP_EXE),
+            new: dir.join(NEW_SUFFIX),
+            old: dir.join(OLD_SUFFIX),
+            aside: None,
+            marker: dir.join(VERSION_MARKER),
+            version: "0.4.999",
+            respawn: RespawnContext::UserSession,
+            asks: Duration::from_millis(100),
+        }
+    }
+
+    /// What `step` gives, made while another program has `used` open.
+    fn beside<T: Send + 'static>(
+        kind: Kind,
+        dir: &Path,
+        used: &str,
+        step: impl FnOnce(&mut FsSwap) -> T + Send + 'static,
+    ) -> (T, FsSwap) {
+        let _holder = Holder::of(&dir.join(used), kind);
+        let mut ops = swap_in(dir);
+        within(AT_ONCE, move || (step(&mut ops), ops))
+            .unwrap_or_else(|| panic!("{kind:?}, {used}: waited for the other program"))
+    }
+
+    fn holds(dir: &Path, name: &str) -> Option<String> {
+        std::fs::read_to_string(dir.join(name)).ok()
+    }
+
+    fn is_said(done: Result<()>, kind: Kind, used: &str) {
+        let e = done.expect_err("it is in use");
+        assert!(no_wait::comes_from_held(&e), "{kind:?}, {used}: {e:#}");
+    }
+
+    /// The login start is written beside a swap: while the EXE is aside the app is
+    /// installed all the same, and its Run value stays. A copy that is only downloaded is
+    /// no app.
+    #[test]
+    fn an_exe_a_swap_has_moved_aside_is_still_installed() {
+        use roomler_node_core::companion_autostart::desired_run_value;
+        let dir = folder(&[VERSION_MARKER]);
+        let exe = dir.path().join(DESKTOP_EXE);
+        let stays = || desired_run_value(true, &exe, tray_is_installed(&exe), false).is_some();
+        let mut ops = swap_in(dir.path());
+        ops.stage().expect("staged");
+        assert!(stays(), "before");
+        ops.rename_old_aside().expect("moved aside");
+        assert!(!exe.exists(), "the EXE is away");
+        assert!(stays(), "beside the swap");
+        ops.restore_old().expect("back");
+        assert!(stays(), "after a swap that was undone");
+        ops.rename_old_aside().expect("moved aside");
+        ops.promote_new().expect("in place");
+        ops.remove_old();
+        assert!(stays(), "after the swap");
+        ops.stage().expect("staged");
+        std::fs::remove_file(&exe).expect("the app is gone");
+        assert!(!stays(), "no app, only a download");
+    }
+
+    #[test]
+    fn a_swap_with_nobody_beside_it_replaces_the_exe() {
+        let dir = folder(&[NEW_SUFFIX, OLD_SUFFIX]);
+        let at = dir.path();
+        let mut ops = swap_in(at);
+        ops.stage().expect("staged");
+        ops.rename_old_aside().expect("moved aside");
+        ops.promote_new().expect("in place");
+        assert_eq!(holds(at, DESKTOP_EXE).as_deref(), Some("staged.exe"));
+        assert_eq!(holds(at, OLD_SUFFIX).as_deref(), Some(DESKTOP_EXE));
+        ops.restore_old().expect("back");
+        assert_eq!(holds(at, DESKTOP_EXE).as_deref(), Some(DESKTOP_EXE));
+
+        ops.stage().expect("staged");
+        ops.rename_old_aside().expect("moved aside");
+        ops.promote_new().expect("in place");
+        ops.write_marker();
+        ops.remove_old();
+        assert_eq!(holds(at, DESKTOP_EXE).as_deref(), Some("staged.exe"));
+        assert_eq!(holds(at, VERSION_MARKER).as_deref(), Some("0.4.999\n"));
+        let mut left: Vec<_> = std::fs::read_dir(at)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let mut expected = ["staged.exe", DESKTOP_EXE, VERSION_MARKER];
+        expected.sort();
+        assert_eq!(left, expected);
+    }
+
+    #[test]
+    fn a_step_that_meets_a_file_in_use_ends_and_leaves_what_was_there() {
+        for kind in Kind::ALL {
+            // The copy an earlier swap left where the new one goes.
+            let dir = folder(&[NEW_SUFFIX]);
+            let (done, _) = beside(kind, dir.path(), NEW_SUFFIX, FsSwap::stage);
+            is_said(done, kind, NEW_SUFFIX);
+            assert_eq!(holds(dir.path(), NEW_SUFFIX).as_deref(), Some(NEW_SUFFIX));
+
+            // The installed EXE.
+            let dir = folder(&[]);
+            let (done, ops) = beside(kind, dir.path(), DESKTOP_EXE, FsSwap::rename_old_aside);
+            is_said(done, kind, DESKTOP_EXE);
+            assert_eq!(holds(dir.path(), DESKTOP_EXE).as_deref(), Some(DESKTOP_EXE));
+            assert!(ops.aside.is_none() && !ops.old.exists(), "{kind:?}");
+
+            // The copy an earlier swap moved aside: the next name.
+            let dir = folder(&[OLD_SUFFIX]);
+            let (done, ops) = beside(kind, dir.path(), OLD_SUFFIX, FsSwap::rename_old_aside);
+            done.unwrap_or_else(|e| panic!("{kind:?}: {e:#}"));
+            let aside = ops.aside.expect("moved aside");
+            assert_eq!(aside, dir.path().join(format!("{OLD_SUFFIX}.1")));
+            assert_eq!(holds(dir.path(), OLD_SUFFIX).as_deref(), Some(OLD_SUFFIX));
+            assert!(!dir.path().join(DESKTOP_EXE).exists(), "{kind:?}");
+
+            // The new EXE on its way into place.
+            let dir = folder(&[NEW_SUFFIX]);
+            let (done, _) = beside(kind, dir.path(), NEW_SUFFIX, FsSwap::promote_new);
+            is_said(done, kind, NEW_SUFFIX);
+            assert_eq!(holds(dir.path(), DESKTOP_EXE).as_deref(), Some(DESKTOP_EXE));
+
+            // The old EXE on its way back, and the new one it goes over.
+            for used in [OLD_SUFFIX, DESKTOP_EXE] {
+                let dir = folder(&[OLD_SUFFIX]);
+                let (done, ops) = beside(kind, dir.path(), used, |ops| {
+                    ops.aside = Some(ops.old.clone());
+                    ops.restore_old()
+                });
+                is_said(done, kind, used);
+                assert_eq!(ops.aside.as_ref(), Some(&ops.old), "{kind:?}: tried again");
+                assert_eq!(holds(dir.path(), used).as_deref(), Some(used));
+            }
+
+            // What nothing after it depends on.
+            let dir = folder(&[NEW_SUFFIX, OLD_SUFFIX, VERSION_MARKER]);
+            beside(kind, dir.path(), NEW_SUFFIX, FsSwap::discard_new);
+            beside(kind, dir.path(), OLD_SUFFIX, |ops| {
+                ops.aside = Some(ops.old.clone());
+                ops.remove_old();
+            });
+            beside(kind, dir.path(), VERSION_MARKER, FsSwap::write_marker);
+            for used in [NEW_SUFFIX, OLD_SUFFIX] {
+                assert_eq!(holds(dir.path(), used).as_deref(), Some(used), "{kind:?}");
+            }
+        }
+    }
+
+    /// The new EXE where it was downloaded to, read for the copy.
+    #[test]
+    fn a_download_in_use_is_not_copied() {
+        for kind in Kind::STOP_A_READ {
+            let dir = folder(&[]);
+            let (done, _) = beside(kind, dir.path(), "staged.exe", FsSwap::stage);
+            is_said(done, kind, "staged.exe");
+            assert!(!dir.path().join(NEW_SUFFIX).exists(), "{kind:?}");
+        }
     }
 }

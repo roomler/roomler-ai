@@ -24,6 +24,9 @@ path = "src/lib.rs"
 roomler-boot-ops = { path = "../../crates/boot-ops" }
 
 [target.'cfg(windows)'.dependencies]
+# The compare of a file with the copy that waits for the boot reads both without a
+# wait for another program (bindings and ntdll.dll alone).
+roomler-no-wait = { path = "../../crates/no-wait" }
 # Bindings-only, on the 0.59 line the agent already compiles in every Windows
 # build. msi.dll, advapi32.dll and ntdll.dll are System32's, so the import audit
 # passes them.
@@ -47,3 +50,6 @@ windows-sys = { version = "0.59", features = [
 # embed-resource-vs-winresource rationale.
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"
+
+[target.'cfg(windows)'.dev-dependencies]
+roomler-no-wait = { path = "../../crates/no-wait", features = ["test-fixtures"] }

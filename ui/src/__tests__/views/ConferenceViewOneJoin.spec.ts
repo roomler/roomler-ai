@@ -38,6 +38,7 @@ const media = vi.hoisted(() => ({
   holds: null as string | null,
   held: 0,
   loadGate: null as Promise<void> | null,
+  onLoad: null as (() => void) | null,
 }))
 const hoisted = vi.hoisted(() => ({
   async stub(name: string) {
@@ -115,6 +116,7 @@ vi.mock('mediasoup-client', () => {
     Device: class {
       rtpCapabilities = {}
       async load() {
+        media.onLoad?.()
         if (media.loadGate) await media.loadGate
       }
       createSendTransport = transport
@@ -241,6 +243,7 @@ beforeEach(() => {
   media.holds = null
   media.held = 0
   media.loadGate = null
+  media.onLoad = null
   tracks = []
   asked = []
   held = false
@@ -345,6 +348,17 @@ function holdNextCallJoin() {
     await settle()
   }
 }
+/** The next join of the media waits in the browser until the function returned
+ *  here runs. A room that moved is followed with no `call/join` before it (#5325). */
+function holdNextMediaJoin() {
+  let go!: () => void
+  media.loadGate = new Promise<void>((resolve) => (go = resolve))
+  return async () => {
+    media.loadGate = null
+    go()
+    await settle()
+  }
+}
 /** The first join, up to the open camera question. */
 async function joinToTheQuestion() {
   held = true
@@ -377,7 +391,7 @@ function expectNothingLeft() {
 describe('#5280: the socket comes back while the camera question is open', () => {
   /** What moves the call while the question is open. */
   const moves = [
-    ['the socket comes back', () => socketBack('c2'), 'c2'],
+    ['the socket comes back', () => socketBack('c2'), 'c2', holdNextCallJoin],
     [
       'the media room moves to another pod',
       async () => {
@@ -385,10 +399,11 @@ describe('#5280: the socket comes back while the camera question is open', () =>
         await settle()
       },
       'c1',
+      holdNextMediaJoin,
     ],
   ] as const
 
-  for (const [what, move, on] of moves) {
+  for (const [what, move, on, holdNext] of moves) {
     it(`${what}, then the answer: one call, one camera, and none after a leave`, async () => {
       await joinToTheQuestion()
       await move()
@@ -403,7 +418,7 @@ describe('#5280: the socket comes back while the camera question is open', () =>
 
     it(`${what}, and the answer comes while the call is joined again: the same`, async () => {
       await joinToTheQuestion()
-      const joined = holdNextCallJoin()
+      const joined = holdNext()
       await move()
       await asked[0].grant()
       expect(readyToJoin(), 'the join waits').toBe(true)
@@ -484,11 +499,7 @@ describe('#5280: the socket comes back while the camera question is open', () =>
   it('a rejoin that gives up says why, and the join adds nothing', async () => {
     await joinToTheQuestion()
     // The room moves again in every pass, up to the last one the store makes.
-    vi.mocked(rooms.joinCall).mockImplementation(async () => {
-      wire.members.add(wire.connectionId!)
-      wire.handlers.get('media:room_closed')!({ room_id: 'A', reason: 'rehomed' })
-      return undefined as never
-    })
+    media.onLoad = () => wire.handlers.get('media:room_closed')!({ room_id: 'A', reason: 'rehomed' })
     await socketBack('c2')
     await asked[0].grant()
     expect(words).toHaveLength(1)
