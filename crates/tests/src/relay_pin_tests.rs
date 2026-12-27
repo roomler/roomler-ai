@@ -3,22 +3,26 @@
 //! #5321 — the server's half-hour DERP pin (P7), through a real server and two real
 //! control sockets. The pin ends on both ends once one of them reports that it cannot
 //! hold `/derp`, at the other end's next join if it could not be told at once, and none is
-//! set while that report stands, which is until that end's `/derp` registers. That
-//! registration also brings the pin back, once and for the rest of its time: the end that
-//! reported still holds its copy. For a pair that reports nothing, every push is the one it
-//! always got.
+//! set while that report stands, which is until that end's `/derp` registers. Once that
+//! `/derp` has answered, the pin is back as well, once and for the rest of its time: the end
+//! that reported still holds its copy. For a pair that reports nothing, every push is the one
+//! it always got.
 
 use std::time::{Duration, Instant};
 
 use bson::oid::ObjectId;
-use futures::StreamExt;
-use roomler_ai_mod_network::overlay::{PairChurn, arm_grant, churn_note_request, pair_key};
+use futures::{SinkExt, StreamExt};
+use roomler_ai_mod_network::overlay::{
+    PairChurn, arm_grant, churn_note_request, pair_key, release_overlay_node,
+};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::agent_presence_tests::{connect_agent, enroll};
-use crate::fixtures::test_app::TestApp;
+use crate::fixtures::{seed::SeededTenant, test_app::TestApp};
+use crate::peer_relay_mint_tests::Rig;
 use crate::relay_allowance_tests::{
-    Ws, join_derp, live_node, net, oid, recv_t, relay_request_reporting, verdict_for,
+    Ws, join_derp, join_derp_saying, live_node, net, oid, recv_t, relay_request_reporting,
+    verdict_for,
 };
 use crate::token_rotation_tests::{open_derp, send_registration, wait_derp};
 
@@ -46,12 +50,22 @@ async fn a_pair_whose_second(
     reads_verdicts: bool,
 ) -> (Vec<Ws>, ObjectId, ObjectId, Vec<String>) {
     let seeded = app.seed_tenant(name).await;
+    a_pair_in(app, &seeded, name, reads_verdicts).await
+}
+
+/// [`a_pair_whose_second`], in an org that the cell has more to do with.
+async fn a_pair_in(
+    app: &TestApp,
+    seeded: &SeededTenant,
+    name: &str,
+    reads_verdicts: bool,
+) -> (Vec<Ws>, ObjectId, ObjectId, Vec<String>) {
     let tid = oid(&seeded.tenant_id);
     let machines = [format!("{name}-a"), format!("{name}-b")];
     let mut ws: Vec<Ws> = Vec::new();
     let mut tokens = Vec::new();
     for m in &machines {
-        let (_, token) = enroll(app, &seeded, m).await;
+        let (_, token) = enroll(app, seeded, m).await;
         ws.push(connect_agent(app, &token).await);
         tokens.push(token);
     }
@@ -81,6 +95,26 @@ async fn derp_registers(app: &TestApp, token: &str, node: ObjectId, seed: u8) ->
     derp
 }
 
+/// [`derp_registers`], and that `/derp` carries: it answers.
+async fn derp_answers(app: &TestApp, token: &str, node: ObjectId, seed: u8) -> Ws {
+    let mut derp = derp_registers(app, token, node, seed).await;
+    answer(&mut derp).await;
+    derp
+}
+
+/// The node answers the server's Ping, as every agent does at once. To read the Ping puts
+/// the Pong in the queue, and the flush sends it.
+async fn answer(derp: &mut Ws) {
+    loop {
+        match tokio::time::timeout(FIVE_S, derp.next()).await {
+            Ok(Some(Ok(Message::Ping(_)))) => break,
+            Ok(Some(Ok(_))) => {}
+            other => panic!("no Ping from the server: {other:?}"),
+        }
+    }
+    derp.flush().await.expect("the Pong goes out");
+}
+
 /// Read both sockets empty.
 async fn quiet(ws: &mut [Ws]) {
     for w in ws {
@@ -98,6 +132,19 @@ fn after_dead_links(app: &TestApp, a: ObjectId, b: ObjectId, cycles: u64) {
         churn_note_request(&mut pc, from + Duration::from_secs(30 * i + 29));
     }
     arm_grant(&mut pc, from + Duration::from_secs(30 * cycles));
+    net(app).relay_pair_churn.insert(pair_key(a, b), pc);
+}
+
+/// The pair is pinned, and `left` is left of its half hour.
+fn pinned_with(app: &TestApp, a: ObjectId, b: ObjectId, left: Duration) {
+    let mut pc = PairChurn::default();
+    let since = Instant::now() + left - Duration::from_millis(HALF_AN_HOUR_MS);
+    for links_to_come in (0..3).rev() {
+        let died = since - Duration::from_secs(30 * links_to_come);
+        arm_grant(&mut pc, died - Duration::from_secs(20));
+        let pins = churn_note_request(&mut pc, died);
+        assert_eq!(pins, links_to_come == 0);
+    }
     net(app).relay_pair_churn.insert(pair_key(a, b), pc);
 }
 
@@ -378,8 +425,8 @@ async fn both_hear(ws: &mut [Ws], a_id: ObjectId, b_id: ObjectId) -> [Vec<String
 }
 
 /// The end whose report ended the pin still holds its copy, and is back on it when its
-/// `/derp` is. So that registration brings the pin back to both: by the verdict, which moves
-/// a live relay link only once the peer answers over `/derp`, and with no push, which would
+/// `/derp` is. So that `/derp` brings the pin back to both: by the verdict, which moves a
+/// live relay link only once the peer answers over `/derp`, and with no push, which would
 /// take that link down. The rest of the pin is what was left of it. It comes back once: a
 /// `/derp` that comes and goes does not move the pair to and fro.
 #[tokio::test]
@@ -388,7 +435,7 @@ async fn a_pin_is_back_on_both_ends_with_the_reporters_derp() {
     let (mut ws, a_id, b_id, tokens) = a_pair_with_tokens(&app, "i5321again").await;
     let was_for = a_pin_that_a_ended(&app, &mut ws, a_id, b_id).await;
 
-    let derp_a = derp_registers(&app, &tokens[0], a_id, 4).await;
+    let derp_a = derp_answers(&app, &tokens[0], a_id, 4).await;
     for at in both_hear(&mut ws, a_id, b_id).await {
         assert_eq!(at, ["derp"], "the verdict, and no push");
     }
@@ -408,7 +455,7 @@ async fn a_pin_is_back_on_both_ends_with_the_reporters_derp() {
         .network_id;
     wait_derp(&app, network, [4; 32], false).await;
     a_reports(&mut ws, a_id, b_id).await;
-    let _derp_a = derp_registers(&app, &tokens[0], a_id, 4).await;
+    let _derp_a = derp_answers(&app, &tokens[0], a_id, 4).await;
     for at in both_hear(&mut ws, a_id, b_id).await {
         assert!(at.is_empty(), "once: {at:?}");
     }
@@ -416,7 +463,7 @@ async fn a_pin_is_back_on_both_ends_with_the_reporters_derp() {
     assert!(granted(&mut ws[1], FIVE_S).await, "the pair is on a relay");
 }
 
-/// A request for a relay and the registration that brings the pin back cross each other. The
+/// A request for a relay and the `/derp` that brings the pin back cross each other. The
 /// request that is first gets its grant, and the verdict comes behind it, so the end does not
 /// stay on the relay alone. The one that is second gets the rest of the pin, and no grant.
 #[tokio::test]
@@ -426,22 +473,25 @@ async fn a_relay_request_crosses_the_registration() {
         let name = format!("i5321cross{request_first}");
         let (mut ws, a_id, b_id, tokens) = a_pair_with_tokens(&app, &name).await;
         a_pin_that_a_ended(&app, &mut ws, a_id, b_id).await;
-        let _derp_a;
         if request_first {
             relay_request_reporting(&mut ws[0], b_id, true).await;
             relay_request_reporting(&mut ws[1], a_id, false).await;
             tokio::time::sleep(Duration::from_millis(500)).await;
-            _derp_a = derp_registers(&app, &tokens[0], a_id, 4).await;
-        } else {
-            _derp_a = derp_registers(&app, &tokens[0], a_id, 4).await;
+        }
+        let _derp_a = derp_answers(&app, &tokens[0], a_id, 4).await;
+        if !request_first {
+            // B is the second of the two to be told.
+            let at_b = verdict_for(&mut ws[1], a_id, FIVE_S).await;
+            assert_eq!(at_b.as_deref(), Some("derp"));
             relay_request_reporting(&mut ws[1], a_id, false).await;
         }
-        for at in both_hear(&mut ws, a_id, b_id).await {
-            if request_first {
-                assert_eq!(at, ["grant", "derp"]);
-            } else {
-                assert_eq!(at, ["derp", "pin", "derp"]);
-            }
+        let [at_a, at_b] = both_hear(&mut ws, a_id, b_id).await;
+        if request_first {
+            assert_eq!(at_a, ["grant", "derp"]);
+            assert_eq!(at_b, ["grant", "derp"]);
+        } else {
+            assert_eq!(at_a, ["derp", "pin", "derp"]);
+            assert_eq!(at_b, ["pin", "derp"]);
         }
     }
 }
@@ -454,7 +504,7 @@ async fn an_older_end_gets_the_pin_back_by_a_push() {
     let (mut ws, a_id, b_id, tokens) = a_pair_whose_second(&app, "i5321older", false).await;
     let was_for = a_pin_that_a_ended(&app, &mut ws, a_id, b_id).await;
 
-    let _derp_a = derp_registers(&app, &tokens[0], a_id, 4).await;
+    let _derp_a = derp_answers(&app, &tokens[0], a_id, 4).await;
     for (end, about) in [(0, b_id), (1, a_id)] {
         let (peer, left) = pin(&mut ws[end], FIVE_S).await.expect("the pin is back");
         assert_eq!(peer, about.to_hex());
@@ -462,8 +512,191 @@ async fn an_older_end_gets_the_pin_back_by_a_push() {
     }
 }
 
+/// An older end that joins again gets no verdict with its netmap, so its join tells it of the
+/// pin that is back, as of any other pin.
+#[tokio::test]
+async fn an_older_end_hears_of_the_pin_that_is_back_at_its_join() {
+    let app = TestApp::spawn().await;
+    let (mut ws, a_id, b_id, tokens) = a_pair_whose_second(&app, "i5321oldjoin", false).await;
+    let was_for = a_pin_that_a_ended(&app, &mut ws, a_id, b_id).await;
+    let _derp_a = derp_answers(&app, &tokens[0], a_id, 4).await;
+    assert!(pin(&mut ws[1], FIVE_S).await.is_some(), "the pin is back");
+
+    ws[1] = connect_agent(&app, &tokens[1]).await;
+    join_derp(&mut ws[1], 5, false).await;
+    let (peer, left) = pin(&mut ws[1], FIVE_S).await.expect("told at its join");
+    assert_eq!(peer, a_id.to_hex());
+    assert!((was_for - 60_000..was_for).contains(&left), "{left}");
+}
+
+/// An end joins again whenever its control socket comes back, and keeps its relay link. While
+/// a pin that came back runs, that link may be alive and nobody has seen `/derp` carry the
+/// pair. So the join of either end pushes nothing. Its netmap has the DERP verdict, which is
+/// all that an end which restarted needs.
+#[tokio::test]
+async fn a_join_inside_a_pin_that_is_back_gets_no_push() {
+    let app = TestApp::spawn().await;
+    let (mut ws, a_id, b_id, tokens) = a_pair_with_tokens(&app, "i5321rejoin").await;
+    a_pin_that_a_ended(&app, &mut ws, a_id, b_id).await;
+    let _derp_a = derp_answers(&app, &tokens[0], a_id, 4).await;
+    for at in both_hear(&mut ws, a_id, b_id).await {
+        assert_eq!(at, ["derp"], "the pin is back");
+    }
+
+    for (end, about, seed) in [(0, b_id, 4), (1, a_id, 5)] {
+        ws[end] = connect_agent(&app, &tokens[end]).await;
+        let netmap = join_derp(&mut ws[end], seed, true).await;
+        let peers = netmap["peers"].as_array().unwrap();
+        let row = peers.iter().find(|p| p["node_id"] == about.to_hex());
+        assert_eq!(row.unwrap()["relay_strategy"], "derp", "end {end}");
+        let pushed = pin(&mut ws[end], Duration::from_secs(2)).await;
+        assert_eq!(pushed, None, "end {end}");
+    }
+}
+
+/// The twin: a pin that has stood since the third dead link is pushed at a join, as it always
+/// was, to either end and for the time that it has left.
+#[tokio::test]
+async fn a_join_inside_an_ordinary_pin_is_told_of_it() {
+    let app = TestApp::spawn().await;
+    let (mut ws, a_id, b_id, tokens) = a_pair_with_tokens(&app, "i5321ordinary").await;
+    after_dead_links(&app, a_id, b_id, 2);
+    relay_request_reporting(&mut ws[0], b_id, false).await;
+    let (_, was_for) = pin(&mut ws[1], FIVE_S).await.expect("pinned");
+    quiet(&mut ws).await;
+
+    for (end, about, seed) in [(0, b_id, 4), (1, a_id, 5)] {
+        ws[end] = connect_agent(&app, &tokens[end]).await;
+        join_derp(&mut ws[end], seed, true).await;
+        let (peer, left) = pin(&mut ws[end], FIVE_S).await.expect("the pin");
+        assert_eq!(peer, about.to_hex());
+        assert!((was_for - 60_000..was_for).contains(&left), "{left}");
+    }
+}
+
+/// A `/derp` can register and carry nothing. What it sends by itself says nothing of the way
+/// back, so the pin stays ended until it answers the server.
+#[tokio::test]
+async fn a_derp_that_does_not_answer_brings_no_pin_back() {
+    let app = TestApp::spawn().await;
+    let (mut ws, a_id, b_id, tokens) = a_pair_with_tokens(&app, "i5321mute").await;
+    a_pin_that_a_ended(&app, &mut ws, a_id, b_id).await;
+
+    let mut derp_a = derp_registers(&app, &tokens[0], a_id, 4).await;
+    for sent in [
+        Message::Binary(vec![9; 40].into()),
+        Message::Ping(Vec::new().into()),
+    ] {
+        derp_a.send(sent).await.unwrap();
+    }
+    for at in both_hear(&mut ws, a_id, b_id).await {
+        assert!(at.is_empty(), "it has not answered: {at:?}");
+    }
+    answer(&mut derp_a).await;
+    for at in both_hear(&mut ws, a_id, b_id).await {
+        assert_eq!(at, ["derp"], "now it has");
+    }
+}
+
+/// The verdict that brings the pin back goes with it. Nothing else happens to the pair, and
+/// both ends hear of the tier that is their own once the half hour is over.
+#[tokio::test]
+async fn the_verdict_of_a_pin_that_is_back_ends_with_the_pin() {
+    let app = TestApp::spawn().await;
+    let (mut ws, a_id, b_id, tokens) = a_pair_with_tokens(&app, "i5321over").await;
+    pinned_with(&app, a_id, b_id, Duration::from_secs(15));
+    a_reports(&mut ws, a_id, b_id).await;
+    let _derp_a = derp_answers(&app, &tokens[0], a_id, 4).await;
+    for at in both_hear(&mut ws, a_id, b_id).await {
+        assert_eq!(at, ["derp"], "the pin is back");
+    }
+
+    let twenty_s = Duration::from_secs(20);
+    for (end, about) in [(0, b_id), (1, a_id)] {
+        let verdict = verdict_for(&mut ws[end], about, twenty_s).await;
+        assert!(
+            verdict
+                .as_deref()
+                .is_some_and(|v| v.starts_with("single-relay")),
+            "end {end}, once the pin is over: {verdict:?}"
+        );
+    }
+}
+
+/// A pair on an org relay has a link that the verdict names, and only a push could bring the
+/// pin back over it, by taking that link down. So the pair keeps its link, and hears nothing.
+#[tokio::test]
+async fn a_pair_on_an_org_relay_gets_no_pin_back() {
+    let mut rig = Rig::up("i5321org", true, Some(true)).await;
+    rig.arm().await;
+    let Rig { app, a_token, .. } = rig;
+    let (a_id, b_id) = (oid(&rig.a_node), oid(&rig.b_node));
+    let (mut ws, _relay) = (vec![rig.a, rig.b], rig.r);
+    // Both ends ride DERP as well, under the keys that they joined with.
+    for (end, seed) in [(0, 1), (1, 2)] {
+        let rides_one = serde_json::json!({ "supports_org_relay": true, "org_primary": true });
+        join_derp_saying(&mut ws[end], seed, true, rides_one).await;
+    }
+    quiet(&mut ws).await;
+
+    a_pin_that_a_ended(&app, &mut ws, a_id, b_id).await;
+    let session = || net(&app).org_relay.active_session(&pair_key(a_id, b_id));
+    assert!(session().is_some(), "the pair is on an org relay");
+    let _derp_a = derp_answers(&app, &a_token, a_id, 1).await;
+    for at in both_hear(&mut ws, a_id, b_id).await {
+        assert!(at.is_empty(), "{at:?}");
+    }
+    assert!(session().is_some());
+}
+
+/// The other end has been released since the pin ended. The end whose `/derp` is back was
+/// told to drop it, and hears no more of it.
+#[tokio::test]
+async fn a_pin_with_a_released_peer_does_not_come_back() {
+    let app = TestApp::spawn().await;
+    let name = "i5321gone";
+    let seeded = app.seed_tenant(name).await;
+    let (mut ws, a_id, b_id, tokens) = a_pair_in(&app, &seeded, name, true).await;
+    a_pin_that_a_ended(&app, &mut ws, a_id, b_id).await;
+    let b = live_node(&app, oid(&seeded.tenant_id), &format!("{name}-b")).await;
+    let released = release_overlay_node(net(&app), &b, "test").await;
+    assert!(released.is_some());
+    quiet(&mut ws).await;
+
+    let _derp_a = derp_answers(&app, &tokens[0], a_id, 4).await;
+    let at_a = heard(&mut ws[0], b_id, Duration::from_secs(3)).await;
+    assert!(at_a.is_empty(), "{at_a:?}");
+}
+
+/// A pin is its pair's. The `/derp` of a third node of the org brings back none of it, and an
+/// end that asks for a relay is granted one.
+#[tokio::test]
+async fn a_third_nodes_derp_leaves_the_pair_alone() {
+    let app = TestApp::spawn().await;
+    let name = "i5321third";
+    let seeded = app.seed_tenant(name).await;
+    let (mut ws, a_id, b_id, _) = a_pair_in(&app, &seeded, name, true).await;
+    let machine = format!("{name}-c");
+    let (_, token) = enroll(&app, &seeded, &machine).await;
+    let mut third = connect_agent(&app, &token).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    join_derp(&mut third, 6, true).await;
+    let c = live_node(&app, oid(&seeded.tenant_id), &machine).await;
+    a_pin_that_a_ended(&app, &mut ws, a_id, b_id).await;
+
+    let _derp_c = derp_answers(&app, &token, c.id.unwrap(), 6).await;
+    for at in both_hear(&mut ws, a_id, b_id).await {
+        assert!(at.is_empty(), "{at:?}");
+    }
+    relay_request_reporting(&mut ws[1], a_id, false).await;
+    assert_eq!(
+        next_pin_or_grant(&mut ws[1], FIVE_S).await.as_deref(),
+        Some("rc:overlay.relay_grant")
+    );
+}
+
 /// Neither end may be without `/derp` when the pin comes back. B has reported as well, so A's
-/// registration brings nothing back, and B's does. A has restarted in between and holds no
+/// `/derp` brings nothing back, and B's does. A has restarted in between and holds no
 /// copy any more: it hears of the pin all the same.
 #[tokio::test]
 async fn a_pin_is_back_only_once_both_ends_hold_derp() {
@@ -476,11 +709,11 @@ async fn a_pin_is_back_only_once_both_ends_hold_derp() {
     join_derp(&mut ws[0], 4, true).await;
     quiet(&mut ws).await;
 
-    let _derp_a = derp_registers(&app, &tokens[0], a_id, 4).await;
+    let _derp_a = derp_answers(&app, &tokens[0], a_id, 4).await;
     for at in both_hear(&mut ws, a_id, b_id).await {
         assert!(!at.contains(&"derp".to_string()), "B has none: {at:?}");
     }
-    let _derp_b = derp_registers(&app, &tokens[1], b_id, 5).await;
+    let _derp_b = derp_answers(&app, &tokens[1], b_id, 5).await;
     for at in both_hear(&mut ws, a_id, b_id).await {
         assert_eq!(at, ["derp"]);
     }
