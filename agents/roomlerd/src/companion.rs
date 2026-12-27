@@ -1002,7 +1002,10 @@ fn known_beside(
 /// none or cannot be read. An error: another program has it open past `until`,
 /// so what it states is not known.
 #[cfg(target_os = "windows")]
-fn exe_version(exe: &std::path::Path, until: Deadline) -> std::io::Result<Option<String>> {
+pub(crate) fn exe_version(
+    exe: &std::path::Path,
+    until: Deadline,
+) -> std::io::Result<Option<String>> {
     // Open here across the mapping, which opens it again.
     let kept = no_wait::keep(exe, no_wait::Use::Start, until)?;
     let stated = mapped_version(exe);

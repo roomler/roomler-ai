@@ -3276,8 +3276,8 @@ jobs:
         run: |
           set -euo pipefail
           # A Tauri app must be a real bundle on macOS — it owns a menu-bar item
-          # and a WKWebView, and both want bundle identity (and LSUIElement, to
-          # stay out of the Dock). Hand-staged rather than built with
+          # and a WKWebView, and both want bundle identity. LSUIElement below
+          # counts at the launch only. Hand-staged rather than built with
           # `cargo tauri build` for the same reason the Windows lane uses plain
           # `cargo build`: no Tauri toolchain on the runner, and the frontend is
           # already embedded via `custom-protocol`.
@@ -3298,7 +3298,7 @@ jobs:
               <key>CFBundlePackageType</key>         <string>APPL</string>
               <key>CFBundleIconFile</key>            <string>icon.png</string>
               <key>LSMinimumSystemVersion</key>      <string>${MACOS_FLOOR}</string>
-              <!-- Menu-bar only: no Dock tile, no app-switcher entry. -->
+              <!-- Read at the launch: no Dock icon until the window library asks for one. docs/desktop-companion.md, 10.11 -->
               <key>LSUIElement</key>                 <true/>
               <key>NSHighResolutionCapable</key>     <true/>
           </dict>

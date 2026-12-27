@@ -764,6 +764,11 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// (internal) Delete what an older per-user package left in a folder
+    /// chosen by hand, and take that folder out of the account's PATH
+    /// (#5330). The per-user MSI's last step, once the install is committed.
+    #[command(hide = true, name = "clean-old-folder")]
+    CleanOldFolder,
     // RETIRED-NAME-ANCHOR: names the OLD MSI product this sweep exists to remove.
     // docs/fr/FR-21
     /// Uninstall older roomler-agent MSI versions left behind on this
@@ -776,6 +781,10 @@ enum Command {
     ///
     /// perMachine uninstall needs elevation — run from an admin shell.
     /// Start with `--dry-run` to see exactly what would be removed.
+    ///
+    /// perUser: run it on the computer itself or with `roomler exec`, not over
+    /// `roomler ssh`, whose command ends with the daemon that a removal stops.
+    /// If it was cut short, run `roomlerd service install`.
     #[command(name = "sweep-old-versions")]
     SweepOldVersions {
         /// List each installed product and what WOULD happen to it; remove nothing.
@@ -1811,6 +1820,7 @@ fn is_per_user_step(command: &Command) -> bool {
         Command::CleanupLegacyInstall { target_flavour, .. } => {
             TargetFlavour::parse(target_flavour) == Some(TargetFlavour::PerUser)
         }
+        Command::CleanOldFolder => true,
         _ => false,
     }
 }
@@ -2579,6 +2589,11 @@ async fn daemon_main() -> Result<()> {
             target_flavour,
             dry_run,
         } => cleanup_legacy_install_cmd(&target_flavour, dry_run),
+        Command::CleanOldFolder => {
+            #[cfg(target_os = "windows")]
+            logging::answer(roomlerd::old_folder::run());
+            Ok(())
+        }
         Command::SweepOldVersions { dry_run, flavour } => {
             sweep_old_versions_cmd(dry_run, flavour.as_deref())
         }
@@ -2793,7 +2808,9 @@ fn sweep_old_versions_cmd(dry_run: bool, flavour: Option<&str>) -> Result<()> {
         None => None,
     };
     let report = roomlerd::version_sweep::run_sweep(dry_run, flavour_override)?;
-    println!("{}", report.text());
+    // The removal of an older per-user version stops the daemon, and with it whoever
+    // reads this under `roomler exec` (#5348).
+    roomlerd::logging::say_on_stdout(format_args!("{}", report.text()));
     if !report.errors.is_empty() {
         for e in &report.errors {
             tracing::warn!(error = %e, "sweep-old-versions: partial failure");
@@ -9197,7 +9214,10 @@ mod tests {
         );
         // Spooled ahead of RemoveExistingProducts with no flush, those two fail every
         // upgrade with Error 2613. Measured on signed candidates; ICE63 only warns.
-        assert!(wxs.contains("<InstallExecute After='AutostartBackOnRollback' />"));
+        // #5348: only in an update.
+        assert!(wxs.contains(
+            "<InstallExecute After='AutostartBackOnRollback'>WIX_UPGRADE_DETECTED</InstallExecute>"
+        ));
         assert!(wxs.contains("Schedule='afterInstallExecute'"));
     }
 

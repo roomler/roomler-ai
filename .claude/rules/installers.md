@@ -25,15 +25,12 @@ paths:
 
 # Installation and packaging
 
-<!-- Moved from CLAUDE.md on 2026-10-28 (verbatim then; re-worded on 2026-12-12 into one rule a bullet, no rule changed), when that file had grown to 58 KB and was
-     loaded on every prompt and into every subagent. CLAUDE.md keeps the UAC naming rule, which binds any new crate. This file loads only when Claude reads
-     or edits a file matching `paths:` (Claude Code path-scoped rules). Keep it under 40,000
-     characters: from Claude Code 2.1.309 an on-demand file is cut there. Block HTML comments like
-     this one are stripped before the model sees the file. -->
+<!-- Keep it under 40,000 characters, this comment too: from Claude Code 2.1.309 an on-demand
+     file is cut there. CLAUDE.md keeps the UAC naming rule, which binds any new crate. -->
 
 ### Installation and packaging
 
-`docs/installation.md` · `docs/code-signing.md` · the `ship-it` skill.
+`docs/installation.md` (the reasons behind the rules below) · `docs/code-signing.md` · the `ship-it` skill.
 
 - ONE unified wizard (`agents/roomler-setup`, Tauri 2) covers every role.
 - Backend proxies under `/api/setup/*` and `/api/agent/installer/*` stream installer bytes through `roomler.ai`, not `github.com`, so corporate ESET/Defender allow-lists trust the download.
@@ -96,16 +93,11 @@ paths:
 
 ⚠️ **WebView2's browser process runs as the session's user, not as the wizard.**
 - Under over-the-shoulder credentials an elevated wizard is the administrator and its browser the standard user, so the data folder must be one that user can open (`launch::elevated_webview_folder`).
-- Otherwise the window stays white and goes away after about a minute (`docs/fr/FR-129-guided-cross-platform-installer.md`, C3).
-<!-- RETIRED-NAME-ANCHOR(2): these two directories were DELETED under their
-     retired names. A history line has to name what actually existed; an
-     earlier path sweep rewrote one of them into agents/roomler-cli-installer,
-     a directory git has never heard of. FR-21 D6. -->
-⚠️ The legacy wizards `agents/roomler-installer` (rc.28) and
-`agents/roomler-tunnel-installer` (rc.59) were retired in P4c-2.
-- **The tunnel CLI's `self-update` is kept.** It is the sole updater for tunnel-only hosts ("one updater" is per-role; daemon hosts get `roomler.exe` refreshed by the MSI).
+- Otherwise the window stays white and goes away after about a minute (FR-129, C3).
 
-⚠️ **The per-user task, BOTH MSIs' custom actions and the Start menu entry run `roomlerdw.exe`, never `roomlerd.exe`** (#3292, FR-169, `docs/installation.md`).
+⚠️ **The tunnel CLI's `self-update` is kept.** It is the sole updater for tunnel-only hosts ("one updater" is per-role; daemon hosts get `roomler.exe` refreshed by the MSI).
+
+⚠️ **The per-user task, BOTH MSIs' custom actions and the Start menu entry run `roomlerdw.exe`, never `roomlerd.exe`** (#3292, FR-169).
 - Windows opens a terminal for a console program started from any of those, on the person's desktop, and closing it stopped the device.
 - The per-Machine MSI's too (FR-169): an update opened terminal windows on the person's screen; closing one ends its step and can roll the install back (`EnableSystemContext` is `Return='check'`).
   - A new per-Machine EXE custom action takes FileKey `roomlerdw_exe`; its rollback partner too, since it runs while files that have the launcher are in place. Only the per-user rollback actions, which run once the OLD files are back, run `roomlerd.exe`. `every_msi_step_runs_the_windowless_launcher` and installer-smoke (the built `CustomAction` table; how many times each step starts over seven installer runs, each start line with `console_window=no`) hold it. A new step, or a new installer run in that cell, changes its counts.
@@ -122,7 +114,7 @@ paths:
 - Never delete, end or `/Create /F` a task by a shared name.
 - Match a task's name whole: `Roomler` is a prefix of every account's own name (`account_of`).
 
-⚠️ **Every per-user task definition names its account's own security descriptor, and only a delete and a create repair a task that lacks it** (FR-150, `agents/roomlerd/src/service/user_task.rs`, `docs/installation.md`).
+⚠️ **Every per-user task definition names its account's own security descriptor, and only a delete and a create repair a task that lacks it** (FR-150, `agents/roomlerd/src/service/user_task.rs`).
 - A task registered from an elevated token without one is owned by Administrators with read for its account, so every self-update's registration, at medium, is refused and the device stays down until the next sign-in (#3507).
 - Task Scheduler applies a descriptor only when it creates a task: a `/Create /F` over a task keeps the old one, whoever asks.
 - A medium process may still `/Run` and `/End` such a task, which is what `Roomler start-<SID>` relies on.
@@ -132,19 +124,19 @@ paths:
 ⚠️ **Every custom action of the per-user MSI runs a step that writes its start and end lines in the person's log** (FR-150, `is_per_user_step` in `agents/roomlerd/src/app.rs`), because Windows Installer keeps none of a custom action's output (msiexec's log has its return code alone).
 - `every_per_user_msi_step_writes_its_record` holds a new per-user action to it, as `the_installer_role_is_what_each_msi_runs_as_local_system` holds the per-Machine ones.
 
-⚠️ **The per-user arm of `cleanup-legacy-install` ends a task before it deletes it, and stops the account's daemon only after the delete** (#3885, `docs/installation.md`).
+⚠️ **The per-user arm of `cleanup-legacy-install` ends a task before it deletes it, and stops the account's daemon only after the delete** (#3885).
 - Deleting a task leaves its process running, which made two daemons on one machine. Until the delete, a one-shot, logon or boot trigger or `service start` can start it again, while `/End` needs the task.
 - It stops a process only when BOTH its token's SID is the cleaned account's AND the file it was started from is `roomlerd.exe` or `roomlerdw.exe` in that account's per-user install.
 - It never stops this step (it is `roomlerd.exe` too), its parent (a launcher's job would end this step), the per-Machine daemon, another account's, or one it cannot read.
 - Every stop re-reads the process through the handle that ends it (`companion_procs::terminate_checked`), and a test ends only a child it spawned.
 
-⚠️ **A per-Machine upgrade never deletes the `Roomler` service: `UnregisterService` runs on `REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE` alone** (#5110, `docs/installation.md`).
+⚠️ **A per-Machine upgrade never deletes the `Roomler` service: `UnregisterService` runs on `REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE` alone** (#5110).
 - A handle held on a deleted service, as an open Services window can hold one, keeps it marked for deletion. The new product could not register it, and the device ended with no service.
 - The old product's removal runs `StopServiceForUpgrade` instead, and so does a maintenance run (#5122): with Restart Manager off nothing else stops the service before its files go.
 - `RestartServiceOnRollback` stays right before it in the sequence, so that a rollback runs it once the old files are back. Until then the service can run the failed product's file, where `RollbackSystemContext` started it.
 - The removal runs from the OLD product's MSI, so a change to it counts from the first update FROM the release that has it. Keep what serves an update from an older one: the carry, the 1072 wait, the watcher's registration.
 
-⚠️ **The per-Machine MSI ends no program but its own service: `MSIRESTARTMANAGERCONTROL=Disable` stays, and every run that replaces or removes our files has its own stop** (#5122, `docs/installation.md`).
+⚠️ **The per-Machine MSI ends no program but its own service: `MSIRESTARTMANAGERCONTROL=Disable` stays, and every run that replaces or removes our files has its own stop** (#5122).
 - Without the property a silent run lets Restart Manager shut down whoever has a file of ours open. That was the hosted runner's own daemon, and Windows' inventory service on two laptops.
 - `Disable`, never `DisableShutdown`: under the second an upgrade by hand with a UI stops at a Cancel/Retry/Ignore dialog over our own service (measured).
 - In an upgrade only the OLD package's property counts (measured), so a change to it counts from the first update FROM the release that has it. A new action that replaces files needs a stop ahead of it: nothing else frees them.
@@ -166,7 +158,7 @@ paths:
 - An account that cannot read the machine's list (Setup closes the folders above it) says so, and never plainly "Update available" or "Up to date".
 - Not a held file (the block above): that release is installed, and counts nothing.
 
-⚠️ **The per-Machine MSI stops the service before Windows Installer looks for files in use, and any doubt means the old way** (#5196, `docs/installation.md`, `agents/roomler-msi-ca/src/stop_first.rs`).
+⚠️ **The per-Machine MSI stops the service before Windows Installer looks for files in use, and any doubt means the old way** (#5196, `agents/roomler-msi-ca/src/stop_first.rs`).
 - `StopServiceFirst` stands right before `InstallValidate`: after everything slow, and before both looks of an upgrade. It runs in an upgrade, a repair and a reinstall, never in an uninstall or in the old product's removal.
 - Nothing is stopped while the updater that started the run lives: it starts the watcher of its install only after `msiexec`.
 - Another program at our files, no answer or no right to stop: the service runs through the look, and its own step stops it later. A program is the service's only where every process between it and the host runs a file of the package: the host starts the desktop app too, whose `roomlerd service status` every 10 s (up to 0.4.259) is the app's.
@@ -174,13 +166,13 @@ paths:
 - An older app's run can be over in 12 ms, and a missed one means a stop at its worst moment. So the action's time passes in `watch`, never in a plain `sleep`, and every list of the processes is `Live::list`, which keeps those runs. Nothing there may wait with `recv_timeout`: it comes back with the scheduler's tick, 15 ms later. While the service is away that app runs twice a round.
 - Every way out that does not install starts the service again (`StartServiceAfterError`, `StartServiceAfterCancel`), and only where this run stopped it.
 
-⚠️ **A per-Machine rollback puts back the SystemContext mode from before the install, never a fixed one** (#5113, `docs/installation.md`).
+⚠️ **A per-Machine rollback puts back the SystemContext mode from before the install, never a fixed one** (#5113).
 - `RollbackSystemContext` runs the verb in the private property `RoomlerSystemContextUndo`. The table declares `disable-system-context`; `CaptureSystemContext` (`agents/roomler-msi-ca`, before `InstallInitialize`) writes `enable-system-context` when the live switch is on.
 - A rollback that always disabled left the switch and the record at off, and every later install goes by one of the two.
 - The watcher's retry reads the live switch and is not told the mode before the first try: off by then can be a person's doing. It is the rollback's where the MSI's DLL did not load, and then the retry leaves the mode off.
 - The rollback starts the service on the FAILED release's file. Only an old product with #5110 (`RestartServiceOnRollback`) restarts it on its own; from an older one the service runs on from the file moved aside until its next start.
 
-⚠️ **The per-Machine MSI carries the service's `Environment` across an upgrade, and that may never fail one** (#3375, `docs/installation.md`).
+⚠️ **The per-Machine MSI carries the service's `Environment` across an upgrade, and that may never fail one** (#3375).
 - The removal of an old product from before #5110 deletes the service, so `CaptureServiceEnvironment` (`agents/roomler-msi-ca`) reads the block before `InstallInitialize`.
 - `RestoreServiceEnvironment` writes it back after `RegisterService` and before every SystemContext action: those restart the service and decide the switch, which is never carried.
 - Both stay `Return="ignore"` and return success after a logged miss. A DLL that cannot load is no exception: it carries nothing and the upgrade completes (under `"check"` it would be 1723 and a rollback).
@@ -191,7 +183,7 @@ paths:
 - The restore puts a carried entry over any entry of the same name, so a new installer-written value would lose to the old one on every upgrade.
 - A carried entry the NEW release cannot start with now fails the upgrade where it used to be dropped: `EnableSystemContext` is `Return="check"` and waits 120 s for RUNNING (`docs/installation.md`).
 
-⚠️ **The per-Machine MSI takes the boot-time deletes of the files it leaves in place back out of `PendingFileRenameOperations` and `PendingFileRenameOperations2`** (#4196, `docs/installation.md`).
+⚠️ **The per-Machine MSI takes the boot-time deletes of the files it leaves in place back out of `PendingFileRenameOperations` and `PendingFileRenameOperations2`** (#4196).
 - A handle that does not share delete on `roomlerd.exe` during the old product's removal makes Windows Installer schedule a delete of the install path, and the new product's copy does not cancel it: the next boot deleted the daemon (SCM 7000).
 - `ListInstalledFiles` (immediate, after `InstallValidate`) and `SpareInstalledFiles` (deferred, LocalSystem, after `InstallFiles`) stay `Return="ignore"` and never run on an uninstall.
 - A rollback has a spare of its own, `SpareInstalledFilesOnRollback`, in every run that finds its files there (#5128). Windows Installer takes back only the delete the old product's removal scheduled (`FileUndoRebootReplace`), and under a hold that outlasts the rollback a rename of the old file follows (both measured in #5113). The delete of a NEW file that is held just as the rollback removes it stays, 39 ms before the old file is back at the path (measured).
@@ -209,7 +201,7 @@ paths:
 - Read the values raw: their empty strings are the deletes, which `split_multi_sz` drops. The DLL and the host share that code as `crates/boot-ops`. The daemon never depends on `roomler-msi-ca` itself: cargo would build the DLL into the daemon's target folder without `+crt-static`.
 - The spare's name sorts after `RegisterService` on purpose (WiX numbers the actions after `InstallFiles` by name), and installer-smoke's held upgrade fails on any boot-time delete it leaves in the install folder.
 
-⚠️ **The per-Machine MSI asks for a restart only where a file waits for one: `DropNeedlessRestart` stays after `InstallFinalize`** (#5216, `docs/installation.md`).
+⚠️ **The per-Machine MSI asks for a restart only where a file waits for one: `DropNeedlessRestart` stays after `InstallFinalize`** (#5216).
 - Windows Installer's note outlives the delete the spare takes out: a file open for a moment made a double click ask for a restart, and a silent run end 3010.
 - The step compares the boot lists with those `ListInstalledFiles` kept, and any doubt leaves the note. A file moved to `C:\Config.Msi` is a doubt: a program can still run from it.
 - It cannot tell another reason apart. A new `ForceReboot`, `ScheduleReboot`, merge module or `ServiceInstall` row needs a way past it first.
@@ -223,11 +215,20 @@ paths:
 ⚠️ **`InstallExecute` stays right before `RemoveExistingProducts`, so the MSI's schedule is `afterInstallExecute`.**
 - With anything spooled ahead of it, that action fails every upgrade, healthy ones included: `Error 2613`, exit 1603 (measured on signed candidates).
 - ICE63 only warns, and a compile or a sequence read does not see it: only a real upgrade does.
+- Per-user, the row is only in an update (`WIX_UPGRADE_DETECTED`, #5348). Keep it so.
+
+⚠️ **The per-user package has two components for each thing (#5348). Drop none, change no Guid, put nothing into the older eight.** An older version that is still registered would keep this one's files at an uninstall, or take them along when it goes. Once a release has them, a revert of #5357 is such a change: revert the rest and keep the sixteen. A new file gets a component and a Guid of its own.
 
 ⚠️ **`IgnoreRemoveFailure='yes'` on the per-user `MajorUpgrade` keeps a device updating after a failed upgrade; it does not make a rollback work.**
 - A standard user's rollback cannot restore the Installer's registration (error 5 on each registry open, `Error in rollback skipped`), so the failed product stays registered with no package. Without the attribute, every later release stops at Error 1714, System Error 1612 (measured).
 - With it a self-update goes on, at the price of a stale Apps entry a person cannot remove.
 - The daemon has to be gone first, as on a self-update: by hand with it running, Error 1310, exit 1603, no harm (`docs/installation.md`, "When a per-user upgrade fails").
+
+⚠️ **`CleanOldFolder` stays a commit action, and deletes only what proves to be ours** (#5330).
+- Deferred, it would delete the old version that a rollback needs.
+- No per-user component has a file for its key path, so Windows Installer has no record of a folder chosen by hand (up to 0.4.261). The old package's own `PATH` entry names it, and our signature on a `roomlerd.exe` older than 0.4.262 proves it.
+- What could not be read counts as somebody else's: it is left alone. The next release cannot take back what this step deleted.
+- Every call of the step stays inside its bound, and the launcher's (60 s, 90 s).
 
 ⚠️ **Nothing a custom action starts proves a policy allows a file.**
 - The installer's token is `SANDBOX_INERT`, which AppLocker does not check: the blocked launcher ran every action, with MSI exit 0, and the task it registered could not start (`0x800704EC`).
@@ -247,8 +248,7 @@ paths:
 - Never `CREATE_NEW_PROCESS_GROUP` (it turns Ctrl+C off for the watcher) and never a console handler that answers TRUE (it keeps the watcher through every event): the installer must still be able to stop it.
 - Never `DETACHED_PROCESS`: a console tool the watcher runs without `CREATE_NO_WINDOW` of its own would open a window on the signed-in desktop (`run_recovery_cmd`'s `taskkill` has had one since FR-169; a future spawn may not).
 - Its handler only notes the stop in `last-install.json`, waiting at most 200 ms for the record (`console_event_answer`, `agents/roomlerd/src/post_install.rs`). `docs/update-outcome.md` §3.
-
-⚠️ **After a failed per-user install no daemon counts as up until the process that began the update has ended** (#5362, `post_install/starter.rs`).
+- After a failed per-user install no daemon counts as up while the updater runs (#5362).
 
 ⚠️ **The watcher's copy is made before the attempt marker and the installer, and the watcher starts after the installer.** Our program never waits for another program that has a file open (`crates/no-wait/src/lib.rs`, `docs/update-outcome.md` §3).
 - An update begins with its copy or not at all, and the loop looks again (`spawn_update_with_watch`). The rollback goes on (`spawn_installer_with_watch`): its one try is marked as used before it gets there. `each_caller_of_the_two_installs_asks_for_its_own` reads who calls which.
