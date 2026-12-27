@@ -19,9 +19,9 @@
 //! feature that resolved nothing: a policy-managed NRPT discards a written
 //! rule, and nothing read the outcome.
 //!
-//! ⚠️ The lookup runs on a task of its own, never on the runtime loop:
-//! `getaddrinfo` can take its whole timeout on a host whose DNS drops rather
-//! than refuses, and the loop carries every carrier decision.
+//! ⚠️ The lookup runs on a task and a thread of its own: `getaddrinfo` can take its
+//! whole timeout on a host whose DNS drops rather than refuses. The runtime loop
+//! carries every carrier decision, and a stop waits for its blocking pool (#5364).
 //!
 //! ⚠️ On Windows, a probe that was not answered reads the NRPT stores to CHOOSE
 //! THE WORDS, never to decide the state. A rule the NRPT holds is still not an
@@ -392,9 +392,9 @@ async fn pause(wait: Duration, kick: &Notify) -> bool {
 
 /// One lookup of the probe name through the OS.
 async fn lookup(name: String, own: Ipv4Addr) -> Outcome {
-    match tokio::time::timeout(PROBE_TIMEOUT, tokio::net::lookup_host(name)).await {
-        Ok(Ok(addrs)) => classify(addrs.map(|a| a.ip()), own),
-        _ => Outcome::Unanswered,
+    match crate::os_lookup::one_at_a_time(name, PROBE_TIMEOUT).await {
+        Some(addrs) => classify(addrs.into_iter().map(|a| a.ip()), own),
+        None => Outcome::Unanswered,
     }
 }
 
@@ -1041,6 +1041,7 @@ mod tests {
             magic_domain: "myorg.roomler.net".into(),
             resolver_bound: false,
             os_steer_active: true,
+            os_steer_due: false,
             upstream: "1.1.1.1:53".into(),
             answer_aaaa: true,
             os_steer_bypassed: None,

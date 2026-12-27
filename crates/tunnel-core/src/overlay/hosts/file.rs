@@ -2,10 +2,18 @@
 // Copyright (C) 2026 G ROX EOOD
 //! The hosts file as a file (#5247): it is read, and it gets new content. Which
 //! bytes those are is [`super`]'s business; every open of the file is here.
+//!
+//! ⚠️ On Windows none of them waits for another program that has the file open, or the
+//! new one: each asks once, in [`by_name`], and one that is held is an error like any
+//! other. The next tick makes another pass, and a last pass is made again for a moment
+//! ([`super::last_pass`]).
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::Path;
+
+#[cfg(windows)]
+use roomler_no_wait::{Deadline, Twice as Opened, change, open_to_read};
 
 /// How the content got there.
 #[derive(Debug, PartialEq, Eq)]
@@ -22,7 +30,7 @@ pub(super) enum Way {
 /// Windows, and effectively always on Unix). Any other read that fails is an error:
 /// taken as empty, the file came back without its other lines (#5242).
 pub(super) fn read(path: &Path) -> io::Result<Vec<u8>> {
-    match std::fs::read(path) {
+    match by_name::read(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         read => read,
     }
@@ -59,16 +67,20 @@ pub(super) fn write(path: &Path, original: &[u8], next: &[u8]) -> io::Result<Way
 fn replace(path: &Path, original: &[u8], next: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("roomler-tmp");
     // One that a killed run left. The new one is always made, never opened.
-    let _ = std::fs::remove_file(&tmp);
+    let _ = by_name::remove(&tmp);
     let done = create_like(path, &tmp)
-        .and_then(|mut new| {
+        .and_then(|new| {
+            let mut new = by_name::to_fill(new)?;
             new.write_all(next)?;
-            new.sync_all()
+            new.sync_all()?;
+            Ok(new)
         })
-        .and_then(|()| still(&read(path)?, original))
-        .and_then(|()| std::fs::rename(&tmp, path));
+        .and_then(|new| {
+            still(&read(path)?, original)?;
+            by_name::rename(new, &tmp, path)
+        });
     if done.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = by_name::remove(&tmp);
     }
     done
 }
@@ -77,12 +89,7 @@ fn replace(path: &Path, original: &[u8], next: &[u8]) -> io::Result<()> {
 /// are not written again. The end is cut last, and where the content does not fit,
 /// what was there is put back, for which there was room.
 fn write_in_place(path: &Path, original: &[u8], next: &[u8]) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(original.is_empty())
-        .truncate(false)
-        .open(path)?;
+    let mut file = by_name::open_in_place(path, original.is_empty())?;
     let mut held = Vec::new();
     file.read_to_end(&mut held)?;
     still(&held, original)?;
@@ -90,9 +97,10 @@ fn write_in_place(path: &Path, original: &[u8], next: &[u8]) -> io::Result<()> {
     let same = original.iter().zip(next).take_while(|(a, b)| a == b);
     let same = same.count();
     let mut put = |content: &[u8]| {
+        by_name::to_write_on(&mut file)?;
         file.seek(SeekFrom::Start(same as u64))?;
         file.write_all(&content[same..])?;
-        file.set_len(content.len() as u64)
+        by_name::set_len(&mut file, content.len() as u64)
     };
     if let Err(e) = put(next) {
         let _ = put(original);
@@ -106,7 +114,94 @@ fn still(held: &[u8], original: &[u8]) -> io::Result<()> {
     if held == original {
         return Ok(());
     }
-    Err(io::Error::other("it was changed at the same moment"))
+    Err(io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        "it was changed at the same moment",
+    ))
+}
+
+/// Somebody else is at the file: another try in a moment may do what this one did not.
+pub(super) fn somebody_is_there(e: &io::Error) -> bool {
+    #[cfg(windows)]
+    if roomler_no_wait::is_held(e) {
+        return true;
+    }
+    e.kind() == io::ErrorKind::ResourceBusy
+}
+
+/// What the standard library does by name. Nobody makes it wait here.
+#[cfg(not(windows))]
+mod by_name {
+    use super::*;
+
+    pub(super) type Opened = File;
+    pub(super) use std::fs::{read, remove_file as remove};
+
+    pub(super) fn to_fill(new: File) -> io::Result<Opened> {
+        Ok(new)
+    }
+
+    pub(super) fn rename(new: Opened, tmp: &Path, path: &Path) -> io::Result<()> {
+        drop(new);
+        std::fs::rename(tmp, path)
+    }
+
+    /// Made where none is, if `make`.
+    pub(super) fn open_in_place(path: &Path, make: bool) -> io::Result<Opened> {
+        let mut how = OpenOptions::new();
+        how.read(true).write(true).create(make).truncate(false);
+        how.open(path)
+    }
+
+    pub(super) fn to_write_on(_: &mut Opened) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn set_len(file: &mut Opened, len: u64) -> io::Result<()> {
+        file.set_len(len)
+    }
+}
+
+/// The same without a wait for another program (`roomler_no_wait`).
+///
+/// ⚠️ A file is open twice while it is read and written ([`Opened`]).
+#[cfg(windows)]
+mod by_name {
+    use super::*;
+    use roomler_no_wait::For;
+
+    pub(super) fn read(path: &Path) -> io::Result<Vec<u8>> {
+        roomler_no_wait::read(path, Deadline::one_ask())
+    }
+
+    pub(super) fn remove(path: &Path) -> io::Result<()> {
+        roomler_no_wait::remove_by_path(path, Deadline::one_ask())
+    }
+
+    pub(super) fn to_fill(new: File) -> io::Result<Opened> {
+        Opened::of(new, For::Append, Deadline::one_ask())
+    }
+
+    /// By a handle, and not by its name: see `create_like`. It is one that cannot
+    /// write, so that the file is there for a program that shares no writing.
+    pub(super) fn rename(new: Opened, _tmp: &Path, path: &Path) -> io::Result<()> {
+        let new = roomler_no_wait::to_rename(new, Deadline::one_ask())?;
+        roomler_no_wait::rename(&new, path, Deadline::one_ask())
+    }
+
+    /// Made where none is, if `make`.
+    pub(super) fn open_in_place(path: &Path, make: bool) -> io::Result<Opened> {
+        roomler_no_wait::open_in_place(path, make, Deadline::one_ask())
+    }
+
+    /// Both opens are there. One that was held as its end was cut may have lost one.
+    pub(super) fn to_write_on(file: &mut Opened) -> io::Result<()> {
+        file.open_again(Deadline::one_ask())
+    }
+
+    pub(super) fn set_len(file: &mut Opened, len: u64) -> io::Result<()> {
+        file.set_len(len, Deadline::one_ask())
+    }
 }
 
 /// A new file at `tmp`, empty, with the owner, the group and the mode of the file at
@@ -229,7 +324,8 @@ fn has_access_list(file: &File) -> io::Result<bool> {
 }
 
 /// A new file at `tmp`, empty, with the owner, the group, the access rights and the
-/// attributes of the file at `path`.
+/// attributes of the file at `path`. Its handle may rename it too: the rights that it
+/// gets here need not give us that once more.
 ///
 /// ⚠️ Not `ReplaceFileW`, which keeps most of this by itself: it takes two steps, and
 /// after two of its errors no file has the name. The next pass would take that for an
@@ -239,7 +335,7 @@ fn create_like(path: &Path, tmp: &Path) -> io::Result<File> {
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
     use windows_sys::Win32::Foundation::GENERIC_WRITE;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
+        DELETE, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
         FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, WRITE_DAC, WRITE_OWNER,
     };
     const KEPT: u32 = FILE_ATTRIBUTE_ARCHIVE
@@ -247,7 +343,7 @@ fn create_like(path: &Path, tmp: &Path) -> io::Result<File> {
         | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
         | FILE_ATTRIBUTE_SYSTEM;
 
-    let old = File::open(path)?;
+    let old = open_to_read(path, Deadline::one_ask())?;
     let attributes = old.metadata()?.file_attributes();
     if attributes & FILE_ATTRIBUTE_READONLY != 0 {
         // Windows would refuse the rename, on every tick.
@@ -256,7 +352,7 @@ fn create_like(path: &Path, tmp: &Path) -> io::Result<File> {
     let new = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .access_mode(GENERIC_WRITE | WRITE_DAC | WRITE_OWNER)
+        .access_mode(GENERIC_WRITE | WRITE_DAC | WRITE_OWNER | DELETE)
         .attributes(attributes & KEPT)
         .open(tmp)?;
     copy_rights(&old, &new)?;
@@ -267,7 +363,7 @@ fn create_like(path: &Path, tmp: &Path) -> io::Result<File> {
 /// of its own: the usual file, of SYSTEM, needs none for a daemon that runs as SYSTEM.
 /// The list of rights is set as it is, with the marks of what it has from its folder.
 #[cfg(windows)]
-fn copy_rights(old: &File, new: &File) -> io::Result<()> {
+pub(super) fn copy_rights(old: &File, new: &File) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle as _;
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::HANDLE;
@@ -339,10 +435,13 @@ fn copy_rights(old: &File, new: &File) -> io::Result<()> {
         if !same(GetSecurityDescriptorGroup)? {
             what |= GROUP_SECURITY_INFORMATION;
         }
-        checked(SetKernelObjectSecurity(
-            new.as_raw_handle() as HANDLE,
-            what,
-            wanted,
-        ))
+        // The set asks whoever has opened the new file since it was made.
+        change(new, Deadline::one_ask(), || {
+            checked(SetKernelObjectSecurity(
+                new.as_raw_handle() as HANDLE,
+                what,
+                wanted,
+            ))
+        })?
     }
 }

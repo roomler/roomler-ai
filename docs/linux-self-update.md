@@ -132,8 +132,8 @@ its own updater's next check installed the release a second time.
 
 Since #2724, on Linux, the command restarts the daemon running beside it once its
 install has completed, the way `roomler restart` does
-(`restart_daemon_beside_self_update`, `agents/roomlerd/src/app.rs:7084`, called
-at `app.rs:7061`):
+(`restart_daemon_beside_self_update`, `agents/roomlerd/src/app.rs:7339`, called
+at `app.rs:7316`):
 
 ```mermaid
 sequenceDiagram
@@ -155,7 +155,7 @@ sequenceDiagram
 
 - **Only onto a proven binary.** The file the command was started as, read before
   the install replaces it, must answer `--version` as the release just installed
-  (`beside_daemon_after_install`, `agents/roomlerd/src/post_install.rs:2137`).
+  (`beside_daemon_after_install`, `agents/roomlerd/src/post_install.rs:2222`).
   Otherwise the service keeps its image: P2b's rule for the same question.
 - **The daemon's refusals stand** (FR-84 D3, `roomler restart`'s client,
   `agents/roomler-cli/src/localclient.rs:1657`): `local_restart_enabled = false`,
@@ -557,8 +557,8 @@ FR-117 P1 gives it the daemon's version through the same owner, trust path and c
 
 | Host | Who moves the companion | When |
 |---|---|---|
-| system install | the root daemon, inside `run_periodic` (`agents/roomlerd/src/updater.rs:3952`) | after every check that installs nothing; at the start after an update (`:3722`, the cooldown would otherwise make it wait the full interval); after an operator's push (`:3869`) |
-| per-user install, helper enabled | `roomlerd update-helper` (`updater.rs:5609`) | every run, BEFORE the install cooldown: the run the daemon's restart wakes right after an update is exactly the one that must move it |
+| system install | the root daemon, inside `run_periodic` (`agents/roomlerd/src/updater.rs:3958`) | after every check that installs nothing; at the start after an update (`:3722`, the cooldown would otherwise make it wait the full interval); after an operator's push (`:3875`) |
+| per-user install, helper enabled | `roomlerd update-helper` (`updater.rs:5615`) | every run, BEFORE the install cooldown: the run the daemon's restart wakes right after an update is exactly the one that must move it |
 | per-user daemon itself | nobody: it cannot install | at its start, a skew it can see wakes the helper (`updater.rs:3626`, `package_needs_sync`) |
 | non-root daemon, no helper | nobody | one INFO line, never a password prompt |
 

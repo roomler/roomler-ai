@@ -283,7 +283,7 @@ pub(crate) fn now_unix() -> u64 {
 
 /// Read the file and accept it only under `key`, fresh enough.
 pub(crate) fn load_matching(path: &Path, key: &CacheKey, now_unix: u64) -> Result<CacheFile, Miss> {
-    let text = match read_text(path) {
+    let text = match crate::logging::read_text(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Miss::NoFile),
         Err(e) => return Err(Miss::Unreadable(e.to_string())),
@@ -312,25 +312,6 @@ pub(crate) fn load_matching(path: &Path, key: &CacheKey, now_unix: u64) -> Resul
     }
     Ok(file)
 }
-
-/// The cache's text, or FR-135 R17's `gpu-cross.json` beside it. FR-145 P2: in
-/// a process that holds its `service-logs`, read below the held folder, never
-/// through a link nor from a file of more than one name; by path elsewhere.
-pub(crate) fn read_text(path: &Path) -> std::io::Result<String> {
-    #[cfg(windows)]
-    if let Some((held, name)) = crate::logging::held_logs::held_file(path) {
-        let bytes = held
-            .read_file(name, MAX_HELD_READ)?
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
-        return String::from_utf8(bytes).map_err(std::io::Error::other);
-    }
-    std::fs::read_to_string(path)
-}
-
-/// The most of the cache a read below the held folder takes: far above any
-/// real one.
-#[cfg(windows)]
-const MAX_HELD_READ: u64 = 4 * 1024 * 1024;
 
 /// Atomic: write a sibling temp file, then rename over the target, so a crash
 /// mid-write leaves the previous cache (or none) rather than half a file.

@@ -415,27 +415,25 @@ pub fn macos_config_dir_in_home(home: &Path, exists: impl Fn(&Path) -> bool) -> 
 /// `HKCU\Environment`.
 #[cfg(target_os = "windows")]
 pub fn system_directory() -> PathBuf {
-    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-    system_folder(GetSystemDirectoryW).unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"))
+    crate::no_wait::system_directory()
 }
 
 /// `C:\Windows`, read the way [`system_directory`] is.
 #[cfg(target_os = "windows")]
 pub fn windows_directory() -> PathBuf {
-    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
-    system_folder(GetSystemWindowsDirectoryW).unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-}
-
-#[cfg(target_os = "windows")]
-fn system_folder(read: unsafe extern "system" fn(*mut u16, u32) -> u32) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
     let mut buf = [0u16; 512];
     // SAFETY: the buffer and its length in characters, for one call.
-    let len = unsafe { read(buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    (len > 0 && len < buf.len()).then(|| std::ffi::OsString::from_wide(&buf[..len]).into())
+    let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() {
+        return PathBuf::from(r"C:\Windows");
+    }
+    std::ffi::OsString::from_wide(&buf[..len]).into()
 }
 
-/// A program that ships with Windows, by its full path. FR-129 C: this, never
+/// A program that ships with Windows, by its full path (what the daemon starts
+/// itself, by `no_wait::windows_tool` and `no_wait::spawn_kept`). FR-129 C: this, never
 /// a bare name, on any path a person's wizard runs. `Command` looks for a bare
 /// name in the folder of the running EXE BEFORE System32, the shell's `runas`
 /// in the current directory, and the wizard sits in the person's Downloads and

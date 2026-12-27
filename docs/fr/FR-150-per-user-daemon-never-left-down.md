@@ -298,7 +298,9 @@ Before P2, `roomlerdw.exe` waited for the daemon once and left with its code. P2
   fresh for ten minutes after an install that has ended, and any install on the machine holds the mutex. No other code
   in the tree is 75, and no Windows status is
   (`the_install_in_flight_code_is_pinned_and_collides_with_nothing`); it is `sysexits.h`'s `EX_TEMPFAIL`, a mnemonic
-  only. The new task's one-shots start the daemon after the install.
+  only. The new task's one-shots start the daemon after the install. Since #5362 the daemon stays where the record says
+  that the update the marker speaks of is over and did not go through
+  ([installation.md](../installation.md#what-the-per-user-scheduled-task-runs-3292)).
 - **The backstop is the task's last one-shot, +600 s.** An unrelated install can hold the mutex for longer than ten
   minutes, so a daemon that left with 75 at the first one-shots could stay down. The last one starts it whatever runs,
   because by then the marker is no longer fresh. That holds only while three things hold, and

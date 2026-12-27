@@ -241,7 +241,7 @@ onward). `valid` is the gate's `None`; `stall_is_ours` is V5's exception, below.
 | FR-70 P1 prior | re-anchors on a live measurement, decays on a clean window | does not move. V5b: a stall carries no number, so it no longer walks it either | `governor.rs:1998` |
 | the refutation (V5b rule q2) | a delivery that raised the floor takes out a reading it beats by 2× | nothing: a stall's shadow is its backlog draining | `governor.rs:1938` |
 | FR-79 V3b belief (shadow) | a delivery every window; a capacity when the fold accepted, or the viewer's queue grew | the delivery is still recorded; no capacity | `governor.rs:1685`, `:1751`, `:1892` |
-| pair-memory write-back (V2 + V4 + V5b) | a carried hold, else a reading, else the opener's measurement | nothing measured ⇒ nothing written | `media_pair_memory.rs:232` |
+| pair-memory write-back (V2 + V4 + V5b) | a carried hold, else a reading, else the opener's measurement | nothing measured ⇒ nothing written | `media_pair_memory.rs:255` |
 
 ### V5 — a rejected window is not a measurement, but a stall is still push-back
 
@@ -552,16 +552,16 @@ flowchart LR
 
 | piece | rule | anchor |
 |---|---|---|
-| the key | `remote_addr\|carrier` — `direct`, `tunnel`, `relay:<kind>/<transport>` from the LocalAPI peer record; a mid-churn carrier (`blocked` / `offline`) leaves the bare pre-FR-79 key. DERP-over-TLS and a UDP relay are different pipes on the same address, four times apart in capacity | `rate_memory.rs:42`, `:65`; `media_pair_memory.rs:163`, `:140` |
-| the provenance | FR-148 P1. Every entry written carries `"provenance": "measured"`. An entry with no provenance, which is every entry written before this release, or with a value this agent does not know, is **assumed**. An assumed entry seeds nothing, so the pair opens as one never seen: no slow-link profile and no opening below the floor. It is no base for `damp`, so the first measurement replaces it outright. The next write for any pair drops it, because the file is written whole and an assumed value is never stored (FR-148 §4.1). A session that measured nothing leaves it as it is, unread, until it ages out. At the open, a fresh assumed entry logs `FR-148 P1 rate memory: … read as assumed …` with `assumed_bps` and `age_s`. **Rollback:** an older agent ignores the field and reads every entry again. Its whole-file write drops the field, so after a re-upgrade those entries are assumed: one session of learning per pair and carrier | `rate_memory.rs:107`, `:164`, `:173`, `:192`; `media_pair_memory.rs:565` |
+| the key | `remote_addr\|carrier` — `direct`, `tunnel`, `relay:<kind>/<transport>` from the LocalAPI peer record; a mid-churn carrier (`blocked` / `offline`) leaves the bare pre-FR-79 key. DERP-over-TLS and a UDP relay are different pipes on the same address, four times apart in capacity | `rate_memory.rs:42`, `:65`; `media_pair_memory.rs:186`, `:163` |
+| the provenance | FR-148 P1. Every entry written carries `"provenance": "measured"`. An entry with no provenance, which is every entry written before this release, or with a value this agent does not know, is **assumed**. An assumed entry seeds nothing, so the pair opens as one never seen: no slow-link profile and no opening below the floor. It is no base for `damp`, so the first measurement replaces it outright. The next write for any pair drops it, because the file is written whole and an assumed value is never stored (FR-148 §4.1). A session that measured nothing leaves it as it is, unread, until it ages out. At the open, a fresh assumed entry logs `FR-148 P1 rate memory: … read as assumed …` with `assumed_bps` and `age_s`. **Rollback:** an older agent ignores the field and reads every entry again. Its whole-file write drops the field, so after a re-upgrade those entries are assumed: one session of learning per pair and carrier | `rate_memory.rs:107`, `:164`, `:173`, `:192`; `media_pair_memory.rs:588` |
 | the opener | measured by the goodput estimator (bytes over blocked time) for a burst that queued; `None` for one the socket absorbed. The old `bytes × 8 / longest_single_wait × 75 %` recorded 6–8 M against a 1.8–3.4 M pipe | `peer.rs:10128` (`opener_measured_bps`) |
-| the evidence | `RateGovernor::session_evidence_bps`: first `stable_bps()`, the highest AIMD target that held 10 s with no decrease, when above the nominal and, since V5b, carried by a valid window; then a live reading; then the last reading the session took; else 0 = nothing. ⚠️ Before V5b the first was a hold of the *target*, not a measurement: an idle session held the opener's seed for its whole length and wrote 0.85 × the memory back as evidence, and the second was `pipe_bps`, whose last source is the prior's stand-in, so a prior that stood low was written back too (field rows below) | `media_pair_memory.rs:702`; `governor.rs:956` |
-| the write | `record_session(peer, evidence, now)`: `None` or 0 ⇒ **no write**; first evidence, or the first after an assumed entry ⇒ adopted outright; otherwise `damp` with the goodput estimator's own asymmetry (`ALPHA_DOWN` 0.50 / `ALPHA_UP` 0.10, `goodput.rs:94`, `:98`). The maximum rule, `had_decrease`, the unqueued ×1.5 step and its constants are gone | `rate_memory.rs:230`, `:79`; `media_pair_memory.rs:232` |
+| the evidence | `RateGovernor::session_evidence_bps`: first `stable_bps()`, the highest AIMD target that held 10 s with no decrease, when above the nominal and, since V5b, carried by a valid window; then a live reading; then the last reading the session took; else 0 = nothing. ⚠️ Before V5b the first was a hold of the *target*, not a measurement: an idle session held the opener's seed for its whole length and wrote 0.85 × the memory back as evidence, and the second was `pipe_bps`, whose last source is the prior's stand-in, so a prior that stood low was written back too (field rows below) | `media_pair_memory.rs:725`; `governor.rs:956` |
+| the write | `record_session(peer, evidence, now)`: `None` or 0 ⇒ **no write**; first evidence, or the first after an assumed entry ⇒ adopted outright; otherwise `damp` with the goodput estimator's own asymmetry (`ALPHA_DOWN` 0.50 / `ALPHA_UP` 0.10, `goodput.rs:94`, `:98`). The maximum rule, `had_decrease`, the unqueued ×1.5 step and its constants are gone | `rate_memory.rs:230`, `:79`; `media_pair_memory.rs:255` |
 | the file | `rate_memory.json` in the daemon's data dir (`appdirs::project_dirs().data_dir()` — on a Windows SYSTEM service `…\config\systemprofile\AppData\Roaming\roomler\roomler\data\`); whole-file atomic write; a missing or corrupt file is an empty memory; an entry older than 7 days, or an assumed one, never seeds and is pruned on the next write | `rate_memory.rs:269`, `:22` |
-| the log line | `FR-79 V4 rate memory: … peer=… evidence_bps=… kept_bps=…` at every session end that had a key. **`kept` lies between the old value and the evidence**, so `kept > evidence` on one line proves the entry moved DOWN — no old value needed | `media_pair_memory.rs:241` |
+| the log line | `FR-79 V4 rate memory: … peer=… evidence_bps=… kept_bps=…` at every session end that had a key. **`kept` lies between the old value and the evidence**, so `kept > evidence` on one line proves the entry moved DOWN — no old value needed | `media_pair_memory.rs:264` |
 
 This memory moved out of the pump with FR-148 P1 (`RateMemoryGuard`,
-`agents/roomlerd/src/media_pair_memory.rs:204`) and is otherwise unchanged: it still
+`agents/roomlerd/src/media_pair_memory.rs:227`) and is otherwise unchanged: it still
 seeds the opener, and its file is written byte for byte as before. Beside it P1 keeps
 the path model's own memory, under a key that names the path
 ([§ The path memory](#the-path-memory-fr-148-p1--the-models-floor-under-a-key-that-names-the-path)).
@@ -593,7 +593,7 @@ is a hold, not a measurement, and on the connect-look-leave sessions this fleet
 actually has it writes the opener's own seed back as evidence. The asymmetry
 that protects against a flooded opener (believe a drop fast) then compounds it:
 the pair that carried 6–7.6 Mbps windows is remembered at 4.4 M. A fix belongs
-with the governor (`media_pair_memory.rs:702`: require the hold to have been *carried*, or
+with the governor (`media_pair_memory.rs:725`: require the hold to have been *carried*, or
 route the first-choice evidence through the gate); nothing here is changed yet.
 The 2026-10-25 → 10-30 row is the same defect at scale: every write on that pair,
 not only the idle sessions.
@@ -1637,7 +1637,7 @@ FR-148 P1 it reads three values, `off`, `shadow` (the default) and `on`
 | the sampler: readings, samples, the line | `agents/roomlerd/src/media_delivery.rs:703` (`DeliverySampler`), `:1019` (`heartbeat`), `:1282` (`on_reading_with`), `:1352` (`take_line`) |
 | the standing queue: the rule, the one take, the reading, the fold | `agents/roomlerd/src/media_delivery.rs:101` (`QUEUED_OVER_MS`), `:123` (`counts`), `:1252-1264` (`DeliverySampler::observe`, the one take), `:1323` (`judge`), `:628` (`Fold::add_queue`) |
 | the gauges | `crates/vendored/webrtc-sctp/src/association/gauges.rs:231` (`Gauges`), `:289` (`take`), `:297` (`peek`); through the transport, `crates/vendored/webrtc/src/sctp_transport/mod.rs:489` (`RTCSctpTransport::gauges`) |
-| the VP9-444 pump | `agents/roomlerd/src/peer.rs:4152` (made), `:5670` (drained, after the heartbeat line) |
+| the VP9-444 pump | `agents/roomlerd/src/peer.rs:4156` (made), `:5670` (drained, after the heartbeat line) |
 | the FFmpeg pump | `agents/roomlerd/src/peer.rs:6959` (made), `:11134` (drained, after the heartbeat line) |
 | the clock | `crates/vendored/webrtc-sctp/src/association/delivery.rs:153` (`DeliveryClock`), `:161` (`read`), `:181` (`acks`, 4b-5b) |
 
@@ -4315,8 +4315,8 @@ the session.
 
 | Entry point | Where | Under `open` it writes |
 |---|---|---|
-| a session that joins another's FFmpeg pipeline as a follower | `run_ffmpeg_dc_session`, where `try_join` hands it a guard, before the guard's wait (`agents/roomlerd/src/peer.rs:3908`) | one skip line a join, `why=follower`: `entry=open` at the session's first join, and `entry=redispatch` at a join after the pipeline it followed closed (`:3917`) |
-| a VP9 4:4:4 session | `run_vp9_444_dc_session`, once, before its first join or pump (`peer.rs:4003`) | one skip line, `why=vp9_444`, `entry=open`, whichever join or pump the session then enters (D36, ruling Q9) |
+| a session that joins another's FFmpeg pipeline as a follower | `run_ffmpeg_dc_session`, where `try_join` hands it a guard, before the guard's wait (`agents/roomlerd/src/peer.rs:3910`) | one skip line a join, `why=follower`: `entry=open` at the session's first join, and `entry=redispatch` at a join after the pipeline it followed closed (`:3919`) |
+| a VP9 4:4:4 session | `run_vp9_444_dc_session`, once, before its first join or pump (`peer.rs:4007`) | one skip line, `why=vp9_444`, `entry=open`, whichever join or pump the session then enters (D36, ruling Q9) |
 | a session that leads its FFmpeg pipeline, or spills or is re-dispatched into a pump of its own | the leader pump, once, after its lanes' read and before capture's open (`media_probe::start`, `peer.rs:7013`, 4b-8) | the train beside the session's open, whose task writes the train's line once it ends; or the leader's skip line (`spilled`, `redispatch`, `stats_path`, `mesh_relay`, `carrier_unknown`, `budget_on`, `deadline_on` or `path_model_off`): "In the leader pump", below |
 
 So under `open` an FFmpeg data-channel session writes one `path train` line at each entry, ran
@@ -4334,7 +4334,7 @@ INFO path train (FR-148 P0, 4b) session_id=65a1b2c3d4e5f60718293a4b pump=vp9-444
 ```
 
 `media_probe::Entry` (`media_probe.rs:2492`) is what the FFmpeg wrapper hands the leader pump
-since 4b-8 (`peer.rs:3932`): the session's end, its id, how it entered and its stats path.
+since 4b-8 (`peer.rs:3934`): the session's end, its id, how it entered and its stats path.
 
 **The cells.** Each failed first, against a build with a deliberate fault for it, before it
 passed.
@@ -4383,9 +4383,9 @@ budget's and the deadline lane's switches as this pump read them
 
 | `why` | When | Read from |
 |---|---|---|
-| `spilled` | the session spilled out of the shared pipeline it followed, into a pump of its own (D40) | the wrapper's spill arm (`peer.rs:3922`) |
-| `redispatch` | the pipeline it followed closed, and it joined no other (ruling Q11) | the wrapper's re-dispatch (`peer.rs:3917`) |
-| `stats_path` | the session is on the old stats path, where the first frame's signal never fires (D40, ruling Q20) | `Entry::stats_new`, the wrapper's read of `media_paths` (`peer.rs:3936`) |
+| `spilled` | the session spilled out of the shared pipeline it followed, into a pump of its own (D40) | the wrapper's spill arm (`peer.rs:3924`) |
+| `redispatch` | the pipeline it followed closed, and it joined no other (ruling Q11) | the wrapper's re-dispatch (`peer.rs:3919`) |
+| `stats_path` | the session is on the old stats path, where the first frame's signal never fires (D40, ruling Q20) | `Entry::stats_new`, the wrapper's read of `media_paths` (`peer.rs:3938`) |
 | `deadline_on` | the deadline lane is `on`, on any carrier (ruling Q7) | the lane's switch |
 | `budget_on` | the in-flight budget acts on the session: `on`, on a relay (ruling Q6) | the budget's switch, and the pump's `constrained` (`peer.rs:7011`), the read the budget acts on |
 | `mesh_relay` | the carrier is the mesh relay (D40, O8) | the carrier |
@@ -4416,7 +4416,7 @@ while the task runs.
 The spawn hands the session's `session_end` to `media_pump` (`peer.rs:1781`, its parameter
 `:2461`), which hands it to the FFmpeg wrapper at each of its four calls (`:2540`, `:2587`,
 `:2631`, `:2713`); a build with no FFmpeg pump reads it nowhere (`:2769`). The wrapper (`:3878`)
-puts it in the `Entry` it hands the leader pump (`:3932`, `:6928`). So the task ends
+puts it in the `Entry` it hands the leader pump (`:3934`, `:6928`). So the task ends
 `session_end` when the session stops, closes or drops, and `pump_ended` when the pump returns,
 is aborted or panics, since the pump's guard ends it on its drop ("The task and its ends",
 above). The ratchet counts what 4b-8 adds to the two pumps: five lines in `media_pump` (ledger
@@ -4735,7 +4735,7 @@ geometry changes under `session`. The plan follows the bracket only under `follo
 | Pump | Where the task starts | Its `rc-probe` |
 |---|---|---|
 | FFmpeg | the train's task goes on after the train's line (`train_then_line`, `agents/roomlerd/src/media_probe.rs:2667`); where the budget acting on a relay skipped the train (`budget_on`), the task starts with no train (`agents/roomlerd/src/media_probe.rs:2596`) | the train's, kept (`one_exit::run_keeping`, `agents/roomlerd/src/media_probe.rs:1303`) |
-| VP9 4:4:4 | after the sampler, with no train (D36: `start_session`, `agents/roomlerd/src/media_probe.rs:2696`; `agents/roomlerd/src/peer.rs:4154`) | opened at the first probe (`beside`, `agents/roomlerd/src/media_probe/session.rs:1286`) |
+| VP9 4:4:4 | after the sampler, with no train (D36: `start_session`, `agents/roomlerd/src/media_probe.rs:2696`; `agents/roomlerd/src/peer.rs:4158`) | opened at the first probe (`beside`, `agents/roomlerd/src/media_probe/session.rs:1286`) |
 
 The leader's skips stand for both pumps (D40, D92): a spilled or re-dispatched entry, the legacy
 stats path, the deadline lane `on`, the mesh relay and a carrier the pick cannot read. `budget_on`
@@ -6043,7 +6043,7 @@ what the close wrote.
 | An entry | one rate, its time, its provenance | the model's floor, with the class and time of the reading that set it; a push-back record |
 | Written from | `session_evidence_bps`: a carried hold, else a reading, else the opener's measurement | the model's floor and the counted push-backs, from valid windows only (D24, D25, D29, D30), and the delivery samples' push-backs under the last valid window (D46 B2) |
 | Read by | the opener: 85 % of it seeds the opening ceiling, unless the model decides | the open line; under `on`, the opener (D25, D26) |
-| Code | `RateMemoryGuard` (`agents/roomlerd/src/media_pair_memory.rs:204`) | `ModelGuard` (`:256`) over `encode::pair_memory` |
+| Code | `RateMemoryGuard` (`agents/roomlerd/src/media_pair_memory.rs:227`) | `ModelGuard` (`:279`) over `encode::pair_memory` |
 
 ```mermaid
 flowchart TD
@@ -6322,7 +6322,7 @@ profile = trusted && P ≤ T && O ≤ T
 
 | Symbol | Is |
 |---|---|
-| `N` | `nominal_bps`: the relay cap at the session's Priority dial, at least `MIN_BITRATE_BPS` (`media_pair_memory.rs:481`) |
+| `N` | `nominal_bps`: the relay cap at the session's Priority dial, at least `MIN_BITRATE_BPS` (`media_pair_memory.rs:504`) |
 | `hi` | the constrained learner's ceiling, `relay_max_hi_bps` |
 | `D` | the entry's floor |
 | `P` | the record's rate |
@@ -6334,7 +6334,7 @@ open line writes `O` and the profile beside today's rule's opening, in every mod
 ### Which rule opens the session (step 3)
 
 `Taken::decide` (`agents/roomlerd/src/encode/pair_memory.rs:686`), once, at the pump's
-open (`PumpMemory::decide`, `agents/roomlerd/src/media_pair_memory.rs:610`):
+open (`PumpMemory::decide`, `agents/roomlerd/src/media_pair_memory.rs:633`):
 
 | Switch | Key | The pair's entry | Opens by | `taken` | `taken_why` |
 |---|---|---|---|---|---|
@@ -6389,9 +6389,9 @@ place: `new_with` with `pair_memory.plan()`, and the two encoder opens read
 Both are at INFO, and only on a constrained session of the FFmpeg data-channel pump with
 the switch not `off`.
 `FR-148 P1 path memory: the pair's entry at the open` is written once the governor is
-built (`ModelGuard::open_line`, `media_pair_memory.rs:320`).
+built (`ModelGuard::open_line`, `media_pair_memory.rs:343`).
 `FR-148 P1 path memory: what the close wrote` is written as the pump drops, after
-today's file (`media_pair_memory.rs:375`). A test pins the names and their order
+today's file (`media_pair_memory.rs:398`). A test pins the names and their order
 (`the_two_lines_name_their_fields`).
 
 | Open line field | Meaning |
@@ -6476,7 +6476,7 @@ in `media_delivery`, so the env-read count of the FR-135 ratchet does not move.
 |---|---|
 | the key, the file, the session, the close, the opening | `agents/roomlerd/src/encode/pair_memory.rs:248` (`pair_key`), `:226` (`viewer_net`), `:417` (`PathMemory`), `:516` (`PathMemory::update`, the lock), `:389` (the entry's check), `:829` (`SessionMemory`), `:1254` (`close`), `:564` (`model_opening`), `:601` (`OpenPlan`), `:686` (`Taken::decide`) |
 | counted evidence (D29) | `agents/roomlerd/src/encode/pair_memory.rs:730` (`window_read`), `:751` (`pushing_against_plan`), `:797` (`Take::of`); `viewer_rate::age_is_plausible` at `agents/roomlerd/src/encode/viewer_rate.rs:709` |
-| the glue: facts, guards, the lines | `agents/roomlerd/src/media_pair_memory.rs:61` (`PairFacts`), `:204` (`RateMemoryGuard`), `:256` (`ModelGuard`), `:320` (the open line), `:375` (the write and the close line), `:512` (`open`), `:610` (`decide`), `:654` (`plan`), `:666` (`at_open`), `:699` (`window`) |
+| the glue: facts, guards, the lines | `agents/roomlerd/src/media_pair_memory.rs:61` (`PairFacts`), `:227` (`RateMemoryGuard`), `:279` (`ModelGuard`), `:343` (the open line), `:398` (the write and the close line), `:535` (`open`), `:633` (`decide`), `:677` (`plan`), `:689` (`at_open`), `:722` (`window`) |
 | the governor's opening | `agents/roomlerd/src/encode/governor.rs:601` (`new_with`), `:715` (`open_at_bps`), `:724` (`opening_of`) |
 | the gate's verdict before the fold | `agents/roomlerd/src/encode/governor.rs:1685`; `Pipe` at `agents/roomlerd/src/encode/pipe.rs:358` (`observe_delivered_in`), `:1423` (`PathModel::offer`) |
 | the samples' push-backs (D46 B2) | `agents/roomlerd/src/encode/governor.rs:1673` (the take they are filed under), `:2413` (`on_sample_push_back`), `:2424` (`note_path_stall`); `agents/roomlerd/src/encode/pipe.rs:557` (`observe_sample_capacity`), `:576` (`note_stall`), `:1213` (`PathModel::sample_pushed_back`); `agents/roomlerd/src/encode/pair_memory.rs:1074` (`sample_pushed_back_in`) |
@@ -8897,7 +8897,7 @@ key-flags a frame, not even a fresh encoder's first. Such a backend cannot start
 viewer's leading-delta gate waits for a key flag after every configure.
 
 **Followers already had the rule.** A follower of a shared pipeline gets each packet through `fan_out`
-(`agents/roomlerd/src/media_share.rs:799`): a synced follower whose queue is full is desynced and asks the
+(`agents/roomlerd/src/media_share.rs:932`): a synced follower whose queue is full is desynced and asks the
 pipeline's IDR, and an unsynced follower skips every delta until a key frame. The owner's own queue was the
 one queue without it.
 
@@ -9154,7 +9154,7 @@ stateDiagram-v2
 |---|---|---|
 | the pump | the VP9 4:4:4 data-channel pump alone. Its lane opens the first window at the first frame after a libvpx encoder took the switch, which says so as it takes it: CBR or not, from the `rc_end_usage` that `rc_mode_from_env` gave the encoder's build, so there is no new environment read. The FFmpeg pump's lane holds a switch no encoder takes: it never runs a verdict and never writes the line, and every FFmpeg frame is referenced | `Lane::layers_at`, `media_deadline.rs:2454`; `Vp9Encoder::with_layering`, `agents/roomlerd/src/encode/libvpx.rs:409`; `Holder`, `layering.rs:47` |
 | who feeds it | the lane, at each frame's turn under `shadow` and `on`, before the frame's road. Both measured inputs are the lane's own: it peeks the gauges at its writes and takes each frame's age at its road. The window is the lane's own state and the outside facts are atomics, so no lock is held across an `.await`, and on a frame's path it only adds to counters: the frame's age step, and its bytes once its send succeeded | `Lane::route_at`, `media_deadline.rs:1708`; `road`, `:1742`; `Lane::written_at`, `:1681` |
-| the follower | the VP9 pump says whether its pipeline has a follower on every pass, from the count it takes under the same lock as its pipeline's key frame requests, before the pass's own request and encode. A new follower turns the switch off there, and the lane reads the fact at each window's close | `Pump::followed`, `media_deadline.rs:1287`, at `agents/roomlerd/src/peer.rs:5130`; `Pipeline::take_keyframe_requested_counted`, `agents/roomlerd/src/media_share.rs:528` |
+| the follower | the VP9 pump says whether its pipeline has a follower on every pass, from the count it takes under the same lock as its pipeline's key frame requests, before the pass's own request and encode. A new follower turns the switch off there, and the lane reads the fact at each window's close | `Pump::followed`, `media_deadline.rs:1287`, at `agents/roomlerd/src/peer.rs:5130`; `Pipeline::take_keyframe_requested_counted`, `agents/roomlerd/src/media_share.rs:661` |
 | a refused error resilience | the encoder drops the switch, keeps its cached config as libvpx holds it, so a later config set carries no refused value, and turns the switch off at the refusal: `why=cell` at the next close, and until a rebuilt encoder takes the switch again | `Vp9Encoder::set_error_resilient`, `libvpx.rs:424`; `Layering::refused`, at `libvpx.rs:832` |
 | what it sets | under `on`, at a change, the switch (`Layering::set`) and nothing else. A turn on is refused while a fact stored since the close is untaken, so a window that closes as a fact is stored cannot turn layering on past it. The encoder lands the change on a key frame of its own (D5, `libvpx.rs:824`), so the verdict asks for none. That key frame is an ordinary key packet: the lane writes it on `video-bytes`, `kf_written` counts it, and the session's gate takes it as a key frame written, which restarts the key frame rule's clock and answers an owed ask (`KeyframeGate::on_frame`, `media_deadline.rs:700`). It is no grant, so neither the 500 ms gap, which counts from grants, nor N12 counts it | |
 | `shadow` | the verdict runs as `on`'s, and its line and state are written, the line with `(shadow)`; it sets nothing, so the stream it measures is the unlayered one | |
@@ -9242,10 +9242,10 @@ then a turn on is refused, tested in the same word (`Layering::set`, `:170`).
 | a refused error resilience | the frame that asked libvpx for it | at the refusal. That encoder dropped the switch and never layers; one rebuilt before the close finds the switch off | `Layering::refused`, `layering.rs:224`, at `libvpx.rs:832` |
 
 **A join.** `try_join` pushes the joiner and raises its key frame request under the pipeline's lock
-(`agents/roomlerd/src/media_share.rs:1878`, `:1890`), and the pump's pass takes the requests and counts the followers
-under that lock (`Pipeline::take_keyframe_requested_counted`, `:528`). So the pass that takes the joiner's request
+(`agents/roomlerd/src/media_share.rs:2179`, `:2192`), and the pump's pass takes the requests and counts the followers
+under that lock (`Pipeline::take_keyframe_requested_counted`, `:661`). So the pass that takes the joiner's request
 counts the joiner and turns layering off before it encodes: libvpx lands the change on that pass's key frame, which
-is the joiner's own. The joiner decodes nothing before a key frame (`Pipeline::fan_out`, `:799`), so its stream is
+is the joiner's own. The joiner decodes nothing before a key frame (`Pipeline::fan_out`, `:932`), so its stream is
 unlayered from its first frame.
 
 ```mermaid

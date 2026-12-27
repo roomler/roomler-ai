@@ -4449,6 +4449,12 @@ mod system {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
+            // Its first call loads the library, so that is kept open for it.
+            #[cfg(windows)]
+            let _kept = roomler_no_wait::keep_beside_the_program(
+                "wintun.dll",
+                roomler_no_wait::Deadline::for_a_start(),
+            )?;
             tun::create_as_async(config).map_err(tun_err)
         }
     }
@@ -4656,8 +4662,6 @@ mod system {
             return;
         }
         std::thread::spawn(move || {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             // Per netsh call. This thread is detached, so the bound only
             // keeps a wedged firewall service from pinning the thread forever.
             const NETSH_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -4689,40 +4693,125 @@ mod system {
                     }
                 }
             }
-            // 2) THIS overlay adapter → Private profile (registration lags
-            //    the adapter, so retry over ~12 s before giving up quietly).
-            let alias = if_name.replace('\'', "''");
-            for attempt in 1..=6u32 {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                let ok = std::process::Command::new("powershell")
-                    .args([
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        &format!(
-                            "Set-NetConnectionProfile -InterfaceAlias '{alias}' \
-                             -NetworkCategory Private -ErrorAction Stop"
-                        ),
-                    ])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
-                if ok {
+            // 2) THIS overlay adapter → Private profile.
+            set_private_profile(&if_name, &std::thread::sleep);
+        });
+    }
+
+    /// The overlay adapter `if_name` → Private profile. Where what does it is in use,
+    /// one thread of this process waits for that, less often each time, for every
+    /// adapter that comes up meanwhile.
+    #[cfg(windows)]
+    fn set_private_profile(if_name: &str, waits: &dyn Fn(std::time::Duration)) {
+        use crate::start::Again;
+        /// The adapters one thread waits for. The first is the one it is at.
+        static WAITING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let waiting = || WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        if private_profile_tried(if_name, waits) {
+            return;
+        }
+        {
+            let mut waiting = waiting();
+            let another_waits = !waiting.is_empty();
+            if !waiting.iter().skip(1).any(|n| n == if_name) {
+                waiting.push(if_name.to_string());
+            }
+            if another_waits {
+                return;
+            }
+        }
+        tracing::warn!(
+            adapter = %if_name,
+            "overlay: the adapter's profile is still to be set to Private; this is tried again"
+        );
+        let mut again = Again::default();
+        loop {
+            waits(again.not_started(std::time::Instant::now(), Again::MOST));
+            loop {
+                let first = waiting()[0].clone();
+                if !private_profile_tried(&first, waits) {
+                    break;
+                }
+                // Under one lock: an adapter that comes up now finds this thread at
+                // work, or none.
+                let mut waiting = waiting();
+                waiting.remove(0);
+                if waiting.is_empty() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Set that profile (registration lags the adapter, so this retries over ~12 s
+    /// before giving up quietly). `false` where its program is in use.
+    #[cfg(windows)]
+    fn private_profile_tried(if_name: &str, waits: &dyn Fn(std::time::Duration)) -> bool {
+        let alias = if_name.replace('\'', "''");
+        for attempt in 1..=6u32 {
+            waits(std::time::Duration::from_secs(2));
+            let mut powershell = crate::start::system_command("powershell");
+            powershell.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "Set-NetConnectionProfile -InterfaceAlias '{alias}' \
+                     -NetworkCategory Private -ErrorAction Stop"
+                ),
+            ]);
+            match crate::start::output_kept(&mut powershell) {
+                Ok(o) if o.status.success() => {
                     tracing::info!(
                         attempt,
                         adapter = %if_name,
                         "overlay: overlay adapter profile set to Private"
                     );
+                    return true;
+                }
+                Err(e) if roomler_no_wait::is_held(&e) => return false,
+                _ => {}
+            }
+        }
+        tracing::debug!(
+            adapter = %if_name,
+            "overlay: could not set the overlay adapter profile to Private \
+             (unelevated, or no connection profile registered)"
+        );
+        true
+    }
+
+    #[cfg(all(test, windows))]
+    mod private_profile_tests {
+        use super::set_private_profile;
+        use crate::start::{STAND_IN, stand_ins::held_for};
+        use std::cell::Cell;
+        use std::time::Duration;
+
+        /// What sets the profile is in use while two adapters come up: one thread waits
+        /// for both, and sets each one's.
+        #[test]
+        fn one_thread_waits_for_every_adapter() {
+            // The first adapter's try, the second's, and one of the thread that waits.
+            let (stand_in, asked) = held_for(3);
+            let (waits, first) = (Cell::new(0), Cell::new(true));
+            let in_a_long_wait = |wait: Duration| {
+                if wait < Duration::from_secs(5) {
                     return;
                 }
-            }
-            tracing::debug!(
-                adapter = %if_name,
-                "overlay: could not set the overlay adapter profile to Private \
-                 (unelevated, or no connection profile registered)"
-            );
-        });
+                waits.set(waits.get() + 1);
+                if first.replace(false) {
+                    set_private_profile("second", &|wait| {
+                        assert!(wait < Duration::from_secs(5), "it waits too");
+                    });
+                }
+            };
+            STAND_IN.sync_scope(stand_in, || set_private_profile("first", &in_a_long_wait));
+            assert_eq!(waits.get(), 2);
+            let asked: Vec<_> = asked.lock().unwrap().clone();
+            let of = |adapter: &str| asked.iter().filter(|a| a.contains(adapter)).count();
+            assert_eq!((of("'first'"), of("'second'")), (3, 2), "{asked:?}");
+        }
     }
 
     /// rc.279 — the roomler overlay adapter's constant requested GUID (see
@@ -5697,8 +5786,10 @@ mod system {
     /// in the set are removed. The legacy caller passes just its own
     /// requested name — with the stable requested GUID, create re-binds the
     /// surviving orphan's identity by name+GUID, so protecting it is
-    /// equivalent to the old remove-and-recreate. NOTE the `Once` guard:
-    /// the FIRST bring-up's expected set is the one that runs.
+    /// equivalent to the old remove-and-recreate. NOTE: it runs once a
+    /// process, at the first bring-up that can start its program. One whose
+    /// program another program has open has swept nothing, so the next
+    /// bring-up tries again, and keeps the names every one of them expected.
     ///
     /// Per-org adapters (`roomler-<suffix>`, Phase 2c) are structurally
     /// EXEMPT (`-notmatch '^roomler-'`) rather than enumerated into
@@ -5710,14 +5801,35 @@ mod system {
     /// "roomler0", …).
     #[cfg(target_os = "windows")]
     fn sweep_stray_adapters_once(expected: &[String]) {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        static SWEEP: std::sync::Mutex<StraySweep> = std::sync::Mutex::new(StraySweep::NEW);
+        let mut sweep = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
+        sweep.at_a_bring_up(expected);
+    }
+
+    /// [`sweep_stray_adapters_once`]'s one sweep.
+    #[cfg(target_os = "windows")]
+    struct StraySweep {
+        ran: bool,
+        expected: Vec<String>,
+    }
+
+    #[cfg(target_os = "windows")]
+    impl StraySweep {
+        const NEW: Self = Self {
+            ran: false,
+            expected: Vec::new(),
+        };
+
+        fn at_a_bring_up(&mut self, expected: &[String]) {
+            if self.ran {
+                return;
+            }
+            self.expected.extend_from_slice(expected);
             // PowerShell array literal of survivors, single-quote escaped
             // (`'` → `''` — names come from our own constants/config, but a
             // quote must never break out of the literal).
-            let keep = expected
+            let keep = self
+                .expected
                 .iter()
                 .map(|n| format!("'{}'", n.replace('\'', "''")))
                 .collect::<Vec<_>>()
@@ -5732,12 +5844,11 @@ mod system {
                  pnputil /remove-device \"$($_.PnPDeviceID)\" > $null 2>&1; \
                  if ($LASTEXITCODE -eq 0) {{ $_.Name }} }}"
             );
-            match std::process::Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-            {
+            let mut powershell = crate::start::system_command("powershell");
+            powershell.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+            match crate::start::output_kept(&mut powershell) {
                 Ok(o) => {
+                    self.ran = true;
                     let removed: Vec<String> = String::from_utf8_lossy(&o.stdout)
                         .lines()
                         .map(str::trim)
@@ -5751,9 +5862,35 @@ mod system {
                         );
                     }
                 }
+                Err(e) if roomler_no_wait::is_held(&e) => tracing::info!(
+                    %e,
+                    "overlay: stray adapters are not looked for now; the next adapter that \
+                     comes up tries again"
+                ),
                 Err(e) => tracing::debug!(%e, "overlay: stray-adapter sweep unavailable"),
             }
-        });
+        }
+    }
+
+    #[cfg(all(test, windows))]
+    mod stray_sweep_tests {
+        use super::StraySweep;
+        use crate::start::{STAND_IN, stand_ins::held_for};
+
+        /// A sweep whose program is in use has not happened: the next adapter's bring-up
+        /// makes it, keeping the names of both. Once it ran there is no other.
+        #[test]
+        fn a_sweep_that_was_not_started_is_made_at_the_next_bring_up() {
+            let (held, asked) = held_for(1);
+            let mut sweep = StraySweep::NEW;
+            let mut at = |name: &str| {
+                STAND_IN.sync_scope(held.clone(), || sweep.at_a_bring_up(&[name.to_string()]));
+                asked.lock().unwrap().len()
+            };
+            assert_eq!([at("roomler0"), at("roomler1"), at("roomler2")], [1, 2, 2]);
+            let kept = asked.lock().unwrap()[1].contains("$keep = @('roomler0','roomler1');");
+            assert!(kept, "{asked:?}");
+        }
     }
 
     impl SystemTun {
@@ -6128,16 +6265,13 @@ mod system {
                 match winroute::forwarding_enabled_v4(dev.tun_luid()) {
                     Ok(true) => {
                         let (ifindex, guid) = winroute::identity(dev.tun_luid());
-                        let id = if ifindex != 0 {
-                            format!("if:{ifindex}")
-                        } else {
-                            format!("guid:{guid}")
-                        };
-                        crate::overlay::nat::restore_forwarding(&[id]);
+                        let off = crate::overlay::nat::adapter_came_up_forwarding(ifindex, &guid);
                         tracing::warn!(
                             ifindex,
+                            off,
                             "overlay: our adapter came up forwarding (a run that ended \
-                             without its router's revert) — switched it off"
+                             without its router's revert) — switched off, or tried again where \
+                             `off` is false"
                         );
                     }
                     Ok(false) => {}

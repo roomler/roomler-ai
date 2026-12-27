@@ -2,7 +2,7 @@
 // Copyright (C) 2026 G ROX EOOD
 use bson::{DateTime, doc, oid::ObjectId};
 use mongodb::Database;
-use roomler_ai_db::models::{Role, TenantMember};
+use roomler_ai_db::models::{Role, TenantMember, role::ManagedRole};
 
 use super::base::{BaseDao, DaoError, DaoResult};
 
@@ -11,6 +11,17 @@ pub struct RoleDao {
     /// The membership rows a deleted role's id is pulled from
     /// ([`Self::delete`]).
     members: BaseDao<TenantMember>,
+}
+
+/// A role an org makes never takes a system role's name, also where the org's
+/// own row no longer carries it (the unique index refuses it otherwise).
+fn refuse_a_managed_name(name: &str) -> DaoResult<()> {
+    if ManagedRole::by_name(name).is_some() {
+        return Err(DaoError::Conflict(format!(
+            "\"{name}\" is the name of a system role: choose another"
+        )));
+    }
+    Ok(())
 }
 
 impl RoleDao {
@@ -33,6 +44,9 @@ impl RoleDao {
         is_managed: bool,
         position: u32,
     ) -> DaoResult<Role> {
+        if !is_managed {
+            refuse_a_managed_name(&name)?;
+        }
         let now = DateTime::now();
         let role = Role {
             id: None,
@@ -62,6 +76,12 @@ impl RoleDao {
             .await
     }
 
+    /// Edit one of `tenant_id`'s roles.
+    ///
+    /// ⚠️ A managed or default role keeps its name, whoever asks: its
+    /// definition belongs to the code, and the boot reconcile
+    /// (`TenantDao::reconcile_managed_roles`) looks it up by that name. A name equal to the stored one is no change, and
+    /// passes: an editor sends the whole role back.
     #[allow(clippy::too_many_arguments)]
     pub async fn update(
         &self,
@@ -75,7 +95,16 @@ impl RoleDao {
     ) -> DaoResult<bool> {
         let mut set_doc = doc! { "updated_at": DateTime::now() };
         if let Some(n) = name {
-            set_doc.insert("name", n);
+            let role = self.base.find_by_id_in_tenant(tenant_id, role_id).await?;
+            if role.name != n {
+                if role.is_default || role.is_managed {
+                    return Err(DaoError::Forbidden(
+                        "Cannot rename default or managed roles".into(),
+                    ));
+                }
+                refuse_a_managed_name(&n)?;
+                set_doc.insert("name", n);
+            }
         }
         if let Some(d) = description {
             set_doc.insert("description", d);

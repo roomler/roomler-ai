@@ -554,10 +554,10 @@ fn show_status<R: Runtime>(app: &AppHandle<R>, item: &'static str) {
 fn show_window<R: Runtime>(app: &AppHandle<R>, path: &str) {
     if let Some(window) = app.get_webview_window("main") {
         crate::first_run::showing(path.trim_start_matches('/')); // #3887: a held tour, once
-        // Navigate (no-op when already on the same path).
         let _ = window.eval(format!("window.location.hash = '#{path}'"));
         let _ = window.show();
         let _ = window.set_focus();
+        crate::relaunch::opened_by_the_person(app); // #5339
     }
 }
 
@@ -607,12 +607,32 @@ fn check_updates<R: Runtime>(app: &AppHandle<R>) {
     };
     let _ = window.show();
     let _ = window.set_focus();
+    crate::relaunch::opened_by_the_person(app); // #5339
     let _ = window.eval(tray_check_update_js());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5339 — the tray's two roads to the main window are the person's: an app
+    /// that was opened for a question takes its word to macOS back at the first
+    /// of them, and says nothing at the next.
+    #[test]
+    fn a_window_opened_from_the_tray_is_one_the_person_opened() {
+        use crate::relaunch::Word;
+        let by_the_menu = crate::relaunch_tests::Started::new(true);
+        show_window(by_the_menu.app.handle(), "/overview");
+        show_window(by_the_menu.app.handle(), "/onboarding");
+        assert_eq!(by_the_menu.heard(), [Word::NotAgain, Word::AsBefore]);
+
+        let by_the_update_check = crate::relaunch_tests::Started::new(true);
+        check_updates(by_the_update_check.app.handle());
+        assert_eq!(
+            by_the_update_check.heard(),
+            [Word::NotAgain, Word::AsBefore]
+        );
+    }
 
     /// #2936 — the tray and the page agree on the event and the flag. A
     /// rename on one side would make the menu item show the window and do

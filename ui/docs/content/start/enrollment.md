@@ -28,7 +28,7 @@ into a terminal, not into a chat room, and mint a fresh one if it goes astray.
 ## What happens during enrollment
 
 :::steps
-1. The installer fetches the release manifest and downloads the artifact **through your server's own origin** rather than from GitHub — so a corporate allow-list only has to trust one hostname.
+1. The install script reads the list of releases from your server. The Windows installer comes through your server too; the Linux and macOS packages come from GitHub's release downloads. An allow-list needs [these hosts](/docs/reference/ports-and-firewall/#allow-listing-by-hostname).
 2. It verifies the download: a checksum everywhere, plus a **publisher signature** on Windows and a **GPG signature** on Linux and macOS.
 3. It installs the daemon (`roomlerd`) and registers the service or task.
 4. It posts the token together with a **machine identity**, and receives back a device id and a long-lived device credential, which are written to the daemon's config file.
