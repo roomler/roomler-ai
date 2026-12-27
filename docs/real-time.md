@@ -2375,7 +2375,7 @@ stateDiagram-v2
   reads a lost connection and dials again by its growing wait.
 - **A device's relay socket waits for its registration** (FR-162 P3, `crate::derp_budget`).
   Its wait for the registration frame hears the budget's end (`first_frame`, in
-  `registration_frame`, `crates/modules/network/src/derp.rs:949`), and a socket ended by then is dropped ahead of the registration's
+  `registration_frame`, `crates/modules/network/src/derp.rs:953`), and a socket ended by then is dropped ahead of the registration's
   reads. Its task asks ahead of each of its reads as well, and never cuts a read already
   begun: ahead of the read of its node (`:625`), at its first frame, which is ahead of
   the retired-key read (`ended_at_frame`, `:669`), and ahead of the read of the device's
