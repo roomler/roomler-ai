@@ -4933,10 +4933,19 @@ daemon had last started. Now the display is looked at when a question is asked
   | Per-user daemon, Wayland (GNOME, Plasma) with an Xwayland running | the panel |
   | Per-user daemon, Wayland with none running | the companion |
   | Per-user daemon, X11, the X server started by the person's own login (GNOME) | the panel |
-  | Per-user daemon, X11, a login screen that runs the X server as root | the companion where the unit runs in a user namespace of its own, which has no number for root ([`installation.md`](installation.md), "The sandbox is best-effort for a user unit"), else the panel |
+  | Per-user daemon, X11, a login screen that runs the X server as root | the panel |
   | One that names a host (`ssh -X`) | where that person is also signed in at this machine's own screen: the companion there, then the notification. Else `roomlerd consent` alone answers, because neither of the two comes up |
   | A container that is given the host's X socket, its daemon root and the X server a person's | `roomlerd consent` alone: a container has neither the companion nor the notification |
   | A root daemon with a `DISPLAY` set by hand, on a person's X server | the companion, as for every root daemon |
+
+  Where the per-user unit runs in a user namespace of its own
+  ([`installation.md`](installation.md), "The sandbox is best-effort for a user
+  unit"), root's account has no number there. The daemon then has the person's
+  service manager start one short-lived unit outside it, this same program, which
+  reads the connection's account (`Outside`,
+  `agents/roomlerd/src/indicator/x11_server.rs`). That takes about 0.1 s and 1 s at
+  most, inside the panel's 2 s. Without an answer there is no panel for that
+  question, and the log says whether the answer was late or the unit did not start.
 
   A display that nothing serves is refused at once. Where there is no panel, the log
   says why. Where the companion is not up, the notification and `roomlerd consent`
@@ -4966,6 +4975,9 @@ daemon had last started. Now the display is looked at when a question is asked
 - `ROOMLERD_CONSENT_PANEL_PER_QUESTION=0` is the kill switch, the behaviour before
   this change: the panel connects when the daemon starts and holds that connection.
   The panel is built once, at that start, so a change of the switch takes a restart.
+  The account of root's X server is then read once too: an answer that is late at
+  the start leaves the daemon without the panel until it restarts, and its questions
+  go to the companion.
 - An Xwayland that runs later need not be this panel's. The companion runs under
   Xwayland itself on GNOME (`prefer_x11`), and a session with the clipboard starts
   the daemon's clipboard worker (`Clipboard::shared`), which connects to X11 and
@@ -4996,9 +5008,9 @@ scale. Drawn at 1×, the panel came out at about 9-px text on a 4K desktop at
 KDE's 2.7×, with its buttons a third of their size (measured on real hardware,
 Plasma 6.6). It now reads `Xft.dpi` from the resources the desktop publishes
 for X11 clients and shows the same drawing at `round(dpi / 96)`, between 1 and
-4 (`scale`, `agents/roomlerd/src/indicator/x11.rs:105`). The drawing is painted
+4 (`scale`, `agents/roomlerd/src/indicator/x11.rs:107`). The drawing is painted
 at 1× into a pixmap, scaled up nearest-neighbour, and written in requests the
-server takes (`blit`, `:761`); a click maps back to the 1× layout. Measured:
+server takes (`blit`, `:790`); a click maps back to the 1× layout. Measured:
 KDE at `Xft.dpi` 259 draws at 3× and GNOME at 192 at 2×, the size of the
 companion's own prompt, and **Approve** on the scaled panel granted the
 session. At 1× nothing changes. `ROOMLERD_CONSENT_PANEL_SCALE` overrides the
