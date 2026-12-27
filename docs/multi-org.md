@@ -879,6 +879,14 @@ side now lets go of the other within seconds:
   capture and encoder, and on a portal host without a restore token a second
   request to its person. #5077 took the same cost for an owner that sends
   nothing and told nothing.
+- The owner's next frame ends what it told, and its followers count its quiet
+  from that frame (`Pipeline::on_frame`, `agents/roomlerd/src/media_share.rs:978`,
+  #5081). With the notice gone nothing else keeps them, and the owner still
+  opens its encoder for that frame, 2.9 s at the most measured. Counted from
+  their join, the whole wait read as quiet: a person at the screen who said yes
+  after 30 s would have been asked again, by the capture of a follower that had
+  just left. A frame that ends no notice changes nothing: an owner that captures
+  and sends nothing is let go.
 - A quiet owner is never let go at a read that finds a follower full (#5081).
   Only `fan_out` fills a follower's queue, so a queue still full after 4 s in
   which the owner sent nothing took nothing in that time: that follower is
@@ -961,9 +969,15 @@ side now lets go of the other within seconds:
   (`spawn_follower_chunker`, `agents/roomlerd/src/media_share.rs:2113`, the
   read at `:2136`): before #5081 it drained up to 12 queued frames of the
   pipeline it left onto the same channel as the session's next stream.
-- rc.443's eviction stays as it was: a joiner that finds the owner silent for
-  10 s evicts it. A gated owner beats in its gate, so only the follower's own
-  watch catches it.
+- rc.443's eviction: a joiner that finds the owner silent for 10 s evicts it,
+  as before. Since #5081 the entry leaves the registry before the followers are
+  told, as at the owner's own end. Told first, one of them could ask for the key
+  three times while the closed pipeline still held it, and run a pump of its own
+  beside the next owner's. A gated owner beats in its gate, so only the
+  follower's own watch catches it.
+- The registry's lock is never held while a pipeline's is taken (the order
+  stands at `registry`, `agents/roomlerd/src/media_share.rs:371`): the spill gate
+  takes them the other way round.
 
 #### One pump after a release, and one for viewers who connect together (#5081)
 
@@ -997,13 +1011,20 @@ sequenceDiagram
 
 - **However the owner ends before its first frame**, who joined goes on at once:
   the pump holds the `Pipeline`, and its `Drop` (`:1223`) detaches them, on a
-  return, on its session's end during an open, and on a panic.
+  return, on its session's end during an open, and on a panic. Off Linux a
+  capture opens inline, so there a session that ends during an open lets them go
+  when that open returns.
 - **A capture that was refused is not such an end.** The owner stays, and who
   joined, before the refusal or after it, hears the reason at once (#3260). When
   that owner leaves, one of them opens the capture again and the others join it.
 - **The key never changes under who joined it.** A session falls back to another
   codec before it enters. A 4:4:4 encoder that falls back to 4:2:0 keeps the key,
   which is the profile that was asked for.
+- **A second libvpx viewer waits for the first one's connection.** The owner
+  hands out nothing until its own video channel is open. With the first viewer on
+  a slow relay and the second on the LAN, the second one's picture is black until
+  that channel opens, or for 7 s and the start of a pump of its own. Before, it
+  had its own pump from the start. The FFmpeg pump's second viewer always waited.
 - **A viewer can meet two standstills in a row.** Where the follower that owns the
   next pipeline has a viewer that died in the seconds before the release, the
   healthy viewer gets about 1 s of picture and then waits for a second release,
