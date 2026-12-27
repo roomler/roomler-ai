@@ -306,7 +306,7 @@ impl Server {
             }
         }
         // Root runs it. A root daemon asks the same for root's own account.
-        match self.logind.has_session(self.own, display, by) {
+        match self.logind.has_session(Some(self.own), display, by) {
             Ok(true) => Ok(()),
             Ok(false) => Err(NotOurs::NoSession),
             Err(why) => Err(NotOurs::NotKnown(format!(
@@ -1226,6 +1226,15 @@ mod tests {
         }
     }
 
+    /// The same display, as a root daemon's.
+    fn of_a_root_daemon(display: Display) -> Display {
+        let server = Server {
+            own: 0,
+            ..display.server
+        };
+        Display { server, ..display }
+    }
+
     /// The X display `:number` over TCP alone: a listener on its port that
     /// never answers, and counts who connects.
     struct Tcp {
@@ -1636,7 +1645,7 @@ mod tests {
         let rows: [(&str, Uid, u32, bool, bool); 7] = [
             ("a person's own", |_| Ok(1000), 1000, true, false),
             ("root's, for a person's daemon", |_| Ok(0), 1000, true, true),
-            ("root's, for a root daemon", |_| Ok(0), 0, false, true),
+            ("root's, for a root daemon", |_| Ok(0), 0, true, true),
             ("another number", |_| Ok(1001), 1000, false, false),
             (
                 "another number, for a root daemon",
@@ -1732,6 +1741,57 @@ mod tests {
                 assert_eq!(is_ours, ours, "{whose}, root known {known}");
             }
         }
+    }
+
+    /// #2029 — for a root daemon, root's server is the session's own where
+    /// logind names an active X11 session on that very display, whoever's it is:
+    /// its question is for whoever is at the screen. Without one, or without
+    /// logind's answer, the question goes to the next surface.
+    #[test]
+    fn a_root_daemon_takes_roots_server_with_a_session_on_its_display() {
+        let (connection, _server) = UnixStream::pair().unwrap();
+        let rows: [(&str, &[Session<'_>], Result<(), NotOurs>); 7] = [
+            ("a person's", &[(1000, "x11", "active", ":0")], Ok(())),
+            ("a login screen's", &[(111, "x11", "active", ":0")], Ok(())),
+            ("root's", &[(0, "x11", "active", ":0")], Ok(())),
+            ("none", &[], Err(NotOurs::NoSession)),
+            (
+                "on another display",
+                &[(1000, "x11", "active", ":1")],
+                Err(NotOurs::NoSession),
+            ),
+            (
+                "not on the screen",
+                &[(1000, "x11", "online", ":0")],
+                Err(NotOurs::NoSession),
+            ),
+            (
+                "of another type",
+                &[(1000, "wayland", "active", ":0")],
+                Err(NotOurs::NoSession),
+            ),
+        ];
+        let root_daemon = |logind| Server {
+            own: 0,
+            ..roots(logind)
+        };
+        let by = || Instant::now() + WITHIN;
+        for (whose, sessions, ours) in rows {
+            let server = root_daemon(Logind::with(sessions).0);
+            assert_eq!(server.is_ours(&connection, ":0", by()), ours, "{whose}");
+        }
+        match root_daemon(Logind::none()).is_ours(&connection, ":0", by()) {
+            Err(NotOurs::NotKnown(why)) if why.contains("loginctl is not installed") => {}
+            other => panic!("no logind: {other:?}"),
+        }
+        let socket = Socket::new(Behind::Nobody);
+        let (opened, log) = opened(Display {
+            server: root_daemon(session_on(socket.number + 1)),
+            ..socket.display("x11")
+        });
+        let why = opened.map(|_| ()).unwrap_err();
+        assert!(why.contains("names no active X11 session on it"), "{why}");
+        assert_eq!(log.matches("WARN").count(), 0, "{log}");
     }
 
     /// #2029 — with a server that root runs and no session on its display, or
@@ -2044,8 +2104,9 @@ mod tests {
 
     /// #2029 — a real X server that root runs, as a display manager may run
     /// the session's, takes the panel, as the real logind says that this account
-    /// has an active X11 session on it. CI's X11 step starts both and names the
-    /// display in `ROOMLERD_TEST_X11_ROOTS`.
+    /// has an active X11 session on it, and a root daemon's panel, as somebody
+    /// has one. CI's X11 step starts both and names the display in
+    /// `ROOMLERD_TEST_X11_ROOTS`.
     #[test]
     fn a_real_server_that_root_runs_takes_the_panel() {
         let Ok(display) = std::env::var("ROOMLERD_TEST_X11_ROOTS") else {
@@ -2053,9 +2114,13 @@ mod tests {
             return;
         };
         let onlooker = Onlooker::of(Some(&display));
-        for per_question in [true, false] {
-            let panel =
-                started(desktop("x11", display.clone()), per_question).expect("the panel starts");
+        let ours = || desktop("x11", display.clone());
+        for (daemon, per_question) in [
+            (ours(), true),
+            (ours(), false),
+            (of_a_root_daemon(ours()), true),
+        ] {
+            let panel = started(daemon, per_question).expect("the panel starts");
             assert_eq!(ask(&panel, question("a")), Ok(()));
             assert!(soon(|| onlooker.sees_the_panel()));
             panel.dismiss("a");
@@ -2065,8 +2130,9 @@ mod tests {
     }
 
     /// #2029 — the same server where the real logind names no session of this
-    /// account on it: no session at all, and one of another number. CI's X11
-    /// step names the displays in `ROOMLERD_TEST_X11_NO_SESSION`.
+    /// account on it: one of another number, and no session at all, where a root
+    /// daemon has no panel either. CI's X11 step names the displays, in this
+    /// order, in `ROOMLERD_TEST_X11_NO_SESSION`.
     #[test]
     fn a_real_server_that_root_runs_without_a_session_gets_no_panel() {
         let Ok(displays) = std::env::var("ROOMLERD_TEST_X11_NO_SESSION") else {
@@ -2084,6 +2150,9 @@ mod tests {
             shown.push(display);
         }
         assert_eq!(shown.len(), 2, "{displays:?}");
+        let of_root = of_a_root_daemon(desktop("x11", shown[1].into()));
+        let panel = started(of_root, true).expect("the panel starts");
+        assert_eq!(ask(&panel, question("a")), Err(NotShown::NoPanel));
         println!("x11-real: a server that root runs with no session got no panel");
     }
 

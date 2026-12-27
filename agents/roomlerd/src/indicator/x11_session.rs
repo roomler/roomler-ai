@@ -31,7 +31,7 @@ use crate::one_in_flight::{Asked, OneInFlightPerKey};
 type Loginctl = Arc<dyn Fn(&[&str]) -> Result<String> + Send + Sync>;
 
 /// The reads that run, one for each account and display.
-type Reads = OneInFlightPerKey<(u32, u32), Result<bool, String>>;
+type Reads = OneInFlightPerKey<(Option<u32>, u32), Result<bool, String>>;
 
 /// logind, as the panel asks it.
 pub(super) struct Logind {
@@ -49,9 +49,15 @@ impl Logind {
         }
     }
 
-    /// Whether `uid` has an active X11 session on `display`, or why that is
-    /// not known by `by`. Nothing is asked once that time is over.
-    pub(super) fn has_session(&self, uid: u32, display: &str, by: Instant) -> Result<bool, String> {
+    /// Whether `whose` account, or anyone for `None`, has an active X11 session
+    /// on `display`, or why that is not known by `by`. Nothing is asked once that
+    /// time is over.
+    pub(super) fn has_session(
+        &self,
+        whose: Option<u32>,
+        display: &str,
+        by: Instant,
+    ) -> Result<bool, String> {
         const LATE: &str = "logind did not say in time whose session is on it";
         let Some(number) = number(display) else {
             return Ok(false);
@@ -61,8 +67,8 @@ impl Logind {
             return Err(LATE.into());
         }
         let loginctl = self.loginctl.clone();
-        let read = move || has_session(uid, number, &*loginctl).map_err(|e| format!("{e:#}"));
-        match self.reads.ask_blocking((uid, number), left, read) {
+        let read = move || has_session(whose, number, &*loginctl).map_err(|e| format!("{e:#}"));
+        match self.reads.ask_blocking((whose, number), left, read) {
             Asked::Answer(answer) => answer,
             Asked::Failed(why) => Err(format!("the read of its session ended: {why}")),
             Asked::OutOfTime => Err(LATE.into()),
@@ -76,10 +82,11 @@ fn number(display: &str) -> Option<u32> {
 }
 
 fn has_session(
-    uid: u32,
+    whose: Option<u32>,
     number: u32,
     loginctl: &dyn Fn(&[&str]) -> Result<String>,
 ) -> Result<bool> {
+    let uid = whose.unwrap_or(0);
     let user = loginctl(&["show-user", &uid.to_string()])?;
     let sessions = show_field(&user, "Sessions").unwrap_or_default();
     // One that ended since it was named is none.
@@ -151,6 +158,10 @@ pub(super) mod stand_in {
                             ids.join(" ")
                         ))
                     }
+                    ["list-sessions", "--no-legend"] => Ok(sessions
+                        .iter()
+                        .map(|s| format!("{} {} u{} seat0 tty7 active no -\n", s.1, s.0, s.0))
+                        .collect()),
                     ["show-session", id] => sessions
                         .iter()
                         .find(|s| s.1 == *id)
@@ -179,7 +190,7 @@ mod tests {
 
     /// What logind says of `display` for uid 1000.
     fn asked(logind: &Logind, display: &str, within: Duration) -> Result<bool, String> {
-        logind.has_session(1000, display, Instant::now() + within)
+        logind.has_session(Some(1000), display, Instant::now() + within)
     }
 
     const SOON: Duration = Duration::from_secs(5);
@@ -261,6 +272,58 @@ mod tests {
             let (logind, _) = Logind::with(sessions);
             assert_eq!(asked(&logind, display, SOON), Ok(has), "{whose}");
         }
+    }
+
+    /// Asked for anyone's, it is whoever is at that display: a person of any
+    /// uid, or a login screen. The session counts by its type, its state and
+    /// its display, as an account's does.
+    #[test]
+    fn anyones_session_counts_by_its_type_its_state_and_its_display() {
+        let rows: [(&str, &[Session<'_>], bool); 9] = [
+            ("a person's", &[(1000, "x11", "active", ":0")], true),
+            ("another person's", &[(1001, "x11", "active", ":0")], true),
+            (
+                "the second of two",
+                &[(1000, "x11", "online", ":0"), (1001, "x11", "active", ":0")],
+                true,
+            ),
+            ("no session", &[], false),
+            (
+                "on another display",
+                &[(1000, "x11", "active", ":1")],
+                false,
+            ),
+            (
+                "not on the screen, a login screen beside it",
+                &[(1000, "x11", "online", ":0"), (111, "x11", "active", ":1")],
+                false,
+            ),
+            ("closing", &[(1000, "x11", "closing", ":0")], false),
+            (
+                "of another type",
+                &[(1000, "wayland", "active", ":0")],
+                false,
+            ),
+            ("with no display", &[(1000, "x11", "active", "")], false),
+        ];
+        let anyone = |logind: &Logind| logind.has_session(None, ":0", Instant::now() + SOON);
+        for (whose, sessions, has) in rows {
+            assert_eq!(anyone(&Logind::with(sessions).0), Ok(has), "{whose}");
+        }
+        let greeter = Logind::that(|args| {
+            Ok(match args {
+                ["list-sessions", ..] => "   c1  111 lightdm seat0 1021 greeter tty7 no -\n",
+                ["show-session", "c1"] => {
+                    "Id=c1\nUser=111\nName=lightdm\nVTNr=7\nSeat=seat0\nDisplay=:0\nRemote=no\n\
+                     Service=lightdm-greeter\nType=x11\nClass=greeter\nActive=yes\nState=active\n"
+                }
+                other => anyhow::bail!("unexpected loginctl {other:?}"),
+            }
+            .into())
+        });
+        assert_eq!(anyone(&greeter), Ok(true), "a login screen's");
+        let why = anyone(&Logind::none()).unwrap_err();
+        assert!(why.contains("loginctl is not installed"), "{why}");
     }
 
     /// The session's own `User` is read too, not only the list it is in.
