@@ -51,6 +51,8 @@
 //! - the per-machine package is in the folder;
 //! - its `roomlerd.exe` is of a release whose package takes no folder: then
 //!   somebody copied it there;
+//! - a program or a text of the package in it is open in another program when the
+//!   step reads it, so whose it is cannot be said;
 //! - the folder is a link, lies behind one, or is not on a fixed disk: that is
 //!   decided without following anything, and such an entry is no candidate;
 //! - any of the above could not be read.
@@ -69,15 +71,17 @@
 //! After the commit (`CleanOldFolder` in `wix/main.wxs`, `Execute='commit'`). A
 //! failed update never reaches it, so it leaves the old version whole (#3292).
 //!
-//! Our program never waits long for another program that has a file open: the
-//! step has [`BOUND`], and its launcher a bound of its own that is a little longer
+//! Our program never waits long for another program that has a file open: it asks
+//! for what it reads for [`ASKS_FOR`], and then the file is in use. The step has
+//! [`BOUND`], and its launcher a bound of its own that is a little longer
 //! (`ends::OLD_FOLDER_BOUND` in `roomlerdw`).
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use roomler_node_core::machine_tree::{HeldEntry, HeldPath};
+use roomler_node_core::machine_tree::{HeldEntry, HeldPath, Why};
+use roomler_node_core::no_wait::{self, Deadline, Held};
 
 use crate::install_detect::{Other, took_a_folder};
 
@@ -88,6 +92,10 @@ use crate::install_detect::{Other, took_a_folder};
 /// folder without our programs, which no update looks at again and which starts
 /// nothing.
 pub const BOUND: Duration = Duration::from_secs(60);
+
+/// How long the step asks for the programs it reads while another program has one of
+/// them open, all together. After that each is asked for once.
+const ASKS_FOR: Duration = Duration::from_secs(5);
 
 /// The package's programs, `roomlerd.exe` last: it is what proves the folder.
 const PROGRAMS: [&str; 3] = ["roomlerdw.exe", "roomler.exe", DAEMON];
@@ -136,10 +144,11 @@ pub(crate) struct UserPath {
 pub(crate) trait Machine {
     fn user_path(&self) -> Result<UserPath, String>;
     fn write_user_path(&mut self, path: &UserPath) -> Result<(), String>;
-    /// Does the file carry our publisher's signature?
-    fn signed_by_us(&self, file: &Path) -> bool;
-    /// The version a program states of itself.
-    fn version_of(&self, program: &Path) -> Option<String>;
+    /// Does the file carry our publisher's signature? `Err`: another program has it
+    /// open, so that is not known.
+    fn signed_by_us(&self, file: &Path) -> Result<bool, Held>;
+    /// The version a program states of itself. `Err`: as above.
+    fn version_of(&self, program: &Path) -> Result<Option<String>, Held>;
     /// The programs the account's autostart task runs.
     fn task_runs(&self) -> Result<Vec<String>, String>;
     /// `install_detect::others_in_folder`.
@@ -278,6 +287,15 @@ fn can_be_a_program(entry: &HeldEntry) -> bool {
     !entry.is_dir && (entry.is_link || !entry.is_here || !harmless)
 }
 
+/// The file `name` of the package is open in another program, so the folder has not
+/// proved itself: nothing of it is touched, nor its entry.
+fn in_use(name: &str) -> Look {
+    Look::Leave(format!(
+        "another program has {name} open; its entry in PATH was not moved, so a new window \
+         can still start the old version; the next update looks again"
+    ))
+}
+
 fn look(machine: &impl Machine, held: &HeldPath) -> Look {
     let folder = held.path();
     let listed = match held.entries() {
@@ -291,16 +309,21 @@ fn look(machine: &impl Machine, held: &HeldPath) -> Look {
             .any(|e| !e.is_dir && !e.is_link && e.is_here && e.name.eq_ignore_ascii_case(name))
     };
     let is_one_of = |name: &str, names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(name));
-    let ours: Vec<&'static str> = PROGRAMS
-        .into_iter()
-        .chain([DESKTOP_APP])
-        .filter(|name| has(name) && machine.signed_by_us(&folder.join(name)))
-        .collect();
+    let mut ours: Vec<&'static str> = Vec::new();
+    for name in PROGRAMS.into_iter().chain([DESKTOP_APP]).filter(|n| has(n)) {
+        match machine.signed_by_us(&folder.join(name)) {
+            Ok(true) => ours.push(name),
+            Ok(false) => {}
+            Err(Held) => return in_use(name),
+        }
+    }
     let cli_is_there = listed.iter().any(|e| is_one_of(&e.name, &["roomler.exe"]));
     if !ours.contains(&DAEMON) || (cli_is_there && !ours.contains(&"roomler.exe")) {
         return Look::Leave("its programs do not carry our signature".into());
     }
-    let version = machine.version_of(&folder.join(DAEMON));
+    let Ok(version) = machine.version_of(&folder.join(DAEMON)) else {
+        return in_use(DAEMON);
+    };
     match version.as_deref().and_then(took_a_folder) {
         Some(true) => {}
         Some(false) => {
@@ -332,36 +355,31 @@ fn look(machine: &impl Machine, held: &HeldPath) -> Look {
     let others = listed.iter().any(|e| {
         !is_one_of(&e.name, &LIBRARIES) && !is_one_of(&e.name, &ours) && can_be_a_program(e)
     });
-    let says = |name: &str, words: &str| {
-        let text = held.read_file(name, 1 << 20);
-        matches!(text, Ok(Some(text)) if text.windows(words.len()).any(|w| w == words.as_bytes()))
-    };
-    let texts = TEXTS
-        .into_iter()
-        .filter_map(|(name, words)| (has(name) && says(name, words)).then_some(name));
+    let mut texts = Vec::new();
+    for (name, words) in TEXTS.into_iter().filter(|(name, _)| has(name)) {
+        let says = |text: &[u8]| text.windows(words.len()).any(|w| w == words.as_bytes());
+        match held.read_file(name, 1 << 20) {
+            Ok(Some(text)) if says(&text) => texts.push(name),
+            Err(refused) if matches!(refused.why, Why::Held) => return in_use(name),
+            _ => {}
+        }
+    }
     let libraries = LIBRARIES.into_iter().filter(|name| has(name) && !others);
     let programs = PROGRAMS.into_iter().filter(|name| ours.contains(name));
     Look::Clean {
-        files: texts.chain(libraries).chain(programs).collect(),
+        files: texts.into_iter().chain(libraries).chain(programs).collect(),
         others,
     }
 }
 
 /// Has something the file open, or is it a running program? Then a write to it is
 /// refused (`ERROR_SHARING_VIOLATION`), as it is on one this account may not
-/// change. First the look that never waits (#5132), which says nothing of a running
-/// program.
+/// change. First the look of #5132, which says nothing of a running program. Neither
+/// waits.
 fn held_by_something(file: &Path) -> bool {
-    use std::os::windows::fs::OpenOptionsExt as _;
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-    if crate::held_files::is_held(file) {
-        return true;
-    }
-    std::fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(file)
-        .is_err()
+    use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_WRITE;
+    crate::held_files::is_held(file)
+        || no_wait::open_itself(file, FILE_GENERIC_WRITE, Deadline::one_ask()).is_err()
 }
 
 /// `folder`, held by handle from its drive down, and the folder above it.
@@ -524,7 +542,10 @@ pub fn run() -> String {
         );
         match (own, package) {
             (Some(own), Some(package)) if crate::install_cleanup::same_dir(&own, &package) => {
-                clean_older_folders(&mut live::Live, &own, say);
+                let mut device = live::Live {
+                    until: Deadline::after(ASKS_FOR),
+                };
+                clean_older_folders(&mut device, &own, say);
             }
             _ => say(Said::Line(
                 "not run from this account's per-user package".into(),
@@ -540,7 +561,7 @@ pub fn run() -> String {
 
 /// This device.
 mod live {
-    use super::{Machine, Other, UserPath};
+    use super::{Deadline, Held, Machine, Other, UserPath, no_wait};
     use std::path::Path;
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
@@ -551,7 +572,10 @@ mod live {
         HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
     };
 
-    pub(super) struct Live;
+    pub(super) struct Live {
+        /// Until when it asks for a program that another program has open.
+        pub(super) until: Deadline,
+    }
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -629,19 +653,25 @@ mod live {
             Ok(())
         }
 
-        fn signed_by_us(&self, file: &Path) -> bool {
+        fn signed_by_us(&self, file: &Path) -> Result<bool, Held> {
             use crate::code_signature::{EXPECTED_PUBLISHER, verify_open_publisher};
-            use std::os::windows::fs::OpenOptionsExt as _;
-            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-            std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(file)
-                .is_ok_and(|open| verify_open_publisher(&open, file, EXPECTED_PUBLISHER).is_ok())
+            use no_wait::{For, Twice};
+            use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+            // Open twice for as long as it is read.
+            match no_wait::open_itself(file, FILE_GENERIC_READ, self.until)
+                .and_then(|open| Twice::of(open, For::Read, self.until))
+            {
+                Ok(open) => Ok(verify_open_publisher(&open, file, EXPECTED_PUBLISHER).is_ok()),
+                Err(e) if no_wait::is_held(&e) => Err(Held),
+                Err(_) => Ok(false),
+            }
         }
 
-        fn version_of(&self, program: &Path) -> Option<String> {
-            crate::companion::exe_version(program)
+        fn version_of(&self, program: &Path) -> Result<Option<String>, Held> {
+            match crate::companion::exe_version(program, self.until) {
+                Err(e) if no_wait::is_held(&e) => Err(Held),
+                told => Ok(told.unwrap_or_default()),
+            }
         }
 
         fn task_runs(&self) -> Result<Vec<String>, String> {

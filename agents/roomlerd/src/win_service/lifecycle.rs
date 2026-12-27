@@ -1578,6 +1578,11 @@ mod tests {
         assert!(STOP_WAIT_BOUND >= super::super::STOP_PENDING_WAIT_HINT);
         assert!(STOP_WAIT_BOUND > FIELD_STOP + FIELD_LINGER);
         assert!(MARKED_WAIT_BOUND > STOP_WAIT_BOUND);
+        // The package's own stop before its look at the files gives it as long.
+        let first = include_str!("../../../roomler-msi-ca/src/stop_first.rs");
+        let bound = STOP_WAIT_BOUND.as_secs_f32();
+        let bound = format!("STOP_BOUND: Duration = Duration::from_secs({bound});");
+        assert!(first.contains(&bound), "{bound}");
         // Master waited 5 s: inside the worker's own budget, so it lost by
         // construction to any stop that used most of that budget.
         assert!(Duration::from_secs(5) < supervisor::WORKER_GRACEFUL_STOP_BUDGET);

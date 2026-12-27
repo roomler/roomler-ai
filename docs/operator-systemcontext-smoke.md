@@ -296,7 +296,7 @@ once which entry fails and why (step 6). The service host and the worker read
 it through one function (`agents/roomlerd/src/win_service/supervisor.rs:1006`),
 so they cannot disagree, and a SYSTEM worker never loads a config the check
 refused (`agents/roomlerd/src/app.rs:1984`). `keep-system-context` reads a
-record that fails as no record, so SystemContext off (`machine_tree.rs:2388`).
+record that fails as no record, so SystemContext off (`machine_tree.rs:2615`).
 
 The writers make every file they write (`machine_tree.rs:751`): the config's temp file, its
 `.prev` and the record are new files, given their owner and DACL through their

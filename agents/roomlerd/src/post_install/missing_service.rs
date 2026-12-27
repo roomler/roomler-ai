@@ -49,7 +49,7 @@
 //! ([`RegisterHandle`] is the seam).
 
 use super::{
-    MissingService, ServiceHandle, ServiceLook, ServiceSettle, ServiceVerdict,
+    MissingService, NotDone, ServiceHandle, ServiceLook, ServiceSettle, ServiceVerdict,
     WATCHER_RELAUNCH_ENV, settle_service, watcher_relaunch_wanted,
 };
 use serde::{Deserialize, Serialize};
@@ -80,6 +80,10 @@ const MAX_REGISTERS: u32 = 3;
 
 /// Between two of them: whatever refused the first one gets a moment.
 const REGISTER_PAUSE: Duration = Duration::from_secs(10);
+
+/// How long the watcher goes on asking for a file of ours that another program
+/// has open, all its steps together ([`Patience`]).
+const IN_USE_BUDGET: Duration = Duration::from_secs(300);
 
 /// The service before the install, as the updater read it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,14 +185,71 @@ pub(crate) fn hand_over(cmd: &mut std::process::Command, before: Option<&str>) {
     };
 }
 
+/// The verb that turns SystemContext on, as the record names it.
+pub(super) const ENABLE: &str = "enable-system-context";
+
+/// What is left of [`IN_USE_BUDGET`]: a step that found our file in use was not
+/// made, so it is none of the tries, and it is made again while this lasts.
+pub(super) struct Patience {
+    left: Duration,
+    /// The record has the first such step.
+    said: bool,
+}
+
+impl Patience {
+    pub(super) fn new() -> Self {
+        Self {
+            left: IN_USE_BUDGET,
+            said: false,
+        }
+    }
+
+    /// Whether to make `step` again, a pause later: another program had what it
+    /// needs open (`why`), and it was asked for from `began` on. `step` gets the
+    /// first of these answers and the end of the budget, and in between the record
+    /// is written again (`None`): the step can start a worker, which goes by when
+    /// that was ([`super::failed_lately`]).
+    pub(super) fn again(
+        &mut self,
+        step: &str,
+        why: &str,
+        began: Duration,
+        elapsed: &impl Fn() -> Duration,
+        pause: &impl Fn(Duration),
+        say: &mut impl FnMut(Option<String>),
+    ) -> bool {
+        if self.left.is_zero() {
+            say(Some(format!(
+                "{step}: not asked for any longer after {} s ({why})",
+                IN_USE_BUDGET.as_secs()
+            )));
+            return false;
+        }
+        if !self.said {
+            self.said = true;
+            say(Some(format!("{step}: {why}; it is asked for again")));
+        }
+        pause(REGISTER_PAUSE);
+        self.left = self.left.saturating_sub(elapsed().saturating_sub(began));
+        say(None);
+        true
+    }
+}
+
 /// One try at registering the service, by the child that made it.
 pub(super) struct Tried {
-    /// How the child ended. `Err` is its own error, or that it was ended at its
-    /// budget.
-    pub(super) answer: Result<(), String>,
+    /// How the child ended. `Err` is its own error, that it was ended at its
+    /// budget, or that it was not started.
+    pub(super) answer: Result<(), NotDone>,
     /// What it had said by then: it created the service (`true`), or found one
     /// and rewrote it in place (`false`). `None`: neither.
     pub(super) created: Option<bool>,
+}
+
+/// Why `answer`'s step was not made, when another program had the binary open.
+pub(super) fn in_use(answer: &Result<(), NotDone>) -> Option<&str> {
+    let not = answer.as_ref().err()?;
+    not.in_use.then_some(not.why.as_str())
 }
 
 impl Tried {
@@ -217,7 +278,7 @@ pub(super) trait RegisterHandle: ServiceHandle {
     fn restore_environment(&mut self, entries: &[(String, String)]) -> Result<(), String>;
     /// `<exe> enable-system-context`, bounded: the switch, a restart, and the
     /// product's own record of the mode.
-    fn enable_system_context(&mut self, exe: &Path) -> Result<(), String>;
+    fn enable_system_context(&mut self, exe: &Path) -> Result<(), NotDone>;
 }
 
 /// Why a missing service is not this watcher's to register, if it is not.
@@ -243,7 +304,7 @@ fn not_ours(
 }
 
 /// One step's answer, as the record keeps it.
-pub(super) fn answered(step: &str, answer: &Result<(), String>) -> String {
+pub(super) fn answered(step: &str, answer: &Result<(), impl std::fmt::Display>) -> String {
     match answer {
         Ok(()) => format!("{step}: done"),
         Err(e) => format!("{step}: {e}"),
@@ -279,9 +340,12 @@ pub(super) fn settle_or_register(
         return (settled, None);
     }
     let mut missing = MissingService::default();
-    let mut step = |missing: &mut MissingService, said: String| {
-        tracing::warn!(service = name, step = %said, "post-install: the per-Machine service was missing after the install");
-        missing.steps.push(said);
+    // `None`: nothing new, and the record is written again ([`Patience::again`]).
+    let mut step = |missing: &mut MissingService, said: Option<String>| {
+        if let Some(said) = said {
+            tracing::warn!(service = name, step = %said, "post-install: the per-Machine service was missing after the install");
+            missing.steps.push(said);
+        }
         keep(missing);
     };
 
@@ -289,22 +353,30 @@ pub(super) fn settle_or_register(
         (None, Some(before)) => before,
         (why, _) => {
             let why = why.unwrap_or("nobody read whether it was registered before the install");
-            step(&mut missing, format!("left as it is: {why}"));
+            step(&mut missing, Some(format!("left as it is: {why}")));
             return (settled, Some(missing));
         }
     };
 
-    match register_again(host, &elapsed, &pause, |said| step(&mut missing, said)) {
+    let mut patience = Patience::new();
+    let tries = register_again(host, &mut patience, &elapsed, &pause, |said| {
+        step(&mut missing, said);
+    });
+    match tries {
         Tries::Failed => return (settled, Some(missing)),
         Tries::Registered(exe) => {
             missing.registered = true;
-            keep_what_it_had(host, &exe, ours, |said| step(&mut missing, said));
+            keep_what_it_had(host, &exe, ours, &mut patience, &elapsed, &pause, |said| {
+                step(&mut missing, said);
+            });
         }
         Tries::SomebodyElses(how) => {
             missing.registered = true;
             step(
                 &mut missing,
-                format!("{how}: its Environment and its SystemContext mode are left as they are"),
+                Some(format!(
+                    "{how}: its Environment and its SystemContext mode are left as they are"
+                )),
             );
         }
     }
@@ -323,36 +395,46 @@ enum Tries {
 }
 
 /// Have the installed binary register the service, at most [`MAX_REGISTERS`]
-/// times, and tell its registration from somebody else's.
+/// times, and tell its registration from somebody else's. A binary in use was
+/// not asked, so that is none of them: it is asked again within `patience`.
 fn register_again(
     host: &mut impl RegisterHandle,
+    patience: &mut Patience,
     elapsed: &impl Fn() -> Duration,
     pause: &impl Fn(Duration),
-    mut step: impl FnMut(String),
+    mut step: impl FnMut(Option<String>),
 ) -> Tries {
+    const STEP: &str = "service install --as-service";
     let from = elapsed();
     let mut left = INSTALLER_QUIET_BUDGET;
-    for attempt in 1..=MAX_REGISTERS {
-        if attempt > 1 {
-            pause(REGISTER_PAUSE);
-        }
+    let mut tries = 0;
+    loop {
         if registered_meanwhile(host, &mut left, elapsed, pause, &mut step) {
             let later = elapsed().saturating_sub(from).as_secs();
             return Tries::SomebodyElses(format!("registered by somebody else {later} s later"));
         }
         if let Err(code) = host.may_create() {
-            step(format!(
+            step(Some(format!(
                 "not registered: this watcher's account may not create a service (error {code}); \
                  run `roomlerd service install --as-service` from an elevated shell"
-            ));
+            )));
             return Tries::Failed;
         }
         let Some(exe) = host.installed_exe() else {
-            step("not registered: the installed roomlerd.exe is not there".to_string());
+            step(Some(
+                "not registered: the installed roomlerd.exe is not there".to_string(),
+            ));
             return Tries::Failed;
         };
+        let began = elapsed();
         let tried = host.register(&exe);
-        step(answered("service install --as-service", &tried.answer));
+        if let Some(why) = in_use(&tried.answer) {
+            if patience.again(STEP, why, began, elapsed, pause, &mut step) {
+                continue;
+            }
+            return Tries::Failed;
+        }
+        step(Some(answered(STEP, &tried.answer)));
         // The service itself says whether it is there, not the exit code: a child
         // ended at its budget may have registered it. Where nobody can check, the
         // child's answer counts.
@@ -369,8 +451,12 @@ fn register_again(
                 ),
             };
         }
+        tries += 1;
+        if tries == MAX_REGISTERS {
+            return Tries::Failed;
+        }
+        pause(REGISTER_PAUSE);
     }
-    Tries::Failed
 }
 
 /// Whether the service is registered by now, which is somebody else's doing:
@@ -382,7 +468,7 @@ fn registered_meanwhile(
     left: &mut Duration,
     elapsed: &impl Fn() -> Duration,
     pause: &impl Fn(Duration),
-    step: &mut impl FnMut(String),
+    step: &mut impl FnMut(Option<String>),
 ) -> bool {
     let from = elapsed();
     let had = *left;
@@ -398,20 +484,20 @@ fn registered_meanwhile(
         if !running {
             // Asking takes its milliseconds: that is no wait.
             if waited.as_secs() > 0 {
-                step(format!(
+                step(Some(format!(
                     "waited {} s for Windows Installer",
                     waited.as_secs()
-                ));
+                )));
             }
             return false;
         }
         if left.is_zero() {
             // Said by the try that used the last of it up.
             if !had.is_zero() {
-                step(format!(
+                step(Some(format!(
                     "Windows Installer still ran {} s later; waiting no longer",
                     waited.as_secs()
-                ));
+                )));
             }
             return false;
         }
@@ -424,34 +510,53 @@ fn registered_meanwhile(
 /// restarts the service and leaves the product's record saying ON (a rollback
 /// had written OFF over it). The MSI's own carry leaves the entries the
 /// installer owns to the installer's actions; here nothing runs after this but
-/// that verb, so every entry comes back as the live service had it.
+/// that verb, so every entry comes back as the live service had it. The verb of
+/// a binary in use is asked for again within `patience`; a person's own switch
+/// needs the same binary.
 fn keep_what_it_had(
     host: &mut impl RegisterHandle,
     exe: &Path,
     before: &ServiceBefore,
-    mut step: impl FnMut(String),
+    patience: &mut Patience,
+    elapsed: &impl Fn() -> Duration,
+    pause: &impl Fn(Duration),
+    mut step: impl FnMut(Option<String>),
 ) {
     match before.environment.as_deref() {
         Some([]) => {}
         Some(entries) => {
             let answer = host.restore_environment(entries);
-            step(answered(
+            step(Some(answered(
                 &format!("its Environment put back ({})", names_of(entries)),
                 &answer,
-            ));
+            )));
         }
-        None => step("its Environment before the install is not known: none put back".to_string()),
+        None => step(Some(
+            "its Environment before the install is not known: none put back".to_string(),
+        )),
     }
     match before.system_context {
-        Some(true) => {
+        Some(true) => loop {
+            let began = elapsed();
             let answer = host.enable_system_context(exe);
-            step(answered("enable-system-context", &answer));
-        }
+            match in_use(&answer) {
+                Some(why) if patience.again(ENABLE, why, began, elapsed, pause, &mut step) => {}
+                Some(_) => break,
+                None => {
+                    step(Some(answered(ENABLE, &answer)));
+                    break;
+                }
+            }
+        },
         Some(false) => {}
-        None => step("its SystemContext mode before the install is not known".to_string()),
+        None => step(Some(
+            "its SystemContext mode before the install is not known".to_string(),
+        )),
     }
 }
 
+#[cfg(all(target_os = "windows", test))]
+pub(super) use on_windows::longest_after_the_verdict;
 #[cfg(target_os = "windows")]
 pub(crate) use on_windows::read_before;
 #[cfg(target_os = "windows")]
@@ -459,7 +564,7 @@ pub(super) use on_windows::{Registrar, handed_over, last_switch};
 
 #[cfg(target_os = "windows")]
 mod on_windows {
-    use super::super::rolled_back_mode::{LastSwitch, ModeHandle};
+    use super::super::rolled_back_mode::{LastSwitch, ModeHandle, Recorded};
     use super::super::{ScmService, run_and_read, run_bounded, win32_code};
     use super::*;
     use crate::win_service::system_context_attempt as attempt;
@@ -482,10 +587,13 @@ mod on_windows {
     /// Either child can start the service, and the record is written right before
     /// it. The worker that comes up reads that as moments ago
     /// ([`super::super::failed_lately`]) only while no child has as long as the
-    /// updater's cooldown.
+    /// updater's cooldown, what is asked for a file in use before it included: the
+    /// binary, and the record of the last switch.
     const _: () = {
         let cooldown = crate::updater::STARTUP_UPDATE_COOLDOWN.as_secs();
-        assert!(REGISTER_BUDGET.as_secs() < cooldown && ENABLE_BUDGET.as_secs() < cooldown);
+        let asks = 2 * super::super::HELD_WAIT.as_secs();
+        assert!(REGISTER_BUDGET.as_secs() + asks < cooldown);
+        assert!(ENABLE_BUDGET.as_secs() + asks < cooldown);
     };
 
     /// The per-Machine service as it is now, for the watcher of the install that
@@ -512,20 +620,49 @@ mod on_windows {
         ServiceBefore::new(state, environment)
     }
 
+    /// The longest the watcher works on a service after the verdict on the
+    /// install: one that is missing, or one in the wrong mode, never both.
+    #[cfg(test)]
+    pub(in super::super) fn longest_after_the_verdict() -> Duration {
+        use super::super::{HELD_WAIT, SERVICE_SETTLE_BUDGET};
+        // The last ask begins while something is left, and one more ends it.
+        let in_use = IN_USE_BUDGET + REGISTER_PAUSE + HELD_WAIT * 2;
+        let enable = HELD_WAIT + ENABLE_BUDGET;
+        let both = SERVICE_SETTLE_BUDGET * 2 + INSTALLER_QUIET_BUDGET + in_use + enable;
+        let registers = (HELD_WAIT + REGISTER_BUDGET) * MAX_REGISTERS;
+        let missing = both + registers + REGISTER_PAUSE * (MAX_REGISTERS - 1);
+        // The record of the last switch, when the verdict is known and at the end.
+        let mode = both + HELD_WAIT * 2;
+        missing.max(mode)
+    }
+
     /// The product's record of the last SystemContext switch, as
     /// `keep-system-context` trusts it.
-    pub(in super::super) fn last_switch() -> Option<LastSwitch> {
-        let last = attempt::read_last_private()
-            .inspect_err(|e| {
+    pub(in super::super) fn last_switch() -> Recorded {
+        recorded(attempt::read_last_private())
+    }
+
+    /// What a read of that record says. One that another program has open is
+    /// apart from one that is not there or not to be trusted.
+    pub(super) fn recorded(read: std::io::Result<Option<attempt::Attempt>>) -> Recorded {
+        let last = match read {
+            Ok(last) => last,
+            Err(e) if roomler_node_core::no_wait::is_held(&e) => {
+                tracing::warn!(error = %e, "the record of the last SystemContext switch is in use");
+                return Recorded::InUse;
+            }
+            Err(e) => {
                 tracing::warn!(error = %e, "could not read the record of the last SystemContext switch");
+                None
+            }
+        };
+        Recorded::Is(last.and_then(|last| {
+            let at = chrono::DateTime::parse_from_rfc3339(&last.ts).ok()?;
+            Some(LastSwitch {
+                turned_off: attempt::last_switched_off(&last),
+                at_unix: at.timestamp(),
             })
-            .ok()
-            .flatten()?;
-        let at = chrono::DateTime::parse_from_rfc3339(&last.ts).ok()?;
-        Some(LastSwitch {
-            turned_off: attempt::last_switched_off(&last),
-            at_unix: at.timestamp(),
-        })
+        }))
     }
 
     fn read_state() -> Before {
@@ -613,7 +750,7 @@ mod on_windows {
             environment::put_back(entries).map_err(|e| format!("{e:#}"))
         }
 
-        fn enable_system_context(&mut self, exe: &Path) -> Result<(), String> {
+        fn enable_system_context(&mut self, exe: &Path) -> Result<(), NotDone> {
             run_bounded(exe, &[attempt::ENABLE_COMMAND], ENABLE_BUDGET)
         }
     }
@@ -623,7 +760,7 @@ mod on_windows {
             read_now()
         }
 
-        fn last_switch(&mut self) -> Option<LastSwitch> {
+        fn last_switch(&mut self) -> Recorded {
             last_switch()
         }
     }

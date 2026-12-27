@@ -355,7 +355,7 @@ admitted ends with it, on every pod.** The spec is
 | a remote-control request, and a resume (the device's claim, the viewer's rejoin) | the owner is admitted only while a member of the device's org; an owner who is not one is answered as any non-member is | `owner_admitted`, `crates/modules/remote/src/access.rs:67`; the request, `crates/modules/remote/src/controller.rs:924`; the resume, `:1247` |
 | the owner's consent (`email`, `push`, the email of `prompt_then_email`) | the owner is asked only while a member; otherwise the device's on-host prompt asks. Nothing is sent to an owner who is not a member, and their link answers 404 whatever its state and decides nothing | `consent_route`, `crates/modules/remote/src/access.rs:79`; `crates/modules/fleet/src/consent_consumer.rs:127`; `crates/modules/fleet/src/consent.rs:52` |
 | a tunnel grant that names a person (`UserId`) | the originator's owner matches only while a member of the org whose policies decide, read on each forward | `forward_subject`, `crates/modules/network/src/tunnel.rs:1591` |
-| an overlay rule that names a person (`UserId`) | a node matches through its owner only while the owner is a member of the compile's org | `counted`, `crates/modules/network/src/overlay.rs:3891` |
+| an overlay rule that names a person (`UserId`) | a node matches through its owner only while the owner is a member of the compile's org | `counted`, `crates/modules/network/src/overlay.rs:3912` |
 | a tunnel client, on every path that asks | admitted only while its owner is a member of its org, read at each call | `tunnel_admission::admission`, `crates/modules/network/src/tunnel_admission.rs:91` ([below](#a-tunnel-client-ends-with-its-owners-membership)) |
 
 - **Read where it decides, with no switch.** Each gate reads the membership at its
@@ -802,7 +802,9 @@ parent and `peer-auth\` are closed to every account but SYSTEM and
 Administrators, each through its own handle and on that entry alone, and each
 is then set by the save's own writes as they always set it, or written back as
 it was found (`close_and_keep_aside`,
-`crates/agent-core/src/machine_tree.rs:4990`). One it cannot move stops the save
+`crates/agent-core/src/machine_tree.rs:4990`). The save notes what it has to
+write back before it does, and the next repair or save does what is still noted
+(`crates/agent-core/src/machine_tree/owed.rs`). One it cannot move stops the save
 with every owner and entry as found, and so does the parent or `peer-auth\` when
 it must close and this process may not change its DACL, or any of the three when
 the write that closes it fails; Setup, its seal of `%ProgramData%\roomler`
@@ -813,7 +815,7 @@ owner and DACL, nothing is closed and nothing is kept aside.
 At the same location, `roomlerd re-enroll` and `roomlerd org` load only the
 config file they judged as the machine's, read through the same open file
 (`crates/agent-core/src/config.rs:5511`; `may_load`,
-`crates/agent-core/src/machine_tree.rs:2280`). The as-found rule reads the
+`crates/agent-core/src/machine_tree.rs:2476`). The as-found rule reads the
 file's owner and DACL through that handle, with no repair, and the bytes they
 load come through it too. A config that was not the machine's as found is
 refused, or with `ROOMLERD_MACHINE_TREE_CHECK=0` logged and loaded. A link, a
@@ -884,6 +886,11 @@ another account (it holds an impersonation token) never makes anything there: wh
 account could not name Administrators as the owner, the make is refused rather than
 left to that account, and the site logs its one line.
 
+A file is written under a temporary name and renamed onto its own. Where a write does not
+come to that and cannot delete the file, because another program has it open, the file
+stays, sealed as it was made. A later write in the same folder deletes it, once nobody has
+it open and it is ten minutes old (`crates/agent-core/src/machine_tree/held/left.rs`).
+
 What SYSTEM finds where it writes (the leaf policy):
 
 | Found at the leaf | What happens | What a person or an operator sees |
@@ -913,7 +920,7 @@ The sites on it since P1:
 | The install clean-up's per-Machine arm | `roomler\<segment>` walked below `ProgramData`, then `remove_tree("service-logs")` | `agents/roomlerd/src/install_cleanup.rs:1170` |
 | The install clean-up's per-user arm | the profile the system records for the session account's SID (`ProfileList`), never `C:\Users\<name>`, which can be another account's folder or none; then `AppData\<area>\roomler` walked and `remove_tree(<segment>)` | `agents/roomlerd/src/install_cleanup.rs:1052`, `agents/roomlerd/src/system_context/user_profile.rs:62` |
 | The sweep of the vacated install folder | the folder above it walked from its base, then `remove_file` per product file and `remove_empty_dir` | `agents/roomlerd/src/install_cleanup.rs:351` |
-| #5131 — the service host's removal of a copy that a failed update left in the per-Machine install folder | `base` on the machine's `Program Files`, `open_dir` of the folder in it, the files read with `entries`; then `remove_file_if`, which deletes the file it has opened, and only where that is the one listed, by its file id, and nothing has come to need it since. A link, there or on the way, is never followed | `agents/roomlerd/src/win_service/boot_ops/left_copies.rs:222` |
+| #5131 — the service host's removal of a copy that a failed update left in the per-Machine install folder | `base` on the machine's `Program Files`, `open_dir` of the folder in it, the files read with `entries`; then `remove_file_if`, which deletes the file it has opened, and only where that is the one listed, by its file id, and nothing has come to need it since. A link, there or on the way, is never followed | `agents/roomlerd/src/win_service/boot_ops/left_copies.rs:224` |
 | #3737's readers (`PrivateFolder::open`, the earlier anchor files' deletes) | `HeldPath::below(ProgramData, dir)` | `crates/agent-core/src/machine_tree.rs:2667` |
 | The machine config's key files the daemon writes: a device key (`peer-auth\<tenant>.json`) and the browser keys (`<tenant>.controllers.json`), #3956 | `HeldPath::base(<machine folder>)`, then `open_or_make_dir("peer-auth", Seal::Private)`: opened as it is, or made sealed, with no leaf policy, since the keys folder is FR-94's to repair; then `write_file(.., Seal::Private)`, so each file comes out as that repair leaves it. A link at `peer-auth` leaves the key unwritten, and the hello offers none | `agents/roomlerd/src/peer_auth.rs:1193`, `crates/agent-core/src/machine_tree/held.rs:630` |
 | #5125 — the releases an updater that runs as SYSTEM or an administrator leaves alone (`updates\held-release.json`) | `HeldPath::machine_owned(.., Seal::Readable)` to the machine folder, then `sealed_dir("updates", Seal::Private)` and `write_file(.., Seal::Private)`: SYSTEM and administrators alone read the record, and an older folder is sealed anew at the next write; read with `PrivateFolder::open_under` and `read`, so a record that anybody else can change holds nothing back; removed below the same walk | `agents/roomlerd/src/held_release.rs:531`, `agents/roomlerd/src/held_release.rs:652` |
@@ -941,14 +948,14 @@ write (`held_logs::not_by_path`,
 |---|---|---|
 | The day's log | `append_file("<basename>.<YYYY-MM-DD>")`, tracing-appender's daily name, a new one each UTC day, rolled forward only. A day whose file cannot be opened keeps the day before's, as tracing-appender's roll does | `crates/agent-core/src/logging/held_logs.rs:339`, `crates/agent-core/src/logging/held_logs.rs:404` |
 | The prune, the panic file, stderr's file (#3292, #3438) | `entries` and `remove_file`, by the same name and age rule; `write_file`; `append_file` twice, the cap read from the file itself, never from the folder's listing, which NTFS updates lazily for a file open for writing | `crates/agent-core/src/logging.rs:1196`, `crates/agent-core/src/logging.rs:1248`, `crates/agent-core/src/logging.rs:893` |
-| The daemon's encoder caps cache, install record, wedged MSI log and the updater's markers (`update-attempt`, and `finish-attempt` of #5122) | `write_file`; the cache read with `read_file`; the wedged log's slot before with `rename_file` | `agents/roomlerd/src/encode/caps_cache.rs:319`, `:339`, `agents/roomlerd/src/post_install.rs:309`, `agents/roomlerd/src/post_install.rs:1119`, `agents/roomlerd/src/updater.rs:261` |
+| The daemon's encoder caps cache, install record, wedged MSI log and the updater's markers (`update-attempt`, and `finish-attempt` of #5122) | `write_file`; the cache read with `read_file`; the wedged log's slot before with `rename_file` | `agents/roomlerd/src/encode/caps_cache.rs:320`, `crates/agent-core/src/logging.rs:1152`, `agents/roomlerd/src/post_install.rs:309`, `agents/roomlerd/src/post_install.rs:1119`, `agents/roomlerd/src/updater.rs:261` |
 | `gpu-cross.json` and the rate-class cache beside the caps cache (P3b-2: the rate-class cache), the push record | the caps cache's own write, `write_file` | `agents/roomlerd/src/encode/caps_cache.rs:349`, `agents/roomlerd/src/encode/gpu_cross.rs:805`, `agents/roomlerd/src/encode/fps_class_cache.rs:107`, `agents/roomlerd/src/updater.rs:4877` |
 | The GPU clock pin's marker (P3b-2) | `write_file`, and `remove_file` when the pin ends | `agents/roomlerd/src/gpu_clock.rs:433`, `:452`, `crates/agent-core/src/logging/held_logs.rs:125` |
 
 Every handle a writer keeps open there appends and reads attributes, nothing more: the
 one `append_file` gives holds `DELETE`, for what it finds at the name and deletes, so it
 is opened again by its own handle without it (`ReOpenFile`,
-`crates/agent-core/src/logging/held_logs.rs:212`). While a handle with `DELETE` is open,
+`Twice::for_appending`, `crates/no-wait/src/lib.rs:434`). While a handle with `DELETE` is open,
 a reader that does not share deletion (PowerShell's `Get-Content`, `type`) cannot open
 the file, and a day's log is open all day. A hold that is refused (a link above
 `service-logs`) takes #3073's per-profile fallback, the reason the first line logged; what

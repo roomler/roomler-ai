@@ -247,10 +247,10 @@ fn main() {
                     state.first_run_done,
                 ));
             }
-            // Phase 3 — watch the shared consent dir; when the agent drops a new
-            // `.pending` marker (a remote session awaiting approval), surface the
-            // window so the operator sees the Approve/Deny modal the SPA renders
-            // from `cmd_get_pending_consents`.
+            // #5339 — on a Mac: an app opened for a question is not opened again.
+            relaunch::at_start(app.handle(), first_run::for_a_prompt(&launch, &action));
+            // The prompt and the banner come up from this loop: it asks the
+            // daemon who waits for an answer and who sees the screen.
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(consent_watch_loop(handle));
             Ok(())
@@ -278,14 +278,14 @@ fn show_main_window<R: Runtime>(app: &AppHandle<R>, decision: first_run::SecondL
     };
     first_run::open_window(
         decision,
-        // The name is whitelisted to ascii-alphanumeric by the parser before
-        // it goes near eval; the router maps anything unknown to Overview.
+        // The parser lets ASCII letters and digits alone near this eval.
         |view| {
             let _ = window.eval(format!("window.location.hash = '#/{view}'"));
         },
         || {
             let _ = window.show();
             let _ = window.set_focus();
+            relaunch::opened_by_the_person(app); // #5339
         },
     );
 }
@@ -550,6 +550,10 @@ fn wants_banner(live: &[roomler_localapi::RcSessionInfo]) -> bool {
 // #5204 — here and not above: the docs point at lines of this file.
 #[cfg(any(windows, test))]
 mod service_state;
+// #5339 — and here.
+mod relaunch;
+#[cfg(test)]
+mod relaunch_tests;
 
 #[cfg(test)]
 mod tests {

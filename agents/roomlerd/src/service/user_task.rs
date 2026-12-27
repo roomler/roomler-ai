@@ -178,6 +178,24 @@ pub(crate) fn own_autostart(lib: &impl Library, sid: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// #5330 — is no legacy task the account `sid`'s, where [`own_autostart`] found
+/// none? A question that could not be asked reads as "not its own" there. The step
+/// that takes an older folder away deletes what no task runs, so for it that is no
+/// answer but an error. `whose` asks for a task's principal.
+pub(crate) fn none_is_own(
+    whose: impl Fn(&str) -> std::io::Result<Option<String>>,
+    sid: &str,
+) -> Result<()> {
+    for name in LEGACY {
+        let of = whose(name).context("asking whose a task is")?;
+        anyhow::ensure!(
+            !of.is_some_and(|p| same_account(&p, sid)),
+            "a task of this account was not found at first"
+        );
+    }
+    Ok(())
+}
+
 /// FR-150 P1a — does `service stop --for-upgrade`, the per-user MSI's
 /// `StopOldDaemon`, find nothing to stop for the account `sid`? Yes when no
 /// daemon of its config holds a stop event this process can see
@@ -532,6 +550,10 @@ pub(crate) fn listed_names(listing: &str) -> Vec<String> {
         .collect()
 }
 
+/// How often, and how many times, the launcher check is looked at for its answer.
+pub(crate) const LAUNCHER_CHECK_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+pub(crate) const LAUNCHER_CHECK_LOOKS: u32 = 20;
+
 /// A task library in memory, for the tests here and the per-user clean-up's
 /// (`install_cleanup.rs`).
 #[cfg(test)]
@@ -785,6 +807,27 @@ mod tests {
             assert_eq!(commands(&text), want);
         }
         assert!(commands("<Task><Command>C:\\open").is_empty());
+    }
+
+    /// #5330 — "no task of this account" is an answer only where each question was asked.
+    #[test]
+    fn a_task_that_could_not_be_asked_about_is_not_no_task() {
+        let says = |answer: fn(&str) -> std::io::Result<Option<String>>| {
+            none_is_own(answer, A).map_err(|e| format!("{e:#}"))
+        };
+        assert_eq!(says(|_| Ok(None)), Ok(()));
+        assert_eq!(says(|_| Ok(Some(B.into()))), Ok(()));
+        // The second name counts as the first does.
+        let refused = says(|name| match name {
+            RETIRED => Err(std::io::Error::other("schtasks was not run")),
+            _ => Ok(None),
+        });
+        assert_eq!(
+            refused,
+            Err("asking whose a task is: schtasks was not run".into())
+        );
+        let found = says(|name| Ok((name == RETIRED).then(|| A.to_lowercase())));
+        assert!(found.is_err_and(|e| e.contains("not found at first")));
     }
 
     /// FR-150 P1a's registration, with no config (no start task).

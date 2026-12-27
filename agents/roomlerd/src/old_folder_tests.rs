@@ -45,20 +45,28 @@ impl Machine for Device {
         Ok(())
     }
     /// Ours is what is written as ours, but for the files listed.
-    fn signed_by_us(&self, file: &Path) -> bool {
-        !self.unsigned.iter().any(|f| f == file)
-            && std::fs::read(file).is_ok_and(|bytes| bytes.starts_with(b"MZ ours"))
+    fn signed_by_us(&self, file: &Path) -> Result<bool, Held> {
+        let listed = self.unsigned.iter().any(|f| f == file);
+        Ok(!listed && read(file)?.is_some_and(|text| text.starts_with("MZ ours")))
     }
     /// What stands behind that is the version, and a program can have none.
-    fn version_of(&self, program: &Path) -> Option<String> {
-        let text = std::fs::read_to_string(program).ok()?;
-        Some(text.strip_prefix("MZ ours ")?.to_string())
+    fn version_of(&self, program: &Path) -> Result<Option<String>, Held> {
+        let version = |text: String| Some(text.strip_prefix("MZ ours ")?.to_string());
+        Ok(read(program)?.and_then(version))
     }
     fn task_runs(&self) -> Result<Vec<String>, String> {
         self.task.clone()
     }
     fn others_in(&self, _: &Path) -> Result<Option<Other>, &'static str> {
         self.others
+    }
+}
+
+/// A file's text, asked for as the device itself asks.
+fn read(file: &Path) -> Result<Option<String>, Held> {
+    match no_wait::read_to_string(file, Deadline::for_a_start()) {
+        Err(e) if no_wait::is_held(&e) => Err(Held),
+        text => Ok(text.ok()),
     }
 }
 
@@ -653,29 +661,35 @@ fn cut_short(name: &str, level: u32) -> (Duration, String, Vec<String>, Vec<Stri
 }
 
 /// Our program never waits long for another program that has a file open: the step
-/// ends at its bound, with its line. Where its programs could not be read, the folder
-/// has not proved itself and nothing goes. Where the step was at the files already,
-/// the entry is behind the new one, and `roomlerd.exe` is there to prove the folder
-/// to the next update.
+/// ends well before its bound, with its line. Where a program or a text of the package
+/// could not be read, the folder has not proved itself and nothing goes. Where the
+/// step was at the files already, the entry is behind the new one, and `roomlerd.exe`
+/// is there to prove the folder to the next update.
 #[test]
-fn a_file_open_elsewhere_costs_the_bound_and_no_more() {
-    let short = "not done within 2 s";
-    let again = "the next update looks again";
-    let (took, line, left, written) = cut_short("roomlerd.exe", Busy::READ);
-    assert!(took < Duration::from_secs(5), "{took:?}");
-    assert!(line.contains(short) && line.ends_with(again), "{line}");
-    assert!(line.contains("Стара Roomler"), "{line}");
-    assert!(
-        line.contains("its entry in PATH was not moved, so a new window can still start"),
-        "{line}"
-    );
-    assert_eq!((left.len(), written.len()), (PACKAGE.len(), 0), "{line}");
+fn a_file_open_elsewhere_ends_the_look_and_not_the_step() {
+    for name in ["roomlerd.exe", "roomlerdw.exe", "README.txt"] {
+        let (took, line, left, written) = cut_short(name, Busy::READ);
+        assert!(took < Duration::from_secs(2), "{name}: {took:?}");
+        assert!(line.contains("Стара Roomler"), "{line}");
+        assert!(
+            line.ends_with(&format!(
+                "another program has {name} open; its entry in PATH was not moved, so a new \
+                 window can still start the old version; the next update looks again"
+            )),
+            "{line}"
+        );
+        assert_eq!((left.len(), written.len()), (PACKAGE.len(), 0), "{line}");
+    }
 
     let (took, line, left, written) = cut_short("msvcp140.dll", Busy::DELETED);
-    assert!(took < Duration::from_secs(5), "{took:?}");
-    assert!(line.contains(short) && line.ends_with(again), "{line}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(line.contains("3 of 9 files deleted"), "{line}");
     assert!(
-        line.contains("its entry is behind the new one in PATH"),
+        line.contains("msvcp140.dll is open in another program"),
+        "{line}"
+    );
+    assert!(
+        line.ends_with("its entry is behind the new one in PATH"),
         "{line}"
     );
     assert!(left.iter().any(|name| name == DAEMON), "{left:?}");
@@ -691,6 +705,68 @@ fn a_file_open_elsewhere_costs_the_bound_and_no_more() {
         "{line}"
     );
     assert_eq!((left.len(), written.len()), (PACKAGE.len(), 1), "{line}");
+}
+
+/// The device's own reads do not wait either, and say so: a file that is in use is
+/// neither unsigned nor without a version.
+#[test]
+fn a_program_in_use_is_told_from_one_that_is_not_ours() {
+    use roomler_node_core::no_wait::test_support::{Holder, Kind, done_beside};
+    type Told = (Result<bool, Held>, Result<Option<String>, Held>, bool);
+    fn ask(file: &Path) -> Told {
+        let device = live::Live {
+            until: Deadline::for_a_start(),
+        };
+        let told = (device.signed_by_us(file), device.version_of(file));
+        (told.0, told.1, held_by_something(file))
+    }
+    for kind in Kind::STOP_A_READ {
+        let (_guard, folder) = temp();
+        let file = folder.join(DAEMON);
+        std::fs::write(&file, "MZ nobody's").unwrap();
+        let holder = Holder::of(&file, kind);
+        let later = Duration::from_secs(5);
+        let held = file.clone();
+        let told = done_beside(Some(&holder), later, move || ask(&held));
+        assert_eq!(told, Some((Err(Held), Err(Held), true)), "{kind:?}");
+        drop(holder);
+        assert_eq!(ask(&file), (Ok(false), Ok(None), false), "{kind:?}");
+        // Any other refusal is not "in use".
+        std::fs::remove_file(&file).unwrap();
+        let gone = ask(&file);
+        assert_eq!((gone.0, gone.1), (Ok(false), Ok(None)), "{kind:?}");
+    }
+}
+
+/// A step that does not end is left at its bound, with a line that says where it was
+/// and where the entry is.
+#[test]
+fn a_step_that_does_not_end_is_left_at_its_bound() {
+    let left = |at_the_files: bool| {
+        let started = Instant::now();
+        let lines = within(Duration::from_secs(1), move |say| {
+            say(Said::Line("before".into()));
+            say(Said::At("one".into()));
+            if at_the_files {
+                say(Said::Behind);
+            }
+            std::thread::sleep(Duration::from_secs(600));
+        });
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[1].starts_with("one: not done within 1 s"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].ends_with("the next update looks again"),
+            "{lines:?}"
+        );
+        lines[1].clone()
+    };
+    let still = "its entry in PATH was not moved, so a new window can still start the old version";
+    assert!(left(false).contains(still));
+    assert!(left(true).contains("its entry is behind the new one in PATH"));
 }
 
 /// The step ends by itself: its lines, all of them, and at once.

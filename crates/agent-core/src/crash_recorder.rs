@@ -672,6 +672,13 @@ fn scan_held(dir: &Path) -> Vec<(Sidecar, AgentCrashPayload)> {
             return out;
         }
     };
+    let pass = match held.for_one_pass() {
+        Ok(pass) => pass,
+        Err(refused) => {
+            tracing::warn!(%refused, "crash_recorder: the crashes folder could not be read");
+            return out;
+        }
+    };
     for entry in entries {
         if entry.is_dir || !entry.name.ends_with(".json") {
             continue;
@@ -681,7 +688,7 @@ fn scan_held(dir: &Path) -> Vec<(Sidecar, AgentCrashPayload)> {
             tracing::warn!(file = %path.display(), bytes = entry.len, "crash_recorder: skipping oversized sidecar");
             continue;
         }
-        let bytes = match held.read_file(&entry.name, MAX_PAYLOAD_BYTES as u64) {
+        let bytes = match pass.read_file(&entry.name, MAX_PAYLOAD_BYTES as u64) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => continue,
             Err(refused) => {
@@ -942,7 +949,9 @@ pub fn sweep_settled(profiles: &[PathBuf]) -> Swept {
     let mut swept = Swept::default();
     let program_data = crate::appdirs::machine_program_data();
     let machine = crate::appdirs::machine_global_dir();
-    let crashes = match HeldPath::below(&program_data, &machine.join("crashes")) {
+    // One deadline for the folder, every ledger and every record.
+    let until = crate::no_wait::Deadline::for_a_start();
+    let crashes = match HeldPath::below_until(&program_data, &machine.join("crashes"), until) {
         Ok(Some(held)) => held,
         Ok(None) => return swept,
         Err(refused) => {
@@ -994,13 +1003,14 @@ pub fn sweep_settled(profiles: &[PathBuf]) -> Swept {
         }
     };
     // A SystemContext worker's, in the machine folder.
-    read(HeldPath::below(
+    read(HeldPath::below_until(
         &program_data,
         &machine.join("service-logs"),
+        until,
     ));
     // Each profile's, in either tree its account's processes may use.
     for profile in profiles {
-        match HeldPath::base(profile) {
+        match HeldPath::base_until(profile, until) {
             Ok(base) => {
                 for segment in [crate::appdirs::NEW_APP, crate::appdirs::OLD_APP] {
                     read(base.walk(&[
@@ -1455,7 +1465,7 @@ fn read_log_tail(n: usize) -> String {
 /// stderr need not be UTF-8 (a driver's localized text), and one such byte must not
 /// hide what came after it.
 fn read_tail_of(path: &Path, n: usize) -> String {
-    let Ok(mut file) = fs::File::open(path) else {
+    let Ok(mut file) = crate::logging::open_to_read(path) else {
         return String::new();
     };
     let from = file
@@ -1613,6 +1623,22 @@ mod tests {
         assert_eq!(read_tail_of(&log, 200), "");
 
         assert_eq!(read_tail_of(&dir.path().join("absent"), 200), "");
+    }
+
+    /// A log that another program has open gives no lines, and is not waited for.
+    #[cfg(windows)]
+    #[test]
+    fn a_log_in_use_gives_no_lines() {
+        use crate::no_wait::test_support::{Holder, Kind, done_beside};
+        for kind in Kind::STOP_A_READ {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("t.log");
+            fs::write(&log, "a line\n").unwrap();
+            let holder = Holder::of(&log, kind);
+            let later = std::time::Duration::from_secs(3);
+            let said = done_beside(Some(&holder), later, move || read_tail_of(&log, 200));
+            assert_eq!(said.as_deref(), Some(""), "{kind:?}");
+        }
     }
 
     // ─── scrub: Bearer ─────────────────────────────────────────────────────

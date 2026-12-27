@@ -533,15 +533,15 @@ function Update-Busy([string]$label, [string]$msi, [string]$file, [int]$most, [i
 }
 # Where the step reads it, for its signature. Then the same, with the step suspended. Then
 # where it looks whether the files are in use.
-Update-Busy 'old-4-read' $kept[0] 'roomlerd.exe' 80
+Update-Busy 'old-4-read' $kept[0] 'roomlerd.exe' 50
 Test-Kept 'old-4-read' $before -Unread
-if ($script:said -notlike "*$f\: not done within 60 s*its entry in PATH was not moved, so a new window can still start the old version*") { Add-Wrong 'old-4-read: the line in the log does not say that the entry was left' }
+if ($script:said -notlike "*$f\ is left as it is: another program has roomlerd.exe open; its entry in PATH was not moved, so a new window can still start the old version*") { Add-Wrong 'old-4-read: the line in the log does not say that the entry was left' }
 Update-Busy 'old-4-stuck' $kept[1] 'roomlerd.exe' 110 -Suspended
 Test-Kept 'old-4-stuck' $before -Unread
 Update-Busy 'old-4-delete' $kept[2] 'wintun.dll' 80
 Test-Kept 'old-4-delete' $before
 # Where it deletes, half way through. A new window starts the new version all the same.
-Update-Busy 'old-4-half' $kept[3] 'msvcp140.dll' 80 -Level 3
+Update-Busy 'old-4-half' $kept[3] 'msvcp140.dll' 50 -Level 3
 $left = Get-Files $f
 Write-Host "old-4-half: PATH, ours: $((Get-OurEntries) -join ';'); $f holds $($left -join ', ')"
 if ($left -notcontains 'roomlerd.exe' -or $left -contains 'wintun.dll') { Add-Wrong "old-4-half: want the folder half empty, and roomlerd.exe there to prove it: $($left -join ', ')" }

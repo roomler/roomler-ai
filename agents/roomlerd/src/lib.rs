@@ -301,6 +301,7 @@ pub mod session_carrier;
 /// controller and no significant change on the screen for `idle_secs` ends
 /// the session.
 pub mod session_idle;
+pub mod session_notices;
 /// FR-101 P2b — the session policy for clipboard, files and audio, the
 /// device's half: the owner's floor, and the masking every grant goes through.
 pub mod session_policy;
@@ -713,6 +714,9 @@ pub mod daemon_error;
 /// FR-133 P2c — the viewer's sentences, the CLI and LocalAPI output, `--help`.
 #[cfg(test)]
 mod daemon_text_tests;
+/// #5364 — a stop does not wait for a lookup that the system's resolver does not answer.
+#[cfg(all(test, feature = "overlay-l3", target_os = "linux"))]
+mod dns_check_stop_tests;
 /// FR-151 — the Mac's root update helper waits for live work: the pure
 /// decision its macOS arm (`updater::run_update_helper`) runs.
 pub mod helper_gate;

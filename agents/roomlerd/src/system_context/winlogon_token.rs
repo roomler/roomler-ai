@@ -58,6 +58,7 @@
 #![cfg(target_os = "windows")]
 
 use anyhow::{Context, Result, anyhow, bail};
+use roomler_node_core::no_wait::{self, Deadline};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 
@@ -402,15 +403,23 @@ pub fn open_winlogon_primary_token(pid: u32, target_session: u32) -> Result<Owne
 /// as `S-1-5-18` (SYSTEM) but in `target_session`'s window-station +
 /// desktop hierarchy.
 ///
-/// `cmdline` is the full command line the OS passes verbatim — by
-/// convention, `"<exe-path>" arg1 arg2`. Quoting is the caller's
-/// responsibility (use [`build_cmdline`] for the safe path).
+/// The command line is [`build_cmdline`]'s of `exe` and `args`: the program
+/// it names is the one kept open across the start ([`no_wait::keep`]).
+///
+/// An error that [`no_wait::comes_from_held`]: another program has `exe` open
+/// and has not let go by `until`. Nothing was started, and nothing failed.
 ///
 /// Returns a [`ChildHandle`] that closes both process and thread
 /// handles on drop. Caller waits via `WaitForSingleObject` on
 /// [`ChildHandle::process_handle`] then drops.
-pub fn spawn_system_in_session(token: &OwnedToken, cmdline: &str) -> Result<ChildHandle> {
-    let mut wide: Vec<u16> = OsStr::new(cmdline).encode_wide().collect();
+pub fn spawn_system_in_session(
+    token: &OwnedToken,
+    exe: &std::path::Path,
+    args: &[impl AsRef<str>],
+    until: Deadline,
+) -> Result<ChildHandle> {
+    let cmdline = build_cmdline(exe, args);
+    let mut wide: Vec<u16> = OsStr::new(&cmdline).encode_wide().collect();
     wide.push(0);
 
     // SAFETY: zeroing a POD-style FFI struct is the canonical init.
@@ -421,6 +430,8 @@ pub fn spawn_system_in_session(token: &OwnedToken, cmdline: &str) -> Result<Chil
 
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
+    let _kept = no_wait::keep(exe, no_wait::Use::Start, until)
+        .with_context(|| format!("{} was not started", exe.display()))?;
     // SAFETY: `token.raw()` is a valid primary token; `wide` outlives
     // the call (until `pi` is populated, then we never touch it
     // again); pointers we pass as null are documented-OK.
@@ -542,9 +553,8 @@ pub fn spawn_worker_as_system(
     };
     let token = open_winlogon_primary_token(winlogon_pid, session_id)
         .context("opening winlogon's primary token")?;
-    let cmdline = build_cmdline(exe, args);
-    let child =
-        spawn_system_in_session(&token, &cmdline).context("spawning SYSTEM-in-session worker")?;
+    let child = spawn_system_in_session(&token, exe, args, Deadline::for_a_start())
+        .context("spawning SYSTEM-in-session worker")?;
     Ok(Some(child))
 }
 

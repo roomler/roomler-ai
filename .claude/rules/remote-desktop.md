@@ -93,6 +93,12 @@ Three that must not be re-learned the hard way:
 - ⚠️ **A gate applies at every entry point, or it is a courtesy.** The cell denylist was probe-only until 0.4.90, and a session opened a denied cell the hello never advertised.
 - ⚠️ **A probe proves an OPEN; only a SESSION proves a CELL.**
 
+### A notice belongs to the session that sees the picture (#5337, #5345)
+
+- Sessions of one profile share a pump. What its capture finds out goes to every session on the pipeline, through `Pipeline::opened`, `tell_waiting`, `tell_unavailable` and `session_notices` (`docs/multi-org.md` §6.2). A pump that tells only its own session leaves the others without a word.
+- ⚠️ Never keep the answer on how far the input reaches for who joins later: a permission granted or lost since makes it untrue, and the page keeps a warning until it is closed. Ask again, at the joiner's first picture (while the capture is opened again the input route is gone). A page that is loaded again shares its own old session's pump for 25 to 30 s: it is left to its own open (`may_be_its_owner_again`).
+- ⚠️ An `asking` mark is set and ended under the pipeline's lock, and nothing under that lock waits, sends or asks the desktop. Set after the lock, it can outlive the first picture, and the "Being viewed" banner stays away while somebody watches.
+
 ### Input: typed text never attaches per frame (#3047)
 
 `KeyText` reads the target's CapsLock through `AttachThreadInput`, and that call resets the target's key state.
@@ -176,6 +182,13 @@ An injector without permission is dropped and opened again, so a first event bef
   - Without an answer in time, the brief's kind stands.
   - Later, only a NEWER read of the seat changes the kind.
 - ⚠️ `has_permission()` must stay true for any backend that works: this retry drops whatever reports false.
+
+### A daemon at rest starts no X server (#2029)
+
+On GNOME Wayland the first client that connects to `DISPLAY` starts an Xwayland, and GNOME's own programs then hold it until the person signs out. One read that lets go at once is enough.
+
+- ⚠️ Before the daemon connects to X on its own account (no question, no session), it asks `xwayland::connect_starts_none`, or `is_xwayland` where an Xwayland is of no use (`docs/linux-capture.md` §1.4). `scrap::Display` is an X11 client on Linux too.
+- ⚠️ "Not Wayland" is not "X11": logind has no type for a session in the background, and taken for X11 it lets a read start an Xwayland at a user switch.
 
 ### The virtual desktop's X server exit (#3671, #3918)
 
