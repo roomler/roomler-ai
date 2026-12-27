@@ -3180,6 +3180,19 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+      # #5348 — what the job "windows-two-accounts" below runs on: the per-user MSI of the
+      # FR-133 step and the two helper files of this job. A CI build, unsigned: never ship it.
+      - name: Hand the per-user MSI to the two-accounts job (#5348)
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-smoke-two-accounts${{ github.run_attempt != '1' && format('-attempt-{0}', github.run_attempt) || '' }}
+          path: |
+            ${{ runner.temp }}/fr133/branch-*-peruser.msi
+            ${{ runner.temp }}/pm-cells.ps1
+            ${{ runner.temp }}/installer-run.ps1
+          if-no-files-found: error
+          retention-days: 7
+
       - name: "A standard user's per-user install is that account's to see and to remove (#3331)"
         timeout-minutes: 10
         shell: pwsh
@@ -3412,6 +3425,45 @@ jobs:
         with:
           name: held-file-logs${{ github.run_attempt != '1' && format('-attempt-{0}', github.run_attempt) || '' }}
           path: ${{ runner.temp }}/msi-logs/
+          retention-days: 7
+
+  # #5348 — the per-user package on more than one account, and over an older version of the
+  # same account that is still registered. A job of its own because the main job is near its
+  # limit.
+  windows-two-accounts:
+    name: Two accounts, one per-user package (windows-latest)
+    needs: windows-msi-install-uninstall
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-smoke-two-accounts*
+          merge-multiple: true
+          path: ${{ runner.temp }}/two
+      - name: Put the main job's helpers in place, and opt out of the live update channel
+        shell: pwsh
+        run: |
+          $from = Join-Path $env:RUNNER_TEMP 'two'
+          New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'msi-logs') -Force | Out-Null
+          foreach ($item in 'fr133', 'pm-cells.ps1', 'installer-run.ps1') { Move-Item -LiteralPath (Join-Path $from $item) -Destination (Join-Path $env:RUNNER_TEMP $item) }
+          'PM_CELLS=' + (Join-Path $env:RUNNER_TEMP 'pm-cells.ps1') | Out-File -FilePath $env:GITHUB_ENV -Append
+          'INSTALLER_RUN=' + (Join-Path $env:RUNNER_TEMP 'installer-run.ps1') | Out-File -FilePath $env:GITHUB_ENV -Append
+          [Environment]::SetEnvironmentVariable('ROOMLERD_AUTO_UPDATE', '0', 'Machine')
+      - name: "An account's uninstall takes its own per-user package whole (#5348)"
+        timeout-minutes: 35
+        shell: pwsh
+        run: ./scripts/installer-smoke/two-accounts.ps1
+      - name: Upload the two-accounts evidence
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: two-accounts-logs${{ github.run_attempt != '1' && format('-attempt-{0}', github.run_attempt) || '' }}
+          path: ${{ runner.temp }}/msi-logs/
+          if-no-files-found: ignore
           retention-days: 7
 
   # macOS had NO installer coverage at all until rc.454, and the platform
