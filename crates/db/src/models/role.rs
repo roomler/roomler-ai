@@ -272,9 +272,8 @@ impl Role {
 /// reconcile that closes it is the contract being honoured, not a migration.
 #[derive(Debug, Clone, Copy)]
 pub struct ManagedRole {
-    /// Stored lowercase. `TenantDao::get_role_by_name` resolves the default
-    /// role for every invite by this string, so renaming one orphans the
-    /// invite path rather than renaming anything.
+    /// Stored lowercase. The reconcile finds a row's definition by it, so a
+    /// managed row keeps it: `RoleDao::update` refuses a rename.
     pub name: &'static str,
     pub description: &'static str,
     pub color: Option<u32>,
@@ -359,6 +358,25 @@ impl ManagedRole {
     /// The reconcile leaves both alone and says so.
     pub fn by_name(name: &str) -> Option<&'static ManagedRole> {
         MANAGED_ROLES.iter().find(|r| r.name == name)
+    }
+
+    /// Whether a stored managed row with these flags can be the one seeded
+    /// from this definition.
+    ///
+    /// ⚠️ A name is a label and does not say which definition a row was seeded
+    /// from. The three flags do: they are written at the seeding and by no
+    /// route, and have had these values since the first seed, so a row whose
+    /// flags disagree with its name is not this role. No
+    /// other definition shares `owner`'s flags, or the default role's.
+    pub fn seeded_flags_match(
+        &self,
+        is_default: bool,
+        is_mentionable: bool,
+        is_hoisted: bool,
+    ) -> bool {
+        self.is_default == is_default
+            && self.is_mentionable == is_mentionable
+            && self.is_hoisted == is_hoisted
     }
 }
 
@@ -536,11 +554,10 @@ mod tests {
     }
 
     #[test]
-    fn the_role_the_invite_path_resolves_by_name_exists_and_is_the_default() {
-        // Both invite paths (`invite::accept`, `auth::register_with_invite`)
-        // do `get_role_by_name(tid, "member")` and `.unwrap()` its id when the
-        // invite names no role. Renaming the row breaks joining an org, and
-        // the break is a 500 on someone else's signup.
+    fn the_default_role_an_invite_falls_back_to_is_member_and_the_only_one() {
+        // Every invite that names no role gives `TenantDao::default_role`,
+        // the managed row with `is_default`. None would break joining an org;
+        // two would make the grant a matter of which row is read first.
         let member = ManagedRole::by_name("member").expect("no `member` role to seed invites with");
         assert!(member.is_default);
         assert_eq!(
@@ -548,6 +565,22 @@ mod tests {
             1,
             "exactly one managed role may be the default"
         );
+    }
+
+    #[test]
+    fn no_other_definition_has_the_owners_flags_or_the_defaults() {
+        // The flags tell these two from every other definition.
+        for name in ["owner", "member"] {
+            let def = ManagedRole::by_name(name).unwrap();
+            for r in MANAGED_ROLES {
+                assert_eq!(
+                    def.seeded_flags_match(r.is_default, r.is_mentionable, r.is_hoisted),
+                    r.name == name,
+                    "a row seeded as `{}` against the definition of `{name}`",
+                    r.name
+                );
+            }
+        }
     }
 
     #[test]
