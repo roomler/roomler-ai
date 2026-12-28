@@ -56,7 +56,7 @@ function world({ file = 'agents/roomlerd/src/peer.rs' } = {}) {
     if (a[0] === 'workflow') { w.dispatched.push(a[2]); run(a[2], { event: 'workflow_dispatch', headBranch: arg('--ref'), headSha: git('ls-remote', 'origin', `refs/heads/${arg('--ref')}`).split('\t')[0], createdAt: '2026-01-02T00:00:00Z', updatedAt: '2026-01-02T00:20:00Z' }); return out(''); }
     if (a[0] === 'api' && a[1].includes('/artifacts')) return out(JSON.stringify({ artifacts: [{ name: 'windows-msi', digest: w.artifact || 'one', expired: false }] }));
     if (a[0] === 'api') return out(JSON.stringify([w.prs]));
-    if (a[0] === 'run' && a[1] === 'download') { fs.writeFileSync(path.join(arg('-D'), 'roomlerd-0.4.2-x86_64.msi'), 'signed'); return out(''); }
+    if (a[0] === 'run' && a[1] === 'download') { fs.writeFileSync(path.join(arg('-D'), 'roomlerd-0.4.2-x86_64.msi'), 'signed'); fs.writeFileSync(path.join(arg('-D'), 'roomlerd-0.4.2-perMachine-x86_64.msi'), 'signed for all'); return out(''); }
     if (a[0] === 'release' && a[1] === 'edit') { w.body = fs.readFileSync(arg('--notes-file'), 'utf8'); return out(''); }
     if (a[0] === 'release' && a[1] === 'view' && arg('--json') === 'body') return out(JSON.stringify({ body: w.body }));
     if (a[0] === 'release' && a[1] === 'view') {
@@ -83,10 +83,13 @@ const tests = {
     assert.deepEqual(rel.bumpLock(LOCK('0.4.1').replace(/\n/g, '\r\n'), '0.4.1', '0.4.2'), { text: LOCK('0.4.2').replace(/\n/g, '\r\n'), count: 2 });
     assert.throws(() => rel.bumpLock(LOCK('9.9.9'), '9.9.9', '9.9.10'), /registry crate/);
     const c = rel.classify(['docs/a.md', 'ui/src/x.vue', 'crates/api/src/lib.rs', 'Cargo.lock']);
-    assert.deepEqual([c.shipped, c.check], [[], null]);
-    for (const f of ['agents/roomlerd/src/updater.rs', 'agents/roomlerd/src/win_service/mod.rs', 'agents/roomlerd/wix/main.wxs', 'agents/roomlerd/packaging/linux/postinst', 'agents/roomler-setup/src/main.rs', 'crates/boot-ops/src/lib.rs']) assert.equal(rel.classify([f, 'agents/roomlerd/src/app.rs']).check, 'update-full', f);
-    for (const f of ['agents/roomlerd/src/encode/mod.rs', 'agents/roomlerd/src/peer.rs', 'agents/roomler-desktop/src/lib.rs', 'agents/roomlerd/src/old_folder_tests.rs', 'crates/tunnel-core/src/lib.rs']) assert.equal(rel.classify([f]).check, null, f);
-    for (const f of ['agents/roomlerd/src/a_new_module.rs', 'agents/roomlerd/src/ssh_service.rs', 'agents/roomlerd/src/app.rs', 'agents/a-new-program/src/main.rs']) assert.equal(rel.classify([f]).check, 'update-short', `${f}: an unknown path asks for a check`);
+    assert.deepEqual([c.shipped, c.checks], [[], []]);
+    const kinds = (...files) => rel.classify(files).checks.map((k) => k.kind).join(' ');
+    for (const f of ['agents/roomlerd/src/updater.rs', 'agents/roomlerd/src/win_service/mod.rs', 'agents/roomlerd/wix/main.wxs', 'agents/roomlerd/packaging/linux/postinst', 'agents/roomler-setup/src/main.rs', 'crates/boot-ops/src/lib.rs']) assert.match(kinds(f, 'agents/roomlerd/src/app.rs'), /^update-full/, f);
+    for (const f of ['agents/roomlerd/src/win_service/mod.rs', 'agents/roomlerd/src/system_context/worker.rs', 'agents/roomlerd/wix-perMachine/main.wxs', 'agents/roomler-msi-ca/src/lib.rs']) assert.equal(kinds(f), 'update-full update-machine', f);
+    for (const f of ['agents/roomlerd/src/updater.rs', 'agents/roomlerd/wix/main.wxs']) assert.equal(kinds(f), 'update-full', f);
+    for (const f of ['agents/roomlerd/src/encode/mod.rs', 'agents/roomlerd/src/peer.rs', 'agents/roomler-desktop/src/lib.rs', 'agents/roomlerd/src/old_folder_tests.rs', 'crates/tunnel-core/src/lib.rs']) assert.equal(kinds(f), '', f);
+    for (const f of ['agents/roomlerd/src/a_new_module.rs', 'agents/roomlerd/src/ssh_service.rs', 'agents/roomlerd/src/app.rs', 'agents/a-new-program/src/main.rs']) assert.equal(kinds(f), 'update-short', `${f}: an unknown path asks for a check`);
     assert.equal(rel.classify(['crates/a-new-crate/src/lib.rs']).shipped.length, 1, 'an unknown crate counts as shipped');
   },
   'a whole release: cut, the wizard, the agent, the bump PR, verify': async () => {
@@ -184,6 +187,18 @@ const tests = {
     await refuses(main(['tag', 'setup']), /1 gate/); await main(short); await main(['tag', 'setup']);
     world({ file: 'agents/roomlerd/src/updater.rs' }); await main(['cut', '--go']);
     await main(short); await refuses(main(['tag', 'setup']), /1 gate/);
+  },
+  'a change to the service wants a check of each package, and one is never read as the other': async () => {
+    const [user, machine] = ['signed', 'signed for all'].map((t) => crypto.createHash('sha256').update(t).digest('hex'));
+    const seen = (kind, sum) => ['evidence', kind, '--text', 'Windows 11: 0.4.1 took it by itself', '--sha256', sum];
+    const w = world({ file: 'agents/roomlerd/src/win_service/mod.rs' }); await main(['cut', '--go']);
+    await refuses(main(['tag', 'setup']), /2 gate/);
+    await refuses(main(seen('update-machine', user)), /update-machine is not for roomlerd-0\.4\.2-x86_64/);
+    await refuses(main(seen('update-full', machine)), /update-full is not for .*perMachine/);
+    await main(seen('update-full', user)); w.said.length = 0; await refuses(main(['tag', 'setup']), /1 gate/);
+    assert.ok(w.said.some((m) => /update-machine is wanted .* none is recorded/.test(m)));
+    await main(['status']); assert.ok(w.said.some((m) => /update-full, recorded; update-machine WANTED/.test(m)));
+    await main(seen('update-machine', machine)); await main(['tag', 'setup']);
   },
   'what stops a tag': async () => {
     const w = world();

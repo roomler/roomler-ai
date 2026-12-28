@@ -4,7 +4,7 @@
 //   node scripts/release.cjs plan     [--base <sha>]        what would ride, and which gates hold. Reads only.
 //   node scripts/release.cjs cut      [--base <sha>] [--go] the bump commit, its branch, both rehearsals
 //   node scripts/release.cjs status                         where the round stands
-//   node scripts/release.cjs evidence update-full|update-short --sha256 <of the tested .msi> --text "<what was seen>"
+//   node scripts/release.cjs evidence update-full|update-short|update-machine --sha256 <of the tested .msi> --text "<what was seen>"
 //   node scripts/release.cjs tag setup|agent [--go]         the wizard's tag, then the agent's and the bump PR
 //   node scripts/release.cjs verify                         what was published
 //   node scripts/release.cjs notes    [--dir <folder>] [--go]  the words for people, above the release's PR list
@@ -18,7 +18,9 @@
 //   - The gate of a release is CI on its base, both rehearsals and the installer smoke. A change to the
 //     installer, the updater or the service also needs `evidence update-full` for the exact package: a
 //     device that cannot update cannot be repaired by the next release. Any other file under agents/
-//     that CANNOT_STOP_AN_UPDATE does not name asks for `evidence update-short`.
+//     that CANNOT_STOP_AN_UPDATE does not name asks for `evidence update-short`. Both are for the
+//     per-user package; a change to the Windows service or to the per-machine package asks for
+//     `evidence update-machine` as well.
 //   - A field row belongs to the pull request, before its merge. It is no gate here.
 //
 // Every gate that cannot be read counts as not holding.
@@ -43,6 +45,14 @@ const FULL_CHECK = [
   /^\.github\/actions\/sign-windows\//,
   /^\.github\/workflows\/release-(agent|setup)\.yml$/,
 ];
+// These are in play only where the daemon is a service of the whole computer. No check of the per-user
+// package reaches them, so they ask for one of their own, beside the full one.
+const MACHINE_CHECK = [
+  /^agents\/roomlerd\/wix-perMachine\//,
+  /^agents\/roomlerd\/src\/(service|win_service|system_context)(\.rs$|\/)/,
+  /^agents\/roomler-msi-ca\//,
+];
+const CHECKS = ['update-full', 'update-short', 'update-machine'];
 // What a session does once the daemon runs, the other programs, and tests: the installer smoke in CI is
 // enough. Every other file under agents/, a new one too, asks for the SHORT check: one device takes the
 // release by its own updater and runs it.
@@ -128,8 +138,9 @@ function classify(files) {
   const shipped = files.filter((f) => !NOT_SHIPPED.some((r) => r.test(f)) && f !== 'Cargo.lock' && f !== 'Cargo.toml');
   const full = files.filter((f) => FULL_CHECK.some((r) => r.test(f)) && !/_tests\.rs$/.test(f));
   const short = files.filter((f) => /^agents\//.test(f) && !CANNOT_STOP_AN_UPDATE.some((r) => r.test(f)));
-  const check = full.length ? 'update-full' : short.length ? 'update-short' : null;
-  return { shipped, check, checkPaths: full.length ? full : short };
+  const machine = full.filter((f) => MACHINE_CHECK.some((r) => r.test(f)));
+  const checks = [{ kind: 'update-full', paths: full }, { kind: 'update-short', paths: full.length ? [] : short }, { kind: 'update-machine', paths: machine }];
+  return { shipped, checks: checks.filter((c) => c.paths.length) };
 }
 
 const prNumber = (subject) => { const m = subject.match(/\(#(\d+)\)$/); return m ? Number(m[1]) : null; };
@@ -243,7 +254,8 @@ function report(c, checks, flight) {
   if (c.base !== c.head) say(`  master is ${log(`${c.base}..${c.head}`).length} commit(s) past this base; they ride in the next release`);
   say(`riders: ${c.riders.length}`);
   c.riders.forEach((r) => say(`  ${r.sha.slice(0, 10)} ${r.subject.slice(0, 120)}`));
-  say(c.check ? `${c.check} is wanted before the tag (${c.checkPaths.length} path(s), first ${c.checkPaths[0]})` : 'no update check by hand: the installer smoke is enough');
+  c.checks.forEach((k) => say(`${k.kind} is wanted before the tag (${k.paths.length} path(s), first ${k.paths[0]})`));
+  if (!c.checks.length) say('no update check by hand: the installer smoke is enough');
   checks.forEach((k) => say(`${k.ok ? 'ok  ' : k.pending ? 'WAIT' : 'STOP'} ${k.why}`));
   flight.forEach((f) => say(`STOP ${f}`));
 }
@@ -309,7 +321,7 @@ async function cut(o) {
   if (!o.go) { say('(dry run: --go cuts)'); return null; }
   const b = bumpCommit(c);
   const branch = `bump-${c.version}`;
-  const s = { version: c.version, prev: c.prev.v, prevCommit: c.prev.sha, base: c.base, ...b, riders: c.riders, after: [], check: c.check, checkPaths: c.checkPaths, vendor, evidence: {}, cutAt: stamp() };
+  const s = { version: c.version, prev: c.prev.v, prevCommit: c.prev.sha, base: c.base, ...b, riders: c.riders, after: [], checks: c.checks, vendor, evidence: {}, cutAt: stamp() };
   sys.git(['push', '-q', 'origin', `${b.commit}:refs/heads/${branch}`]);
   save(s);
   for (const w of ['release-agent.yml', 'release-setup.yml']) sys.gh(['workflow', 'run', w, '-R', REPO, '--ref', branch, '-f', `version=${c.version}`]);
@@ -330,7 +342,7 @@ function rehearsal(s, key) {
 }
 
 // The full check holds the short one.
-const recorded = (s) => s.evidence['update-full'] || (s.check === 'update-short' ? s.evidence['update-short'] : undefined);
+const recorded = (s, kind) => s.evidence[kind] || (kind === 'update-short' ? s.evidence['update-full'] : undefined);
 
 // The digest of the rehearsal's Windows packages. A second attempt of a run signs again: other bytes.
 function msiArtifact(s) {
@@ -341,7 +353,7 @@ function msiArtifact(s) {
 function evidence(o) {
   const s = load(o.version);
   const kind = o._[1];
-  if (!['update-full', 'update-short'].includes(kind)) stop('evidence update-full, or evidence update-short');
+  if (!CHECKS.includes(kind)) stop(`evidence ${CHECKS.join(', or evidence ')}`);
   if (!o.text || o.text.length < 20) stop('--text says what was seen, on which system, in at least 20 characters');
   if (o.commit && o.commit !== s.commit) stop(`the evidence is for ${o.commit}, the candidate is ${s.commit}`);
   if (!/^[0-9a-f]{64}$/.test(o.sha256 || '')) stop('--sha256 is the sum of the .msi that was tested, 64 characters');
@@ -353,6 +365,7 @@ function evidence(o) {
     tested = fs.readdirSync(dir).filter((f) => f.endsWith('.msi')).find((f) => crypto.createHash('sha256').update(fs.readFileSync(path.join(dir, f))).digest('hex') === o.sha256);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   if (!tested) stop(`no package of rehearsal ${s.agentRun} has that sum: the check ran on other bytes`);
+  if (/-perMachine-/.test(tested) !== (kind === 'update-machine')) stop(`${kind} is not for ${tested}`);
   s.evidence[kind] = { commit: s.commit, file: tested, sha256: o.sha256, artifact, text: o.text, at: stamp() };
   save(s);
   say(`${kind} recorded for ${tested} of ${s.commit}`);
@@ -372,12 +385,12 @@ async function tagGates(s, stage, o) {
   const bad = [];
   const agent = rehearsal(s, 'agentRun');
   for (const r of [agent, rehearsal(s, 'setupRun')]) { say(`${r.ok ? 'ok  ' : 'STOP'} ${r.why}`); if (!r.ok) bad.push(r.why); }
-  if (s.check) {
-    const e = recorded(s);
-    if (!e) bad.push(`${s.check} is wanted (${s.checkPaths[0]}) and none is recorded`);
-    else if (e.commit !== s.commit) bad.push(`the update check is for ${e.commit}, the candidate is ${s.commit}`);
-    else if (e.artifact !== msiArtifact(s)) bad.push(`the update check is for other packages than rehearsal ${s.agentRun} holds now`);
-    else say(`ok   ${s.check} on ${e.file} (${e.sha256.slice(0, 12)}): ${e.text.slice(0, 120)}`);
+  for (const c of s.checks) {
+    const e = recorded(s, c.kind);
+    if (!e) bad.push(`${c.kind} is wanted (${c.paths[0]}) and none is recorded`);
+    else if (e.commit !== s.commit) bad.push(`${c.kind} is for ${e.commit}, the candidate is ${s.commit}`);
+    else if (e.artifact !== msiArtifact(s)) bad.push(`${c.kind} is for other packages than rehearsal ${s.agentRun} holds now`);
+    else say(`ok   ${c.kind} on ${e.file} (${e.sha256.slice(0, 12)}): ${e.text.slice(0, 120)}`);
   }
   if (!agent.ok) return bad;
   const seed = seedKept(s, agent.createdAt);
@@ -508,7 +521,7 @@ function status(o) {
   const s = load(o.version);
   say(`${s.version} at ${s.commit}, cut ${s.cutAt} on ${s.base.slice(0, 10)}, ${s.riders.length} rider(s)`);
   for (const k of ['agentRun', 'setupRun']) say(`  ${rehearsal(s, k).why}`);
-  say(`  update check: ${!s.check ? 'none wanted' : recorded(s) ? `${s.check}, recorded` : `${s.check} WANTED, none recorded`}`);
+  say(`  update checks: ${s.checks.map((c) => (recorded(s, c.kind) ? `${c.kind}, recorded` : `${c.kind} WANTED, none recorded`)).join('; ') || 'none wanted'}`);
   say(`  tagged: ${s.taggedAt || 'no'}; bump PR: ${s.bumpPr || 'none'}; verified: ${s.verifiedAt || 'no'}`);
 }
 
@@ -528,7 +541,7 @@ async function run(o) {
   const s = await cut(o);
   const v = { ...o, version: s.version };
   for (const k of ['agentRun', 'setupRun']) await waitFor(k, 90, () => rehearsal(s, k));
-  if (s.check) await waitFor(`evidence ${s.check}`, 240, () => (recorded(load(s.version)) ? { ok: true } : { pending: true, why: `record it for ${s.commit.slice(0, 10)}` }));
+  for (const c of s.checks) await waitFor(`evidence ${c.kind}`, 240, () => (recorded(load(s.version), c.kind) ? { ok: true } : { pending: true, why: `record it for ${s.commit.slice(0, 10)}` }));
   await tag({ ...v, _: ['tag', 'setup'] });
   await waitFor('the wizard', 60, async () => { const w = await wizardServed(s, s.commit); return w ? { pending: true, why: w } : { ok: true }; });
   // A reseed of the wizard may still run; the agent's tag waits for it.

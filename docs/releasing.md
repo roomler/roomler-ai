@@ -16,7 +16,7 @@ node scripts/release.cjs run --go      # the whole release, stopping at the firs
 | `plan [--base <sha>]` | Lists the riders and reads every gate of the cut |
 | `cut [--base <sha>] --go` | Writes the bump commit on the base, pushes `bump-<V>`, starts both rehearsals |
 | `status` | Says where the round stands |
-| `evidence update-full` or `update-short`, `--sha256 <sum> --text "…"` | Records the update check, for the very package that was tested |
+| `evidence update-full`, `update-short` or `update-machine`, `--sha256 <sum> --text "…"` | Records an update check, for the very package that was tested |
 | `tag setup --go`, then `tag agent --go` | The wizard's tag, then the agent's and the bump PR |
 | `verify` | Reads what was published: the assets, their sums and attestations, the updater's feed |
 | `notes [--dir <folder>] --go` | Puts the words for people above the release's list of pull requests |
@@ -58,7 +58,7 @@ because a second bump cannot start before the first is in.
 | Something to ship | A changed file is in a package | A change to the server or the page needs a [roll](deployment.md), not a release |
 | No second release | No bump PR is open, and no release or promote run is in flight | Two rounds would overwrite each other's build seed ([build-caches.md](build-caches.md)) |
 | Both rehearsals | Green, on the candidate itself | They sign, notarise and install what the tag run publishes |
-| **The update check** | The one that `plan` names is recorded, for a package that the rehearsal holds now | A device that cannot update cannot be repaired by the next release. A second attempt of a rehearsal signs again, so its packages need the check again |
+| **The update checks** | Each one that `plan` names is recorded, for a package that the rehearsal holds now | A device that cannot update cannot be repaired by the next release. A second attempt of a rehearsal signs again, so its packages need the check again |
 | The build seed | No later run saved one | The tag run reuses the rehearsal's build |
 | The vendored FFmpeg | Its assets are the ones of the cut | They are replaced in place, under one name |
 | The served install scripts | They are the tag's, or `--scripts-differ "<why>"` says why not | The server ships them, not the release (`ship-it` skill §2) |
@@ -73,6 +73,7 @@ a release needs (`FULL_CHECK` and `CANNOT_STOP_AN_UPDATE` in the script):
 | A release that changes | Needs | Which is |
 |---|---|---|
 | What installs, replaces, starts or watches the daemon, or the wizard | `update-full` | A person installs the new package over the published version, and the published version takes it by its own updater. Each time exactly one daemon runs, of the new version, for five minutes and after a restart of Windows |
+| The Windows service, or the package for the whole computer (`MACHINE_CHECK`) | `update-machine` as well | The same for the per-machine package. The two checks beside this row are for the per-user package and say nothing about it, so the script refuses the sum of the wrong package |
 | Any other file under `agents/` that is not known to be harmless, a new one too | `update-short` | The published version takes the new one by its own updater, and one daemon of the new version runs for five minutes |
 | Only what a session does once the daemon runs (picture, input, files, SSH, tunnels), or the shared crates | none | The installer smoke in CI, which installs and upgrades the real packages |
 
