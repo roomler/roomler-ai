@@ -4556,7 +4556,7 @@ viewer was just told of. So the companion's verdict keeps "late" apart from "not
 | What the surfaces came to | The notice |
 |---|---|
 | no companion installed, nobody at the screen, or its start failed; and no panel and no notification | sent |
-| a Mac in the first one or two seconds after a sign-in, before launchd takes a start for that person: the start fails at once | sent, though launchd starts the app by itself a moment later and it shows the question. By the code; not read |
+| a Mac in the first one or two seconds after a sign-in, before launchd takes a start for that person (#5375): it is asked again while they are at the screen ([desktop-companion.md](desktop-companion.md) §10.4) | none: the app comes up within the start's wait, or it counts as late, as below. Tested; not read on a device |
 | a Mac's daemon that runs as a person, with somebody else at the screen (#4054), and no panel | sent, though that person's app could show the question in a second session of theirs, such as Screen Sharing |
 | the companion's start ran out of its 2.5 s wait, or ended with no answer: it goes on, and the app may come up; or another program had the app's file open (`EnsureOutcome::InUse`) | none, and none from the verdict kept of it for 2 s |
 | the companion is up, and a Mac's road to it is closed: a worker or a per-user half that starts opens it | none |
@@ -4932,6 +4932,7 @@ it: there is no hub timer for SSH, and the Windows worker relay waits the window
 | `a_question_that_ended_before_its_surfaces_says_so_in_their_line` ([`:12797`](../agents/roomlerd/src/signaling.rs#L12797)) | #4016: a verdict that comes after its question was answered says the question had ended; one that comes while it stands logs the plain line |
 | `a_question_nothing_showed_is_said_at_once_and_keeps_its_window` ([`signaling.rs:12619`](../agents/roomlerd/src/signaling.rs#L12619)) | #3962: the notice leaves at once; an answer 200 s on counts, and with none the question ends as `no_prompt_surface` at its window's end, not before |
 | `a_question_nothing_can_show_is_said_at_once` ([`companion.rs:3579`](../agents/roomlerd/src/companion.rs#L3579)), `a_tray_that_is_late_is_not_said_to_show_nothing` ([`:3607`](../agents/roomlerd/src/companion.rs#L3607)), `a_tray_that_is_up_is_not_said_to_show_nothing_whatever_its_road` ([`:3629`](../agents/roomlerd/src/companion.rs#L3629)) | #3962: the table of what the surfaces came to, above |
+| `a_question_as_a_person_signs_in_is_not_said_to_show_nowhere` ([`companion.rs:4820`](../agents/roomlerd/src/companion.rs#L4820)), `at_the_login_window_the_viewer_is_told_at_once_whatever_launchd_answers` ([`:4854`](../agents/roomlerd/src/companion.rs#L4854)) | #5375: a Mac's sign-in, where launchd takes no start yet, in that table |
 | `a_marker_is_rewritten_only_while_its_question_stands` ([`consent.rs:1253`](../agents/roomlerd/src/consent.rs#L1253)) | the notification's marker rewrite writes nothing for a question that ended |
 
 ⚠️ **A click on a notification's body is not an answer** (FR-93 P6f). GNOME 50

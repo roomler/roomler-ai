@@ -2694,7 +2694,9 @@ fn start_persons_tray(
     let asked = std::time::Instant::now();
     let mut once_more = opens;
     loop {
-        let signing_in = takes_no_start_yet(&out) && asked.elapsed() < LAUNCHCTL_WITHIN;
+        let signing_in = takes_no_start_yet(&out)
+            && asked.elapsed() < LAUNCHCTL_WITHIN
+            && matches!((steps.console)(), Ok(now) if now == uid);
         if !signing_in && !(once_more && no_such_service(&out)) {
             break;
         }
