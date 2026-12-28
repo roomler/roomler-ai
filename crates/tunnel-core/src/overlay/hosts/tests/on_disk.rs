@@ -494,6 +494,33 @@ fn a_write_that_stops_before_its_rename_leaves_no_temp_file() {
     assert_eq!(s.get(), b"::1 localhost\r\n2001:db8::5 new\r\n");
 }
 
+/// #5353 — where the new file has the name by then, and the rename all the same answers
+/// an error, it is the hosts file: it stays.
+#[cfg(windows)]
+#[test]
+fn a_new_file_that_has_the_name_is_never_deleted() {
+    const NEXT: &[u8] = b"::1 localhost\r\nours\r\n";
+    let s = Scratch::with(b"::1 localhost\r\n");
+    let _may_again = NoDeleting::at(&s.0, &s.hosts());
+    let (folder, hosts) = (s.0.clone(), s.hosts());
+    let tmp = hosts.with_extension("roomler-tmp");
+    // The hook is its thread's.
+    let written = std::thread::spawn(move || {
+        let (from, to) = (tmp, hosts.clone());
+        roomler_no_wait::test_support::between_the_opens(move || {
+            // Filled, so right before our own rename: another one takes effect.
+            if std::fs::read(&from).is_ok_and(|filled| filled == NEXT) {
+                NoDeleting::but_for(&folder, || std::fs::rename(&from, &to).unwrap());
+            }
+        });
+        file::write(&hosts, b"::1 localhost\r\n", NEXT)
+    });
+    let err = written.join().unwrap().expect_err("it has other content");
+    assert!(err.to_string().contains("changed"), "{err}");
+    assert_eq!(listed(&s.0), ["hosts"]);
+    assert_eq!(s.get(), NEXT);
+}
+
 /// A link at `at` to `target`. `false` where this account may not make one, which
 /// on Windows is the rule.
 fn link(target: &Path, at: &Path) -> bool {
@@ -811,6 +838,9 @@ mod on_windows {
         }
     }
 
+    /// All rights on a folder but the one to delete what it holds.
+    const NOT_ITS_FILES: &str = "0x1f01bf";
+
     /// The file and its folder give this account every right but the one to delete: for
     /// the file `DELETE`, for the folder `FILE_DELETE_CHILD`, which is that right for
     /// all it holds. Dropped, the folder gives it again, and can be taken away.
@@ -818,23 +848,33 @@ mod on_windows {
 
     impl NoDeleting {
         pub(super) fn at(folder: &Path, file: &Path) -> Self {
-            let me = me();
-            let gives = |path: &Path, rights: &str| {
-                let sddl = format!("O:{me}G:BUD:P(A;;{rights};;;{me})");
-                assert_eq!(set(path, &sddl, "D:P"), 0, "{}", path.display());
-            };
             // The file first: it still has from its folder what lets this be set.
             gives(file, "0x1e01ff");
-            gives(folder, "0x1f01bf");
+            gives(folder, NOT_ITS_FILES);
             Self(folder.to_path_buf())
+        }
+
+        /// `act`, while the folder lets what it holds be renamed and deleted.
+        pub(super) fn but_for(folder: &Path, act: impl FnOnce()) {
+            gives(folder, "FA");
+            act();
+            gives(folder, NOT_ITS_FILES);
         }
     }
 
     impl Drop for NoDeleting {
         fn drop(&mut self) {
+            // Not by `gives`: a test that fails already must not panic once more.
             let me = me();
             set(&self.0, &format!("O:{me}G:BUD:P(A;;FA;;;{me})"), "D:P");
         }
+    }
+
+    /// This account gets `rights` at `path`, and nobody else any.
+    fn gives(path: &Path, rights: &str) {
+        let me = me();
+        let sddl = format!("O:{me}G:BUD:P(A;;{rights};;;{me})");
+        assert_eq!(set(path, &sddl, "D:P"), 0, "{}", path.display());
     }
 
     /// Set the rights in `sddl`. The error, or 0.
