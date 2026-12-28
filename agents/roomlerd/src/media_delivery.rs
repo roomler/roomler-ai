@@ -5998,7 +5998,7 @@ pub(crate) mod shaped_link {
             Self {
                 bps,
                 depth,
-                bucket: StdMutex::new((Instant::now(), depth)),
+                bucket: StdMutex::new((link_now(), depth)),
                 drops: AtomicU64::new(0),
             }
         }
@@ -6280,7 +6280,7 @@ pub(crate) mod shaped_link {
 
     impl Shaper {
         fn send(&self, b: &[u8]) {
-            let now = Instant::now();
+            let now = link_now();
             // FR-148 P3-3 (R7): a packet the link drops is in the tap too.
             let dropped = || self.watch.tapped(|t| t.put(now, None, b));
             if self.drop_every > 0
@@ -6536,7 +6536,7 @@ pub(crate) mod shaped_link {
             bps,
             one_way,
             queue,
-            next_free: StdMutex::new(Instant::now()),
+            next_free: StdMutex::new(link_now()),
             due: due_tx,
             drop_every,
             full_packets: AtomicU64::new(0),
@@ -6574,7 +6574,7 @@ pub(crate) mod shaped_link {
             bps,
             one_way,
             queue,
-            next_free: StdMutex::new(Instant::now()),
+            next_free: StdMutex::new(link_now()),
             due: due_tx,
             drop_every: 0,
             full_packets: AtomicU64::new(0),
@@ -6799,7 +6799,7 @@ pub(crate) mod shaped_link {
             bps,
             one_way,
             queue,
-            next_free: StdMutex::new(Instant::now()),
+            next_free: StdMutex::new(link_now()),
             due: due_tx,
             drop_every: 0,
             full_packets: AtomicU64::new(0),
@@ -6857,17 +6857,17 @@ pub(crate) mod shaped_link {
         async fn recv(&self, buf: &mut [u8]) -> UResult<usize> {
             // FR-148 4b-4 — the reader waits from here until a packet is
             // handed to it.
-            *self.out.watch.parked.lock().unwrap() = Some(Instant::now());
+            *self.out.watch.parked.lock().unwrap() = Some(link_now());
             let got = self.inbox.lock().await.recv().await;
             *self.out.watch.parked.lock().unwrap() = None;
             match got {
                 Some(p) => {
                     self.out.watch.note(|m| {
-                        m.first_in.get_or_insert_with(Instant::now);
+                        m.first_in.get_or_insert_with(link_now);
                     });
                     // FR-148 P3-3 (R7): what the association is handed, and
                     // when.
-                    self.out.watch.tapped(|t| t.hand(Instant::now(), &p));
+                    self.out.watch.tapped(|t| t.hand(link_now(), &p));
                     let n = p.len().min(buf.len());
                     buf[..n].copy_from_slice(&p[..n]);
                     Ok(n)
@@ -6883,12 +6883,12 @@ pub(crate) mod shaped_link {
             // mark on.
             self.out
                 .watch
-                .note(|m| m.sent.push((Instant::now(), b.len() as u64)));
+                .note(|m| m.sent.push((link_now(), b.len() as u64)));
             // FR-148 D51 — a full first hop holds the write until the
             // bottleneck has taken enough of what waits.
             if let Some(hop) = self.out.hop {
                 loop {
-                    let want = self.out.backlog(Instant::now()) + b.len() as u64;
+                    let want = self.out.backlog(link_now()) + b.len() as u64;
                     if want <= hop {
                         break;
                     }
@@ -13661,7 +13661,7 @@ pub(crate) mod shaped_link {
                 let counts = Arc::clone(&counts);
                 async move {
                     while let Some(f) = queued.recv().await {
-                        if bound.is_some_and(|bound| f.queued_at.elapsed() > bound) {
+                        if bound.is_some_and(|bound| link_now() - f.queued_at > bound) {
                             counts.dropped_stale.fetch_add(1, Ordering::Relaxed);
                             counts.dropped(f.packet);
                             continue;
@@ -13678,7 +13678,7 @@ pub(crate) mod shaped_link {
                 mux,
                 fragments,
                 counts,
-                start: Instant::now(),
+                start: link_now(),
             }
         }
 
@@ -13719,12 +13719,12 @@ pub(crate) mod shaped_link {
                 let frames = frames_of(b, packet, self.fragments);
                 packets.push(RelayPacket {
                     frames: u8::try_from(frames.len()).unwrap(),
-                    at_ms: u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    at_ms: u64::try_from((link_now() - self.start).as_millis()).unwrap_or(u64::MAX),
                     ..read_packet(b)
                 });
                 (packet, frames)
             };
-            let queued_at = Instant::now();
+            let queued_at = link_now();
             for bytes in frames {
                 self.counts.frames.fetch_add(1, Ordering::Relaxed);
                 let frame = RelayFrame {
@@ -13841,6 +13841,15 @@ pub(crate) mod shaped_link {
             self
         }
     }
+
+    /// #5424 — the link's clock: tokio's, which is std's in a running test and
+    /// stands still between events in one started paused, so a cell on it is
+    /// the same on every run and on every host, whatever its timer's tick.
+    fn link_now() -> Instant {
+        tokio::time::Instant::now().into_std()
+    }
+
+    mod loss_recovery;
 }
 
 /// FR-148 P0 step 4b-6 — the fences, as the delivery sampler holds them. With
