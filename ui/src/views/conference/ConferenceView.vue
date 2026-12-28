@@ -119,6 +119,20 @@
             >
               {{ $t('call.blackPicture') }}
             </v-alert>
+
+            <!-- #5410 — the call's media connection failed: the store joins the
+                 call again by itself, and says so here while it does. -->
+            <v-alert
+              v-if="joined && conferenceStore.mediaLink !== 'up'"
+              class="media-link-notice"
+              :type="conferenceStore.mediaLink === 'lost' ? 'error' : 'warning'"
+              density="compact"
+              variant="elevated"
+              role="status"
+              data-testid="media-link-notice"
+            >
+              {{ $t(conferenceStore.mediaLink === 'lost' ? 'call.mediaLost' : 'call.mediaReconnecting') }}
+            </v-alert>
           </div>
 
           <!-- Files panel -->
@@ -549,11 +563,21 @@ async function confirmSwitch() {
     return
   }
   showSwitchDialog.value = false
-  // Leave the current call first
-  if (conferenceStore.tenantId && conferenceStore.roomId) {
-    await roomStore.leaveCall(conferenceStore.tenantId, conferenceStore.roomId)
-  }
+  // Leave the current call first: its media at once, whatever the server
+  // answers, or the store would join it again by itself (#5410).
+  const { tenantId: tid, roomId: rid } = conferenceStore
+  joining.value = true // the button is this switch's until its join ends
   conferenceStore.leaveRoom()
+  if (tid && rid) {
+    try {
+      if (!(await doneWithin(roomStore.leaveCall(tid, rid), LEAVE_WAIT_MS))) {
+        console.warn('[call] leaving before a switch was not answered')
+      }
+    } catch (e) {
+      console.warn('[call] leaving before a switch failed', e)
+    }
+  }
+  if (pageGone) return
   // Now join the new call
   await doJoin()
 }
@@ -742,7 +766,7 @@ function sayJoinFailed(error: Error) {
   }
 }
 
-/** How long the Join button waits for the leave of a join that failed. */
+/** How long the Join button waits for the leave of a join that failed, and a switch for the other call's. */
 const LEAVE_WAIT_MS = 5_000
 
 /** Whether `work` is done within `ms`. Its own failure is thrown. */
@@ -816,6 +840,9 @@ async function leaveThisCall() {
   // Stop active speaker (store-managed)
   conferenceStore.stopActiveSpeaker()
 
+  // Leave via conference store (tears down mediasoup), before anything waits
+  conferenceStore.leaveRoom()
+
   // Exit PiP if active
   if (pip.isPiPActive.value) {
     await pip.exitPiP()
@@ -826,8 +853,6 @@ async function leaveThisCall() {
   wsStore.offMediaMessage('media:audio_playback')
   conferenceStore.clearRehomedWhenOff(handleMediaRoomClosed)
 
-  // Leave via conference store (tears down mediasoup)
-  conferenceStore.leaveRoom()
   roomStore.clearRoomFiles()
   await roomStore.leaveCall(tenantId.value, roomId.value)
   joined.value = false
@@ -1028,6 +1053,15 @@ onUnmounted(() => {
 }
 /* FR-124 — over the top of the call, clear of the controls bar, never wider
    than the stage on a phone. Under the chat overlay (z 5) when that is open. */
+.media-link-notice {
+  position: absolute;
+  bottom: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: min(560px, calc(100% - 16px));
+  z-index: 4;
+}
 .black-picture-warning {
   position: absolute;
   top: 8px;

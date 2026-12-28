@@ -5,6 +5,11 @@
 //! another pod that the room moved, and takes no room back while it ends.
 //! The people on its own sockets are told nothing: their socket's end brings
 //! their page back.
+//!
+//! #5410 — a pod that crashes gives nothing away and tells nobody. The last
+//! cells hold what the page of a person on another pod counts on when it joins
+//! again by itself: an answer well inside the 10 s it waits, though the claim
+//! names the dead pod for up to 30 s.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -539,5 +544,143 @@ async fn a_redis_that_does_not_answer_holds_the_stop_no_longer_than_the_bound() 
     assert!(
         took < BOUND + Duration::from_secs(1),
         "the stop waited {took:?} for a Redis that does not answer"
+    );
+}
+
+/// How long the page waits for a join's answer (`waitForMessage`,
+/// `ui/src/stores/ws.ts`).
+const PAGE_WAITS: Duration = Duration::from_secs(10);
+
+/// A call whose pod is gone without a word, as a killed process is: Redis has
+/// closed its subscriptions, and its claim stands. The person's socket is on the
+/// other pod, and has heard nothing.
+struct AfterACrash {
+    app2: TestApp,
+    tenant: crate::fixtures::seed::SeededTenant,
+    room_id: String,
+    member: UserWs,
+    conn: String,
+    /// What the dead pod leaves behind in this process. Its host's socket too:
+    /// were it closed, the app that stands in for the pod would clean up after
+    /// it, which a dead one does not.
+    _dead: (TestApp, UserWs, RedisBlackout),
+}
+
+async fn after_a_crash() -> AfterACrash {
+    let fwd = RedisBlackout::start(&test_redis_url()).await;
+    let through = fwd.url_for(&test_redis_url());
+    let (app1, app2) = TestApp::spawn_pair(move |s| {
+        let pod = s.app.pod_id.clone().unwrap_or_default();
+        s.redis.url = if pod.starts_with("testpod1-") {
+            through.clone()
+        } else {
+            test_redis_url()
+        };
+    })
+    .await;
+    let dir = app2.state.cluster_directory.clone().expect("a directory");
+    let (tenant, room_id, host, mut member, conn) = call_across_pods(&app1, &app2).await;
+
+    fwd.refuse().await;
+
+    let heard = frames_within(&mut member, 500).await;
+    assert_eq!(moved(&heard, &room_id), 0, "{heard:?}");
+    assert_eq!(
+        owner_of(&dir, &room_id).await,
+        Some(app1.state.pod.pod_id.clone()),
+        "the claim of a pod that crashed stands until its time runs out"
+    );
+    AfterACrash {
+        app2,
+        tenant,
+        room_id,
+        member,
+        conn,
+        _dead: (app1, host, fwd),
+    }
+}
+
+/// The person's page joins again on the socket it has, as it does once its
+/// media connection failed. Its leave waits the bus' 2 s for the dead pod and
+/// takes the claim away, and the join behind it opens the room here. The
+/// person has one seat in it: the old one went with the pod. The host, whose own
+/// socket went as well, comes back on a new one and is the second.
+#[tokio::test]
+async fn a_page_that_joins_again_after_a_crash_is_served_before_the_dead_pods_claim_runs_out() {
+    let AfterACrash {
+        app2,
+        tenant,
+        room_id,
+        mut member,
+        conn,
+        _dead,
+    } = after_a_crash().await;
+    let (dir, rid) = (
+        app2.state.cluster_directory.clone().expect("a directory"),
+        oid_of(&room_id),
+    );
+
+    let asked = Instant::now();
+    send_media(&mut member, "media:leave", &room_id).await;
+    send_media(&mut member, "media:join", &room_id).await;
+    let told = next_media_msg(&mut member).await;
+    assert_eq!(told["type"], "media:error", "{told}");
+    assert_eq!(told["data"]["request"], "media:leave", "{told}");
+    let caps = next_media_msg(&mut member).await;
+    assert_eq!(caps["type"], "media:router_capabilities", "{caps}");
+    let transport = next_media_msg(&mut member).await;
+    assert_eq!(transport["type"], "media:transport_created", "{transport}");
+    let took = asked.elapsed();
+    eprintln!("5410-RESULT a leave and a join after a crash took {took:?}");
+    assert!(took < PAGE_WAITS, "the page had given up: {took:?}");
+    assert_eq!(
+        owner_of(&dir, &room_id).await,
+        Some(app2.state.pod.pod_id.clone())
+    );
+    assert_eq!(
+        conf(&app2).room_manager.connection_ids(&rid),
+        std::slice::from_ref(&conn)
+    );
+
+    // The host's own socket went with the pod. Its page dials the pod that is
+    // left, and names the connection it had.
+    let token = &tenant.admin.access_token;
+    join_call(&app2, &tenant.tenant_id, &room_id, token).await;
+    let (mut host, host_conn) = connect_user_ws_conn(&app2, token).await;
+    send_media(&mut host, "media:join", &room_id).await;
+    let caps = next_media_msg(&mut host).await;
+    assert_eq!(caps["type"], "media:router_capabilities", "{caps}");
+    let seats: HashSet<String> = conf(&app2)
+        .room_manager
+        .connection_ids(&rid)
+        .into_iter()
+        .collect();
+    assert_eq!(seats, HashSet::from([conn, host_conn]));
+}
+
+/// A join with no leave before it, which is how the page's next try and a page
+/// on a new socket ask. It waits the join's own 5 s for the dead pod, and is
+/// served.
+#[tokio::test]
+async fn a_join_alone_after_a_crash_is_served_before_the_page_gives_up() {
+    let AfterACrash {
+        app2,
+        room_id,
+        mut member,
+        conn,
+        _dead,
+        ..
+    } = after_a_crash().await;
+
+    let asked = Instant::now();
+    send_media(&mut member, "media:join", &room_id).await;
+    let caps = next_media_msg(&mut member).await;
+    assert_eq!(caps["type"], "media:router_capabilities", "{caps}");
+    let took = asked.elapsed();
+    eprintln!("5410-RESULT a join alone after a crash took {took:?}");
+    assert!(took < PAGE_WAITS, "the page had given up: {took:?}");
+    assert_eq!(
+        conf(&app2).room_manager.connection_ids(&oid_of(&room_id)),
+        [conn]
     );
 }
