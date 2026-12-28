@@ -730,17 +730,21 @@ mod on_windows {
     use std::path::Path;
     use std::ptr::null_mut;
 
-    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Foundation::{CloseHandle, LUID, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSecurityDescriptorToStringSecurityDescriptorW,
         ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
         SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
     };
     use windows_sys::Win32::Security::{
-        DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
-        GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, UNPROTECTED_DACL_SECURITY_INFORMATION,
+        AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION,
+        GetSecurityDescriptorDacl, GetSecurityDescriptorGroup, GetSecurityDescriptorOwner,
+        LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
+        PROTECTED_DACL_SECURITY_INFORMATION, PrivilegeCheck, SE_RESTORE_NAME,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     const PARTS: u32 =
         OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
@@ -848,6 +852,7 @@ mod on_windows {
 
     impl NoDeleting {
         pub(super) fn at(folder: &Path, file: &Path) -> Self {
+            restore_off();
             // The file first: it still has from its folder what lets this be set.
             gives(file, "0x1e01ff");
             gives(folder, NOT_ITS_FILES);
@@ -867,6 +872,46 @@ mod on_windows {
             // Not by `gives`: a test that fails already must not panic once more.
             let me = me();
             set(&self.0, &format!("O:{me}G:BUD:P(A;;FA;;;{me})"), "D:P");
+        }
+    }
+
+    /// The right to restore files off for this process, as the daemon's service has it.
+    /// A shell can start an administrator's test with it on, and then a file is deleted
+    /// by its name whatever its rights say (#3073). Where it stays on, the test fails
+    /// here: nothing it reads after that would be about the file's rights.
+    fn restore_off() {
+        const WANTED: u32 = TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY;
+        // SAFETY: this process's pseudo-handle, a name that ends in NUL, and
+        // out-parameters; the token is closed once. Without attributes, the right is off.
+        unsafe {
+            let (mut token, mut luid) = (null_mut(), LUID::default());
+            let opened = OpenProcessToken(GetCurrentProcess(), WANTED, &mut token);
+            assert_ne!(opened, 0, "{}", std::io::Error::last_os_error());
+            let known = LookupPrivilegeValueW(std::ptr::null(), SE_RESTORE_NAME, &mut luid);
+            assert_ne!(known, 0, "{}", std::io::Error::last_os_error());
+            let right = [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: 0,
+            }];
+            let off = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: right,
+            };
+            let done = AdjustTokenPrivileges(token, 0, &off, 0, null_mut(), null_mut());
+            assert_ne!(done, 0, "{}", std::io::Error::last_os_error());
+            let mut asked = PRIVILEGE_SET {
+                PrivilegeCount: 1,
+                Control: 0,
+                Privilege: right,
+            };
+            let mut on = 1;
+            let told = PrivilegeCheck(token, &mut asked, &mut on);
+            assert_ne!(told, 0, "{}", std::io::Error::last_os_error());
+            CloseHandle(token);
+            assert_eq!(
+                on, 0,
+                "this process may still delete against a file's rights"
+            );
         }
     }
 
