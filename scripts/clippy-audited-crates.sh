@@ -56,4 +56,4 @@ for crate in "${AUDITED[@]}" $modules; do
   args+=(-p "$crate")
 done
 echo "clippy --all-targets on: ${AUDITED[*]} $(echo $modules)"
-exec cargo clippy "${args[@]}" --all-targets -- -D warnings --force-warn clippy::unchecked_time_subtraction
+exec cargo clippy "${args[@]}" --all-targets -- -D warnings

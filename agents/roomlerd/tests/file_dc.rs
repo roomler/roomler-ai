@@ -23,7 +23,10 @@
 //! protocol in isolation. The `roomlerd` library is a direct
 //! dependency of this crate, so the production dispatch code runs
 //! in-process.
-
+#![allow(
+    clippy::unchecked_time_subtraction,
+    reason = "tests take times apart and back-date on purpose (#4640)"
+)]
 #![allow(clippy::needless_pass_by_value)]
 
 use anyhow::{Context, Result, anyhow};

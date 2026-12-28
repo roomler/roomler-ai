@@ -68,7 +68,13 @@
 //!   beside it open: it asks for them for [`ASKS_FOR`], in some of the
 //!   installer's steps for [`THEY_ASK_FOR`], and then the start has failed, with
 //!   Windows' error 32 ([`keep_the_daemon`]).
-
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unchecked_time_subtraction,
+        reason = "tests take times apart and back-date on purpose (#4640)"
+    )
+)]
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 // FR-150 P2 — pure, and compiled on every OS so its tests run everywhere; only

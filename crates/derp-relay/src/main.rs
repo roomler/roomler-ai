@@ -45,6 +45,13 @@
 //! per-peer allow-lists yet, so a PoP enforces network scoping only; ACL
 //! claims are the designed extension (the netmap already withholds denied
 //! peers' keys from honest clients).
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unchecked_time_subtraction,
+        reason = "tests take times apart and back-date on purpose (#4640)"
+    )
+)]
 
 use axum::{
     Router,

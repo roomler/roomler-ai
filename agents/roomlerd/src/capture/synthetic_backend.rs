@@ -198,6 +198,10 @@ impl Compositor {
                 if let Some(last) = *last_call {
                     let elapsed = last.elapsed();
                     if elapsed < *gp {
+                        #[allow(
+                            clippy::unchecked_time_subtraction,
+                            reason = "elapsed < *gp, one read of the clock"
+                        )]
                         tokio::time::sleep(*gp - elapsed).await;
                     }
                 }
@@ -536,6 +540,10 @@ pub mod clock {
     }
 
     /// When `seq` was last captured, if ever.
+    #[allow(
+        clippy::unchecked_time_subtraction,
+        reason = "the stamp was taken from an Instant of this process, so that Instant exists"
+    )]
     pub fn captured_at(seq: u16) -> Option<Instant> {
         let us = STAMPS[seq as usize % SLOTS].load(Ordering::Acquire);
         if us == EMPTY {

@@ -57,3 +57,6 @@ features = [
     # then kept only when its server is SYSTEM or the caller's own account.
     "Win32_Storage_FileSystem",     # CreateFileW, SECURITY_IDENTIFICATION
 ]
+
+[lints]
+workspace = true

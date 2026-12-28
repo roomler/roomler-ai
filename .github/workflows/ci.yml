@@ -350,14 +350,14 @@ jobs:
         uses: ./.github/actions/ci-linux-system-deps
 
       - name: Run clippy
-        run: cargo clippy --workspace -- -D warnings --force-warn clippy::unchecked_time_subtraction
+        run: cargo clippy --workspace -- -D warnings
 
       # FR-27 — the native X11 consent panel. Off by default, so the workspace
       # clippy above never sees it; without this step it would compile in NO
       # lane until a release tag, which is exactly the "invisible until
       # <platform> builds it" class the macOS job exists for.
       - name: Run clippy on the X11 consent panel
-        run: cargo clippy -p roomlerd --lib --features viewer-indicator-x11 -- -D warnings --force-warn clippy::unchecked_time_subtraction
+        run: cargo clippy -p roomlerd --lib --features viewer-indicator-x11 -- -D warnings
 
       # The step above is deliberately NOT `--all-targets`, so it never
       # compiles `#[cfg(test)]` bodies — the same blind spot the API-unit-test
@@ -440,7 +440,7 @@ jobs:
         # `recording` (FR-85) is in `full` again (P4c, after the canaries). It
         # stays named so this lane keeps linting it if it is ever held out
         # of `full` again, as it was from 2026-09-26 to 09-27.
-        run: cargo clippy -p roomlerd --features full,vp9-444,vp9-444-bindgen,clipboard,ssh-server,recording --all-targets -- -D warnings --force-warn clippy::unchecked_time_subtraction -A dead_code
+        run: cargo clippy -p roomlerd --features full,vp9-444,vp9-444-bindgen,clipboard,ssh-server,recording --all-targets -- -D warnings -A dead_code
 
       # Overlay L3 (Phase 3) feature gate. `overlay-l3` pulls the `tun`
       # crate (Wintun on Windows / /dev/net/tun on Linux) + the TUN↔WG
@@ -457,13 +457,13 @@ jobs:
         # without updating a literal that only exists under `overlay-netstack`,
         # and no lane ever compiled it. `--all-targets` covers test code, which
         # is exactly where that class of break lands.
-        run: cargo clippy -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --all-targets -- -D warnings --force-warn clippy::unchecked_time_subtraction
+        run: cargo clippy -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --all-targets -- -D warnings
 
       - name: Clippy roomlerd --features overlay-l3
         # Phase 3b: the agent's overlay glue (overlay.rs + the main /
         # signaling hooks) only compiles under the opt-in feature, so the
         # default --workspace clippy never sees it. Lint it explicitly.
-        run: cargo clippy -p roomlerd --features overlay-l3 -- -D warnings --force-warn clippy::unchecked_time_subtraction
+        run: cargo clippy -p roomlerd --features overlay-l3 -- -D warnings
 
       # FR-6 wave 34 (#773): the job's LAST step. Only a master push
       # publishes, and an unchanged cache is not re-uploaded; see the action.
@@ -2084,7 +2084,7 @@ jobs:
           max-target-mb: "11000"
       - name: Clippy tunnel-core (overlay-l3 + overlay-netstack, all targets)
         if: matrix.part == 1
-        run: cargo clippy -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --all-targets -- -D warnings --force-warn clippy::unchecked_time_subtraction
+        run: cargo clippy -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --all-targets -- -D warnings
       # `ssh-server` is in the set because this is the ONLY lane that lints the
       # Windows ConPTY implementation — it is `#[cfg(windows)]` AND behind that
       # feature, so every Linux lane compiles straight past it. It ships in all
@@ -2096,7 +2096,7 @@ jobs:
       # `system-context` too, so this lints what the Windows release ships.
       - name: Clippy roomlerd (overlay-l3 + ssh-server + system-context, incl. tests)
         if: matrix.part == 1
-        run: cargo clippy -p roomlerd --features overlay-l3,ssh-server,system-context --tests -- -D warnings --force-warn clippy::unchecked_time_subtraction
+        run: cargo clippy -p roomlerd --features overlay-l3,ssh-server,system-context --tests -- -D warnings
       # FR-92 P10b — the LocalAPI crate's Windows half ran in NO lane: its
       # tests run on Linux, where every `#[cfg(windows)]` test compiles out,
       # and tunnel-core's clippy above builds only its library. That half is
@@ -2117,12 +2117,12 @@ jobs:
       - name: The per-user launcher and its stderr on Windows — clippy + unit tests (#3292)
         if: ${{ !cancelled() && matrix.part == 1 }}
         run: |
-          cargo clippy -p roomlerdw -p roomler-node-core --all-targets -- -D warnings --force-warn clippy::unchecked_time_subtraction; cargo test -p roomlerdw
+          cargo clippy -p roomlerdw -p roomler-node-core --all-targets -- -D warnings; cargo test -p roomlerdw
           cargo test -p roomler-node-core --lib -- logging::tests::stderr_capture logging::tests::installer_log appdirs::tests logs_upload::tests config::tests::only_a_read_that_found_no_file_is_missing config::tests::a_missing_config_is_restored_from_prev_and_logged_as_missing config::tests::a_config_that_does_not_parse_keeps_the_unreadable_line config::tests::a_config_whose_read_is_refused_keeps_the_unreadable_line config::tests::a_restored_config_brings_no_crash_to_the_next_start config::tests::a_missing_config_with_a_copy_that_does_not_load_leaves_nothing_written config::tests::previous_copy_reads_the_copy_and_writes_nothing config::tests::load_without_restore_never_reads_or_writes_the_prev
       - name: LocalAPI on Windows — clippy + unit tests (FR-92 P10b)
         if: ${{ !cancelled() && matrix.part == 1 }}
         run: |
-          cargo clippy -p roomler-localapi --all-targets -- -D warnings --force-warn clippy::unchecked_time_subtraction
+          cargo clippy -p roomler-localapi --all-targets -- -D warnings
           cargo test -p roomler-localapi --lib
       # #3375 — the per-Machine MSI's custom-action DLL: its `msi` module (the
       # registry and MSI calls msiexec runs on every per-Machine upgrade) is
@@ -2134,7 +2134,7 @@ jobs:
       - name: The MSI's custom-action DLL, roomler-boot-ops and roomler-no-wait on Windows — clippy + unit tests (#3375, #5133)
         if: ${{ !cancelled() && matrix.part == 1 }}
         run: |
-          cargo clippy -p roomler-msi-ca -p roomler-boot-ops -p roomler-no-wait --all-targets -- -D warnings --force-warn clippy::unchecked_time_subtraction
+          cargo clippy -p roomler-msi-ca -p roomler-boot-ops -p roomler-no-wait --all-targets -- -D warnings
           cargo test -p roomler-msi-ca -p roomler-boot-ops -p roomler-no-wait --lib
       # #3116 — the setup wizard's Windows half ran in NO lane: its unit tests
       # run on Linux and its `cargo check` on macOS, so every
@@ -2154,7 +2154,7 @@ jobs:
         env:
           ROOMLERD_TEST_REQUIRE_ELEVATED: "1"
         run: |
-          cargo clippy -p roomler-setup -p roomler-setup-core --all-targets -- -D warnings --force-warn clippy::unchecked_time_subtraction
+          cargo clippy -p roomler-setup -p roomler-setup-core --all-targets -- -D warnings
           cargo test -p roomler-setup -p roomler-setup-core --lib
       # FR-129 C — the linker flag that keeps the wizard's own imports out of the
       # person's Downloads, read back from the file the linker wrote: a string in
@@ -2181,7 +2181,7 @@ jobs:
         env:
           ROOMLERD_TEST_REQUIRE_ELEVATED: "1"
         run: |
-          cargo clippy -p roomler-desktop --all-targets -- -D warnings --force-warn clippy::unchecked_time_subtraction
+          cargo clippy -p roomler-desktop --all-targets -- -D warnings
           cargo test -p roomler-desktop --bins
       # The agent's Windows unit tests run in their own job,
       # windows-agent-sessions, below (FR-6 wave 27).
@@ -2195,7 +2195,7 @@ jobs:
       - name: The overlay and the privacy curtain — clippy + unit tests (FR-99 P1b)
         if: ${{ !cancelled() && matrix.part == 3 }}
         run: |
-          cargo clippy -p roomlerd --lib --features viewer-indicator -- -D warnings --force-warn clippy::unchecked_time_subtraction
+          cargo clippy -p roomlerd --lib --features viewer-indicator -- -D warnings
           cargo test -p roomlerd --lib --features viewer-indicator -- privacy:: indicator::
 
       # FR-6 wave 22 (#773): the job's LAST step. Only a master push
@@ -2438,7 +2438,7 @@ jobs:
           fallback-family: windows-recorder
       - name: Clippy roomlerd (recording, incl. tests)
         if: matrix.part == 1
-        run: cargo clippy -p roomlerd --features recording,openh264-encoder,synthetic-frame-source --tests -- -D warnings --force-warn clippy::unchecked_time_subtraction
+        run: cargo clippy -p roomlerd --features recording,openh264-encoder,synthetic-frame-source --tests -- -D warnings
       - name: The identity rule — unit tests (the table, argv, env, impersonation, a console lookup that hangs)
         if: matrix.part == 1
         run: cargo test -p roomlerd --lib --features recording,openh264-encoder,synthetic-frame-source -- recording::launch recording::remote::console_lookup_tests --nocapture
@@ -2496,7 +2496,7 @@ jobs:
       - name: The recorder's pointer — Windows capture compiles, lints, and its units pass
         if: ${{ !cancelled() && matrix.part == 2 }}
         run: |
-          cargo clippy -p roomlerd --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture,system-context --tests -- -D warnings --force-warn clippy::unchecked_time_subtraction
+          cargo clippy -p roomlerd --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture,system-context --tests -- -D warnings
           cargo test -p roomlerd --lib --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture,system-context -- capture::pointer capture::wgc_backend::tests::only_a_recording_or_the_escape_hatch_bakes_the_pointer capture::wgc_backend::tests::the_mta_outlives_a_wgc_worker capture::gpu_frame capture::gpu_shared system_context::dxgi_direct capture::wgc_backend::tests::off_the_stage_s_path_the_worker_keeps_its_100_ms_sleep capture::wgc_backend::tests::a_rate_move_wakes_the_worker_at_once capture::wgc_backend::tests::a_dropped_wake_sleeps_out_the_period_and_never_spins
       # #4870 — FR-135's capture cells compile only with `system-context`, `mf-encoder` and `scrap-capture`, and the filter above names other modules, so no lane ran them: the same build runs them. One test at a time, with its output, so a cell that finds no D3D12 on WARP says so beside its name. FR-167 R5 follow-up (#4987) — R17's route (`system_context::cross_adapter`) too, which no lane named before: its WARP tests, R17's half of R5's exclusion among them; its test that needs the real pair stays ignored. FR-167 D32 (#5025) — the stage-held reopen's own ladder entry (`capture::pace`), whose writer compiles only in this build.
       - name: FR-135's capture cells — the CPU pool, D3D12, the gpu-cross child's rules, the cross-adapter route and the COPY queue's readback (#4870)
@@ -2679,7 +2679,7 @@ jobs:
         # real build. Keep this set a subset of what release-agent.yml builds.
         #
         # `--all-targets` so test-only lints fire, matching the repo rule.
-        run: cargo clippy -p roomlerd --features ffmpeg-encoder,vp9-444,vp9-444-bindgen --all-targets -- -D warnings --force-warn clippy::unchecked_time_subtraction
+        run: cargo clippy -p roomlerd --features ffmpeg-encoder,vp9-444,vp9-444-bindgen --all-targets -- -D warnings
 
       - name: Test agent --features ffmpeg-encoder
         # Test, not merely check. The ten encoder names the cascade dispatches
@@ -2810,7 +2810,7 @@ jobs:
             exit 1
           fi
       - name: Clippy the recorder with FFmpeg (incl. tests)
-        run: cargo clippy -p roomlerd --features "$REC_FEATURES" --all-targets -- -D warnings --force-warn clippy::unchecked_time_subtraction
+        run: cargo clippy -p roomlerd --features "$REC_FEATURES" --all-targets -- -D warnings
       - name: The recorder and the export record AAC and edit hardware recordings — never a quiet fallback
         # `--lib recording::`: the encoder (1024-sample frames, the declared
         # priming, the standard AudioSpecificConfig) and a click that must
@@ -4019,3 +4019,28 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run every case
         run: bash scripts/signing/codesign-retry-test.sh
+
+  instant-lint-audit:
+    # #4640 — `Instant::now() - d` panics on Windows while the host has been up
+    # for less than `d`, and on no other system. The root Cargo.toml denies
+    # clippy's `unchecked_time_subtraction`, so every clippy step above refuses
+    # one in the code it compiles. scripts/instant-lint-audit.cjs holds what that
+    # leaves open: a workspace member without `[lints] workspace = true`, which
+    # no lane would lint; tokio's `Instant`, which panics the same way and which
+    # clippy does not report; and an `#[allow]` of the lint without a reason. The
+    # job takes seconds, so it runs on every pull request, docs-only ones too,
+    # with no `needs`. The self-test runs first, so a green job means the audit
+    # caught every planted fault.
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: Every crate denies a back-dated Instant, tokio's too (#4640)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prove the audit catches what it says (planted faults)
+        run: node scripts/instant-lint-audit.cjs --selftest
+      - name: Every member has the lint, and no tokio Instant is back-dated
+        run: node scripts/instant-lint-audit.cjs

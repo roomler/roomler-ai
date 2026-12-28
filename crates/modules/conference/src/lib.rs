@@ -41,6 +41,13 @@
 //! heartbeat and the 10 s reconcile that ends a deleted room's call (each a
 //! loop of its own) are wired in [`Module::init`] — they need only this state,
 //! so the "registered on the built AppState" step the host used to run is gone.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unchecked_time_subtraction,
+        reason = "tests take times apart and back-date on purpose (#4640)"
+    )
+)]
 
 use std::sync::Arc;
 

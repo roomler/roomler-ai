@@ -12,6 +12,10 @@
 //! every refusal.
 //!
 //! The owner's gate is process-wide, so the tests run one at a time.
+#![allow(
+    clippy::unchecked_time_subtraction,
+    reason = "tests take times apart and back-date on purpose (#4640)"
+)]
 
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;

@@ -54,3 +54,6 @@ package = "webrtc-util"
 rcgen = { version = "0.13", default-features = false, features = ["ring"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 turn = { workspace = true }
+
+[lints]
+workspace = true
