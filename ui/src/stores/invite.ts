@@ -118,14 +118,13 @@ export const useInviteStore = defineStore('invite', () => {
     }
   }
 
+  /** A refusal goes to the caller alone. The invite page reads `error` as "the
+   *  invite could not be loaded" and shows that in place of the invite (#5407). */
   async function acceptInvite(code: string): Promise<AcceptResult> {
     loading.value = true
     error.value = null
     try {
       return await api.post<AcceptResult>(`/invite/${code}/accept`)
-    } catch (e) {
-      error.value = (e as Error).message
-      throw e
     } finally {
       loading.value = false
     }
