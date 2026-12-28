@@ -195,6 +195,10 @@ export const useConferenceStore = defineStore('conference', () => {
   /** #5280 — the leave (its `callEpoch`) a failed rejoin made and told the
    *  person about: a join that it ends says nothing more. */
   let leaveSaid = -1
+  /** The page's join that runs, by the room it is for: one at a time, the newest. */
+  let pageJoin: { room: string } | null = null
+  /** The last `media:join`: its connection, and the end of its wait, by its answer or by the wait's own 10 s. */
+  let joinAsked: { on: string | null; over: Promise<unknown> } | null = null
   let rejoining: Promise<void> | null = null
   let rejoinAgain: RejoinReason | null = null
   /** #5410 — what the page says of the call's media connection. `lost`: the tries are used up. */
@@ -245,6 +249,28 @@ export const useConferenceStore = defineStore('conference', () => {
   const POLL_MS = 200
   const SPEAK_THRESHOLD = 0.08
 
+  /**
+   * A page's join begins, and it is the only one: what an earlier one brought up
+   * closes here, and that one stops at its next step, once it is `replaced`. A
+   * camera could stay on after leaving a call that was joined twice.
+   */
+  function beginJoin(room: string) {
+    leaveRoom()
+    const mine = { room }
+    pageJoin = mine
+    return {
+      replaced: () => pageJoin !== mine,
+      end: () => {
+        if (pageJoin === mine) pageJoin = null
+      },
+    }
+  }
+
+  /** Whether the page is in this room's call, or joins it: then an older join of it may not leave it. */
+  function holdsRoom(rid: string): boolean {
+    return roomId.value === rid || pageJoin?.room === rid
+  }
+
   // ============ MediaSoup Methods ============
 
   /**
@@ -258,6 +284,14 @@ export const useConferenceStore = defineStore('conference', () => {
     tenantId.value = tid
     roomId.value = rid
     roomName.value = rName
+
+    // An answer does not name its join, and a connection gets them in the order
+    // of its joins: one still on its way, for a call that was left, would be
+    // taken for this join's, whose call then had no sound and no picture.
+    if (joinAsked && joinAsked.on === ws.connectionId) {
+      await joinAsked.over
+      stopIfLeft()
+    }
 
     // Register handlers FIRST — buffer new_producer messages
     const pendingProducers: Array<{
@@ -297,6 +331,7 @@ export const useConferenceStore = defineStore('conference', () => {
     // past the field.
     const sendJoin = () => {
       if (replaces && replaces !== ws.connectionId) joinData.replaces = replaces
+      joinAsked = { on: ws.connectionId, over: Promise.allSettled([capabilitiesPromise, transportPromise]) }
       ws.send('media:join', joinData)
     }
     sendJoin()
@@ -337,6 +372,7 @@ export const useConferenceStore = defineStore('conference', () => {
       await useRoomStore()
         .joinCall(tid, rid)
         .catch(() => {})
+      stopIfLeft() // a join sent now would take the place of the next one's
       capabilitiesPromise = ws.waitForMessage('media:router_capabilities')
       transportPromise = ws.waitForMessage('media:transport_created')
       sendJoin()
@@ -599,6 +635,8 @@ export const useConferenceStore = defineStore('conference', () => {
   /** Send a stream's microphone and camera on the current transport, and stop
    *  where another one takes its place: that one's own join sends then. */
   async function sendCamera(stream: MediaStream) {
+    // Before the person's own preview shows it: its producer comes after the microphone's.
+    stream.getVideoTracks().forEach((t) => (t.enabled = isVideoOn.value))
     localStream.value = stream
     const transport = sendTransport.value
     if (!transport) return
@@ -910,6 +948,7 @@ export const useConferenceStore = defineStore('conference', () => {
   function leaveRoom() {
     // #5041 — a rejoin in flight sees this and stops.
     callEpoch += 1
+    rejoining = null // nor does the next call wait for it: a request of it can hang
     answered?.getTracks().forEach((t) => t.stop())
     dropMedia(true)
     // FR-127 P1 — the tiles on screen belong to the call that just ended. (A
@@ -1066,7 +1105,7 @@ export const useConferenceStore = defineStore('conference', () => {
     // it): with no camera the person listens, or the browser still asks them
     // for the page's own join, which brings it. Switched off is not none.
     const camera = localStream.value !== null
-    rejoining = (async () => {
+    const mine: Promise<void> = (async () => {
       let why = reason
       for (let pass = 1; ; pass++) {
         rejoinAgain = null
@@ -1088,10 +1127,12 @@ export const useConferenceStore = defineStore('conference', () => {
         why = again
       }
     })().finally(() => {
+      if (rejoining !== mine) return
       rejoining = null
       followMedia()
     })
-    return rejoining
+    rejoining = mine
+    return mine
   }
 
   function stopReconnectTimers() {
@@ -1203,7 +1244,7 @@ export const useConferenceStore = defineStore('conference', () => {
         localStream.value.getTracks().forEach((t) => t.stop())
         localStream.value = null
       }
-      if (session && !(isInCall.value && roomId.value === rid)) {
+      if (session && !holdsRoom(rid)) {
         void rooms.leaveCall(tid, rid).catch(() => {})
       }
       return false
@@ -1519,6 +1560,8 @@ export const useConferenceStore = defineStore('conference', () => {
 
     // Methods
     enumerateDevices,
+    beginJoin,
+    holdsRoom,
     joinRoom,
     produceLocalMedia,
     leaveRoom,
