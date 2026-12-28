@@ -319,6 +319,11 @@ mod key_rotation_tests;
 /// decided before the body is read, and read by any member.
 #[cfg(test)]
 mod magic_dns_permission_tests;
+/// A managed role is the row it was seeded as, whatever it is called: it keeps
+/// its name, an invite that names no role gives the seeded default, and the
+/// boot reconcile gives a row nothing for a name.
+#[cfg(test)]
+mod managed_role_identity_tests;
 /// FR-167 D23 — who may push `rc_media_canary`: an added entry is
 /// `ADMINISTRATOR`'s and needs a device that advertised `media-canary`, a
 /// take-away is `MANAGE_AGENTS`', through the real route, roles and audit.

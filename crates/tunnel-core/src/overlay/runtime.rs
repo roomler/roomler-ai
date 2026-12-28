@@ -3818,6 +3818,16 @@ impl OverlayRuntime {
                             {
                                 p.kick();
                             }
+                            // #5336 — Linux: is a LAN address left that has its
+                            // socket? Asked at every delta, since no signal
+                            // there is classed as an address's; the arm below
+                            // never opens on Linux, and its forced pokes are
+                            // not for a host whose containers come and go.
+                            // Without the shared sockets (the rollback switch)
+                            // the control connection's look is all there is.
+                            if let Some(plane) = &self.carrier_plane {
+                                plane.follow_change(&delta.lan);
+                            }
                             // R3 — an ADDRESS/INTERFACE-classed burst (N4) is
                             // the roam signal: gate on the ONLY thing that
                             // justifies a plane rebuild — the sorted LAN IP
@@ -4002,6 +4012,10 @@ impl OverlayRuntime {
                             warn!(missed, "overlay: net-change deltas lagged — reconciling from snapshot");
                             if let Some(plane) = &self.carrier_plane {
                                 plane.notify_regather();
+                                // #5336 — it may have been the address's.
+                                if let Some(now) = super::netstate::snapshot() {
+                                    plane.follow_change(&now.lan);
+                                }
                             }
                             if direct::netchange_poke_enabled() {
                                 netchange_poke_due = true;
@@ -4369,13 +4383,8 @@ impl OverlayRuntime {
                         // clean slate: its old strike counts were measured
                         // against dial conditions that no longer exist.
                         for p in &peers {
-                            if let Some(old) = old_peers.get(&p.node_id)
-                                && direct_endpoints_changed(old, p)
-                            {
-                                // P3 PR-A — same clean slate in the monitor
-                                // (penalties, strikes AND quality — F1).
-                                self.shadow(|s| s.mon.on_endpoint_change(&p.node_id));
-                                debug!(peer = %p.node_id, "overlay: peer's direct endpoints changed — cleared its path-monitor evidence");
+                            if let Some(old) = old_peers.get(&p.node_id) {
+                                self.peer_moved(&mut wg, &mut upgrade_probes, old, p).await;
                             }
                         }
                         // The full netmap is AUTHORITATIVE: anything we still
@@ -4452,13 +4461,8 @@ impl OverlayRuntime {
                         for p in &upserts {
                             // rc.225 — endpoint change ⇒ clean cooldown slate
                             // (see the Netmap arm / `direct_endpoints_changed`).
-                            if let Some(old) = current_peers.insert(p.node_id, p.clone())
-                                && direct_endpoints_changed(&old, p)
-                            {
-                                // P3 PR-A — same clean slate in the monitor
-                                // (penalties, strikes AND quality — F1).
-                                self.shadow(|s| s.mon.on_endpoint_change(&p.node_id));
-                                debug!(peer = %p.node_id, "overlay: peer's direct endpoints changed — cleared its path-monitor evidence");
+                            if let Some(old) = current_peers.insert(p.node_id, p.clone()) {
+                                self.peer_moved(&mut wg, &mut upgrade_probes, &old, p).await;
                             }
                         }
                         // P4 — a delta can change a peer's grant without any
@@ -8300,6 +8304,114 @@ mod tests {
         }
     }
 
+    /// #5336 — a peer moves to another address while a probe is out to its old
+    /// one. As soon as the netmap says so the probe ends, and the initiation the
+    /// peer sends from its new address is taken, not dropped until the probe's
+    /// deadline. A probe to an address the peer still names stays, and so does
+    /// one to a source it never named (its NAT's) or to a relay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_probe_to_an_address_the_peer_left_makes_room_for_its_own() {
+        use DirectTier::{Lan, Relay, Srflx};
+        let _env = direct::MBB_ENV.lock().await;
+        // What the peer names (of its two addresses), before and after.
+        let (old_one, new_one, both, none) = ([true, false], [false, true], [true; 2], [false; 2]);
+        for (what, tier, named, names_now, taken) in [
+            ("it moved", Lan, old_one, new_one, true),
+            ("it has a second address now", Lan, old_one, both, false),
+            ("nothing changed", Lan, old_one, old_one, false),
+            (
+                "its NAT's address, never named",
+                Srflx,
+                none,
+                new_one,
+                false,
+            ),
+            ("a relay's address", Relay, old_one, new_one, false),
+        ] {
+            let our = WgKeypair::generate();
+            let peer_kp = WgKeypair::generate();
+            let (out_tx, _out_rx) = mpsc::channel::<ClientMsg>(16);
+            let (tun_mock, _inj, _del) = MockTun::new();
+            let tf: TunFactory = {
+                let m = tun_mock.clone();
+                Box::new(move |_, _, _| Ok(m.clone() as Arc<dyn TunIo>))
+            };
+            let rt = OverlayRuntime::new_relay(our.clone(), out_tx, tf, 1280);
+            let tun: Arc<dyn TunIo> = tun_mock;
+            let (mut wg, _rx) = WgDevice::new(our.secret.clone());
+            let mut events = wg.take_direct_events().unwrap();
+            let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let at = [
+                UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+                UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            ];
+            let addr = [0, 1].map(|n: usize| at[n].local_addr().unwrap());
+            let mut old = peer(&peer_kp, "100.64.0.7");
+            let names = |which: [bool; 2]| {
+                let of = addr.iter().zip(which).filter(|(_, named)| *named);
+                of.map(|(a, _)| a.to_string()).collect::<Vec<_>>()
+            };
+            old.lan_endpoints = names(named);
+            let mut new = old.clone();
+            new.lan_endpoints = names(names_now);
+
+            let (nid, ip) = (old.node_id, Ipv4Addr::new(100, 64, 0, 7));
+            let key = peer_kp.public.to_bytes();
+            let relayed = Installed::base(key, ip, Relay, Instant::now());
+            let mut by_node = HashMap::from([(nid, relayed)]);
+            wg.ensure_direct_demux(sock.clone());
+            wg.start_direct_probe(sock.clone(), key, ip, addr[0], true)
+                .await;
+            assert_eq!(wg.probe_count(), 1, "{what}: the probe is out");
+            let out = UpgradeProbe {
+                pubkey: key,
+                overlay_ip: ip,
+                dst: addr[0],
+                tier,
+                since: Instant::now(),
+                initiated: true,
+                local: sock.local_addr().ok(),
+                follow: None,
+                beside: None,
+            };
+            let mut probes = HashMap::from([(nid, out)]);
+
+            rt.peer_moved(&mut wg, &mut probes, &old, &new).await;
+            assert_eq!(probes.is_empty(), taken, "{what}: the probe");
+            assert_eq!(wg.probe_count(), usize::from(!taken), "{what}: its session");
+
+            rt.handle_direct_inbound(
+                &mut wg,
+                &mut by_node,
+                &mut None,
+                &tun,
+                &HashMap::from([(nid, new)]),
+                &mut probes,
+                &mut test_relay_bq(),
+                crate::overlay::wg::DirectInbound {
+                    src: addr[1],
+                    sock: sock.clone(),
+                    packet: crate::overlay::wg::test_genuine_init(
+                        &peer_kp.secret,
+                        our.public.to_bytes(),
+                    ),
+                },
+            )
+            .await;
+            let wait = Duration::from_millis(if taken { 5_000 } else { 200 });
+            let mut buf = [0u8; 256];
+            let reply = tokio::time::timeout(wait, at[1].recv_from(&mut buf)).await;
+            assert_eq!(
+                reply.is_ok() && buf[0] == 2,
+                taken,
+                "{what}: a handshake response at the new address?"
+            );
+            assert!(events.try_recv().is_err(), "{what}: dealt with");
+            assert_eq!(probes[&nid].dst, addr[usize::from(taken)], "{what}");
+            assert!(!by_node[&nid].is_direct, "{what}: the relay is held");
+        }
+    }
+
     /// rc.206 — the silent-zombie backstop. An ESTABLISHED direct carrier whose
     /// inbound packets stop (peer roamed / NAT rebind / path died mid-session)
     /// goes tx-flat AND rx-flat once boringtun gives up re-handshaking, so the
@@ -9852,6 +9964,265 @@ mod tests {
         roomler_log_capture::with_default(subscriber, || paused.block_on(cell));
         let text = log.saw("carrier plane: rebuilding the shared socket set");
         assert!(!text.contains("teardown ack timeout"), "{text}");
+    }
+
+    /// #5336 — the whole road on a real kernel: the monitor's own `ip`, its
+    /// sample, the rule, what a runtime does with it, the pace, and the sockets.
+    /// Two organisations on the shared sockets. It changes addresses, so it runs
+    /// only in a network namespace where nobody has one:
+    ///
+    /// ```text
+    /// unshare -rnmp --fork --mount-proc sh -c 'mount -t sysfs sysfs /sys &&
+    ///   <the test binary> --ignored --exact --nocapture \
+    ///   overlay::runtime::tests::the_sockets_follow_a_real_kernels_addresses'
+    /// ```
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a network namespace of its own"]
+    async fn the_sockets_follow_a_real_kernels_addresses() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let there = if_addrs::get_if_addrs().unwrap();
+        assert!(there.is_empty(), "not a namespace of its own: {there:?}");
+
+        /// Runs `ip` with each line's words. A line with `?` may fail.
+        fn ip(lines: &str) {
+            for line in lines.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                let (words, may_fail) = match line.strip_prefix('?') {
+                    Some(words) => (words, true),
+                    None => (line, false),
+                };
+                let done = std::process::Command::new("ip")
+                    .args(words.split_whitespace())
+                    .status()
+                    .unwrap();
+                assert!(done.success() || may_fail, "ip {words}: {done}");
+                if !done.success() {
+                    println!("not here: ip {words}");
+                }
+            }
+        }
+        // Beside the host's link stands an inside bridge, which has a socket too.
+        ip("link set lo up
+            link add up0 type dummy
+            link set up0 up
+            addr add 192.0.2.5/24 dev up0
+            route add default via 192.0.2.1
+            link add lxdbr0 type bridge
+            addr add 10.11.12.1/24 dev lxdbr0
+            link set lxdbr0 up");
+        let monitor = super::super::netstate::handle().expect("the monitor is on");
+        let mut deltas = monitor.subscribe();
+        while monitor.snapshot().is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let heard = Arc::new(AtomicU32::new(0));
+        let _listener = {
+            let heard = heard.clone();
+            crate::driver::AbortOnDrop::new(tokio::spawn(async move {
+                while let Ok(delta) = deltas.recv().await {
+                    heard.fetch_add(1, Ordering::Relaxed);
+                    println!("   heard: {}", delta.summary);
+                }
+            }))
+        };
+
+        // What each runtime tells its server it listens on, one entry a bind.
+        let plane = super::super::carrier_plane::CarrierPlane::new();
+        plane.ensure_bound().await.expect("an address to bind to");
+        let (first, second) = tokio::join!(
+            Joined::start(Some(plane.clone())),
+            Joined::start(Some(plane.clone())),
+        );
+        let told: Arc<std::sync::Mutex<[Vec<Vec<String>>; 2]>> = Arc::default();
+        let mut running = Vec::new();
+        for (org, joined) in [first, second].into_iter().enumerate() {
+            joined.gets_its_netmap(vec![]).await;
+            let told = told.clone();
+            running.push(crate::driver::AbortOnDrop::new(tokio::spawn(async move {
+                let mut joined = joined;
+                while let Some(msg) = joined.said.recv().await {
+                    if let ClientMsg::OverlayJoin { endpoints, .. } = msg {
+                        told.lock().unwrap()[org].push(endpoints);
+                    }
+                }
+            })));
+        }
+        let binds = || {
+            let told = told.lock().unwrap();
+            (plane.test_binds(), [0, 1].map(|org| told[org].len()))
+        };
+        // Until every runtime has a join ready that says it listens on `to`, and
+        // on nothing else but the inside bridge.
+        let bound = async |to: &str, within: u64| {
+            let start = Instant::now();
+            let to = format!("{to}:");
+            loop {
+                let last = told
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .map(|joins| joins.last().cloned());
+                let there = |said: &Option<Vec<String>>| {
+                    let mut said = said.iter().flatten().collect::<Vec<_>>();
+                    said.retain(|e| !e.starts_with("10.11.12.1:"));
+                    !said.is_empty() && said.iter().all(|e| e.starts_with(&to))
+                };
+                if last.iter().all(there) {
+                    return start.elapsed();
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(within),
+                    "not all on {to} within {within} s: {last:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        assert_eq!(binds(), (1, [0, 0]));
+
+        // What the filter reads of a kernel: a TAP is no LAN, and a dead link
+        // that keeps its address is told from a live one.
+        let kind = super::super::lan_follow::kind;
+        let becomes = async |name: &str, up: bool| {
+            let start = Instant::now();
+            while kind(name).up != up {
+                let waited = start.elapsed();
+                assert!(
+                    waited < Duration::from_secs(5),
+                    "{name}, up {up}: {:?}",
+                    kind(name)
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        ip("link add up1 type veth peer name up1p
+            addr add 203.0.113.4/24 dev up1
+            link set up1 up
+            link set up1p up
+            ?tuntap add dev vpn9 mode tap");
+        assert!(kind("up0").lan && kind("up0").up, "{:?}", kind("up0"));
+        becomes("up1", true).await;
+        ip("link set up1p down");
+        becomes("up1", false).await;
+        ip("link set up1p up");
+        becomes("up1", true).await;
+        ip("link set up1 down");
+        becomes("up1", false).await;
+        let kept = if_addrs::get_if_addrs().unwrap();
+        assert!(
+            kept.iter().any(|a| a.name == "up1"),
+            "the address went: {kept:?}"
+        );
+        if std::path::Path::new("/sys/class/net/vpn9").exists() {
+            assert!(!kind("vpn9").lan, "a TAP is a LAN: {:?}", kind("vpn9"));
+        }
+        ip("link del up1
+            ?link del vpn9");
+
+        ip("addr del 192.0.2.5/24 dev up0
+            addr add 192.0.2.6/24 dev up0
+            route add default via 192.0.2.1");
+        let took = bound("192.0.2.6", 12).await;
+        println!("1. another address: bound, and each join ready, {took:?} after the change");
+        assert_eq!(binds(), (2, [1, 1]));
+
+        // They come and go, and are there when the pace is free again: a
+        // rebuild that only waited would show.
+        let first = Instant::now();
+        let before = heard.load(Ordering::Relaxed);
+        let come = "link add docker0 type bridge
+            addr add 172.17.0.1/16 dev docker0
+            link set docker0 up
+            link add veth1a type veth peer name veth1b
+            link set veth1a master docker0
+            link set veth1a up
+            link set veth1b up
+            link add cni0 type bridge
+            addr add 10.42.3.1/24 dev cni0
+            link set cni0 up
+            link add kube-ipvs0 type dummy
+            addr add 10.96.0.10/32 dev kube-ipvs0
+            ?tuntap add dev tun9 mode tun
+            ?addr add 10.20.30.40/32 dev tun9
+            ?link set tun9 up
+            addr add 169.254.9.9/16 dev up0
+            addr add 192.0.2.100/32 dev up0
+            addr add 192.0.2.50/24 dev up0
+            addr add 2001:db8::5/64 dev up0";
+        let go = "link del docker0
+            link del veth1a
+            link del cni0
+            link del kube-ipvs0
+            ?link del tun9
+            addr del 169.254.9.9/16 dev up0
+            addr del 192.0.2.100/32 dev up0
+            addr del 192.0.2.50/24 dev up0
+            addr del 2001:db8::5/64 dev up0";
+        for _ in 0..5 {
+            for lines in [come, go] {
+                ip(lines);
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+            }
+        }
+        ip(come);
+        tokio::time::sleep(Duration::from_secs(40).saturating_sub(first.elapsed())).await;
+        assert_eq!(binds(), (2, [1, 1]), "they bound the sockets anew");
+        ip(go);
+        let heard_of = heard.load(Ordering::Relaxed) - before;
+        println!("2. containers, services, a VPN, failover, IPv6: {heard_of} changes, no bind");
+        assert!(heard_of >= 6, "the monitor heard only {heard_of}");
+
+        ip("addr add 198.51.100.4/24 dev up0
+            route add default via 198.51.100.1 metric 100");
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert_eq!(binds(), (2, [1, 1]), "a gain alone");
+        ip("addr del 192.0.2.6/24 dev up0");
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        ip("addr add 192.0.2.6/24 dev up0
+            route replace default via 192.0.2.1");
+        tokio::time::sleep(Duration::from_secs(14)).await;
+        assert_eq!(binds(), (2, [1, 1]), "the same address came back");
+        ip("addr del 198.51.100.4/24 dev up0");
+        // Its look is over before the next change, which nobody hears.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        println!("3. another one beside it, and the first gone for 4 s and back: no bind");
+
+        // The monitor's own child ends, and the address changes meanwhile.
+        let me = std::process::id().to_string();
+        let killed = std::process::Command::new("pkill")
+            .args(["-P", &me, "-x", "ip"])
+            .status()
+            .unwrap();
+        assert!(killed.success(), "no monitor child to end");
+        ip("addr del 192.0.2.6/24 dev up0
+            addr add 192.0.2.7/24 dev up0
+            route add default via 192.0.2.1");
+        let took = bound("192.0.2.7", 20).await;
+        println!("4. its child ended just before the change: {took:?}");
+        assert_eq!(binds(), (3, [2, 2]));
+
+        // The new one first, and then the old one goes, right behind a rebuild.
+        ip("addr add 198.51.100.8/24 dev up0
+            route add default via 198.51.100.1 metric 100");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        ip("addr del 192.0.2.7/24 dev up0");
+        let took = bound("198.51.100.8", 75).await;
+        println!("5. a change right behind it waits for the pace: {took:?}");
+        assert!(took > Duration::from_secs(20), "no pace: {took:?}");
+        assert_eq!(binds(), (4, [3, 3]));
+
+        // As after sleep: the resume's bind finds no address of the host's.
+        ip("addr del 198.51.100.8/24 dev up0
+            link set lxdbr0 down
+            addr del 10.11.12.1/24 dev lxdbr0");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        plane.request_rebuild("resume", true);
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert!(plane.view().is_none(), "a socket without an address");
+        ip("addr add 192.0.2.9/24 dev up0
+            route add default via 192.0.2.1");
+        let took = bound("192.0.2.9", 20).await;
+        println!("6. an address comes, and there is no socket at all: {took:?}");
     }
 
     /// rc.307 (B) — the reattach flow end to end: a runtime whose control-WS

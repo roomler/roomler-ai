@@ -5,6 +5,8 @@
 
 use super::super::{SERVICE_SETTLE_BUDGET, write_outcome_at};
 use super::*;
+use crate::daemon_error::leaves_for_an_install;
+use crate::supervision::Supervision;
 use crate::updater::STARTUP_UPDATE_COOLDOWN as COOLDOWN;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -187,6 +189,193 @@ fn a_record_written_now_reads_as_now() {
     write_outcome_at(&path, &failed(now - 5_000)).unwrap();
     assert!(last_written(&path).unwrap().abs_diff(now) < 60);
     assert!(first_check_held_by(false, &[path], unix_now(), COOLDOWN).is_some());
+}
+
+/// #5362 — a record of an update whose watcher began at `started_unix`, with the
+/// installer's exit code where the watcher read one.
+fn ended(
+    status: InstallStatus,
+    code: Option<i32>,
+    started_unix: u64,
+    finished_unix: u64,
+) -> InstallOutcome {
+    InstallOutcome {
+        installer_exit_code: code,
+        ..record(status, started_unix, Some(finished_unix))
+    }
+}
+
+/// #5362 — whether the per-user task's daemon stays that starts at [`NOW`] while
+/// Windows Installer runs an install, less than ten minutes after an update was marked
+/// at `marked_unix`. The marker and the record are files.
+fn stays(marked_unix: u64, outcome: Option<&InstallOutcome>) -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("update-attempt");
+    std::fs::write(&marker, "now\n").unwrap();
+    written_at(&marker, marked_unix);
+    let records: Vec<PathBuf> = outcome
+        .map(|outcome| on_disk(dir.path(), outcome, NOW - 1))
+        .into_iter()
+        .collect();
+    !leaves_for_an_install(
+        Supervision::WindowsTask,
+        || true,
+        || true,
+        || last_update_failed_by(&marker, &records, NOW),
+    )
+}
+
+/// #5362 — another program's install runs, so our update ended at once (1618), and
+/// that install runs on. The daemon that is started then stays, also where the
+/// installer was gone before anyone could read its code. The updater marks the update
+/// right before its installer starts, and the watcher begins after that, in the same
+/// second or a later one.
+#[test]
+fn beside_another_programs_install_the_daemon_stays() {
+    use InstallStatus::InstallerFailed;
+    for code in [Some(1618), None, Some(1602), Some(1603)] {
+        let over = ended(InstallerFailed, code, NOW - 8, NOW - 5);
+        for marked in [NOW - 8, NOW - 9, NOW - 30] {
+            assert!(stays(marked, Some(&over)), "{code:?} {marked}");
+        }
+        let at_once = ended(InstallerFailed, code, NOW, NOW);
+        assert!(stays(NOW, Some(&at_once)), "{code:?}");
+    }
+}
+
+/// #5362 — our own install is at work, or nothing says that it is over: a watcher
+/// that waits, also for its retry after a wedge, one that gave up on an installer that
+/// may still run, one that was stopped. An update that went through leaves too, as
+/// before: the new task starts the daemon.
+#[test]
+fn while_our_own_install_can_run_the_daemon_leaves() {
+    use InstallStatus::*;
+    let at_work = record(InProgress, NOW - 8, None);
+    assert!(!stays(NOW - 9, Some(&at_work)));
+    for status in [
+        InProgress,
+        Timeout,
+        WatcherStopped,
+        SucceededVerified,
+        SucceededUnverified,
+    ] {
+        for code in [None, Some(0), Some(1603), Some(1618)] {
+            let outcome = ended(status.clone(), code, NOW - 8, NOW - 5);
+            assert!(!stays(NOW - 9, Some(&outcome)), "{status:?} {code:?}");
+        }
+    }
+}
+
+/// #5362 — two updates within ten minutes. The first one failed and left its record;
+/// the second is marked and has no verdict. The marker is not of the update in the
+/// record then, whatever its release, and the daemon leaves. So it does once the
+/// second one's watcher has begun its own record, until that says how it ended.
+#[test]
+fn an_update_begun_since_is_not_over_because_the_one_before_failed() {
+    use InstallStatus::InstallerFailed;
+    for code in [Some(1618), None, Some(1602), Some(1603)] {
+        let first = ended(InstallerFailed, code, NOW - 300, NOW - 290);
+        assert!(stays(NOW - 301, Some(&first)), "{code:?}");
+        for marked in [NOW - 289, NOW - 20, NOW] {
+            assert!(!stays(marked, Some(&first)), "{code:?} {marked}");
+        }
+        let begun = record(InstallStatus::InProgress, NOW - 19, None);
+        assert!(!stays(NOW - 20, Some(&begun)));
+        let second = ended(InstallerFailed, code, NOW - 19, NOW - 2);
+        assert!(stays(NOW - 20, Some(&second)), "{code:?}");
+    }
+}
+
+/// #5362 — a marker written while the update in the record was at work. At 1603 our
+/// package had begun, and its own stop step can have written it. At any other end it did not run, or
+/// nobody knows, so an install by hand can have.
+#[test]
+fn a_marker_newer_than_the_watcher_is_ours_only_if_our_package_ran() {
+    use InstallStatus::InstallerFailed;
+    let over = |code| ended(InstallerFailed, code, NOW - 60, NOW - 10);
+    for marked in [NOW - 59, NOW - 30, NOW - 10] {
+        assert!(stays(marked, Some(&over(Some(1603)))), "{marked}");
+        for code in [Some(1618), Some(1602), None] {
+            assert!(!stays(marked, Some(&over(code))), "{code:?} {marked}");
+        }
+    }
+    assert!(!stays(NOW - 9, Some(&over(Some(1603)))));
+}
+
+/// #5362 — no record, or one that does not read, says nothing of our install, and so
+/// does a time ahead of the one it should come before.
+#[test]
+fn a_record_that_says_nothing_lets_the_daemon_leave() {
+    use InstallStatus::InstallerFailed;
+    assert!(!stays(NOW - 9, None));
+    for code in [Some(1618), Some(1603)] {
+        let ahead = ended(InstallerFailed, code, NOW - 8, NOW + 1);
+        assert!(!stays(NOW - 9, Some(&ahead)), "{code:?}");
+        let set_back = ended(InstallerFailed, code, NOW + 50, NOW - 5);
+        assert!(!stays(NOW + 49, Some(&set_back)), "{code:?}");
+        let over = ended(InstallerFailed, code, NOW - 8, NOW - 5);
+        assert!(!stays(NOW + 1, Some(&over)), "{code:?}");
+        let no_end = InstallOutcome {
+            finished_unix: None,
+            ..over
+        };
+        assert!(!stays(NOW - 9, Some(&no_end)), "{code:?}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("update-attempt");
+    let over = ended(InstallerFailed, Some(1618), NOW - 8, NOW - 5);
+    let records = [on_disk(dir.path(), &over, NOW - 1)];
+    let failed = || last_update_failed_by(&marker, &records, NOW);
+    assert!(!failed(), "no marker");
+    std::fs::write(&marker, "now\n").unwrap();
+    written_at(&marker, NOW - 9);
+    assert!(failed());
+    std::fs::write(&records[0], "{ \"status\": \"InstallerFailed\"").unwrap();
+    assert!(!failed(), "half written");
+}
+
+/// #5362 — the record written last speaks here as well. Both places are the account's
+/// own (`a_record_is_looked_for_in_the_profile_too_and_each_dir_once`).
+#[test]
+fn the_record_written_last_says_how_our_update_ended() {
+    let (own, profile) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let marker = own.path().join("update-attempt");
+    std::fs::write(&marker, "now\n").unwrap();
+    written_at(&marker, NOW - 9);
+    let over = ended(InstallStatus::InstallerFailed, Some(1618), NOW - 8, NOW - 5);
+    let at_work = record(InstallStatus::InProgress, NOW - 8, None);
+    let records = [
+        on_disk(own.path(), &over, NOW - 5),
+        on_disk(profile.path(), &at_work, NOW - 3),
+    ];
+    assert!(!last_update_failed_by(&marker, &records, NOW));
+    written_at(&records[0], NOW - 2);
+    assert!(last_update_failed_by(&marker, &records, NOW));
+}
+
+/// #5362 — a daemon that stays does not begin the same update again: its first check is
+/// the timer's, by the marker, and past that by the record, which the watcher writes
+/// right before it starts a daemon. So is that of a daemon which takes its place, for
+/// the cooldown.
+#[test]
+fn the_daemon_that_stays_leaves_its_first_check_to_the_timer() {
+    let dir = tempfile::tempdir().unwrap();
+    // An installer that failed only after minutes: its marker holds no check any more.
+    let marked = NOW - 401;
+    let over = ended(
+        InstallStatus::InstallerFailed,
+        Some(1603),
+        NOW - 400,
+        NOW - 1,
+    );
+    assert!(stays(marked, Some(&over)));
+    assert!(NOW - marked > COOLDOWN.as_secs());
+    let records = [on_disk(dir.path(), &over, NOW - 1)];
+    for later in [0, 30, 90, 150, 298] {
+        let held = first_check_held_by(false, &records, NOW + later, COOLDOWN);
+        assert!(held.is_some(), "{later} s later");
+    }
 }
 
 /// The first settle follows the verdict's write, the last one the verb's answer:

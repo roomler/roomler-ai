@@ -15,7 +15,8 @@
 //!   established. Windows = the three IP-Helper registrations
 //!   (`NotifyRouteChange2` / `NotifyUnicastIpAddressChange` /
 //!   `NotifyIpInterfaceChange`), registered ONCE per process. Linux =
-//!   `ip -o monitor route addr link` (all three classes); macOS =
+//!   `ip -o monitor route addr link` (a change of any of the three wakes the
+//!   monitor, and none is classed: #5336); macOS =
 //!   `route -n monitor` (the PF_ROUTE socket's line-per-message view).
 //! * **Monitor** debounces bursts (a Check Point connect injects dozens of
 //!   routes in one gulp), samples a [`NetSnapshot`] on the blocking pool
@@ -216,6 +217,10 @@ pub struct NetSnapshot {
     pub server_routes: ServerRoutes,
     /// FR-33 — captured LAN prefixes, empty when none (or the probe is off).
     pub lan_captures: Vec<LanCapture>,
+    /// #5336 — Linux: the host's addresses, those worth a direct socket apart
+    /// ([`lan_follow::addresses`](super::lan_follow::addresses)). Empty
+    /// elsewhere, where the backend classes an address's change.
+    pub lan: super::lan_follow::Lan,
 }
 
 /// FR-156 P2b1b — a route lookup toward each server address, by address
@@ -279,6 +284,9 @@ pub struct NetDelta {
     /// ([`NetSnapshot::server_routes`]): another interface, another gateway,
     /// or a lookup that newly fails or newly answers.
     pub server_route_moved: bool,
+    /// #5336 — [`NetSnapshot::lan`] after the change, whether it moved or not:
+    /// the direct plane compares it with what its sockets are bound to.
+    pub lan: super::lan_follow::Lan,
     pub summary: String,
 }
 
@@ -398,6 +406,7 @@ pub(crate) fn diff(
             || server_route_moved
             || lost_on_control_path(prev, next),
         server_route_moved,
+        lan: next.lan.clone(),
         summary,
     })
 }
@@ -446,17 +455,18 @@ fn lost_suffix(prev: &NetSnapshot, next: &NetSnapshot) -> String {
 /// or a WSL adapter's interface carries none of them, so its end is a Major
 /// (any address lost) and no move of the control path.
 fn lost_on_control_path(prev: &NetSnapshot, next: &NetSnapshot) -> bool {
-    let path: Vec<&str> = [prev, next]
+    let path: Vec<&str> = [prev, next].into_iter().flat_map(control_path).collect();
+    lost_ifaces(prev, next).any(|(name, was)| path.contains(&iface_ref(name, was.index).as_str()))
+}
+
+/// The interfaces the control path leaves by: the far lookup's, the uplink's,
+/// for either family, and a route to the server's.
+fn control_path(s: &NetSnapshot) -> impl Iterator<Item = &str> {
+    [&s.default_v4, &s.default_v6, &s.uplink_v4, &s.uplink_v6]
         .into_iter()
-        .flat_map(|s| {
-            [&s.default_v4, &s.default_v6, &s.uplink_v4, &s.uplink_v6]
-                .into_iter()
-                .chain(s.server_routes.values())
-        })
+        .chain(s.server_routes.values())
         .flatten()
         .map(|d| d.ifref.as_str())
-        .collect();
-    lost_ifaces(prev, next).any(|(name, was)| path.contains(&iface_ref(name, was.index).as_str()))
 }
 
 /// FR-165 P1's switch, `ROOMLERD_OVERLAY_NETMON_PATH_COOLDOWN` (default on).
@@ -1086,6 +1096,7 @@ async fn run_monitor_until(
                     own_capture_only: false,
                     control_path_moved: false,
                     server_route_moved: false,
+                    lan: next.lan.clone(),
                     summary: format!("route churn, no snapshot delta ({} signals)", absorbed + 1),
                 });
             }
@@ -1168,7 +1179,8 @@ pub fn sample_snapshot() -> NetSnapshot {
     };
     let default_v4 = default_route(false);
     let default_v6 = default_route(true);
-    NetSnapshot {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut snapshot = NetSnapshot {
         ifaces,
         uplink_v4: uplink_beneath_own(default_v4.as_ref(), false),
         uplink_v6: uplink_beneath_own(default_v6.as_ref(), true),
@@ -1176,7 +1188,16 @@ pub fn sample_snapshot() -> NetSnapshot {
         default_v6,
         server_routes: sample_server_routes(),
         lan_captures,
+        lan: Default::default(),
+    };
+    // #5336 — as in the gather, a WSL guest that mirrors the PC's network has
+    // no address of its own.
+    #[cfg(target_os = "linux")]
+    if !(super::direct::wsl_mirrored_guard_enabled() && super::direct::wsl2_mirrored_networking()) {
+        let path: Vec<&str> = control_path(&snapshot).collect();
+        snapshot.lan = super::lan_follow::addresses(&lan_v4, &path, super::lan_follow::kind);
     }
+    snapshot
 }
 
 /// FR-97 N14 — the route beneath our own adapter when the default lookup
@@ -1515,6 +1536,8 @@ mod backend {
     #[cfg(not(windows))]
     pub(super) use unix::spawn;
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) use unix::classify;
     #[cfg(all(test, not(windows)))]
     pub(super) use unix::{supervise, supervise_until};
 
@@ -1676,22 +1699,17 @@ mod backend {
             reader: tokio::task::JoinHandle<()>,
         }
 
-        /// PR-3 — classify a monitor line. Linux `ip -o monitor route addr
-        /// link` prints ONE line per message and labels sections
-        /// `[ROUTE]`/`[ADDR]`/`[LINK]` when watching multiple objects.
-        /// Unrecognized ⇒ Route — the snapshot diff carries the real
-        /// information either way. macOS has its own classifier
-        /// (`classify_bsd_monitor_line`): its monitor prints several lines
-        /// per message, and lookups among them.
+        /// #5336 — every line of Linux's `ip -o monitor route addr link` wakes
+        /// the monitor, and none says that an address changed. The lines hold no
+        /// mark of their class (`[ADDR]` and the like come with `label`, which
+        /// is not asked for), and the arms a class would open are not for a host
+        /// whose containers come and go: the snapshots say which address moved
+        /// ([`lan_follow`](super::super::super::lan_follow)). macOS has its own
+        /// classifier (`classify_bsd_monitor_line`): its monitor prints several
+        /// lines per message, and lookups among them.
         #[cfg(not(target_os = "macos"))]
-        fn classify(line: &str) -> Option<RawSignal> {
-            Some(if line.contains("[ADDR]") {
-                RawSignal::Addr
-            } else if line.contains("[LINK]") {
-                RawSignal::Iface
-            } else {
-                RawSignal::Route
-            })
+        pub(in super::super) fn classify(_line: &str) -> Option<RawSignal> {
+            Some(RawSignal::Route)
         }
 
         #[cfg(target_os = "macos")]
@@ -1699,9 +1717,8 @@ mod backend {
             super::super::classify_bsd_monitor_line(line)
         }
 
-        /// PR-3 — full class coverage: routes + addresses + links on Linux
-        /// (`notify_regather` and the LAN-set rebuild key on the addr/iface
-        /// classes, which the route-only child never fired); `route -n
+        /// PR-3 — routes, addresses and links on Linux, so that a change of any
+        /// of them is sampled (`classify` above: none is classed); `route -n
         /// monitor` on macOS (PF_ROUTE's socket, one block per kernel routing
         /// message).
         fn monitor_command() -> tokio::process::Command {
@@ -1962,6 +1979,7 @@ mod tests {
             uplink_v6: None,
             server_routes: ServerRoutes::new(),
             lan_captures: vec![],
+            lan: Default::default(),
         }
     }
 
@@ -2404,6 +2422,149 @@ sockaddrs: <DST,GATEWAY>
         ] {
             assert_eq!(classify_bsd_monitor_line(&hdr(kind)), want, "{kind}");
         }
+    }
+
+    /// #5336 — a host's own address replaced, verbatim from Linux's `ip -o
+    /// monitor route addr link` (iproute2 6.1.0): the daemon's own command, and
+    /// no mark of a class anywhere.
+    #[cfg(target_os = "linux")]
+    const LINUX_ADDRESS_REPLACED: &str = r"
+Deleted 2: dum0    inet 192.0.2.5/24 scope global dum0\       valid_lft forever preferred_lft forever
+Deleted 192.0.2.0/24 dev dum0 proto kernel scope link src 192.0.2.5
+Deleted broadcast 192.0.2.255 dev dum0 table local proto kernel scope link src 192.0.2.5
+Deleted local 192.0.2.5 dev dum0 table local proto kernel scope host src 192.0.2.5
+2: dum0    inet 192.0.2.6/24 scope global dum0\       valid_lft forever preferred_lft forever
+local 192.0.2.6 dev dum0 table local proto kernel scope host src 192.0.2.6
+192.0.2.0/24 dev dum0 proto kernel scope link src 192.0.2.6
+broadcast 192.0.2.255 dev dum0 table local proto kernel scope link src 192.0.2.6
+default via 192.0.2.1 dev dum0
+";
+
+    /// #5336 — some of what a container's bridge and its link print as they
+    /// come and go, the same command's.
+    #[cfg(target_os = "linux")]
+    const LINUX_CONTAINER_CAME_AND_WENT: &str = r"
+3: br-test: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UNKNOWN group default \    link/ether 9e:ee:90:4e:fc:38 brd ff:ff:ff:ff:ff:ff
+3: br-test    inet 172.18.0.1/16 scope global br-test\       valid_lft forever preferred_lft forever
+5: vethab@vethcd: <BROADCAST,MULTICAST,M-DOWN> mtu 1500 qdisc noop master br-test state DOWN group default \    link/ether 7e:ef:a4:a2:4f:65 brd ff:ff:ff:ff:ff:ff
+fe80::/64 dev vethab proto kernel metric 256 pref medium
+5: vethab    inet6 fe80::7cef:a4ff:fea2:4f65/64 scope link \       valid_lft forever preferred_lft forever
+Deleted 5: vethab    inet6 fe80::7cef:a4ff:fea2:4f65/64 scope link \       valid_lft forever preferred_lft forever
+Deleted 5: vethab@NONE: <BROADCAST,MULTICAST> mtu 1500 qdisc noop state DOWN group default \    link/ether 7e:ef:a4:a2:4f:65 brd ff:ff:ff:ff:ff:ff
+Deleted 3: br-test    inet 172.18.0.1/16 scope global br-test\       valid_lft forever preferred_lft forever
+";
+
+    /// The delta of a monitor that starts on `from`, hears `lines` through the
+    /// Linux backend's classifier, and samples `to` after them.
+    #[cfg(target_os = "linux")]
+    async fn after_these_lines(
+        lines: &str,
+        from: NetSnapshot,
+        to: fn() -> NetSnapshot,
+    ) -> NetDelta {
+        let (raw_tx, raw_rx) = mpsc::unbounded_channel();
+        let (snap_tx, _snap) = watch::channel(Arc::new(NetSnapshot::default()));
+        let (delta_tx, mut deltas) = broadcast::channel(16);
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        for line in lines.lines().filter(|l| !l.is_empty()) {
+            let signal = backend::classify(line).expect("every line wakes the monitor");
+            raw_tx.send((signal, line.to_string())).unwrap();
+        }
+        let _monitor = crate::driver::AbortOnDrop::new(tokio::spawn(run_monitor_until(
+            raw_rx,
+            snap_tx,
+            delta_tx,
+            Arc::new(from),
+            to,
+            ServerRoutes::new,
+            path_cooldown_on,
+            stop_rx,
+            own_stamps(),
+        )));
+        let delta = tokio::time::timeout(Duration::from_secs(10), deltas.recv()).await;
+        delta
+            .expect("a delta within 10 s")
+            .expect("the monitor runs")
+    }
+
+    /// A Linux host on 192.0.2.0/24 by its last number, with or without a
+    /// container's bridge and link.
+    #[cfg(target_os = "linux")]
+    fn linux_host(last: u8, container: bool) -> NetSnapshot {
+        let own = format!("192.0.2.{last}");
+        let own = [own.as_str()];
+        let mut nics: Vec<Nic> = vec![("eth0", 2, &own[..], 1)];
+        if container {
+            nics.push(("br-test", 3, &["172.18.0.1"], 1));
+            nics.push(("vethab", 5, &[], 1));
+        }
+        NetSnapshot {
+            lan: super::super::lan_follow::Lan {
+                worth: vec![Ipv4Addr::new(192, 0, 2, last)],
+                other: vec![],
+            },
+            ..host(&nics, ("eth0", 2))
+        }
+    }
+
+    /// #5336 — an address change on Linux is read as one, from the command's
+    /// real output: the delta names the address the sockets are not bound to.
+    /// Before, only a class could say so, and no line has one.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_linux_address_change_is_read_from_the_monitors_real_output() {
+        let d = after_these_lines(LINUX_ADDRESS_REPLACED, linux_host(5, false), || {
+            linux_host(6, false)
+        })
+        .await;
+        assert_eq!((d.addrs_added, d.addrs_removed), (1, 1), "{}", d.summary);
+        assert_eq!(d.lan, linux_host(6, false).lan, "{}", d.summary);
+    }
+
+    /// #5336 — the other half: a container that comes and one that goes are a
+    /// material change each, the second a Major, and neither is a reason to
+    /// bind the sockets anew. Nor does either open the arm that a class opens,
+    /// where every material change forces a revalidation of every direct
+    /// carrier at once (`lifecycle::netchange_action`).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_linux_container_that_comes_and_goes_moves_no_socket() {
+        let before = linux_host(5, false).lan;
+        let lines = LINUX_CONTAINER_CAME_AND_WENT;
+        let came = after_these_lines(lines, linux_host(5, false), || linux_host(5, true)).await;
+        let went = after_these_lines(lines, linux_host(5, true), || linux_host(5, false)).await;
+        for (d, severity) in [(came, Severity::Minor), (went, Severity::Major)] {
+            assert!(d.material && d.severity == severity, "{}", d.summary);
+            assert_eq!(d.lan, before, "{}", d.summary);
+            assert!(
+                !d.saw_addr_signal && !d.saw_iface_signal,
+                "it opens the arm of the forced pokes: {}",
+                d.summary
+            );
+        }
+    }
+
+    /// #5336 — lines behind which a snapshot shows no difference still bring the
+    /// addresses: a pulled cable takes one off the list, though the interface
+    /// keeps it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_linux_change_the_snapshot_does_not_show_names_the_addresses() {
+        let cable_pulled = || NetSnapshot {
+            lan: Default::default(),
+            ..linux_host(5, false)
+        };
+        let lines = LINUX_CONTAINER_CAME_AND_WENT;
+        let d = after_these_lines(lines, linux_host(5, false), cable_pulled).await;
+        assert!(
+            !d.material && d.lan == Default::default(),
+            "{:?}: {}",
+            d.lan,
+            d.summary
+        );
+        let same = after_these_lines(lines, linux_host(5, false), || linux_host(5, false)).await;
+        assert!(!same.material, "{}", same.summary);
+        assert_eq!(same.lan, linux_host(5, false).lan, "{}", same.summary);
     }
 
     /// #1867 — a monitor child that dies is respawned, and every respawn wakes
@@ -3094,6 +3255,7 @@ sockaddrs: <DST,GATEWAY>
             uplink_v6: None,
             server_routes: ServerRoutes::new(),
             lan_captures: vec![],
+            lan: Default::default(),
         }
     }
 

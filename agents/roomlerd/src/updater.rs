@@ -168,7 +168,7 @@ impl PutOffs {
 /// What a person is told of an update that is put off again and again.
 fn put_off_words(latest: &str) -> String {
     format!(
-        "An update to {} is waiting: another program has Roomler's program file open. Roomler \
+        "An update to {} is waiting: another program has one of Roomler's files open. Roomler \
          tries again by itself. If this stays, restart the computer.",
         bare_version(latest)
     )
@@ -619,9 +619,9 @@ pub enum CheckOutcome {
         latest: String,
         installer_path: PathBuf,
     },
-    /// `latest` is to be installed, and another program has a file open that the
-    /// install starts with (Windows). Nothing of it was downloaded or begun, and
-    /// the loop looks again soon ([`PutOffs`]).
+    /// `latest` is to be installed, and another program has a file open that it
+    /// replaces, or what installs it (Windows). Nothing of it was downloaded or
+    /// begun, and the loop looks again soon ([`PutOffs`]).
     PutOff {
         current: String,
         latest: String,
@@ -2116,9 +2116,9 @@ pub async fn check_once_with(rule: HeldRule, asker: &Asker) -> CheckOutcome {
     }
 }
 
-/// The files that an update's install starts with ([`spawn_watched_with`]): this
-/// program and the libraries that are copied with it, and what installs a package.
-/// None but on Windows, and none in a test that names none.
+/// The files that have to be free for an update of this program
+/// ([`files_of_an_update`]). None but on Windows, and none in a test that names
+/// none.
 fn starts_with() -> Vec<PathBuf> {
     #[cfg(all(target_os = "windows", test))]
     return STARTS_WITH_HERE.with(|files| files.borrow().clone());
@@ -2127,14 +2127,32 @@ fn starts_with() -> Vec<PathBuf> {
         let Ok(own) = std::env::current_exe() else {
             return Vec::new();
         };
-        let libs = WATCHER_RUNTIME_LIBS.map(|lib| own.with_file_name(lib));
-        let mut files = vec![what_installs()];
-        files.extend(libs.into_iter().filter(|lib| lib.is_file()));
-        files.push(own);
-        files
+        files_of_an_update(&what_installs(), &own)
     }
     #[cfg(not(target_os = "windows"))]
     Vec::new()
+}
+
+/// The text files of a package. The others are its programs and libraries
+/// ([`crate::held_files::PROGRAM_FILES`]).
+#[cfg(any(target_os = "windows", test))]
+const TEXT_FILES: [&str; 2] = ["LICENSE.txt", "README.txt"];
+
+/// What an update of the program `own` opens or replaces: `installs`, which
+/// installs the package, `own`, and those of the package's other files that are
+/// beside it.
+#[cfg(any(target_os = "windows", test))]
+fn files_of_an_update(installs: &std::path::Path, own: &std::path::Path) -> Vec<PathBuf> {
+    let others = crate::held_files::PROGRAM_FILES
+        .into_iter()
+        .chain(TEXT_FILES)
+        .map(|name| own.with_file_name(name))
+        .filter(|file| file != own && file.is_file());
+    [installs, own]
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(others)
+        .collect()
 }
 
 #[cfg(all(test, target_os = "windows"))]
@@ -2175,9 +2193,56 @@ async fn unless_in_use(
 /// The first of `files` that another program has open and does not let go of.
 #[cfg(target_os = "windows")]
 fn first_in_use(files: &[PathBuf]) -> Option<PathBuf> {
+    keep_all(files).err().map(|(file, _)| file)
+}
+
+/// `files`, each open until the answer is dropped, or the first of them that
+/// another program has open and does not let go of. One limit is for all of them.
+/// Each is asked for as a copy opens it, which a program that runs from the file
+/// does not refuse. Per user, one that cannot be replaced ([`stays_held`]) is in use
+/// as well.
+#[cfg(target_os = "windows")]
+fn keep_all(files: &[PathBuf]) -> Result<Vec<no_wait::Kept>, (PathBuf, std::io::Error)> {
+    let ends = std::time::Instant::now() + crate::post_install::HELD_WAIT;
     let until = Deadline::after(crate::post_install::HELD_WAIT);
-    let used = |file: &&PathBuf| no_wait::keep(file, no_wait::Use::Copy, until).is_err();
-    files.iter().find(used).cloned()
+    let keep = |file: &PathBuf| {
+        no_wait::keep(file, no_wait::Use::Copy, until).map_err(|e| (file.clone(), e))
+    };
+    let kept = files.iter().map(keep).collect::<Result<Vec<_>, _>>()?;
+    let replaced = files.iter().filter(|file| replaced_per_user(file));
+    match stays_held(replaced.collect(), ends) {
+        Some(file) => Err((file, no_wait::Held.into())),
+        None => Ok(kept),
+    }
+}
+
+/// Whether `file` is one of the package's, in a per-user install.
+#[cfg(target_os = "windows")]
+fn replaced_per_user(file: &std::path::Path) -> bool {
+    let name = file.file_name().and_then(|name| name.to_str());
+    let mut package = crate::held_files::PROGRAM_FILES.iter().chain(&TEXT_FILES);
+    classify_install_flavour_from_path(file) == WindowsInstallFlavour::PerUser
+        && package.any(|its| name.is_some_and(|name| name.eq_ignore_ascii_case(its)))
+}
+
+/// The first of `files` that no look until `ends` found free to be replaced
+/// ([`crate::held_files::hold`]). Once found free is enough: a program that reads one
+/// after the other is not waited for. Where this process may not ask, the file counts
+/// as free.
+///
+/// A look that opens a file has it open for that moment only, and shares everything
+/// meanwhile. A file that was found free is not looked at again.
+#[cfg(target_os = "windows")]
+fn stays_held(mut files: Vec<&PathBuf>, ends: std::time::Instant) -> Option<PathBuf> {
+    const LOOK_EVERY: Duration = Duration::from_millis(50);
+    loop {
+        files.retain(|file| crate::held_files::is_held(file));
+        let first = files.first()?;
+        if std::time::Instant::now() >= ends {
+            return Some(first.to_path_buf());
+        }
+        std::thread::sleep(LOOK_EVERY);
+    }
 }
 
 /// #5125 — what a check does where the newest release is the one this device holds
@@ -2498,8 +2563,8 @@ pub fn spawn_installer_with_watch(
 }
 
 /// [`spawn_installer_with_watch`] for an update, which another check can bring
-/// as well. Where another program has a file of ours open that the watcher's
-/// copy is made from, nothing is begun: no attempt is recorded, no installer
+/// as well. Where another program has a file open that the update replaces, or
+/// what installs it, nothing is begun: no attempt is recorded, no installer
 /// starts, the download is dropped, and the error is [`NotBegun`].
 pub fn spawn_update_with_watch(
     installer_path: &std::path::Path,
@@ -2516,14 +2581,14 @@ pub async fn start_a_rollback(installer_path: PathBuf, tag: String) -> Result<()
         .context("the step of the rollback that installs did not end")?
 }
 
-/// What an install does when another program has a file of ours open that the
-/// watcher's copy is made from, and does not let go of it. Windows only: no
-/// other platform makes a copy.
+/// What an install does when another program has a file of ours open and does not
+/// let go of it. Windows only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WhenHeld {
-    /// Nothing is begun ([`NotBegun`]).
+    /// Nothing is begun ([`NotBegun`]), whichever file of the package it is.
     PutOff,
-    /// It is begun with what there is.
+    /// It is begun with what there is. The files that only the package replaces are
+    /// not asked for.
     GoOn,
 }
 
@@ -2595,6 +2660,16 @@ fn spawn_watched_with(
     record_attempt: impl FnOnce(),
     start_installer: impl FnOnce(&std::path::Path, Option<&str>) -> Result<InstallerSpawn>,
 ) -> Result<()> {
+    // An update has every one of its files before anything says that an install
+    // began, within one limit, and keeps them until the installer has started. The
+    // two steps after it wait for none of them then.
+    #[cfg(target_os = "windows")]
+    let files = match (when_held, own_exe()) {
+        (WhenHeld::PutOff, Ok(own)) => {
+            keep_for_an_update(&files_of_an_update(installs_with, &own), installer_path)?
+        }
+        _ => Vec::new(),
+    };
     // The watcher's copy comes before anything that says an install began: it is
     // made from files that another program can have open. So is the program that
     // installs it, which stays open until it has started.
@@ -2626,7 +2701,7 @@ fn spawn_watched_with(
     let started_unix = now_unix();
     let spawned = start_installer(installer_path, expected_version);
     #[cfg(target_os = "windows")]
-    drop(installs);
+    drop((installs, files));
     // #5125 — on Linux the install is over here. Elsewhere its watcher says how it
     // ended.
     #[cfg(target_os = "linux")]
@@ -3726,6 +3801,23 @@ fn watcher_before_the_install(
     Ok(program)
 }
 
+/// `files`, every one that an update opens or replaces, open until its installer
+/// has started: until then nobody takes one. Where another program has one, the
+/// update is put off ([`NotBegun`]).
+#[cfg(target_os = "windows")]
+fn keep_for_an_update(
+    files: &[PathBuf],
+    installer_path: &std::path::Path,
+) -> Result<Vec<no_wait::Kept>> {
+    keep_all(files).map_err(|(file, e)| {
+        // As for the watcher's copy: the next check downloads again.
+        discard_download(installer_path);
+        anyhow::Error::from(e)
+            .context(file.display().to_string())
+            .context(NotBegun)
+    })
+}
+
 /// The program that installs the package, open until it has started. Where
 /// another program has it, an update is put off ([`NotBegun`]); a rollback goes
 /// on, and its start asks once more.
@@ -3827,6 +3919,12 @@ fn spawn_watcher(
     crate::post_install::missing_service::hand_over(&mut cmd, service_before);
     #[cfg(not(target_os = "windows"))]
     let _ = service_before;
+    // #5362 — and which process this is. Only a copy of this very program is told:
+    // the installed file can be another release's by now, which would not know it.
+    #[cfg(target_os = "windows")]
+    if staged {
+        crate::post_install::starter::hand_over(&mut cmd);
+    }
     // ...and it keeps nothing else of ours either.
     #[cfg(unix)]
     tunnel_core::child::inherit_only_stdio(&mut cmd);
@@ -4999,7 +5097,8 @@ async fn look_at_push(
             latest,
             installer_path,
         } => (current, latest, installer_path),
-        CheckOutcome::PutOff { latest, .. } => {
+        CheckOutcome::PutOff { latest, why, .. } => {
+            tracing::warn!(%latest, "auto-updater: {why}");
             waits_for_its_file(&mut p, put_offs, &latest, interval, version);
             *pending = Some(p);
             return PushLook::Settled;
@@ -5157,7 +5256,7 @@ fn keep_waiting(p: &mut Pending, busy: &crate::busy::Busy, bounded: bool, versio
 
 /// What a push that was put off waits for, as its word says it. The devices page
 /// makes "The update waits for … to end." of it (`ui/src/utils/updateWait.ts`).
-const ITS_FILE: &str = "another program that has the program file open";
+const ITS_FILE: &str = "another program that has one of its files open";
 
 /// The longest that a push which was put off waits for its next look: somebody asked
 /// for it.
@@ -9963,7 +10062,7 @@ mod tests {
 
         assert_eq!(
             put_off_words("agent-v0.4.999"),
-            "An update to 0.4.999 is waiting: another program has Roomler's program file open. \
+            "An update to 0.4.999 is waiting: another program has one of Roomler's files open. \
              Roomler tries again by itself. If this stays, restart the computer."
         );
     }
@@ -10081,6 +10180,389 @@ mod tests {
         }
     }
 
+    /// What installs a package here, and every file of both.
+    #[cfg(target_os = "windows")]
+    fn package_files() -> std::collections::BTreeSet<String> {
+        let names = BOTH_MSIS.into_iter().flat_map(|(_, wxs)| packaged(wxs));
+        names.chain(["installs.exe".to_string()]).collect()
+    }
+
+    /// A folder with [`package_files`], none of them a program, and what an update
+    /// there opens or replaces: first what installs it, then the daemon.
+    #[cfg(target_os = "windows")]
+    fn a_package_folder() -> (tempfile::TempDir, Vec<PathBuf>) {
+        let dir = tempfile::tempdir().expect("a folder");
+        for name in package_files() {
+            std::fs::write(dir.path().join(name), b"no program").expect("write a file");
+        }
+        let [installs, own] = ["installs.exe", "roomlerd.exe"].map(|n| dir.path().join(n));
+        let files = files_of_an_update(&installs, &own);
+        (dir, files)
+    }
+
+    #[cfg(target_os = "windows")]
+    async fn no_download() -> CheckOutcome {
+        panic!("downloaded")
+    }
+
+    /// Each file that an update replaces puts it off by itself, and is named.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn an_update_is_put_off_for_each_file_that_it_replaces() {
+        let one = |(i, name): (usize, String)| async move {
+            let (dir, files) = a_package_folder();
+            let kind = Kind::STOP_A_READ[i % 2];
+            let used = dir.path().join(name);
+            let _holder = Holder::of(&used, kind);
+            let outcome = unless_in_use("agent-v0.4.999", files, no_download()).await;
+            let CheckOutcome::PutOff { why, .. } = outcome else {
+                panic!("{kind:?}: {outcome:?}");
+            };
+            assert!(why.contains(&used.display().to_string()), "{why}");
+        };
+        futures::future::join_all(package_files().into_iter().enumerate().map(one)).await;
+    }
+
+    /// One limit is for all of them: each of two lets go within it, one after the
+    /// other, and both together do not.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn an_update_waits_once_for_all_of_its_files() {
+        let (_dir, files) = a_package_folder();
+        let after = crate::post_install::HELD_WAIT * 4 / 5;
+        let holders = [&files[1], &files[2]].map(|f| Holder::of(f, Kind::Batch).lets_go(after));
+        let outcome = unless_in_use("agent-v0.4.999", files, no_download()).await;
+        assert!(
+            matches!(outcome, CheckOutcome::PutOff { .. }),
+            "{outcome:?}"
+        );
+        for holder in holders {
+            holder.join().expect("it lets go");
+        }
+    }
+
+    /// A program of the package that runs puts no update off, neither before its
+    /// download nor before its installer starts: the command line and the launcher can
+    /// run for days.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn an_update_is_not_put_off_for_a_program_that_runs() {
+        let (dir, files) = a_package_folder();
+        let (_folder, _, installer) = installed_and_downloaded();
+        let mut running = ["roomler.exe", "roomlerdw.exe"].map(|name| {
+            let program = dir.path().join(name);
+            std::fs::copy(no_wait::windows_tool("ping.exe"), &program).expect("copy a tool");
+            let mut ping = std::process::Command::new(&program);
+            ping.args(["-n", "60", "localhost"])
+                .stdout(std::process::Stdio::null());
+            no_wait::spawn_kept(&mut ping, Deadline::after(NOBODYS)).expect("it starts")
+        });
+        let (installs, own) = (files[0].clone(), files[1].clone());
+        let download = async { CheckOutcome::Skipped("downloaded".into()) };
+        let outcome = unless_in_use("agent-v0.4.999", files, download).await;
+        let begun = spawn_watched_with(
+            &installer,
+            Some("agent-v0.4.999"),
+            WhenHeld::PutOff,
+            || Ok(own.clone()),
+            &installs,
+            || (),
+            |_, _| bail!("no installer in a test"),
+        );
+        let ran = running.each_mut().map(|program| {
+            let runs = program.try_wait().expect("asks").is_none();
+            let _ = program.kill();
+            let _ = program.wait();
+            runs
+        });
+        discard_staging(&installer);
+        assert!(matches!(outcome, CheckOutcome::Skipped(_)), "{outcome:?}");
+        let e = begun.expect_err("the installer's own error");
+        assert!(!e.is::<NotBegun>(), "{e:#}");
+        assert_eq!(ran, [true; 2], "each ran all the while");
+    }
+
+    /// Reads `file` and lets others read and write it, and not delete it.
+    #[cfg(target_os = "windows")]
+    fn a_reader(file: &std::path::Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut reads = std::fs::OpenOptions::new();
+        reads.read(true).share_mode(0x1 | 0x2);
+        reads.open(file).expect("it reads")
+    }
+
+    /// [`a_package_folder`], in a folder as a per-Machine install has it.
+    #[cfg(target_os = "windows")]
+    fn a_per_machine_folder() -> (tempfile::TempDir, Vec<PathBuf>) {
+        let dir = tempfile::tempdir().expect("a folder");
+        let folder = dir.path().join("Program Files").join(INSTALL_FOLDER_NAME);
+        std::fs::create_dir_all(&folder).expect("make it");
+        for name in package_files() {
+            std::fs::write(folder.join(name), b"no program").expect("write a file");
+        }
+        let [installs, own] = ["installs.exe", "roomlerd.exe"].map(|n| folder.join(n));
+        let files = files_of_an_update(&installs, &own);
+        (dir, files)
+    }
+
+    /// Whether an update of `files` goes on to its download.
+    #[cfg(target_os = "windows")]
+    async fn goes_on(files: Vec<PathBuf>) -> bool {
+        let download = async { CheckOutcome::Skipped("downloaded".into()) };
+        let outcome = unless_in_use("agent-v0.4.999", files, download).await;
+        matches!(outcome, CheckOutcome::Skipped(_))
+    }
+
+    /// Per user, a file that cannot be replaced puts an update off by itself, before the
+    /// download and before the installer, and is named.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn per_user_a_file_that_cannot_be_replaced_puts_an_update_off() {
+        let one = |name: String| async move {
+            let (dir, files) = a_package_folder();
+            let used = dir.path().join(&name);
+            let named = used.display().to_string();
+            let reader = a_reader(&used);
+            if name == "installs.exe" {
+                // It installs the package, and is not replaced.
+                assert!(goes_on(files).await, "{named}");
+                return;
+            }
+            let outcome = unless_in_use("agent-v0.4.999", files.clone(), no_download()).await;
+            let CheckOutcome::PutOff { why, .. } = outcome else {
+                panic!("{named}: {outcome:?}");
+            };
+            assert!(why.contains(&named), "{why}");
+            let e = tokio::task::spawn_blocking({
+                let files = files.clone();
+                move || install_over(&files, WhenHeld::PutOff, || panic!("an installer started"))
+            });
+            let e = e.await.expect("it ends");
+            assert!(e.is::<NotBegun>() && no_wait::comes_from_held(&e), "{e:#}");
+            assert!(format!("{e:#}").contains(&named), "{e:#}");
+            drop(reader);
+            assert!(goes_on(files).await, "{named} is let go of");
+        };
+        futures::future::join_all(package_files().into_iter().map(one)).await;
+    }
+
+    /// Per Machine such a file is the installer's to deal with, as before.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn per_machine_a_file_that_is_only_read_puts_nothing_off() {
+        let (_dir, files) = a_per_machine_folder();
+        assert!(files.len() > 2, "{files:?}");
+        let _readers: Vec<_> = files.iter().map(|file| a_reader(file)).collect();
+        assert!(goes_on(files.clone()).await);
+        let mut started = false;
+        let start = || started = true;
+        let e = install_over(&files, WhenHeld::PutOff, start);
+        assert!(started && !e.is::<NotBegun>(), "{e:#}");
+    }
+
+    /// Our own programs put no update off: the daemon, the launcher, the command line
+    /// and the desktop app run from the folder, the launcher keeps the libraries open
+    /// beside the daemon, and the daemon has loaded one.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn our_own_programs_put_no_update_off() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryExW;
+        let (dir, files) = a_package_folder();
+        let programs = [
+            "roomlerd.exe",
+            "roomlerdw.exe",
+            "roomler.exe",
+            "roomler-desktop.exe",
+        ];
+        let mut running = programs.map(|name| {
+            let program = dir.path().join(name);
+            std::fs::copy(no_wait::windows_tool("ping.exe"), &program).expect("copy a tool");
+            let mut ping = std::process::Command::new(&program);
+            ping.args(["-n", "60", "localhost"])
+                .stdout(std::process::Stdio::null());
+            no_wait::spawn_kept(&mut ping, Deadline::after(NOBODYS)).expect("it starts")
+        });
+        let until = Deadline::after(NOBODYS);
+        let libraries = crate::held_files::LOADED_AT_ITS_START;
+        let kept = no_wait::keep_open(dir.path(), &libraries, until).expect("they are free");
+        let starts = no_wait::keep(&files[1], no_wait::Use::Start, until).expect("it is free");
+        let library = dir.path().join("wintun.dll");
+        std::fs::copy(no_wait::windows_tool("version.dll"), &library).expect("copy a library");
+        let name: Vec<u16> = library.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: a name that ends with a zero; the library is Windows' own, under another.
+        let loaded = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), 0) };
+        assert!(!loaded.is_null(), "{}", std::io::Error::last_os_error());
+
+        let on = goes_on(files.clone()).await;
+        let mut started = false;
+        let e = install_over(&files, WhenHeld::PutOff, || started = true);
+        // SAFETY: the module loaded above, freed once.
+        unsafe { FreeLibrary(loaded) };
+        drop((kept, starts));
+        let ran = running.each_mut().map(|program| {
+            let runs = program.try_wait().expect("asks").is_none();
+            let _ = program.kill();
+            let _ = program.wait();
+            runs
+        });
+        assert!(on, "before the download");
+        assert!(started && !e.is::<NotBegun>(), "{e:#}");
+        assert_eq!(ran, [true; 4], "each ran all the while");
+    }
+
+    /// A program that reads one file after the other has one of them at every moment, and
+    /// puts nothing off: each is free once.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn a_reader_that_goes_from_file_to_file_puts_nothing_off() {
+        let (_dir, files) = a_package_folder();
+        let ends = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, began) = std::sync::mpsc::channel();
+        let reads = std::thread::spawn({
+            let (ends, files) = (ends.clone(), files[1..].to_vec());
+            move || {
+                let mut reader = a_reader(&files[0]);
+                tx.send(()).expect("the test waits");
+                for next in files.iter().skip(1).chain(files.iter().cycle()) {
+                    std::thread::sleep(Duration::from_millis(700));
+                    if ends.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    reader = a_reader(next);
+                }
+                drop(reader);
+            }
+        });
+        began.recv().expect("it reads");
+        let on = goes_on(files).await;
+        ends.store(true, std::sync::atomic::Ordering::Relaxed);
+        reads.join().expect("it ends");
+        assert!(on, "it is not waited for");
+    }
+
+    /// While the question is asked again and again, another program reads the same file,
+    /// starts it, moves it as Windows Installer does, and deletes it, and is never refused.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_question_is_in_nobodys_way() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+        let dir = tempfile::tempdir().expect("a folder");
+        let [file, aside] = ["roomler.exe", "aside.tmp"].map(|name| dir.path().join(name));
+        std::fs::copy(no_wait::windows_tool("ping.exe"), &file).expect("copy a tool");
+        let (looks, ends) = (AtomicU32::new(0), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !ends.load(Relaxed) {
+                    let _ = stays_held(vec![&file], std::time::Instant::now());
+                    looks.fetch_add(1, Relaxed);
+                }
+            });
+            let all = || -> std::io::Result<()> {
+                for _ in 0..20 {
+                    for _ in 0..200 {
+                        // To read it, and to delete it, as Windows' own calls open it.
+                        for (access, shares) in [(0x8000_0000, 0x1 | 0x4), (0x1_0000, 0x7)] {
+                            let mut opens = std::fs::OpenOptions::new();
+                            opens.access_mode(access).share_mode(shares).open(&file)?;
+                        }
+                        std::fs::rename(&file, &aside)?;
+                        std::fs::rename(&aside, &file)?;
+                    }
+                    let mut ping = std::process::Command::new(&file);
+                    ping.args(["-n", "1", "localhost"]);
+                    ping.stdout(std::process::Stdio::null()).status()?;
+                }
+                std::fs::remove_file(&file)
+            };
+            let went = all();
+            ends.store(true, Relaxed);
+            went.expect("nobody is refused");
+        });
+        assert!(looks.load(Relaxed) > 1000, "{looks:?}");
+    }
+
+    /// Both questions have one limit together.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn a_file_that_cannot_be_replaced_has_no_limit_of_its_own() {
+        let (_dir, files) = a_package_folder();
+        let limit = crate::post_install::HELD_WAIT;
+        let _reader = a_reader(&files[2]);
+        let holder = Holder::of(&files[1], Kind::Batch).lets_go(limit * 3 / 5);
+        let looked = std::time::Instant::now();
+        assert!(!goes_on(files).await);
+        let looked = looked.elapsed();
+        holder.join().expect("it lets go");
+        assert!(looked < limit * 7 / 5, "{looked:?}");
+    }
+
+    /// Where this process may not ask whether a file can be replaced, it is not held.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn a_file_that_may_not_be_asked_for_puts_nothing_off() {
+        use roomler_node_core::machine_tree::test_support as acl;
+        let (dir, files) = a_package_folder();
+        assert!(acl::icacls(&files[1], &["/deny", "*S-1-1-0:(DE)"]));
+        assert!(acl::icacls(dir.path(), &["/deny", "*S-1-1-0:(DC)"]));
+        let _reader = a_reader(&files[1]);
+        let answer = crate::held_files::hold(&files[1]);
+        let on = goes_on(files.clone()).await;
+        for path in [dir.path(), &files[1]] {
+            assert!(acl::icacls(path, &["/reset"]), "{}", path.display());
+        }
+        assert_eq!(answer, crate::held_files::Hold::Unknown);
+        assert!(on);
+    }
+
+    /// The timer's put-off, again and again for days: each look finds the same, names the
+    /// file and comes at its time, and the row gets no word that the device is up to date.
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn the_timers_put_off_never_reads_as_up_to_date() {
+        let _turn = REPORT_TURN.lock().await;
+        *REPORTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let (_dir, files) = a_package_folder();
+        let _reader = a_reader(&files[3]);
+        let log = crate::peer::files_log_tests::Logged::start(tracing::Level::WARN);
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let (mut failures, mut put_offs, mut defers) = (0, PutOffs::default(), 0);
+        let named = files[3].display().to_string();
+        let first = unless_in_use("agent-v0.4.999", files.clone(), no_download()).await;
+        let acted = act_on_outcome_with(first, &tx, |_, _| bail!("no installer in a test"));
+        assert!(matches!(acted, Acted::PutOff { .. }), "{acted:?}");
+        assert!(log.text().contains(&named), "{}", log.text());
+        for (minutes, in_a_row) in [(5, 0), (60, 2), (6 * 60, 40)] {
+            put_offs.in_a_row = in_a_row;
+            let outcome = unless_in_use("agent-v0.4.999", files.clone(), no_download()).await;
+            let CheckOutcome::PutOff { why, .. } = &outcome else {
+                panic!("{outcome:?}");
+            };
+            assert!(why.contains(&named), "{why}");
+            let mut next = None;
+            let ends = act_and_look_again(
+                outcome,
+                &tx,
+                &mut failures,
+                &mut put_offs,
+                CHECK_INTERVAL,
+                &mut next,
+                (&mut defers, 0),
+            );
+            assert!(!ends.await);
+            assert_eq!(put_offs.in_a_row, in_a_row + 1);
+            assert_eq!(
+                next,
+                Some(Duration::from_secs(minutes * 60).min(CHECK_INTERVAL))
+            );
+            let said = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(said.is_none(), "{:?}", said.as_ref().map(|s| &s.word));
+        }
+        assert!(!*rx.borrow(), "nothing was installed");
+    }
+
     /// A push whose update is put off is not dropped: it waits, says for what, and is
     /// looked at again in some minutes.
     #[cfg(target_os = "windows")]
@@ -10092,7 +10574,9 @@ mod tests {
         let own = dir.path().join("roomlerd.exe");
         std::fs::write(&own, b"no program").expect("write a file");
         STARTS_WITH_HERE.with(|files| *files.borrow_mut() = vec![own.clone()]);
-        let _holder = Holder::of(&own, Kind::Batch);
+        let mut holder = Some(Holder::of(&own, Kind::Batch));
+        let mut reader = None;
+        let log = crate::peer::files_log_tests::Logged::start(tracing::Level::WARN);
 
         let registry = crate::rc_sessions::RcSessionRegistry::new();
         let (shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
@@ -10109,8 +10593,10 @@ mod tests {
         let mut put_offs = PutOffs::default();
         for minutes in [5, 15, 60] {
             if minutes == 60 {
-                // Many looks later.
+                // Many looks later, and the file cannot be replaced.
                 put_offs.in_a_row = 9;
+                drop(holder.take());
+                reader = Some(a_reader(&own));
             }
             let looked = look_at_push(
                 &mut pending,
@@ -10136,13 +10622,16 @@ mod tests {
             );
             assert_eq!(
                 word.waits_for,
-                ["another program that has the program file open"],
+                ["another program that has one of its files open"],
                 "the page's own test has this word in its sentence"
             );
             assert_eq!(word.version.as_deref(), Some("99.0.1"));
             assert_eq!(word.until_unix, None);
         }
+        let named = own.display().to_string();
+        assert!(log.text().contains(&named), "{}", log.text());
         assert!(!*shutdown.borrow(), "nothing was installed");
+        drop(reader);
         STARTS_WITH_HERE.with(|files| files.borrow_mut().clear());
         *REPORTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -11332,20 +11821,20 @@ mod tests {
         ("per-Machine", include_str!("../wix-perMachine/main.wxs")),
     ];
 
-    /// What in a WiX file lets somebody put the install folder elsewhere.
-    fn ways_to_another_folder(wxs: &str) -> Vec<String> {
-        // Without its comments, then each element with its attributes, whichever
-        // quotes and however many lines they take.
-        let text: String = wxs
-            .split("<!--")
+    fn without_comments(wxs: &str) -> String {
+        wxs.split("<!--")
             .enumerate()
             .map(|(i, part)| match i {
                 0 => part,
                 _ => part.split_once("-->").expect("a comment ends").1,
             })
-            .collect();
-        let elements: Vec<(&str, Vec<(&str, &str)>)> = text
-            .split('<')
+            .collect()
+    }
+
+    /// Each element of a WiX text with its attributes, whichever quotes and however
+    /// many lines they take.
+    fn elements_of(text: &str) -> Vec<(&str, Vec<(&str, &str)>)> {
+        text.split('<')
             .filter_map(|element| element.split_once(char::is_whitespace))
             .map(|(tag, mut rest)| {
                 let mut attributes = Vec::new();
@@ -11362,11 +11851,20 @@ mod tests {
                 }
                 (tag, attributes)
             })
-            .collect();
-        let get = |attributes: &[(&str, &str)], name: &str| {
-            let found = attributes.iter().find(|(n, _)| *n == name);
-            found.map_or(String::new(), |(_, value)| value.to_string())
-        };
+            .collect()
+    }
+
+    /// The attribute `name`, or nothing where there is none.
+    fn attribute(attributes: &[(&str, &str)], name: &str) -> String {
+        let found = attributes.iter().find(|(n, _)| *n == name);
+        found.map_or(String::new(), |(_, value)| value.to_string())
+    }
+
+    /// What in a WiX file lets somebody put the install folder elsewhere.
+    fn ways_to_another_folder(wxs: &str) -> Vec<String> {
+        let text = without_comments(wxs);
+        let elements = elements_of(&text);
+        let get = attribute;
         let folders: Vec<String> = elements
             .iter()
             .filter(|(tag, _)| *tag == "Directory")
@@ -11458,6 +11956,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The files that a WiX file installs, by the names they have then.
+    fn packaged(wxs: &str) -> Vec<String> {
+        let text = without_comments(wxs);
+        let files = elements_of(&text)
+            .into_iter()
+            .filter(|(tag, _)| *tag == "File");
+        files
+            .map(|(_, attributes)| match attribute(&attributes, "Name") {
+                none if none.is_empty() => {
+                    let source = attribute(&attributes, "Source");
+                    source.rsplit('\\').next().unwrap_or_default().to_string()
+                }
+                name => name,
+            })
+            .collect()
+    }
+
+    /// The files of a WiX file that an update does not ask for.
+    fn not_asked_for(wxs: &str) -> Vec<String> {
+        let dir = tempfile::tempdir().expect("a folder");
+        let there = |name: &String| dir.path().join(name);
+        let mut names = packaged(wxs);
+        for name in &names {
+            std::fs::write(there(name), b"no program").expect("write a file");
+        }
+        let own = dir.path().join("roomlerd.exe");
+        assert!(own.is_file(), "{names:?}");
+        let asked = files_of_an_update(&dir.path().join("installs.exe"), &own);
+        names.retain(|name| !asked.contains(&there(name)));
+        names
+    }
+
+    /// An update asks for every file that either package puts in the install folder.
+    /// One that a package gets fails here until it is in `held_files::PROGRAM_FILES`
+    /// or [`TEXT_FILES`].
+    #[test]
+    fn an_update_asks_for_every_file_of_both_packages() {
+        for (msi, wxs) in BOTH_MSIS {
+            assert_eq!(not_asked_for(wxs), Vec::<String>::new(), "{msi}");
+            // And one more would be found, whichever way it is named.
+            for more in [
+                "<File Id='new' Source='target\\release\\new.dll' /></Product>",
+                "<File\n Id=\"new\"\n Name=\"new.dll\"\n Source='other.dll' /></Product>",
+            ] {
+                let wxs = wxs.replace("</Product>", more);
+                assert_eq!(not_asked_for(&wxs), ["new.dll"], "{msi}: {more}");
+            }
+        }
+    }
+
+    /// A file that is not there is passed over: another program can have none open.
+    #[test]
+    fn an_update_asks_for_no_file_that_is_not_there() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let files = ["installs.exe", "roomlerd.exe", "roomler.exe"].map(|n| dir.path().join(n));
+        for file in &files[1..] {
+            std::fs::write(file, b"no program").expect("write a file");
+        }
+        assert_eq!(files_of_an_update(&files[0], &files[1]), files);
     }
 
     // ----- B6 regression: wizard-EXE locations are NOT classifiable ---
@@ -11566,7 +12125,7 @@ mod tests {
     // ----- an install while another program has a file of ours open -----
 
     #[cfg(target_os = "windows")]
-    use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+    use roomler_node_core::no_wait::test_support::{Holder, Kind, NOBODYS, within};
 
     /// What a step that must not wait for another program may take besides the
     /// time it asks for.
@@ -11661,6 +12220,82 @@ mod tests {
             assert!(failed_spawn_words("0.4.1", "agent-v0.4.999", &e).is_some());
             discard_staging(&installer);
         }
+    }
+
+    /// How an install over `files` ([`a_package_folder`]) ended. In the place of its
+    /// installer's start, `starts` is called.
+    #[cfg(target_os = "windows")]
+    fn install_over(
+        files: &[PathBuf],
+        when_held: WhenHeld,
+        starts: impl FnOnce(),
+    ) -> anyhow::Error {
+        let (_folder, _, installer) = installed_and_downloaded();
+        let tried = spawn_watched_with(
+            &installer,
+            Some("agent-v0.4.999"),
+            when_held,
+            || Ok(files[1].clone()),
+            &files[0],
+            || (),
+            |_, _| {
+                starts();
+                bail!("no installer in a test")
+            },
+        );
+        let e = tried.expect_err("no installer in a test");
+        assert_eq!(e.is::<NotBegun>(), !installer.exists(), "{e:#}");
+        discard_staging(&installer);
+        e
+    }
+
+    /// No update begins while another program has one of the files that it replaces,
+    /// and once it has them nobody takes one until its installer has started.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn an_update_has_each_file_that_it_replaces_until_its_installer_starts() {
+        let one = |i: usize, name: String| {
+            let (dir, files) = a_package_folder();
+            let used = dir.path().join(name);
+            let holder = Holder::of(&used, Kind::STOP_A_READ[i % 2]);
+            let e = install_over(&files, WhenHeld::PutOff, || panic!("an installer started"));
+            assert!(e.is::<NotBegun>() && no_wait::comes_from_held(&e), "{e:#}");
+            let named = used.display().to_string();
+            assert!(format!("{e:#}").contains(&named), "{e:#}");
+
+            drop(holder);
+            let mut taken = None;
+            let e = install_over(&files, WhenHeld::PutOff, || {
+                taken = Some(Holder::try_of(&used, Kind::Batch).is_ok());
+            });
+            assert_eq!(taken, Some(false), "{named}: {e:#}");
+            // Once it has started they are let go of.
+            drop(Holder::of(&used, Kind::Batch));
+        };
+        std::thread::scope(|each| {
+            for (i, name) in package_files().into_iter().enumerate() {
+                each.spawn(move || one(i, name));
+            }
+        });
+    }
+
+    /// A rollback has one try, and asks for no file that only the package replaces.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_rollback_asks_for_no_file_that_only_the_package_replaces() {
+        let (_dir, files) = a_package_folder();
+        let its_own = |file: &&PathBuf| {
+            let name = file.file_name().and_then(|n| n.to_str()).expect("a name");
+            WATCHER_RUNTIME_LIBS.contains(&name)
+        };
+        let others: Vec<_> = files[2..].iter().filter(|f| !its_own(f)).collect();
+        assert!(others.len() > 1, "{others:?}");
+        let holders: Vec<_> = others.iter().map(|f| Holder::of(f, Kind::Batch)).collect();
+        let mut started = false;
+        install_over(&files, WhenHeld::GoOn, || started = true);
+        assert!(started);
+        let asked: Vec<_> = holders.iter().map(Holder::was_asked).collect();
+        assert!(!asked.contains(&true), "{others:?}: {asked:?}");
     }
 
     /// A rollback has one try, and it goes on ([`WhenHeld::GoOn`]).

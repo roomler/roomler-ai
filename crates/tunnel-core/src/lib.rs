@@ -73,6 +73,9 @@ pub mod live_flows;
 /// lists the update gate counts from.
 pub mod liveness;
 pub mod mux;
+/// #5364 — a name asked of the OS resolver on a thread of its own, so that no
+/// stop waits for a resolver that says nothing.
+mod os_lookup;
 /// Overlay L3 data plane (userspace WireGuard mesh) — feature `overlay`.
 #[cfg(feature = "overlay")]
 pub mod overlay;

@@ -45,7 +45,7 @@ logs ERROR from every target. Three directives are added whatever the spec says:
 `turn::client::relay_conn=error` (`crates/agent-core/src/logging.rs:510`),
 `tunnel_core::overlay::sockbuf=info` (`crates/agent-core/src/logging.rs:521`) and
 `tunnel_core::overlay::route_guard=info` (`crates/agent-core/src/logging.rs:533`), the
-target of the overlay route guard's two INFO lines (#4380,
+target of the overlay route guard's INFO lines (#4380, #5318,
 [overlay-communication.md §8](overlay-communication.md#8-failure-handling)).
 
 ## Transport
@@ -973,7 +973,7 @@ beside their `force`.
 
 No permission bit is added. The right is `MANAGE_AGENTS`, the one the web
 route asks, so `no_managed_role_below_administrator_seeds_a_root_shell`
-(`crates/db/src/models/role.rs:422`) is untouched
+(`crates/db/src/models/role.rs:440`) is untouched
 ([permissions.md §6](permissions.md#6--permission-bits-that-are-deliberately-not-implied)).
 
 ### The origin flag

@@ -372,7 +372,7 @@ permissions (24-bit bitfield — see [use-cases.md](use-cases.md#permission-syst
 | DELETE | `…/member/{user_id}` | Remove a member (`KICK_MEMBERS`), or leave (yourself, no bit); the owner cannot be removed (409), and someone who is not a member is a 404. What the membership admitted ends with it, in `HOOK_ORDER` once the row is gone: the tunnel clients the person owns in the org ([tunnels.md](tunnels.md#what-ends-a-tunnel-client)), the live enrollment keys they minted there ([ephemeral-nodes.md](ephemeral-nodes.md#ephemeral-enrollment-keys)), their call seats, their room memberships. Answers `{removed: true}` whatever the hooks report; a failure there is logged. Devices the person enrolled stay |
 | GET | `…/member/me` | My membership + permissions |
 | GET/POST | `…/role` | List / create roles |
-| PUT/DELETE | `…/role/{role_id}` | Update / delete a role |
+| PUT/DELETE | `…/role/{role_id}` | Update / delete a role. A managed or default role is neither renamed nor deleted (403) |
 | POST/DELETE | `…/role/{role_id}/assign/{user_id}` | Assign / unassign |
 | GET/POST | `…/invite` | List / create invites |
 | POST | `…/invite/batch` | Batch email invites |

@@ -242,6 +242,9 @@ function Assert-Looks([string]$label, $r, [int]$sections, [bool]$want) {
   }
 }
 function Assert-Said([string]$label, $r, [string]$pattern) { if (-not ($r.Said -match $pattern)) { Add-Wrong "${label}: no line of ours says '$pattern'" } }
+# A program among those that a line of ours names, in whatever order they came: the
+# System process can have a file of ours open too, and be there first.
+function Get-Among([string]$name, [string]$id = '\d+') { "[^:\r\n]*: (?:(?:(?!visits:)[^\r\n])+\), )?$name\.exe \($id, parent " }
 function Assert-Runs([string]$label, $r, [string]$version) {
   if (-not $r.Runs) { Add-Wrong "${label}: the service does not run" } else { Assert-Mode $label (Get-Swap) $version }
 }
@@ -369,7 +372,7 @@ foreach ($h in @('now', 'smoke-other', @(0, 3010)), @('image', 'roomlerd', @(0, 
   Stop-Other $label $flag
   if ($r.Exit -notin $h[2]) { Add-Wrong "${label}: exit $($r.Exit), want $($h[2] -join ' or ')" }
   Assert-Looks $label $r 2 $true
-  Assert-Said $label $r "another program has had files of ours open.*: $($h[1])\.exe \($holder, "
+  Assert-Said $label $r "another program has had files of ours open$(Get-Among $h[1] $holder)"
   if ($r.FirstAway -and $r.FirstAway -lt $r.Looks[1].End) { Add-Wrong "${label}: the service was away from $($r.FirstAway), and the last look ended at $($r.Looks[1].End)" }
   Assert-Runs $label $r $(if ($h[0] -eq 'alone') { $was } else { "0.4.94$('{0:d2}' -f $n)" })
 }
@@ -416,7 +419,7 @@ foreach ($s in @(50, 300, 'has had files of ours open for'), @(100, 2500, 'opens
   $r = Measure-Run $label { Invoke-Run $label "/i `"$m`" /qn /norestart" }
   Stop-Other $label $flag
   if ($r.Exit -notin 0, 3010) { Add-Wrong "${label}: exit $($r.Exit)" }
-  Assert-Said $label $r "another program $($s[2]).*: smoke-other\.exe"
+  Assert-Said $label $r "another program $($s[2])$(Get-Among 'smoke-other')"
   if ($r.Stops -ne 1 -or $r.Landed) { Add-Wrong "${label}: the service stopped $($r.Stops) times, with $($r.Landed) looks while it was away" }
   Assert-Runs $label $r "0.4.94$('{0:d2}' -f $n)"
 }

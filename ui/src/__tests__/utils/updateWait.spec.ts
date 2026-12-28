@@ -94,11 +94,11 @@ describe('FR-156 P2a (W14) — a row reads "sent, no answer yet" until a word na
     const word = {
       push_id: 'p2',
       state: 'waiting',
-      waits_for: ['another program that has the program file open'],
+      waits_for: ['another program that has one of its files open'],
       version: '0.4.243',
     }
     expect(pushChip(word, sent, 1_000)?.tooltip).toBe(
-      'The update to 0.4.243 waits for another program that has the program file open to end.',
+      'The update to 0.4.243 waits for another program that has one of its files open to end.',
     )
   })
 

@@ -236,8 +236,8 @@ What holds it (a macOS runner, as root, in CI's `macOS overlay against a real ut
 
 | Test | Asserts |
 |---|---|
-| `names_resolve_beside_macos_own_port_53_in_either_order` (`runtime.rs:10406`) | the whole runtime on a real utun: macOS resolves a peer's name through the key, is told port 953, and `dig @<self>` answers, with another program on `*:53` before or after it |
-| `the_exits_catch_all_names_the_resolvers_own_port` (`runtime.rs:10490`) | the exit's key carries 953 too |
+| `names_resolve_beside_macos_own_port_53_in_either_order` (`runtime.rs:10777`) | the whole runtime on a real utun: macOS resolves a peer's name through the key, is told port 953, and `dig @<self>` answers, with another program on `*:53` before or after it |
+| `the_exits_catch_all_names_the_resolvers_own_port` (`runtime.rs:10861`) | the exit's key carries 953 too |
 | `macos_and_the_resolver_have_port_53_in_either_order` (`tun.rs:12847`) | port 53 is answered from port 53, a second copy of the resolver is refused, `[<self v6>]:53` is still whoever's it was |
 | `a_peer_is_answered_on_port_53_and_on_neither_port_of_the_resolver` (`tun.rs:12938`) | a peer's query to 53 is answered with a good checksum, to 953 and 954 it is lost |
 | `an_answer_longer_than_the_utuns_mtu_arrives_from_port_53` (`tun.rs:12980`) | an answer of 1,400 bytes, which the utun carries in fragments, arrives from the port that was asked |
@@ -340,7 +340,19 @@ Since #1363 the probe is one task that the ladder and the status share
 (`OsProbe`, `crates/tunnel-core/src/overlay/dns_probe.rs:257`), and while the
 hosts rung is switched on it keeps the ladder's cadence: one lookup a minute.
 It never runs on the runtime loop, because a host whose DNS drops queries
-rather than refusing them holds `getaddrinfo` for the whole 5 s timeout. The
+rather than refusing them holds `getaddrinfo` for the whole 5 s timeout, and
+longer: the timeout ends the wait, and nothing can end the call. So the lookup is
+on a thread of its own (`one_at_a_time`, `crates/tunnel-core/src/os_lookup.rs`)
+and not on the runtime's blocking pool, for which a stop waits up to 3 s (#5364).
+One lookup is in flight for each organization's name at most, so a resolver that
+says nothing for hours holds one thread. A check that finds an older one still out
+waits for it within its own 5 s, and then asks anew. A lookup that never returns (a
+server that takes a question over TCP and never answers it) keeps its place for five
+minutes, and its thread is then left to it. The next one is given twice the time if
+it hangs too, and so on, until a lookup ends by itself: that leaves eight threads in
+a day, not hundreds. So after the resolver is well again the status can say "not
+reached" for about as long as the trouble lasted, at least for those five minutes,
+and until the next check. The
 ladder reads the latest reading on each tick (`hosts.rs:579`) and counts any
 answer as the DNS rung, as before. The status is stricter: it says `active` only
 when the answer is this node's own address.
