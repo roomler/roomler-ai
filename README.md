@@ -51,9 +51,10 @@ tunnelled bytes.
 
 ## Run it
 
-**Self-hosted** — unlimited devices, no licence key, no activation, no
-phone-home. Same code as the hosted service; there is no crippled community
-build.
+**Self-hosted** — unlimited devices, no licence key, no activation, no licence
+check, no telemetry; devices check `roomler.ai` for updates
+([what they ask, and how to change it](docs/self-hosting.md#agent-updates)).
+Same code as the hosted service; there is no crippled community build.
 
 ```bash
 git clone https://github.com/roomler/roomler-ai.git && cd roomler-ai
@@ -132,8 +133,9 @@ exists for you. See [`LICENSING.md`](LICENSING.md) and
 [`COMMERCIAL.md`](COMMERCIAL.md).
 
 > **On the name:** the AI in `roomler.ai` is one optional document-recognition
-> feature. This is a networking and remote-access product. Nothing calls home,
-> and self-hosted deployments send us no telemetry at all.
+> feature. This is a networking and remote-access product. There is no licence
+> check, and self-hosted deployments send us no telemetry at all; devices check
+> `roomler.ai` for updates.
 
 ---
 

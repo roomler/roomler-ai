@@ -232,8 +232,10 @@ placeholder. An MSP tier waits for an MSP to ask.
 
 ## 6. Rules that do not change with the price list
 
-1. **Self-hosted never phones home.** No licence check, no telemetry, no
-   activation. Currently true by construction; it must stay a design property.
+1. **Self-hosted: no licence check, no telemetry, no activation.** Devices check
+   `roomler.ai` for updates, whichever server they are enrolled with
+   ([what they ask, and how to change it](self-hosting.md#agent-updates)).
+   Currently true by construction; it must stay a design property.
 2. **Never meter or cap direct peer-to-peer.**
 3. **Bill only on what the server or its own relays measured.** `tunnel_audit`'s
    byte columns are reported by the client endpoint — a claim by a host we do not
