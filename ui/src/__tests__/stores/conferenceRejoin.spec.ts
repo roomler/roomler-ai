@@ -922,6 +922,24 @@ describe('#5410: a media connection that failed while the socket is open', () =>
     expect(store.isInCall).toBe(true)
   })
 
+  it('asks once for a track that is announced twice, and again after the next join', async () => {
+    await running()
+    const announce = () =>
+      wire.handlers.get('media:new_producer')!({ producer_id: 'p9', user_id: 'u9', connection_id: 'c9', kind: 'audio' })
+    const asks = () => wire.sent.filter((m) => m.type === 'media:consume').map((m) => m.data.producer_id)
+
+    announce()
+    announce()
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(asks()).toEqual(['p9'])
+
+    turn('failed', ...open())
+    await vi.advanceTimersByTimeAsync(1_000)
+    announce()
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(asks()).toEqual(['p9', 'p9'])
+  })
+
   it('makes no next try when the connection of the last one came up after all', async () => {
     const store = await running()
     media.connects = false

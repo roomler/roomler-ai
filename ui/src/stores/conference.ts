@@ -158,6 +158,11 @@ export const useConferenceStore = defineStore('conference', () => {
   // Private internals
   let screenProducerId: string | null = null
   let consumeChain = Promise.resolve()
+  // #5410 — the tracks this media asked for. One that starts while the page's
+  // join is seated is announced twice, to every seat and in the join's own
+  // list, and was then received twice. People whose media failed with one pod
+  // join again within the same second, so that is no rare case.
+  const askedFor = new Set<string>()
   const consumerStreamKey = new Map<string, string>()
 
   // #5041 — the call follows the page's socket. The server ends a
@@ -724,6 +729,8 @@ export const useConferenceStore = defineStore('conference', () => {
     // before in this call, which the server lists until that socket's close
     // reaches it: consumed, they were a frozen tile of the person themself.
     if (data.connection_id && heldConnections.has(data.connection_id)) return
+    if (askedFor.has(data.producer_id)) return
+    askedFor.add(data.producer_id)
     const source = data.source || (data.kind === 'audio' ? 'audio' : 'camera')
     const connectionId = data.connection_id || data.user_id
     consumeChain = consumeChain
@@ -986,6 +993,7 @@ export const useConferenceStore = defineStore('conference', () => {
     remoteAudioPaused.clear()
     device.value = null
     consumeChain = Promise.resolve()
+    askedFor.clear()
 
     // FR-127 P1 — the view belongs to the media that just closed. `viewSeq`
     // stays: it only ever grows.
