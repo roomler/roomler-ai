@@ -274,7 +274,9 @@
     "files": "Files",
     "noFiles": "No files uploaded yet",
     "uploadFile": "Upload File",
-    "blackPicture": "Your camera is sending a black picture. Is the lens covered or a privacy shutter closed?"
+    "blackPicture": "Your camera is sending a black picture. Is the lens covered or a privacy shutter closed?",
+    "mediaReconnecting": "The connection to the call broke off. Reconnecting…",
+    "mediaLost": "The connection to the call did not come back. Leave the call and join it again."
   },
   "files": {
     "upload": "Upload",

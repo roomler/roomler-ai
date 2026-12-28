@@ -65,6 +65,7 @@ vi.mock('@/stores/ws', () => ({
     },
     waitForMessage: (type: string) =>
       wire.answers.has(type) ? Promise.resolve(wire.answers.get(type)) : Promise.reject(new Error(`no ${type}`)),
+    failWait: () => {},
     waitForConnectionId: async () => wire.connectionId,
   }),
 }))

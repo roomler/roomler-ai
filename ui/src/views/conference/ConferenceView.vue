@@ -119,6 +119,20 @@
             >
               {{ $t('call.blackPicture') }}
             </v-alert>
+
+            <!-- #5410 — the call's media connection failed: the store joins the
+                 call again by itself, and says so here while it does. -->
+            <v-alert
+              v-if="joined && conferenceStore.mediaLink !== 'up'"
+              class="media-link-notice"
+              :type="conferenceStore.mediaLink === 'lost' ? 'error' : 'warning'"
+              density="compact"
+              variant="elevated"
+              role="status"
+              data-testid="media-link-notice"
+            >
+              {{ $t(conferenceStore.mediaLink === 'lost' ? 'call.mediaLost' : 'call.mediaReconnecting') }}
+            </v-alert>
           </div>
 
           <!-- Files panel -->
@@ -1028,6 +1042,15 @@ onUnmounted(() => {
 }
 /* FR-124 — over the top of the call, clear of the controls bar, never wider
    than the stage on a phone. Under the chat overlay (z 5) when that is open. */
+.media-link-notice {
+  position: absolute;
+  bottom: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: min(560px, calc(100% - 16px));
+  z-index: 4;
+}
 .black-picture-warning {
   position: absolute;
   top: 8px;
