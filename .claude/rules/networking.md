@@ -59,7 +59,15 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
   - A `TunIo` ends its read when its device is gone.
   - A device around another one (`SplitTun`) hands that end on.
   - `SystemTun::is_alive` says no for such a device, or the process-lifetime cache gives it to the next runtime.
+- ⚠️ **The kernel puts the IPv6 address back after a down, not the daemon** (#5318): the bring-up sets `keep_addr_on_down` for our own interface.
+  - Never for `all` or `default`, and not on a TUN another program made: that one outlives the daemon, with the value and the address.
 - A refused WRITE is one lost packet, never the device's end: a Linux TUN refuses every one while its link is down.
+
+#### A changed LAN address on Linux (`docs/overlay-nat-traversal.md`, #5336)
+
+- ⚠️ **The lines of `ip -o monitor route addr link` hold no class, and `label` must not be asked for**: it would open the arm of the forced pokes (`lifecycle::netchange_action`) for every container that comes or goes.
+  - The snapshots say which address changed (`overlay/lan_follow.rs`), and the sockets are bound anew only when no address *worth* a socket is left that has one. A rebuild cuts every direct carrier of every organisation, so a wider rule is a storm on container hosts, cluster nodes and VPN clients.
+  - ⚠️ The filter cuts both ways: an address that wrongly counts as worth a socket is "one left", and keeps a host off its LAN. A new kind needs its cell in both directions.
 
 #### Overlay exit nodes (`docs/overlay-exit-nodes.md`, default-OFF)
 

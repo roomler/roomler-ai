@@ -936,6 +936,16 @@ impl PathMonitor {
         }
     }
 
+    /// #5336 — a probe was dropped because the peer no longer names the address
+    /// it is out to. It never asked the address the peer has now, so it does not
+    /// count as the LAN attempt either.
+    pub(crate) fn on_probe_outrun(&mut self, peer: &ObjectId) {
+        self.on_probe_aborted(peer);
+        if let Some(p) = self.peers.get_mut(peer) {
+            p.last_lan_attempt = None;
+        }
+    }
+
     /// A probe was ABORTED without a verdict (peer re-pointed by an inbound
     /// init / feature toggled off): free the slot, book nothing.
     pub(crate) fn on_probe_aborted(&mut self, peer: &ObjectId) {
@@ -969,10 +979,15 @@ impl PathMonitor {
     /// [`on_endpoint_change`](Self::on_endpoint_change) semantics, applied
     /// locally. Deliberately NOT [`on_resume`](Self::on_resume): `relay_q`
     /// is KEPT (relay carriers ride the coordinator/WS and survive a plane
-    /// rebuild — that evidence is still good) and `last_lan_attempt` is
-    /// KEPT (so `LAN_PROBE_SPACING` still paces the post-rebuild re-probe
-    /// herd instead of amplifying it). No address is held for lost data any longer, but
-    /// it is remembered (#3618).
+    /// rebuild — that evidence is still good). No address is held for lost data any
+    /// longer, but it is remembered (#3618).
+    ///
+    /// #5336 — `last_lan_attempt` is forgotten as well: that attempt left
+    /// through a socket that is gone. Kept, it held a pair off its LAN for up to
+    /// [`LAN_PROBE_SPACING`] behind the second of two address changes. It was
+    /// kept to pace the probes behind a rebuild. Two things do that:
+    /// [`PROBE_CAP`] bounds how many are out at once, and a rebuild for a changed
+    /// network comes no sooner than `REBUILD_COOLDOWN` after the last.
     pub(crate) fn on_local_rebuild(&mut self) {
         for p in self.peers.values_mut() {
             for t in &mut p.tiers {
@@ -981,6 +996,7 @@ impl PathMonitor {
                 t.fails = 0;
                 t.q = Ewma::default();
             }
+            p.last_lan_attempt = None;
         }
     }
 
@@ -2180,11 +2196,9 @@ mod tests {
 
     /// R2 — `on_local_rebuild` clears every peer's DIRECT-tier evidence
     /// (penalties, strikes, Q) but KEEPS `relay_q` (relay carriers survive a
-    /// plane rebuild) and KEEPS `last_lan_attempt` (LAN_PROBE_SPACING must
-    /// still pace the post-rebuild herd) — the two properties that
-    /// disqualify `on_resume` here.
+    /// plane rebuild) — the property that disqualifies `on_resume` here.
     #[test]
-    fn local_rebuild_clears_direct_evidence_keeps_relay_and_lan_pacing() {
+    fn local_rebuild_clears_direct_evidence_and_keeps_the_relays() {
         let mut m = PathMonitor::default();
         let a = oid(1);
         let t0 = Instant::now();
@@ -2215,10 +2229,52 @@ mod tests {
             relay_q_before,
             "relay evidence survives the rebuild"
         );
-        assert!(
-            p.last_lan_attempt.is_some(),
-            "LAN probe pacing survives the rebuild"
-        );
+    }
+
+    /// #5336 — what holds a pair off its LAN is an attempt through the sockets it
+    /// has now. One that left through sockets since bound anew is none, however
+    /// it ended: a probe nobody answered, or a carrier that worked until the
+    /// address changed again. The same for a probe to an address the peer left.
+    #[test]
+    fn an_attempt_through_the_old_sockets_does_not_hold_the_lan_back() {
+        #[derive(PartialEq)]
+        enum Then {
+            Nothing,
+            BoundAnew,
+            PeerMoved,
+        }
+        use Then::*;
+        let lan = TierAvailability {
+            lan: true,
+            ..TierAvailability::default()
+        };
+        let t0 = Instant::now();
+        let soon = t0 + Duration::from_secs(20);
+        for (what, answered, then, at_once) in [
+            ("a probe", false, Nothing, false),
+            ("a carrier", true, Nothing, false),
+            ("a probe, then new sockets", false, BoundAnew, true),
+            ("a carrier, then new sockets", true, BoundAnew, true),
+            ("a probe, then the peer moved", false, PeerMoved, true),
+        ] {
+            let (mut m, a) = (PathMonitor::default(), oid(1));
+            m.on_probe_started(&a, DirectTier::Lan, t0);
+            if answered {
+                m.on_installed(&a, DirectTier::Lan, t0);
+            }
+            if then == PeerMoved {
+                m.on_probe_outrun(&a);
+            } else {
+                m.on_probe_aborted(&a); // the teardown's part of a rebuild
+            }
+            if then == BoundAnew {
+                m.on_local_rebuild();
+            }
+            assert_eq!(m.probes_in_flight, 0, "{what}: the slot is free");
+            let next = m.decide(&a, Incumbent::Relay, lan, true, soon, true);
+            let tried = matches!(next, PathAction::Probe(DirectTier::Lan));
+            assert_eq!(tried, at_once, "{what}: {next:?}");
+        }
     }
 
     /// The escalated window (2 strikes LAN/public, 3 srflx) reproduces the

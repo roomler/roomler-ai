@@ -54,7 +54,7 @@ So: **one daemon, many orgs**. Everything below follows from that.
 
 A `roomlerd run` takes a guard that belongs to the machine, not to its config, before anything
 above: before the start's purge of the overlay's routes, the LocalAPI pipe and the first connect
-(`start_gate`, `agents/roomlerd/src/app.rs:4147`; the guard is
+(`start_gate`, `agents/roomlerd/src/app.rs:4434`; the guard is
 `agents/roomlerd/src/machine_guard.rs`). A run that finds it held leaves there, whatever config it
 loaded and elevated or not, and marks, saves and counts nothing.
 
@@ -86,13 +86,13 @@ loaded and elevated or not, and marks, saves and counts nothing.
   machine's guard, which already makes it the only privileged daemon on the machine, so the
   config's single-instance lock no longer decides whether that worker runs, and the worker still
   takes the lock, so every other start finds it as before (`config_lock`,
-  `agents/roomlerd/src/app.rs:4211`; the rule is `machine_guard::relaxes_config_lock`).
+  `agents/roomlerd/src/app.rs:4498`; the rule is `machine_guard::relaxes_config_lock`).
 - A start that can neither take nor read the guard runs without it and logs
   `machine guard unavailable; running without it` at WARN: a machine left with no daemon is the one
   answer the guard must never give.
 - A daemon that runs unprivileged holds no guard, so a privileged start beside it still runs. That
   is a per-user install's daemon on Linux, and two daemons on Windows: every per-user install's,
-  because its scheduled task runs at `LeastPrivilege` (`agents/roomlerd/src/service.rs:1507`), and
+  because its scheduled task runs at `LeastPrivilege` (`agents/roomlerd/src/service.rs:1524`), and
   the service's user-context worker whenever the service starts it with the person's standard
   rights: a standard user, `ROOMLERD_ELEVATE_WORKER=0`, or SystemContext waiting for a machine
   enrollment (`user_arm_elevates`, `agents/roomlerd/src/win_service/supervisor.rs:1053`). None of
@@ -183,7 +183,7 @@ enrollment is ephemeral, `set-primary` refuses, whatever label it is given:
 `promote_org_to_primary` checks it before anything else
 (`crates/agent-core/src/config.rs:2453-2466`), and the file stays as it was,
 since `org_cmd` saves only after its arm succeeds
-(`agents/roomlerd/src/app.rs:3773-3780`). The swap would put the ephemeral row
+(`agents/roomlerd/src/app.rs:4060-4067`). The swap would put the ephemeral row
 beside another org, which #4352 rules out. An `[[orgs]]` entry has no
 `ephemeral`, so the swap would leave:
 - **the moved row** in `[[orgs]]`, where the device no longer knows it is
@@ -601,7 +601,7 @@ receive that returns it, so reading on cannot spin. std reads 10052 as
 Default ON since rc.339 (after the 4-host field soak: winhost-a + fleet-host-2 +
 fleet-host-1 + buildhost, both flags, 08-08→08-10). Explicit `overlay_shared_carrier =
 false` is the kill switch: per-runtime binds, byte-identical to the
-pre-plane behavior, retained until the compensation-stack deletion.
+pre-plane behavior, retained until the compensation-stack deletion. On Linux such a host follows a changed LAN address only with its next control connection ([overlay-nat-traversal.md](overlay-nat-traversal.md), #5336).
 Rebuilds under the flag are PLANE-WIDE (P1-d): any org's trigger
 tears every org down (`Teardown`/ack, 3 s straggler timeout), the plane
 re-binds ONCE, and every org re-establishes on `Ready`.

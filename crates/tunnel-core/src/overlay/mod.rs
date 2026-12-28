@@ -49,6 +49,9 @@ pub mod host_ledger;
 pub mod hostfw;
 pub mod hosts;
 pub mod ingress;
+/// #5336 — Linux: which changed LAN addresses the direct sockets follow, and
+/// how often.
+pub(crate) mod lan_follow;
 /// A LAN interface's own prefix route made unusable underneath it (a next
 /// hop that is not on its LAN, a VPN's stale gateway): detected and repaired
 /// with the prefix's two on-link halves. Never routes around a capture.
@@ -109,13 +112,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use boringtun::x25519::{PublicKey, StaticSecret};
 
-/// #4380 — the target of the route guard's two INFO lines: the off switch's
-/// (`ROOMLERD_OVERLAY_SUBNET_GUARD=0`, once per process) and the one that names
-/// another route holding a subnet's prefix (once per hold). The daemon's log
+/// #4380 — the target of the route guard's INFO lines: the off switch's, once per
+/// process, the one that names another route holding a subnet's prefix, once per
+/// hold, and #5318's (`tun::keep_v6_over_a_down`), once a device. The daemon's log
 /// filter appends `<this>=info` under any `RUST_LOG`
 /// (`roomler_node_core::logging::filter_for`), as it does for FR-110's
 /// [`sockbuf`]: the packaged Linux units set `RUST_LOG=roomlerd=info,warn`,
-/// which drops every other `tunnel_core` INFO, and dropped these two as well.
+/// which drops every other `tunnel_core` INFO, and dropped the first two as well.
 ///
 /// No module has this path, so no other line lands on it by default; a module
 /// placed at this path would put all of its INFO lines in the packaged log.

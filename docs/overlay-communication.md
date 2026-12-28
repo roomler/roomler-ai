@@ -110,7 +110,7 @@ numbers. On `rc:overlay.join` the server looks the machine up by
   capability vector, the warm relay. So a node that joins again mid-session
   (a control-WS Reattach, or an exit whose setup changed its offer, #3562)
   follows the join with what it wiped (`rejoin_plan`,
-  `crates/tunnel-core/src/overlay/runtime.rs:4726`), and an exit's re-offer
+  `crates/tunnel-core/src/overlay/runtime.rs:4742`), and an exit's re-offer
   reaches the admin row and every peer at once
   ([`overlay-exit-nodes.md`](./overlay-exit-nodes.md#the-offer-follows-the-setup-3562)).
   The rehydrate updates a node only while that node is live: both of its
@@ -254,7 +254,7 @@ WireGuard device, the TUN and every carrier running, one runtime per tenant
 re-attaches it (`OverlayEvent::Reattach`, `:275`) instead of starting another,
 the runtime joins again, and the full netmap the server answers that join with
 is the reconcile: whatever the runtime still holds that the netmap no longer
-lists is pruned (`crates/tunnel-core/src/overlay/runtime.rs:4260`). What the
+lists is pruned (`crates/tunnel-core/src/overlay/runtime.rs:4286`). What the
 device's own peer list says in between is in
 [§8](#the-peer-list-while-the-control-socket-is-down-4367).
 
@@ -266,7 +266,9 @@ of its own, and its answer goes to the runtime as `OverlayEvent::LanFound`,
 behind the re-attach and whenever it comes. It is compared with the set the last
 bind read (`CarrierPlane::follow_lan`), never with the last connect's: the LAN
 can move between the bind and the first answer, and the network monitor moves
-the sockets as well.
+the sockets as well (on Linux by a rule of its own:
+[overlay-nat-traversal.md](overlay-nat-traversal.md), "A changed LAN address on
+Linux").
 
 | The look found | What happens |
 |---|---|
@@ -1541,7 +1543,7 @@ match this node`), and an org-relay grant that needs them is refused.
   - **What is defended.** Per installed peer, the subnets its crypto-router
     entry holds (what install routed, `WgDevice::peer_subnets`, read on the
     select loop at `crates/tunnel-core/src/overlay/runtime.rs:3637` and
-    `crates/tunnel-core/src/overlay/runtime.rs:3837`) that the network map
+    `crates/tunnel-core/src/overlay/runtime.rs:3859`) that the network map
     still approves (`defended_subnets_of`,
     `crates/tunnel-core/src/overlay/runtime/route_guard.rs:138`). An approved
     subnet that no install has routed yet is not defended: an OS route with
@@ -1597,15 +1599,15 @@ match this node`), and an org-relay grant that needs them is refused.
     policy, not the guard's.
   - **Both INFO lines reach the log on every packaged host** (#4380). They
     are said on a target of their own, `tunnel_core::overlay::route_guard`
-    (`ROUTE_GUARD_LOG`, `crates/tunnel-core/src/overlay/mod.rs:124`), which
+    (`ROUTE_GUARD_LOG`, `crates/tunnel-core/src/overlay/mod.rs:127`), which
     the daemon's log filter keeps at INFO whatever `RUST_LOG` says
     (`crates/agent-core/src/logging.rs:533`), as FR-110 does for `sockbuf`
     ([fleet-rpc.md](fleet-rpc.md)). The Linux package's units and the macOS
     package's LaunchAgent set `RUST_LOG=roomlerd=info,warn`, which drops every
     other `tunnel_core` INFO and, until #4380, dropped these two as well; the
     Windows service sets no `RUST_LOG` (the default keeps `tunnel_core` at
-    INFO), and the macOS root daemon sets `info`. No other line uses the
-    target, so nothing else of `tunnel_core` comes with them. The kill
+    INFO), and the macOS root daemon sets `info`. Only #5318's line (below) uses
+    the target too, so nothing else of `tunnel_core` comes with them. The kill
     switch's line is said on every OS, the holder's on Linux and macOS only.
 
   How each OS restores one:
@@ -1639,10 +1641,10 @@ match this node`), and an org-relay grant that needs them is refused.
   So the child usually exits before the daemon's run loop has heard the stop,
   and #1867's WARN used to go out on every restart. The daemon now marks its
   stop as the first thing each arm of `run`'s shutdown `select!` does
-  (`roomlerd::note_stopping`, `agents/roomlerd/src/app.rs:6172`, `:6208`,
-  `:6220`). After the child exits, the supervisor waits out the first part of
+  (`roomlerd::note_stopping`, `agents/roomlerd/src/app.rs:6520`, `:6556`,
+  `:6568`). After the child exits, the supervisor waits out the first part of
   the backoff, at most 1 s (`STOP_GRACE`,
-  `crates/tunnel-core/src/overlay/netstate.rs:1725`), before it says anything:
+  `crates/tunnel-core/src/overlay/netstate.rs:1742`), before it says anything:
 
   | The child exits | Logged | Respawned |
   |---|---|---|
@@ -1670,7 +1672,7 @@ match this node`), and an org-relay grant that needs them is refused.
   channel closed — monitor stopping (subscribers degrade to timers)` or its
   `mid-burst` twin, so a restart still logged one WARN from netstate. When
   its feed closes, the network monitor now reads the mark (`feed_closed`,
-  `crates/tunnel-core/src/overlay/netstate.rs:1062`), on every OS:
+  `crates/tunnel-core/src/overlay/netstate.rs:1072`), on every OS:
 
   | The feed closes | Logged |
   |---|---|
@@ -1688,7 +1690,7 @@ match this node`), and an org-relay grant that needs them is refused.
   `ip route get` on Linux, and on Windows a route-table read that can also
   repair a LAN route (`lan_repair`). It used to run inline on a tokio worker,
   so every burst of a carrier flap held a worker for the whole sample. It now
-  runs under `spawn_blocking` (`crates/tunnel-core/src/overlay/netstate.rs:924`),
+  runs under `spawn_blocking` (`crates/tunnel-core/src/overlay/netstate.rs:934`),
   the monitor's log lines carry `sample_ms`, and a sample over 1 s is a WARN.
   A sample that panics still stops the monitor, as it did inline: the panic
   hook records one crash, and a sampler that panicked on every burst would
@@ -1841,8 +1843,8 @@ counters. When boringtun's own handshake expiry marks a carrier dead, the
 rebuild WARN now says so (`overlay: relay carrier's WireGuard handshake expired
 (its own initiation went unanswered for 90 s …)`), where it used to blame a
 `/derp` WS that never closed
-(`crates/tunnel-core/src/overlay/runtime/establish.rs:638`, `:754`, and the
-direct carrier's line at `:717`).
+(`crates/tunnel-core/src/overlay/runtime/establish.rs:684`, `:800`, and the
+direct carrier's line at `:763`).
 
 ### Only the daemon holds the TUN device
 
@@ -1884,13 +1886,58 @@ joins with the key it has and keeps its overlay address.
 | What happened to the interface | The read | The mesh |
 |---|---|---|
 | deleted | ends at once | back on a new device after the next keepalive |
-| its link is down (`ip link set … down`) | waits on | carries nothing, and goes on when the link is up again: the kernel puts the block's route back, the route guard the peers'. Packets that come in meanwhile are refused by the kernel (EIO) and lost; through 0.4.260 the first one ended the inbound path until a restart. The kernel drops the overlay's IPv6 address on the way down, and only the next bring-up puts it back |
+| its link is down (`ip link set … down`) | waits on | carries nothing, and goes on when the link is up again: the kernel puts the block's route back, the route guard the peers'. Packets that come in meanwhile are refused by the kernel (EIO) and lost; through 0.4.260 the first one ended the inbound path until a restart. The IPv6 address and its route come back too ([below](#an-interface-that-was-down-has-its-ipv6-address-again-5318)) |
 | its address was removed | waits on | stays without it until the next bring-up. Nothing watches the address |
 
 A macOS utun lives as long as the descriptor the daemon holds. On Windows a read
 of a Wintun adapter that is being removed answers with an error (`wintun.h`,
 `ERROR_HANDLE_EOF`), and `is_alive` has asked for the adapter since rc.280. Neither
 was tried for #5253.
+
+### An interface that was down has its IPv6 address again (#5318)
+
+Linux takes an interface's IPv6 addresses away when its link goes down, and
+puts none back when it comes up. The IPv4 ones it keeps. Through 0.4.262 a down
+of a few seconds therefore left a device without its overlay IPv6 address until
+the daemon's next start. Every other device still got that address first for its
+name, and waited on it.
+
+Now the kernel puts it back itself. At the bring-up the daemon sets
+`keep_addr_on_down` (Linux 4.6) for its own interface (`keep_v6_over_a_down`,
+`crates/tunnel-core/src/overlay/tun.rs:13280`). There is no event to hear and no
+timer, so two quick downs and ups are not missed either.
+
+| Gone while the link is down | Put back when it is up again by |
+|---|---|
+| the block's IPv4 route | the kernel |
+| the IPv6 address and its route, which is the road to every peer's IPv6 | the kernel, since #5318 |
+| the peers' `/32` routes and the router peers' subnets | the route guard's next wave |
+
+The IPv4 address and the MTU stay through it.
+
+| | On the host |
+|---|---|
+| Written | `/proc/sys/net/ipv6/conf/<interface>/keep_addr_on_down`, from 0 to 1, once a device. The name is the kernel's answer for the daemon's own TUN descriptor (`ask_to_keep_v6`, `tun.rs:13296`) |
+| Taken back at a stop | nothing is left to take back: the value goes with the interface, and the interface with the daemon, after a crash too |
+| Never touched | `all`, `default`, and any other interface. A value that is not 0, which is an administrator's |
+
+| Where, or when | What happens |
+|---|---|
+| A container with `/proc/sys` read-only (Docker's default) | the kernel cannot be told. One INFO line at the bring-up, `overlay: the kernel was not told to keep the IPv6 address …` with the reason, on the route guard's target, which the packaged log keeps, and a down takes the address until the daemon's next start |
+| The daemon without root | it makes no TUN, so nothing is written. `CAP_NET_ADMIN`, which a TUN needs, is enough for the value too |
+| A kernel before 4.6 | as in the container |
+| Another program made the TUN beforehand (`ip tuntap add`) | the same line. That interface outlives the daemon, and so would the value and a kept address |
+| `keep_addr_on_down` is -1 for `all` or `default` | the administrator's word stands, and nothing is said |
+| The device's overlay address changes, or an organization leaves, while the link is down | the old interface goes, and its address with it |
+| IPv6 is off on the host at the bring-up | the bring-up's WARN `derived-IPv6 assign failed`, once, and the mesh runs on IPv4 |
+| Somebody takes the address away while the link is up | it stays away, also after a later down and up |
+
+⚠️ **What is left.** `disable_ipv6` set to 1 and back to 0 takes the address too,
+and so does an MTU set below 1280 and back. The kernel keeps nothing over either
+one, and the address is back only with the daemon's next start.
+
+`down_up_tun_kernel_tests` (`agents/roomlerd/src/overlay.rs`) checks the tables
+against a real kernel in CI, as root, each cell in a network namespace of its own.
 
 ### A Mac's utun: its own address as peer, and the block routed on it (#4117)
 
@@ -1983,7 +2030,7 @@ interface holds would be refused, and a refused add still reaches every
 routing-socket listener (measured on the runner: `RTM_ADD: Add Route: …
 errno 17`). The daemon's route monitor counts an `RTM_ADD` whatever its errno
 (`classify_bsd_monitor_line`,
-`crates/tunnel-core/src/overlay/netstate.rs:1446`), so a wave that retried the
+`crates/tunnel-core/src/overlay/netstate.rs:1467`), so a wave that retried the
 add would start the next wave every time.
 
 * **Every wave decides again.** The route guard's wave runs
@@ -2010,7 +2057,7 @@ add would start the next wave every time.
   what the lookup found and what `route` complained about.
 * **A wave that finds the table as decided writes nothing.** Its reads are the
   interface list and two `route -n get` lookups, and the monitor does not count
-  a lookup (`RTM_GET`, `netstate.rs:1454`), so a steady state does not start
+  a lookup (`RTM_GET`, `netstate.rs:1475`), so a steady state does not start
   the next wave. On a Mac, `roomler status`'s `pulled=` does not climb with
   `tick=` (the ⚠️ note above).
 * **What a withhold leaves.** The address stays its own peer with its own host
@@ -2116,7 +2163,7 @@ flowchart TD
 * **The utun's own address** is the one it was brought up with, read once, at
   the bring-up (`SelfDelivery`, `tun.rs:8256`, from `up_with` at
   `tun.rs:6162`). It does not change while the utun lives: a runtime whose
-  netmap names another address exits for a rebuild (`runtime.rs:4225`), and
+  netmap names another address exits for a rebuild (`runtime.rs:4251`), and
   the daemon reuses a utun only for the same address. Each utun hands back only
   its own address; a sibling org's utun hands back its own.
 * **IPv6.** macOS routes the derived IPv6 as a local address, and still, on
@@ -2198,7 +2245,7 @@ Each org's list is now decided by that org's own control socket and runtime (`fn
   `overlay::runtime_alive` (`agents/roomlerd/src/overlay.rs:122`): the tenant's
   runtime slot exists and its event channel is open. The daemon builds its
   LocalAPI state only with that probe (`DaemonState::for_daemon`,
-  `localapi_state.rs:604`, from `agents/roomlerd/src/app.rs:5453`); the
+  `localapi_state.rs:612`, from `agents/roomlerd/src/app.rs:5739`); the
   constructor without one is test-only.
 - **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1088`) is
   additive. Its `since_ms` is when this device lost that socket, stamped by the

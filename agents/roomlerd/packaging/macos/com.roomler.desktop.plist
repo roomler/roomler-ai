@@ -6,8 +6,8 @@
   ~/Library/LaunchAgents/ by the .pkg's post-install script.
 
   A LaunchAgent, never a LaunchDaemon: this owns a menu-bar item and a webview,
-  both of which need the user's GUI session. `LSUIElement` in the .app's
-  Info.plist keeps it out of the Dock and the app switcher.
+  both of which need the user's GUI session. The app is in the Dock while it
+  runs, whatever `LSUIElement` in its Info.plist says (docs/desktop-companion.md).
 
   It is a UI surface, not a service — it holds no session, injects no input, and
   captures nothing. The agent keeps working with this closed or killed; what is

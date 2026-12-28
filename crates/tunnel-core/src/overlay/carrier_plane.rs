@@ -53,6 +53,7 @@ use tracing::{debug, info, warn};
 
 use super::direct;
 use super::disco::DiscoInbound;
+use super::lan_follow;
 use super::wg::{
     Carrier, DirectInbound, Ingress, UNKNOWN_INIT_MAX_SOURCES, UNKNOWN_INIT_MIN_INTERVAL, WgSender,
     authenticate_init_with, is_wg_shaped, process_inbound,
@@ -192,7 +193,23 @@ struct PlaneState {
     /// P1-d — rebuild-in-flight latch + cooldown stamp (the plane twin of
     /// the per-runtime `pending_rebuild`/`last_rebuild` pair).
     rebuilding: bool,
-    last_rebuild: Option<Instant>,
+    last_rebuild: Option<tokio::time::Instant>,
+    /// #5336 — Linux: the changed LAN addresses the sockets follow.
+    follow: Follow,
+}
+
+/// #5336 — what [`CarrierPlane::follow_change`] keeps between two looks.
+#[derive(Default)]
+struct Follow {
+    left: lan_follow::Left,
+    pace: lan_follow::Pace,
+    /// The newest look's addresses, for the one that waits.
+    lan: lan_follow::Lan,
+    /// When the look that waits is due. A later one adds nothing to it.
+    waits: Option<tokio::time::Instant>,
+    /// How often the plane had been bound (`binds_performed`) as a host without
+    /// any socket last tried to get one. The same number still: it got none.
+    tried: Option<u32>,
 }
 
 /// The shared direct-carrier plane. See the module docs.
@@ -259,6 +276,7 @@ impl CarrierPlane {
                 subscribers: Vec::new(),
                 rebuilding: false,
                 last_rebuild: None,
+                follow: Follow::default(),
             }),
             index_alloc: AtomicU32::new(0),
             srflx_gate: tokio::sync::Mutex::new(false),
@@ -1726,6 +1744,118 @@ impl CarrierPlane {
         }
     }
 
+    /// #5336 — Linux: the network monitor's look after a change found `lan`.
+    /// If none of the addresses worth a direct socket ([`lan_follow::addresses`])
+    /// is left that has its socket, the sockets are bound anew,
+    /// within seconds and with no word from the control connection, which a
+    /// changed address has cut as well. Every runtime says it after every
+    /// change, so the answer is nearly always that one is left.
+    ///
+    /// It compares with the sockets there are, not with the list the last bind
+    /// read (`bound_to`): an address can go between the two.
+    ///
+    /// The [`Pace`](lan_follow::Pace) holds back what comes too soon behind
+    /// another rebuild, and [`Left::GAP`](lan_follow::Left::GAP) an address
+    /// that may only fill in for one. A host without any socket waits only
+    /// [`Pace::SOON`](lan_follow::Pace::SOON), for one try. Such a look is taken
+    /// again when it is due, with the addresses as they are then: there may be
+    /// no further change to bring it.
+    pub(crate) fn follow_change(self: &Arc<Self>, lan: &lan_follow::Lan) {
+        use lan_follow::Look;
+        let mut st = self.lock();
+        if st.bound_to.is_none() {
+            return; // the first bind is still to come, and reads the list itself
+        }
+        st.follow.lan = lan.clone();
+        let now = tokio::time::Instant::now();
+        let has_socket: Vec<Ipv4Addr> = st
+            .binds
+            .as_ref()
+            .map_or_else(Vec::new, |b| b.socks.iter().map(|(ip, _)| *ip).collect());
+        let rebuilding = st.rebuilding && !lan.worth.is_empty();
+        let bound = self.binds_performed.load(Ordering::Relaxed);
+        let wait = if rebuilding {
+            lan_follow::Pace::SOON // it may have read the list before
+        } else {
+            match st.follow.left.look(&has_socket, lan, now) {
+                Look::Stay => return,
+                Look::StayBeside(without) => {
+                    info!(
+                        ?without,
+                        ?has_socket,
+                        "carrier plane: a LAN address has no direct socket, and the sockets stay \
+                         for the pairs on the others: it gets one with the next control connection"
+                    );
+                    return;
+                }
+                Look::Gone => {
+                    info!(
+                        ?has_socket,
+                        "carrier plane: no LAN address is left that is worth a direct socket — \
+                         the sockets stay until one comes"
+                    );
+                    return;
+                }
+                Look::Bind(gap) => {
+                    let ended = st.last_rebuild;
+                    gap.max(if has_socket.is_empty() && st.follow.tried != Some(bound) {
+                        lan_follow::rest(ended, lan_follow::Pace::SOON, now)
+                    } else {
+                        st.follow.pace.wait(ended, now)
+                    })
+                }
+            }
+        };
+        if wait.is_zero() {
+            st.follow.pace.began(now);
+            if has_socket.is_empty() {
+                st.follow.tried = Some(bound);
+            }
+            drop(st);
+            info!(
+                lan = ?lan.worth,
+                ?has_socket,
+                "carrier plane: LAN address set changed — binding the direct sockets anew"
+            );
+            self.request_rebuild("net-change", true);
+            return;
+        }
+        let due = now + wait;
+        if st.follow.waits.is_none_or(|waits| due < waits) {
+            st.follow.waits = Some(due);
+            let wait_s = wait.as_secs();
+            if rebuilding {
+                debug!(lan = ?lan.worth, wait_s, "carrier plane: looking at the LAN again");
+            } else {
+                info!(
+                    lan = ?lan.worth,
+                    ?has_socket,
+                    wait_s,
+                    "carrier plane: no LAN address has a direct socket — binding them anew waits"
+                );
+            }
+            let plane = Arc::downgrade(self);
+            tokio::spawn(async move {
+                tokio::time::sleep_until(due).await;
+                let Some(plane) = plane.upgrade() else {
+                    return;
+                };
+                let lan = {
+                    let mut st = plane.lock();
+                    st.follow.waits.take_if(|waits| *waits <= due);
+                    st.follow.lan.clone()
+                };
+                plane.follow_change(&lan);
+            });
+        }
+    }
+
+    /// How often the sockets were bound.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn test_binds(&self) -> u32 {
+        self.binds_performed.load(Ordering::Relaxed)
+    }
+
     /// #3471 — are these the LAN sockets the plane has now? A rebuild from
     /// before the caller subscribed was not told to it, and nobody reads the
     /// old sockets any more. One that still runs ends with a
@@ -1832,7 +1962,7 @@ impl CarrierPlane {
         {
             let mut st = self.lock();
             st.rebuilding = false;
-            st.last_rebuild = Some(Instant::now());
+            st.last_rebuild = Some(tokio::time::Instant::now());
             for s in &st.subscribers {
                 // A dropped Ready means that org NEVER re-establishes after
                 // this plane-wide rebuild — Teardown has an ack + straggler
@@ -2637,6 +2767,543 @@ mod tests {
             let at = format!("{bound_to:?}, now {found:?}");
             assert_eq!(plane.lock().rebuilding, rebuilds, "{at}");
         }
+    }
+
+    /// #5336 — a plane on a host whose addresses a test sets, by their last
+    /// number. A rebuild takes 2 s and binds the addresses the host had as it
+    /// began. Three organisations say every change.
+    struct LanHost {
+        plane: Arc<CarrierPlane>,
+        has: Arc<Mutex<Vec<Ipv4Addr>>>,
+        rebuilds: Arc<Mutex<Vec<u64>>>,
+        /// No bind gets a socket.
+        refuses: Arc<AtomicBool>,
+        start: tokio::time::Instant,
+        _runtime: crate::driver::AbortOnDrop<()>,
+    }
+
+    impl LanHost {
+        fn on(first: &[u8]) -> Self {
+            let plane = CarrierPlane::new();
+            let has = Arc::new(Mutex::new(Self::addresses(first)));
+            Self::bind(&plane, &has.lock().unwrap());
+            let rebuilds = Arc::new(Mutex::new(Vec::new()));
+            let refuses = Arc::new(AtomicBool::new(false));
+            let start = tokio::time::Instant::now();
+            let mut steps = plane.subscribe_events();
+            let task = {
+                let (plane, has, rebuilds) = (plane.clone(), has.clone(), rebuilds.clone());
+                let refuses = refuses.clone();
+                tokio::spawn(async move {
+                    let mut read = Vec::new();
+                    while let Some(step) = steps.recv().await {
+                        match step {
+                            PlaneEvent::Teardown { ack } => {
+                                rebuilds.lock().unwrap().push(start.elapsed().as_secs());
+                                read = has.lock().unwrap().clone();
+                                if refuses.load(Ordering::Relaxed) {
+                                    read.clear();
+                                }
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                let _ = ack.send(()).await;
+                            }
+                            PlaneEvent::Ready => Self::bind(&plane, &read),
+                        }
+                    }
+                })
+            };
+            Self {
+                plane,
+                has,
+                rebuilds,
+                refuses,
+                start,
+                _runtime: crate::driver::AbortOnDrop::new(task),
+            }
+        }
+
+        fn addresses(last: &[u8]) -> Vec<Ipv4Addr> {
+            last.iter().map(|n| Ipv4Addr::new(192, 0, 2, *n)).collect()
+        }
+
+        /// The plane as it is behind a bind that read `lan`: a socket for each.
+        fn bind(plane: &CarrierPlane, lan: &[Ipv4Addr]) {
+            let socket = || {
+                let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                s.set_nonblocking(true).unwrap();
+                Arc::new(UdpSocket::from_std(s).unwrap())
+            };
+            if !lan.is_empty() {
+                plane.binds_performed.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut st = plane.lock();
+            st.bound_to = Some(lan.to_vec());
+            st.binds = (!lan.is_empty()).then(|| PlaneBinds {
+                socks: lan.iter().map(|ip| (*ip, socket())).collect(),
+                public_sock: None,
+                endpoints: vec![],
+                my_ips: lan.to_vec(),
+                tasks: vec![],
+                stats: vec![],
+            });
+        }
+
+        async fn at(&self, second: u64) {
+            tokio::time::sleep_until(self.start + Duration::from_secs(second)).await;
+        }
+
+        async fn has_at(&self, second: u64, last: &[u8]) {
+            self.said_at(second, last, 3).await;
+        }
+
+        async fn said_at(&self, second: u64, last: &[u8], organisations: u32) {
+            self.at(second).await;
+            *self.has.lock().unwrap() = Self::addresses(last);
+            let (worth, other): (Vec<u8>, Vec<u8>) = last
+                .iter()
+                .copied()
+                .partition(|n| *n < VIP || last == [VIP]);
+            let lan = lan_follow::Lan {
+                worth: Self::addresses(&worth),
+                other: Self::addresses(&other),
+            };
+            for _organisation in 0..organisations {
+                self.plane.follow_change(&lan);
+            }
+        }
+
+        /// When each rebuild began, up to `second`, and the last numbers of the
+        /// addresses that have no socket then.
+        async fn ends_at(self, second: u64) -> (Vec<u64>, Vec<u8>) {
+            self.at(second).await;
+            let bound_to = self.plane.lock().bound_to.clone().unwrap();
+            let has = self.has.lock().unwrap().clone();
+            let without = has.iter().filter(|ip| !bound_to.contains(ip));
+            let without = without.map(|ip| ip.octets()[3]).collect();
+            (self.rebuilds.lock().unwrap().clone(), without)
+        }
+
+        /// When each rebuild began, on a host that has all its sockets after it.
+        async fn rebuilds_by(self, second: u64) -> Vec<u64> {
+            let (at, without) = self.ends_at(second).await;
+            assert!(without.is_empty(), "no socket on {without:?}");
+            at
+        }
+    }
+
+    /// From this last number on, an address is a host's inside one: a bind
+    /// reads it, and the filter does not count it (`lan_follow::addresses`).
+    const INSIDE: u8 = 200;
+    /// A failover `/32`: worth a socket only where no other address is.
+    const VIP: u8 = INSIDE - 1;
+
+    /// #5336 — the orders in which a host's addresses come and go, each with
+    /// the seconds a rebuild begins and the addresses left without a socket.
+    /// `Err`: another reason's rebuild, as after sleep.
+    #[tokio::test(start_paused = true)]
+    async fn the_sockets_move_only_when_no_lan_address_is_left_that_has_one() {
+        type Step = (u64, Result<Vec<u8>, &'static str>);
+        type Order = (&'static str, Vec<u8>, Vec<Step>, Vec<u64>, Vec<u8>);
+        const SVC: u8 = INSIDE + 1;
+        let resume = Err("resume");
+        let orders: Vec<Order> = vec![
+            // The own address changes.
+            (
+                "the old one goes as the new one comes",
+                vec![5],
+                vec![(60, Ok(vec![6]))],
+                vec![60],
+                vec![],
+            ),
+            (
+                "the old one goes first",
+                vec![5],
+                vec![(60, Ok(vec![])), (75, Ok(vec![6]))],
+                vec![75],
+                vec![],
+            ),
+            (
+                "the new one comes first, and the old one goes long after",
+                vec![5],
+                vec![(60, Ok(vec![5, 6])), (360, Ok(vec![6]))],
+                vec![370],
+                vec![],
+            ),
+            (
+                "a gain right behind a change, and its loss inside the pace",
+                vec![5],
+                vec![(10, Ok(vec![6])), (20, Ok(vec![6, 7])), (25, Ok(vec![7]))],
+                vec![10, 42],
+                vec![],
+            ),
+            (
+                "a gain right behind a change, and its loss after the pace",
+                vec![5],
+                vec![(10, Ok(vec![6])), (20, Ok(vec![6, 7])), (200, Ok(vec![7]))],
+                vec![10, 210],
+                vec![],
+            ),
+            (
+                "an inside address has its socket and stays",
+                vec![5, SVC],
+                vec![(60, Ok(vec![SVC])), (63, Ok(vec![6, SVC]))],
+                vec![63],
+                vec![],
+            ),
+            // It does not.
+            (
+                "a gain alone",
+                vec![5],
+                vec![(60, Ok(vec![5, 7]))],
+                vec![],
+                vec![7],
+            ),
+            (
+                "the same address is back after 4 s",
+                vec![5],
+                vec![(60, Ok(vec![])), (64, Ok(vec![5]))],
+                vec![],
+                vec![],
+            ),
+            (
+                "the same, and another one stood beside it for days",
+                vec![5],
+                vec![
+                    (60, Ok(vec![5, 7])),
+                    (600, Ok(vec![7])),
+                    (604, Ok(vec![5, 7])),
+                ],
+                vec![],
+                vec![7],
+            ),
+            (
+                "both are gone, and the other one is back first",
+                vec![5],
+                vec![
+                    (60, Ok(vec![5, 7])),
+                    (600, Ok(vec![])),
+                    (620, Ok(vec![7])),
+                    (625, Ok(vec![5, 7])),
+                ],
+                vec![],
+                vec![7],
+            ),
+            (
+                "both are gone for 11 s, and the other one is back first",
+                vec![5],
+                vec![
+                    (60, Ok(vec![5, 7])),
+                    (600, Ok(vec![])),
+                    (611, Ok(vec![7])),
+                    (613, Ok(vec![5, 7])),
+                ],
+                vec![],
+                vec![7],
+            ),
+            (
+                "one goes after the other, and the other one is back first",
+                vec![5],
+                vec![
+                    (60, Ok(vec![5, 7])),
+                    (600, Ok(vec![7])),
+                    (605, Ok(vec![])),
+                    (615, Ok(vec![7])),
+                    (618, Ok(vec![5, 7])),
+                ],
+                vec![],
+                vec![7],
+            ),
+            (
+                "the same, and a failover /32 came beside it",
+                vec![5],
+                vec![
+                    (60, Ok(vec![5, VIP])),
+                    (600, Ok(vec![VIP])),
+                    (604, Ok(vec![5, VIP])),
+                ],
+                vec![],
+                vec![VIP],
+            ),
+            (
+                "a failover address goes, and a card comes long after",
+                vec![5, 8],
+                vec![(60, Ok(vec![5])), (900, Ok(vec![5, 7]))],
+                vec![],
+                vec![7],
+            ),
+            (
+                "two failover addresses change places",
+                vec![5, 8],
+                vec![(60, Ok(vec![5, 9]))],
+                vec![],
+                vec![9],
+            ),
+            (
+                "a node: a service goes, then a pod's card comes",
+                vec![5, SVC],
+                vec![(60, Ok(vec![5])), (600, Ok(vec![5, 7]))],
+                vec![],
+                vec![7],
+            ),
+            (
+                "a node: pods' cards go and come",
+                vec![5, 7],
+                vec![
+                    (60, Ok(vec![5])),
+                    (120, Ok(vec![5, 8])),
+                    (180, Ok(vec![5])),
+                    (240, Ok(vec![5, 9])),
+                ],
+                vec![],
+                vec![9],
+            ),
+            // The limits, as before: the look behind the control connection.
+            (
+                "a new one comes in the gap, and the first one is back",
+                vec![5],
+                vec![(60, Ok(vec![])), (62, Ok(vec![7])), (64, Ok(vec![5, 7]))],
+                vec![62],
+                vec![5],
+            ),
+            (
+                "one of two cards changes its address",
+                vec![5, 7],
+                vec![(60, Ok(vec![6, 7]))],
+                vec![],
+                vec![6],
+            ),
+            // No socket at all.
+            (
+                "a start without an address",
+                vec![],
+                vec![(60, Ok(vec![5]))],
+                vec![60],
+                vec![],
+            ),
+            (
+                "a resume's bind falls into the gap, and the same one comes back",
+                vec![5],
+                vec![(60, Ok(vec![])), (62, resume.clone()), (66, Ok(vec![5]))],
+                vec![62, 69],
+                vec![],
+            ),
+            (
+                "the same, and a second one comes 2 s behind it",
+                vec![5],
+                vec![
+                    (60, Ok(vec![])),
+                    (62, resume.clone()),
+                    (66, Ok(vec![5])),
+                    (68, Ok(vec![5, 7])),
+                ],
+                vec![62, 69],
+                vec![],
+            ),
+            (
+                "the address comes while a resume's bind runs",
+                vec![5],
+                vec![(60, Ok(vec![])), (62, resume.clone()), (63, Ok(vec![5]))],
+                vec![62, 69],
+                vec![],
+            ),
+            (
+                "a resume's bind falls into the gap, and another one comes",
+                vec![5],
+                vec![(60, Ok(vec![])), (62, resume.clone()), (66, Ok(vec![6]))],
+                vec![62, 69],
+                vec![],
+            ),
+            (
+                "a resume's bind reads the old one before it goes",
+                vec![5],
+                vec![(60, resume), (63, Ok(vec![])), (66, Ok(vec![6]))],
+                vec![60, 92],
+                vec![],
+            ),
+        ];
+        let (mut found, mut wanted) = (Vec::new(), Vec::new());
+        for (what, first, steps, rebuilds, without) in orders {
+            let host = LanHost::on(&first);
+            for (second, step) in steps {
+                match step {
+                    Ok(last) => host.has_at(second, &last).await,
+                    Err(reason) => {
+                        host.at(second).await;
+                        host.plane.request_rebuild(reason, true);
+                    }
+                }
+            }
+            found.push((what, host.ends_at(2000).await));
+            wanted.push((what, (rebuilds, without)));
+        }
+        assert_eq!(found, wanted, "rebuilds, and addresses without a socket");
+    }
+
+    /// #5336 — an address that went between the bind's reading of the list and
+    /// its socket has none, though the bind read it.
+    #[tokio::test(start_paused = true)]
+    async fn an_address_whose_bind_failed_is_bound_as_it_comes_back() {
+        let host = LanHost::on(&[5]);
+        host.plane.lock().binds = None;
+        host.has_at(60, &[5]).await;
+        assert_eq!(host.rebuilds_by(600).await, [60]);
+    }
+
+    /// #5336 — a plane that was never bound is left alone: the first bind reads
+    /// the list itself, and a computer whose direct path is switched off has
+    /// none to come.
+    #[tokio::test(start_paused = true)]
+    async fn a_plane_that_was_never_bound_follows_no_address() {
+        let plane = CarrierPlane::new();
+        let lan = lan_follow::Lan {
+            worth: LanHost::addresses(&[5]),
+            other: vec![],
+        };
+        plane.follow_change(&lan);
+        let st = plane.lock();
+        assert!(
+            !st.rebuilding && st.follow.waits.is_none(),
+            "it asks for one"
+        );
+    }
+
+    /// #5336 — a new address binds the sockets anew at once, and one time for
+    /// all organisations; the control connection has no part in it.
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_lan_address_binds_the_sockets_anew_at_once() {
+        let host = LanHost::on(&[5]);
+        host.has_at(10, &[5]).await; // some other change: nothing to do
+        host.has_at(20, &[6]).await;
+        assert_eq!(host.rebuilds_by(600).await, [20]);
+    }
+
+    /// #5336 — an address that goes binds nothing anew, nor does the same one
+    /// that comes back. Another one that comes after a gap does, at once.
+    #[tokio::test(start_paused = true)]
+    async fn an_address_that_only_went_leaves_the_sockets_alone() {
+        let host = LanHost::on(&[5]);
+        for n in 0..50 {
+            host.has_at(20 * n, &[]).await;
+            host.has_at(20 * n + 7, &[5]).await;
+        }
+        host.has_at(1000, &[]).await;
+        host.has_at(1005, &[6]).await;
+        assert_eq!(host.rebuilds_by(2000).await, [1005]);
+    }
+
+    /// #5336 — a second change soon after the first is not lost: nothing else
+    /// may come to ask. It waits for the pace, and is let go if the host is
+    /// back where the sockets are.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_inside_the_pace_is_looked_at_again_when_it_is_due() {
+        let host = LanHost::on(&[5]);
+        host.has_at(0, &[6]).await;
+        host.has_at(10, &[7]).await;
+        assert_eq!(host.rebuilds_by(600).await, [0, 32], "a second change");
+
+        let host = LanHost::on(&[5]);
+        host.has_at(0, &[6]).await;
+        host.has_at(10, &[7]).await;
+        host.has_at(20, &[6]).await;
+        assert_eq!(host.rebuilds_by(600).await, [0], "and back again");
+    }
+
+    /// #5336 — an address that changes while the sockets are bound anew, too
+    /// late to be read by that bind.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_during_a_rebuild_is_followed_too() {
+        let host = LanHost::on(&[5]);
+        host.has_at(0, &[6]).await;
+        host.has_at(1, &[7]).await;
+        assert_eq!(host.rebuilds_by(600).await, [0, 32], "after our own");
+
+        // The control connection's look began that one.
+        let host = LanHost::on(&[5]);
+        host.at(3).await;
+        host.plane.follow_lan(&LanHost::addresses(&[6]));
+        host.has_at(4, &[6]).await;
+        assert_eq!(host.rebuilds_by(600).await, [3, 35], "after a look's");
+
+        // One organisation asks, and nobody else after it.
+        let host = LanHost::on(&[5]);
+        host.at(3).await;
+        host.plane.follow_lan(&LanHost::addresses(&[6]));
+        host.said_at(4, &[6], 1).await;
+        assert_eq!(host.rebuilds_by(600).await, [3, 35], "asked once");
+    }
+
+    /// #5336 — a host without any socket has the short wait for one try. Tries
+    /// that get no socket go by the pace, and one that got a socket sets that
+    /// back.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_that_gets_no_socket_is_not_bound_every_five_seconds() {
+        let host = LanHost::on(&[]);
+        host.refuses.store(true, Ordering::Relaxed);
+        for n in 0..60 {
+            host.has_at(60 + 10 * n, &[5]).await;
+        }
+        let tries = host.rebuilds.lock().unwrap().clone();
+        assert_eq!(tries, [60, 92, 152, 272, 512]);
+        host.refuses.store(false, Ordering::Relaxed);
+        host.has_at(900, &[]).await;
+        host.at(902).await;
+        host.plane.request_rebuild("resume", true);
+        host.has_at(906, &[5]).await;
+        let after = host.rebuilds_by(2000).await.split_off(tries.len());
+        assert_eq!(after, [812, 902, 909], "it got a socket at 812");
+    }
+
+    /// #5336 — the short wait is not held back by a look that waits for a slow
+    /// pace: one computer whose address never rested, and then it sleeps.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_that_waits_for_the_pace_holds_back_no_shorter_wait() {
+        let host = LanHost::on(&[1]);
+        for n in 0..60u64 {
+            host.has_at(4 * n, &[n as u8 + 2]).await; // the last one is due at 452
+        }
+        host.has_at(300, &[]).await;
+        host.at(302).await;
+        host.plane.request_rebuild("resume", true);
+        host.has_at(306, &[70]).await;
+        assert_eq!(host.rebuilds_by(1000).await, [0, 32, 92, 212, 302, 309]);
+    }
+
+    /// #5336 — what the pace holds back, the look behind a new control
+    /// connection binds at once, however slow the pace has become. It is the
+    /// longest that a change waits.
+    #[tokio::test(start_paused = true)]
+    async fn the_look_behind_the_control_connection_waits_for_no_pace() {
+        let host = LanHost::on(&[1]);
+        for n in 0..60u64 {
+            host.has_at(4 * n, &[n as u8 + 2]).await; // the last one comes at 236
+        }
+        let before = host.rebuilds.lock().unwrap().clone();
+        assert_eq!(
+            before.last(),
+            Some(&212),
+            "{before:?}: the next is due at 452"
+        );
+        host.at(240).await;
+        host.plane.follow_lan(&LanHost::addresses(&[61]));
+        host.at(243).await;
+        let bound_to = host.plane.lock().bound_to.clone();
+        assert_eq!(bound_to, Some(LanHost::addresses(&[61])), "3 s behind it");
+    }
+
+    /// #5336 — a host whose own address is never the same twice costs its
+    /// pairs a rebuild every five minutes, not one a change.
+    #[tokio::test(start_paused = true)]
+    async fn a_storm_of_addresses_is_no_storm_of_rebuilds() {
+        let host = LanHost::on(&[1]);
+        for n in 0..300u64 {
+            host.has_at(4 * n, &[(n % 250) as u8 + 2]).await;
+        }
+        let rebuilds = host.rebuilds_by(2400).await;
+        assert!(
+            rebuilds.len() <= 8 && rebuilds.windows(2).skip(4).all(|w| w[1] - w[0] >= 300),
+            "{} in 20 minutes: {rebuilds:?}",
+            rebuilds.len()
+        );
     }
 
     /// PR-B1 — the ensure_bound race lock: two orgs attaching concurrently
