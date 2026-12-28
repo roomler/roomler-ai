@@ -1,8 +1,9 @@
 # Self-hosting Roomler
 
 Everything, on your own machine, with no licence key, no activation, no device
-cap and no phone-home. The self-hosted edition is the same code that runs the
-hosted service — there is no crippled community build. See
+cap, no licence check and no telemetry; devices check `roomler.ai` for updates
+([Agent updates](#agent-updates)). The self-hosted edition is the same code that
+runs the hosted service — there is no crippled community build. See
 [`LICENSING.md`](../LICENSING.md) for why that is a licence commitment rather
 than a current-version promise.
 
