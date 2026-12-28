@@ -61,11 +61,11 @@ use async_trait::async_trait;
 use futures::task::AtomicWaker;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::{icmp, tcp, udp};
+use smoltcp::socket::{Socket, icmp, tcp, udp};
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{
     HardwareAddress, Icmpv4Packet, Icmpv4Repr, Icmpv6Packet, Icmpv6Repr, IpAddress, IpCidr,
-    IpEndpoint, IpListenEndpoint,
+    IpEndpoint, IpListenEndpoint, IpProtocol, IpVersion, Ipv4Packet, Ipv6Packet, TcpPacket,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
@@ -98,6 +98,22 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const LINGER: Duration = Duration::from_secs(120);
 #[cfg(test)]
 const LINGER: Duration = Duration::from_secs(2);
+/// Handshakes one listened port carries at a time, each from its SYN on. The SYN
+/// of a client past them is let go by, not refused: the client sends the next one
+/// about a second later, and finds a place then.
+///
+/// A handshake takes a round trip and a person's tools open a handful of
+/// connections at once, so 16 is room enough. Each holds a socket (2 × [`SOCK_BUF`]):
+/// 2 MiB a port at the very most, for [`HANDSHAKE_TIMEOUT`] at the longest, and
+/// nothing while nobody connects. Counted per port, so the clients of one port
+/// never take the places of another; roomler SSH listens on two at most.
+const HANDSHAKES: usize = 16;
+/// How long an inbound handshake may take before its place is free again. smoltcp
+/// sends the SYN|ACK again after 1, 3 and 7 s, so a lossy path has four tries.
+#[cfg(not(test))]
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Per-UDP-socket payload ring (each direction). A UDP association funnels every
 /// datagram the app addresses through one socket, so give it a healthy buffer;
 /// datagrams past it are dropped at the IP layer (UDP is lossy).
@@ -221,7 +237,7 @@ enum Control {
     },
     Listen {
         port: u16,
-        accepted: mpsc::Sender<NsTcpStream>,
+        resp: oneshot::Sender<io::Result<NsListener>>,
     },
     UdpBind {
         resp: oneshot::Sender<io::Result<NsUdpSocket>>,
@@ -260,17 +276,18 @@ impl NetstackHandle {
         }
     }
 
-    /// Listen on an overlay TCP port and accept connections. Primarily exercises
-    /// the inbound path in tests; a real deployment mostly uses [`connect`].
-    ///
-    /// [`connect`]: NetstackHandle::connect
+    /// Listen on an overlay TCP port and accept connections: how roomler SSH is
+    /// served. Clients may connect at the same moment ([`HANDSHAKES`]). Dropping
+    /// the [`NsListener`] closes the port, and the connections it accepted go on.
+    /// `Err` for port 0, and for a port that has a listener.
     pub async fn listen(&self, port: u16) -> io::Result<NsListener> {
-        let (accepted, rx) = mpsc::channel(CHAN_CAP);
+        let (resp, rx) = oneshot::channel();
         self.ctl
-            .send(Control::Listen { port, accepted })
+            .send(Control::Listen { port, resp })
             .await
             .map_err(|_| io::Error::other("netstack poll loop gone"))?;
-        Ok(NsListener { rx })
+        rx.await
+            .map_err(|_| io::Error::other("netstack dropped the listen request"))?
     }
 
     /// Bind a UDP socket on an ephemeral overlay port. The returned
@@ -563,12 +580,12 @@ struct PendingConnect {
     dst: SocketAddr,
 }
 
-/// A listening socket; each accepted connection is sent on `accepted`, then a
-/// fresh listening socket is armed for the same port (single-backlog accept).
-/// Keyed by its [`SocketHandle`] in [`PollLoop::pending_listen`].
-struct PendingListen {
+/// An inbound handshake under way, from its SYN on. Keyed by its
+/// [`SocketHandle`] in [`PollLoop::handshakes`].
+struct Handshake {
+    /// The listened port it came to.
     port: u16,
-    accepted: mpsc::Sender<NsTcpStream>,
+    since: Instant,
 }
 
 /// Stack-side bookkeeping for one UDP socket (keyed by its [`SocketHandle`] in
@@ -593,7 +610,10 @@ struct PollLoop {
     wake: Arc<Notify>,
     conns: HashMap<SocketHandle, Conn>,
     pending_connect: HashMap<SocketHandle, PendingConnect>,
-    pending_listen: HashMap<SocketHandle, PendingListen>,
+    /// The listened ports, and where each one's connections go. No socket waits
+    /// for them: a SYN gets its own as it arrives ([`PollLoop::take_packet`]).
+    listeners: HashMap<u16, mpsc::Sender<NsTcpStream>>,
+    handshakes: HashMap<SocketHandle, Handshake>,
     udp_conns: HashMap<SocketHandle, UdpConn>,
     /// The one ICMP socket (bound to `ping_ident`) that all pings ride.
     icmp: SocketHandle,
@@ -674,19 +694,58 @@ impl PollLoop {
         }
     }
 
-    fn do_listen(&mut self, port: u16, accepted: mpsc::Sender<NsTcpStream>) {
-        self.arm_listener(port, accepted);
+    fn do_listen(&mut self, port: u16, resp: oneshot::Sender<io::Result<NsListener>>) {
+        let listener = if port == 0 {
+            Err(io::Error::from(io::ErrorKind::InvalidInput))
+        } else if self.listeners.get(&port).is_some_and(|l| !l.is_closed()) {
+            Err(io::Error::from(io::ErrorKind::AddrInUse))
+        } else {
+            let (accepted, rx) = mpsc::channel(CHAN_CAP);
+            self.listeners.insert(port, accepted);
+            Ok(NsListener { rx })
+        };
+        let _ = resp.send(listener);
     }
 
-    fn arm_listener(&mut self, port: u16, accepted: mpsc::Sender<NsTcpStream>) {
-        let mut sock = Self::new_tcp_socket();
-        if let Err(e) = sock.listen(port) {
-            debug!(%port, error = %e, "netstack: listen failed");
-            return;
+    /// Take one packet from the mesh. A SYN for a listened port gets a socket of
+    /// its own before the stack sees it, so clients that connect at the same
+    /// moment never wait for each other's handshakes.
+    fn take_packet(&mut self, packet: Vec<u8>) {
+        if let Some((from, to)) = syn_of(&packet)
+            && self.listeners.contains_key(&to.port)
+            // One sent again belongs to the socket its client has. A second one
+            // would answer it with other numbers, and could stand in front of the
+            // first for everything the client sends after it.
+            && !self.has_socket(from, to)
+        {
+            let under_way = self.handshakes.values().filter(|h| h.port == to.port);
+            if under_way.count() >= HANDSHAKES {
+                debug!(
+                    port = to.port, %from,
+                    "netstack: no place for a handshake; its SYN comes again"
+                );
+                return;
+            }
+            let mut sock = Self::new_tcp_socket();
+            if sock.listen(to).is_ok() {
+                self.handshakes.insert(
+                    self.sockets.add(sock),
+                    Handshake {
+                        port: to.port,
+                        since: Instant::now(),
+                    },
+                );
+            }
         }
-        let handle = self.sockets.add(sock);
-        self.pending_listen
-            .insert(handle, PendingListen { port, accepted });
+        self.device.rx.push_back(packet);
+    }
+
+    /// Whether a TCP socket for exactly these two ends is there, in any state.
+    fn has_socket(&self, from: IpEndpoint, to: IpEndpoint) -> bool {
+        self.sockets.iter().any(|(_, s)| {
+            matches!(s, Socket::Tcp(s)
+                if s.remote_endpoint() == Some(from) && s.local_endpoint() == Some(to))
+        })
     }
 
     fn do_udp_bind(&mut self, resp: oneshot::Sender<io::Result<NsUdpSocket>>) {
@@ -824,8 +883,9 @@ impl PollLoop {
         (conn, stream)
     }
 
-    /// Promote pending connects/listens whose sockets have established, and fail
-    /// connects whose sockets died during the handshake.
+    /// Promote the connects and the inbound handshakes that are through, fail the
+    /// connects whose sockets died on the way, and give back the places of the
+    /// handshakes that come to nothing.
     fn promote_pending(&mut self) {
         // Connects.
         let mut established = Vec::new();
@@ -858,32 +918,45 @@ impl PollLoop {
             }
         }
 
-        // Listens.
-        let ready: Vec<SocketHandle> = self
-            .pending_listen
-            .iter()
-            .filter(|(h, _)| {
-                self.sockets.get::<tcp::Socket>(**h).state() == tcp::State::Established
-            })
-            .map(|(h, _)| *h)
-            .collect();
+        // Listens. A listener its owner dropped closes the port.
+        self.listeners.retain(|_, accepted| !accepted.is_closed());
+        let mut ready = Vec::new();
+        let mut over = Vec::new();
+        for (h, hs) in self.handshakes.iter() {
+            match self.sockets.get::<tcp::Socket>(*h).state() {
+                // The stack did not take the SYN, or the client took it back.
+                tcp::State::Listen | tcp::State::Closed => over.push(*h),
+                tcp::State::SynReceived => {
+                    if hs.since.elapsed() > HANDSHAKE_TIMEOUT
+                        || !self.listeners.contains_key(&hs.port)
+                    {
+                        over.push(*h);
+                    }
+                }
+                // Every state behind the handshake, not Established alone: a FIN
+                // can come with the ACK, or instead of one that was lost.
+                _ => ready.push(*h),
+            }
+        }
+        for h in over {
+            // Without a reset: a client that is still there sends again, and its
+            // SYN starts a new handshake.
+            self.handshakes.remove(&h);
+            self.sockets.remove(h);
+        }
         for h in ready {
-            let pl = self.pending_listen.remove(&h).unwrap();
+            let port = self.handshakes.remove(&h).unwrap().port;
             let peer = self
                 .sockets
                 .get::<tcp::Socket>(h)
                 .remote_endpoint()
                 .and_then(sockaddr_of)
-                .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), pl.port));
+                .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port));
             let (conn, stream) = self.make_pair(peer);
             self.conns.insert(h, conn);
-            // Re-arm a fresh listener for the next connection before delivering.
-            self.arm_listener(pl.port, pl.accepted.clone());
-            if pl.accepted.try_send(stream).is_err() {
-                debug!(
-                    port = pl.port,
-                    "netstack: accept queue full/closed; dropping conn"
-                );
+            let accepted = self.listeners.get(&port);
+            if accepted.is_none_or(|l| l.try_send(stream).is_err()) {
+                debug!(port, "netstack: accept queue full/closed; dropping conn");
             }
         }
     }
@@ -1176,7 +1249,7 @@ impl PollLoop {
                 biased;
                 ctl = self.ctl_rx.recv() => match ctl {
                     Some(Control::Connect { dst, resp }) => self.do_connect(dst, resp),
-                    Some(Control::Listen { port, accepted }) => self.do_listen(port, accepted),
+                    Some(Control::Listen { port, resp }) => self.do_listen(port, resp),
                     Some(Control::UdpBind { resp }) => self.do_udp_bind(resp),
                     Some(Control::Ping { dst, resp }) => self.do_ping(dst, resp),
                     None => break, // handle dropped ⇒ shut down
@@ -1184,7 +1257,7 @@ impl PollLoop {
                 pkt = self.in_rx.recv() => {
                     // `None` ⇒ the TUN write half is gone; keep serving app-side.
                     if let Some(p) = pkt {
-                        self.device.rx.push_back(p);
+                        self.take_packet(p);
                     }
                 }
                 _ = self.wake.notified() => {}
@@ -1205,6 +1278,34 @@ fn sock_taken(s: &mut tcp::Socket<'static>) -> tcp::Socket<'static> {
             tcp::SocketBuffer::new(vec![]),
         ),
     )
+}
+
+/// The two ends (source, destination) of a TCP segment that opens a connection.
+/// `None` for every other packet, and for one that does not parse.
+fn syn_of(packet: &[u8]) -> Option<(IpEndpoint, IpEndpoint)> {
+    let (src, dst, protocol, segment): (IpAddress, IpAddress, _, _) =
+        match IpVersion::of_packet(packet).ok()? {
+            IpVersion::Ipv4 => {
+                let ip = Ipv4Packet::new_checked(packet).ok()?;
+                let (src, dst) = (ip.src_addr(), ip.dst_addr());
+                (src.into(), dst.into(), ip.next_header(), ip.payload())
+            }
+            IpVersion::Ipv6 => {
+                let ip = Ipv6Packet::new_checked(packet).ok()?;
+                let (src, dst) = (ip.src_addr(), ip.dst_addr());
+                (src.into(), dst.into(), ip.next_header(), ip.payload())
+            }
+        };
+    if protocol != IpProtocol::Tcp {
+        return None;
+    }
+    let tcp = TcpPacket::new_checked(segment).ok()?;
+    (tcp.syn() && !tcp.ack()).then(|| {
+        (
+            IpEndpoint::new(src, tcp.src_port()),
+            IpEndpoint::new(dst, tcp.dst_port()),
+        )
+    })
 }
 
 /// Parse an ICMPv4 packet; return the echo-reply `seq_no` iff it's an
@@ -1328,7 +1429,8 @@ impl Netstack {
             wake: wake.clone(),
             conns: HashMap::new(),
             pending_connect: HashMap::new(),
-            pending_listen: HashMap::new(),
+            listeners: HashMap::new(),
+            handshakes: HashMap::new(),
             udp_conns: HashMap::new(),
             icmp,
             ping_ident,

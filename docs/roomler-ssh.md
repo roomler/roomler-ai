@@ -91,7 +91,7 @@ the DERP floor with its org over the Free allowance (a 1 Mbit/s bucket):
 
 Typing stayed fine throughout: keystroke echo p50 3–4 ms and p95 about 45 ms,
 while a bulk transfer held the bucket full. The netstack now runs **Reno** on
-every socket (`crates/tunnel-core/src/overlay/netstack.rs:626-645`,
+every socket (`crates/tunnel-core/src/overlay/netstack.rs:646-665`,
 `crates/tunnel-core/Cargo.toml:159-166`).
 
 ⚠️ Not smoltcp 0.13's Cubic. It evaluates RFC 8312's curve in bytes rather
@@ -133,7 +133,7 @@ its org over the Free allowance, each run a 1 MiB `scp` over roomler SSH:
 ⚠️ A zero-RTT test link hid this one. The old stack passed the policed test at
 0.97 Mbit/s, while over a 30 ms round trip a policed copy fell to 34 kbit/s,
 the field's number. The harness link carries a delay now
-(`netstack.rs:1451-1485`).
+(`netstack.rs:1553-1587`).
 
 ⚠️ A lower RTO floor is not the fix. On that link a 200 ms floor alone
 collapsed the same way (28 kbit/s, RTO at 60 s): the doubling, not the floor,
@@ -161,17 +161,17 @@ sequenceDiagram
 ```
 
 - **Drop closes like `close()`.** The queue drains, then a FIN
-  (`netstack.rs:902-920`). It is reset only if the close stalls, with nothing
+  (`netstack.rs:975-993`). It is reset only if the close stalls, with nothing
   acknowledged for `LINGER` (`netstack.rs:93-100`). A slow close always finishes.
-- **The FIN waits for the last ACK** (`netstack.rs:1008-1022`). smoltcp's
+- **The FIN waits for the last ACK** (`netstack.rs:1081-1095`). smoltcp's
   `close()` with data still unacknowledged wedged the socket under loss: it
   stopped retransmitting, with an open window, and the tail never came.
 - **A reset is an error.** A connection that ends without a FIN reads as
-  `ConnectionReset` (`netstack.rs:957-965`, `454-460`).
+  `ConnectionReset` (`netstack.rs:1030-1038`, `471-477`).
 
 Locked by three tests that each failed on the old stack. Two stacks are
 cross-linked through a bucket like the relay's, with a one-way delay
-(`netstack.rs:1430-1485`):
+(`netstack.rs:1532-1587`):
 
 | test | what it holds |
 |---|---|
