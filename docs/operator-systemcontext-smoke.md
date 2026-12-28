@@ -138,8 +138,9 @@ admin UI first** — this counts as a new enrollment for that host:
     --machine-global
 ```
 
-A non-elevated prompt will fail with a clear message; the command
-refuses to silently fall back to `%APPDATA%`.
+A non-elevated prompt fails with a clear message, before the token is sent
+(#5354), so the same token works from an elevated one; the command refuses to
+silently fall back to `%APPDATA%`.
 
 From an elevated prompt it first takes the machine folder and its parent,
 `C:\ProgramData\roomler`, for Administrators (#3609,
@@ -486,7 +487,7 @@ connects — no respawn churn.
 |---|---|---|
 | `config_path = …\systemprofile\AppData\…` (NOT `%PROGRAMDATA%`) | `%PROGRAMDATA%\roomler\roomler\config.toml` does not open, and the SYSTEM profile holds an enrollment of its own (`roomlerd enroll` run as SYSTEM without `--machine-global`) | step 2, if the machine's enrollment belongs at the machine location |
 | `supervisor: worker has failed N times in a row` after a reboot, never recovering | the worker fails at every start with a code other than 78, and its own last line says why. Since #4324 a missing machine config is not one: the service runs the signed-in person's own enrollment (step 2a), and a worker with no config to run raises no alarm (the `code=78` rows below) | the worker's last line; step 2 when it names the machine config |
-| `enroll --machine-global` → "requires elevated terminal" | not running as admin | re-open PowerShell as Administrator |
+| `enroll --machine-global` stops with `…\config.toml is for SYSTEM and Administrators alone to write, and this process has the rights of neither.`, then `Writing the machine-global config requires an elevated (Administrator) terminal` and `Nothing was enrolled, and the enrollment token is still unused.` (with `--pair`: `… nobody was asked to approve anything.`) | not running as admin. The rights are asked for before the token is sent (#5354); a build before that sent it first, and the save was then refused | re-open PowerShell as Administrator and run the same command again, with the same token |
 | `supervisor: SystemContext is on, but SYSTEM can open no machine enrollment`; the device is reachable only while someone is signed in | no machine config that SYSTEM can open, so the service runs the signed-in person's own enrollment as that person (step 2a) | step 2b or 2c; when the file is there, the #3073 repair under step 3 |
 | `config: the machine config is missing, and its copy is not restored: …`, with `reason=`, once; the device is reachable only while someone is signed in | `config.toml` is missing, and its `config.toml.prev` fails a check `config.toml` itself would pass, does not load, or holds no enrollment (#4176, step 2d) | the reason names the entry: step 3, "When the check refuses an entry", or write the machine's enrollment again with step 2b |
 | `config: a machine config was written while its copy was being restored; the restore is dropped, and the config that was written is loaded` | an elevated save (Setup, step 2b) wrote `config.toml` while the SYSTEM worker restored it from its copy (#4176, step 2d): the restore never replaces a config, and the one written runs | nothing |

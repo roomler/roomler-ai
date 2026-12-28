@@ -829,6 +829,26 @@ fn nothing_is_made_for_the_account_a_thread_acts_as() {
     println!("{CHECKED}: impersonation");
 }
 
+/// #5354 — the seal is asked by the token the thread acts with: a group that is in
+/// it for denials alone, as Administrators is in an administrator's limited one, lets
+/// nobody write. Under every seal, for each has SYSTEM and Administrators alone as
+/// writers. Control: the thread that is itself, elevated, may.
+#[test]
+fn a_seal_lets_only_a_token_with_the_rights_write() {
+    for seal in [Seal::Private, Seal::Readable] {
+        let limited = as_restricted(|| seal.lets_us_write());
+        assert!(matches!(limited, Ok(false)), "{limited:?}");
+    }
+    if !elevated_or_skip("#5354: a token with the rights may write") {
+        return;
+    }
+    for seal in [Seal::Private, Seal::Readable] {
+        let ours = seal.lets_us_write();
+        assert!(matches!(ours, Ok(true)), "{ours:?}");
+    }
+    println!("{CHECKED}: #5354");
+}
+
 /// T18, D10 — a reader that runs as the person reaches the `Readable`
 /// `crashes` below a folder it may not list: a middle folder sealed to SYSTEM
 /// and Administrators, `crashes` below it `Readable` with a record in it.
