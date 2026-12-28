@@ -1948,3 +1948,416 @@ mod fresh_view_tests {
         release_org(tenant);
     }
 }
+
+/// #5318 — what is left of the overlay's IPv6 after its interface was down, on
+/// a real kernel. Root and the opt-in as for `tun_kernel_tests`, whose CI step
+/// runs these too, by their names. Each cell works in a network and a mount
+/// namespace its own thread makes, so no interface and no setting of the host
+/// it runs on is touched.
+#[cfg(all(test, target_os = "linux", feature = "overlay-l3"))]
+mod down_up_tun_kernel_tests {
+    use super::{Arc, per_org_systun_factory, release_org, systun_tun_factory};
+    use std::net::Ipv4Addr;
+    use tunnel_core::overlay::router::derive_overlay_v6;
+    use tunnel_core::overlay::runtime::TunFactory;
+    use tunnel_core::overlay::tun::{IF_NAME, TunIo};
+
+    const CONF: &str = "/proc/sys/net/ipv6/conf";
+    const MASK: Ipv4Addr = Ipv4Addr::new(255, 255, 252, 0);
+    /// What the bring-up says where the address will not outlive a down.
+    const NOT_KEPT: &str = "was not told to keep the IPv6 address";
+    /// The target the daemon's log keeps at INFO on every packaged host.
+    const KEPT_LOG: &str = " INFO tunnel_core::overlay::route_guard: ";
+
+    /// Runs `cell` in namespaces of its own, or says by name that it did not.
+    fn alone(name: &str, cell: impl AsyncFnOnce() + Send + 'static) {
+        if std::env::var("ROOMLER_TUN_KERNEL_TEST").as_deref() != Ok("1") {
+            eprintln!(
+                "SKIPPED down_up_tun_kernel_tests::{name}: set ROOMLER_TUN_KERNEL_TEST=1 and run as root"
+            );
+            return;
+        }
+        let ran = std::thread::spawn(move || {
+            // SAFETY: two flags and no memory. Only the calling thread moves,
+            // with whatever it starts.
+            let left = unsafe { libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWNS) };
+            assert_eq!(left, 0, "unshare: {}", std::io::Error::last_os_error());
+            // No mount made here may reach the host's own tree.
+            sh("mount --make-rprivate /");
+            let up = sh("ip -o link show up");
+            assert!(up.is_empty(), "not a new namespace: {up}");
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(cell());
+        });
+        if let Err(panic) = ran.join() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// Runs one command, its words split at the spaces, and answers its output.
+    fn sh(command: &str) -> String {
+        let mut words = command.split_whitespace();
+        let out = std::process::Command::new(words.next().unwrap())
+            .args(words)
+            .output()
+            .unwrap_or_else(|e| panic!("{command}: {e}"));
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{command}: {said}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// `keep_addr_on_down` of one folder below [`CONF`].
+    fn keep(of: &str) -> String {
+        let path = format!("{CONF}/{of}/keep_addr_on_down");
+        let read = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        read.trim().to_string()
+    }
+
+    /// The addresses of `dev` beyond the link, IPv4 first.
+    fn addresses(dev: &str) -> Vec<String> {
+        let listed = sh(&format!("ip -o addr show dev {dev} scope global"));
+        let address = |line: &str| line.split_whitespace().nth(3).unwrap().to_string();
+        listed.lines().map(address).collect()
+    }
+
+    /// The device the kernel sends a packet for `peer`'s IPv6 address to, or
+    /// what it says instead.
+    fn road(peer: Ipv4Addr) -> String {
+        let out = std::process::Command::new("ip")
+            .args(["-6", "route", "get", &derive_overlay_v6(peer).to_string()])
+            .output()
+            .expect("ip runs");
+        let said = String::from_utf8_lossy(if out.status.success() {
+            &out.stdout
+        } else {
+            &out.stderr
+        })
+        .into_owned();
+        match said.split_once(" dev ") {
+            Some((_, dev)) => dev.split_whitespace().next().unwrap().to_string(),
+            None => said,
+        }
+    }
+
+    fn down_and_up(dev: &str) {
+        sh(&format!("ip link set {dev} down"));
+        sh(&format!("ip link set {dev} up"));
+    }
+
+    /// An organisation's device, brought up as its runtime brings one up.
+    fn bring_up(factory: &TunFactory, ip: Ipv4Addr) -> Arc<dyn TunIo> {
+        factory(ip, MASK, 1280).expect("the bring-up")
+    }
+
+    fn org(key: &str, primary: bool) -> TunFactory {
+        per_org_systun_factory(key.into(), primary).unwrap()
+    }
+
+    /// What an organisation's device brought up for `ip` holds.
+    fn both(ip: Ipv4Addr) -> [String; 2] {
+        [format!("{ip}/22"), format!("{}/118", derive_overlay_v6(ip))]
+    }
+
+    /// What the route guard's waves do with the device, over and over.
+    async fn waves(tun: &Arc<dyn TunIo>, own: Ipv4Addr, peer: Ipv4Addr) {
+        for _ in 0..3 {
+            tun.add_peer_route(peer).await.ok();
+            tun.defend_self_route(own).await;
+            tun.defend_block_floor().await;
+            tun.verify_peer_path_ownership(&[peer]).await;
+        }
+    }
+
+    /// What this thread says until the scope drops.
+    fn listen() -> (roomler_log_capture::Captured, roomler_log_capture::Scope) {
+        let said = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(said.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        (said, roomler_log_capture::set_default(subscriber))
+    }
+
+    /// The lines at INFO or above about the overlay's IPv6 address, but the one
+    /// that says it is there. A namespace has no default route, which a line of
+    /// its own says.
+    fn about_ipv6(said: &str) -> Vec<&str> {
+        said.lines()
+            .filter(|l| l.contains("IPv6") && !l.contains("DEBUG"))
+            .filter(|l| !l.contains("derived IPv6 assigned") && !l.contains("default route"))
+            .collect()
+    }
+
+    /// The issue's own case, for the devices of two organisations: down and up,
+    /// and twice in a row faster than anything of ours could look.
+    #[test]
+    fn a_link_that_was_down_has_its_ipv6_address_and_road_again() {
+        alone(
+            "a_link_that_was_down_has_its_ipv6_address_and_road_again",
+            async || {
+                let orgs = [
+                    ("t5318a00", true, [100, 64, 0, 9], [100, 64, 0, 77]),
+                    ("t5318b11", false, [100, 80, 0, 9], [100, 80, 0, 77]),
+                ]
+                .map(|(key, primary, own, peer)| {
+                    let own = Ipv4Addr::from(own);
+                    let tun = bring_up(&org(key, primary), own);
+                    let dev = tun.os_name().unwrap();
+                    (key, dev, own, Ipv4Addr::from(peer), tun)
+                });
+                let there = |when: &str| {
+                    for (_, dev, own, peer, _) in &orgs {
+                        assert_eq!(addresses(dev), both(*own), "{dev}, {when}");
+                        assert_eq!(road(*peer), *dev, "{dev}, {when}");
+                    }
+                };
+                assert_ne!(orgs[0].1, orgs[1].1);
+                there("after the bring-up");
+                for (_, dev, ..) in &orgs {
+                    sh(&format!("ip link set {dev} down"));
+                }
+                for (_, dev, _, peer, _) in &orgs {
+                    let road = road(*peer);
+                    assert!(road.contains("unreachable"), "{dev} is down: {road}");
+                }
+                for (_, dev, ..) in &orgs {
+                    sh(&format!("ip link set {dev} up"));
+                }
+                there("after a down and up");
+                for (_, dev, ..) in &orgs {
+                    down_and_up(dev);
+                    down_and_up(dev);
+                }
+                there("after two at once");
+                for (key, ..) in &orgs {
+                    release_org(key);
+                }
+            },
+        );
+    }
+
+    /// The value is written for our own interface alone: another program's TUN,
+    /// a link that is no TUN, `all` and `default` read as before, and the
+    /// others lose their address on a down as they always did. With our device
+    /// goes what we wrote.
+    #[test]
+    fn nothing_that_is_not_ours_is_written() {
+        alone("nothing_that_is_not_ours_is_written", async || {
+            sh("ip tuntap add dev tun9 mode tun");
+            sh("ip link add nic9 type dummy");
+            for (dev, own) in [("tun9", "fd00:9::1/64"), ("nic9", "fd00:a::1/64")] {
+                sh(&format!("ip link set {dev} up"));
+                sh(&format!("ip addr add {own} dev {dev} nodad"));
+            }
+            let names = || {
+                let mut names: Vec<String> = std::fs::read_dir(CONF)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect();
+                names.sort();
+                names
+            };
+            let others = names();
+            let theirs = || others.iter().map(|o| keep(o)).collect::<Vec<_>>();
+            assert!(others.contains(&"all".into()) && others.contains(&"tun9".into()));
+            let links = || sh("ip -o addr show dev tun9") + &sh("ip -o addr show dev nic9");
+            let before = links();
+
+            let own = Ipv4Addr::new(100, 64, 4, 9);
+            let tun = bring_up(&org("t5318c22", true), own);
+            waves(&tun, own, Ipv4Addr::new(100, 64, 4, 77)).await;
+            assert_eq!(keep(IF_NAME), "1");
+            assert_eq!(theirs(), vec!["0"; others.len()], "{others:?}");
+            assert_eq!(links(), before);
+            for dev in ["tun9", "nic9"] {
+                assert_eq!(addresses(dev).len(), 1, "{dev}");
+                down_and_up(dev);
+                assert!(addresses(dev).is_empty(), "{dev} is not ours to keep");
+            }
+            assert_eq!(addresses(IF_NAME), both(own));
+
+            drop(tun);
+            release_org("t5318c22");
+            assert_eq!(names(), others, "ours goes with its device");
+            assert_eq!(theirs(), vec!["0"; others.len()], "{others:?}");
+        });
+    }
+
+    /// An administrator who takes the address away while the link is up is
+    /// obeyed: no wave writes it again, and no down and up brings it back.
+    #[test]
+    fn an_address_taken_away_by_hand_stays_away() {
+        alone("an_address_taken_away_by_hand_stays_away", async || {
+            let own = Ipv4Addr::new(100, 64, 8, 9);
+            let peer = Ipv4Addr::new(100, 64, 8, 77);
+            let tun = bring_up(&org("t5318d33", true), own);
+            assert_eq!(addresses(IF_NAME), both(own));
+            let v6 = format!("{}/118", derive_overlay_v6(own));
+            sh(&format!("ip -6 addr del {v6} dev {IF_NAME}"));
+            waves(&tun, own, peer).await;
+            assert_eq!(addresses(IF_NAME), [format!("{own}/22")]);
+            down_and_up(IF_NAME);
+            waves(&tun, own, peer).await;
+            assert_eq!(addresses(IF_NAME), [format!("{own}/22")]);
+            drop(tun);
+            release_org("t5318d33");
+        });
+    }
+
+    /// The device's address changes while its link is down (a new lease, a new
+    /// enrolment): the kept one does not outlive it. And an organisation that
+    /// leaves takes its own away.
+    #[test]
+    fn an_address_that_changed_while_the_link_was_down_is_gone() {
+        alone(
+            "an_address_that_changed_while_the_link_was_down_is_gone",
+            async || {
+                let key = "t5318e44";
+                let [old, new] = [9, 10].map(|last| Ipv4Addr::new(100, 64, 12, last));
+                // The one device of a daemon with one organisation has the whole /96.
+                for (shape, factory, plen) in [
+                    ("an organisation's own", org(key, true), 118),
+                    ("the one device", systun_tun_factory().unwrap(), 96),
+                ] {
+                    let both = |ip| {
+                        [
+                            format!("{ip}/22"),
+                            format!("{}/{plen}", derive_overlay_v6(ip)),
+                        ]
+                    };
+                    let tun = bring_up(&factory, old);
+                    sh(&format!("ip link set {IF_NAME} down"));
+                    assert_eq!(addresses(IF_NAME), both(old), "{shape}: kept over the down");
+                    // The runtime ends on the other address, and the next one
+                    // brings its device up.
+                    drop(tun);
+                    let tun = bring_up(&factory, new);
+                    assert_eq!(addresses(IF_NAME), both(new), "{shape}");
+                    sh(&format!("ip link set {IF_NAME} up"));
+                    down_and_up(IF_NAME);
+                    assert_eq!(addresses(IF_NAME), both(new), "{shape}, down and up");
+
+                    drop(tun);
+                    release_org(key);
+                    let left = std::path::Path::new(CONF).join(IF_NAME).exists();
+                    assert_eq!(left, shape == "the one device", "{shape}");
+                }
+            },
+        );
+    }
+
+    /// IPv6 is switched off on the host: the bring-up goes on with IPv4 and says
+    /// so in one line, and nothing after it says or tries anything.
+    #[test]
+    fn with_ipv6_off_one_line_says_so() {
+        alone("with_ipv6_off_one_line_says_so", async || {
+            std::fs::write(format!("{CONF}/default/disable_ipv6"), "1").unwrap();
+            let own = Ipv4Addr::new(100, 64, 16, 9);
+            let (said, _scope) = listen();
+            let tun = bring_up(&org("t5318f55", true), own);
+            waves(&tun, own, Ipv4Addr::new(100, 64, 16, 77)).await;
+            down_and_up(IF_NAME);
+            waves(&tun, own, Ipv4Addr::new(100, 64, 16, 77)).await;
+            assert_eq!(addresses(IF_NAME), [format!("{own}/22")]);
+            let text = said.text();
+            let lines = about_ipv6(&text);
+            assert_eq!(lines.len(), 1, "{text}");
+            assert!(lines[0].contains("derived-IPv6 assign failed"), "{text}");
+            drop(tun);
+            release_org("t5318f55");
+        });
+    }
+
+    /// Where the kernel cannot be told, the bring-up goes on, the address is
+    /// there, and one line at INFO says what a down will do. A container has
+    /// `/proc/sys` read-only; a kernel before 4.6 does not have the file.
+    #[test]
+    fn a_kernel_that_cannot_be_told_is_one_quiet_line() {
+        for (case, own) in [("read-only", 9u8), ("no file", 10), ("no IPv6 folder", 11)] {
+            alone(
+                "a_kernel_that_cannot_be_told_is_one_quiet_line",
+                async move || {
+                    match case {
+                        "read-only" => {
+                            sh("mount --bind /proc/sys /proc/sys");
+                            sh("mount -o remount,bind,ro /proc/sys");
+                        }
+                        _ => {
+                            sh(&format!("mount -t tmpfs none {CONF}"));
+                            if case == "no file" {
+                                std::fs::create_dir(format!("{CONF}/{IF_NAME}")).unwrap();
+                            }
+                        }
+                    }
+                    let own = Ipv4Addr::new(100, 64, 20, own);
+                    let (said, _scope) = listen();
+                    let tun = bring_up(&org("t5318a66", true), own);
+                    assert_eq!(addresses(IF_NAME), both(own), "{case}");
+                    down_and_up(IF_NAME);
+                    waves(&tun, own, Ipv4Addr::new(100, 64, 20, 77)).await;
+                    // As before #5318, and said once.
+                    assert_eq!(addresses(IF_NAME), [format!("{own}/22")], "{case}");
+                    let text = said.saw("derived IPv6 assigned");
+                    let lines = about_ipv6(&text);
+                    // With no IPv6 at all the address's own line is the one.
+                    let due = usize::from(case != "no IPv6 folder");
+                    assert_eq!(lines.len(), due, "{case}: {text}");
+                    for line in lines {
+                        assert!(line.contains(NOT_KEPT), "{case}: {text}");
+                        assert!(line.contains(KEPT_LOG), "{case}: {text}");
+                    }
+                    let made = std::path::Path::new(CONF).join(IF_NAME);
+                    let made = made.join("keep_addr_on_down").exists();
+                    assert_eq!(made, case == "read-only", "{case}: a file was made");
+                    drop(tun);
+                    release_org("t5318a66");
+                },
+            );
+        }
+    }
+
+    /// A TUN somebody made for us beforehand outlives the daemon, and so would
+    /// the value and a kept address: it is left as it is.
+    #[test]
+    fn a_device_that_outlives_the_daemon_is_not_told() {
+        alone(
+            "a_device_that_outlives_the_daemon_is_not_told",
+            async || {
+                sh(&format!("ip tuntap add dev {IF_NAME} mode tun"));
+                let own = Ipv4Addr::new(100, 64, 24, 9);
+                let (said, _scope) = listen();
+                let tun = bring_up(&org("t5318b77", true), own);
+                assert_eq!(addresses(IF_NAME), both(own));
+                assert_eq!(keep(IF_NAME), "0");
+                let text = said.text();
+                assert_eq!(about_ipv6(&text).len(), 1, "{text}");
+                assert!(about_ipv6(&text)[0].contains(NOT_KEPT), "{text}");
+                assert!(about_ipv6(&text)[0].contains(KEPT_LOG), "{text}");
+                drop(tun);
+                release_org("t5318b77");
+                // It is still there, and a down cleans it as it always did.
+                sh(&format!("ip link set {IF_NAME} down"));
+                assert_eq!(addresses(IF_NAME), [format!("{own}/22")]);
+            },
+        );
+    }
+
+    /// An administrator's own word for every new interface stands.
+    #[test]
+    fn an_administrators_word_stands() {
+        alone("an_administrators_word_stands", async || {
+            std::fs::write(format!("{CONF}/default/keep_addr_on_down"), "-1").unwrap();
+            let own = Ipv4Addr::new(100, 64, 28, 9);
+            let (said, _scope) = listen();
+            let tun = bring_up(&org("t5318c88", true), own);
+            assert_eq!(addresses(IF_NAME), both(own));
+            assert_eq!(keep(IF_NAME), "-1");
+            let text = said.saw("derived IPv6 assigned");
+            assert!(about_ipv6(&text).is_empty(), "{text}");
+            drop(tun);
+            release_org("t5318c88");
+        });
+    }
+}

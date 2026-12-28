@@ -112,13 +112,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use boringtun::x25519::{PublicKey, StaticSecret};
 
-/// #4380 — the target of the route guard's two INFO lines: the off switch's
-/// (`ROOMLERD_OVERLAY_SUBNET_GUARD=0`, once per process) and the one that names
-/// another route holding a subnet's prefix (once per hold). The daemon's log
+/// #4380 — the target of the route guard's INFO lines: the off switch's, once per
+/// process, the one that names another route holding a subnet's prefix, once per
+/// hold, and #5318's (`tun::keep_v6_over_a_down`), once a device. The daemon's log
 /// filter appends `<this>=info` under any `RUST_LOG`
 /// (`roomler_node_core::logging::filter_for`), as it does for FR-110's
 /// [`sockbuf`]: the packaged Linux units set `RUST_LOG=roomlerd=info,warn`,
-/// which drops every other `tunnel_core` INFO, and dropped these two as well.
+/// which drops every other `tunnel_core` INFO, and dropped the first two as well.
 ///
 /// No module has this path, so no other line lands on it by default; a module
 /// placed at this path would put all of its INFO lines in the packaged log.
