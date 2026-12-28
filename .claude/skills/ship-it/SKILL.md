@@ -73,6 +73,8 @@ These do not error. They make every device quietly stop updating.
   - A reused daemon must report the tag's version, and a reused wizard must contain it, or the job fails.
   - If you suspect a reused build, set the repository variable `SEED_REUSE_SAME_TREE=off` and re-run; every job then recompiles from source.
 
+**Cutting a release: `node scripts/release.cjs plan`, then `run --go`** ([`docs/releasing.md`](../../../docs/releasing.md)). Small, and as soon as a green fix is on master; master stays open; a field row runs on the pull request, before its merge.
+
 ## 3 · The updater's trust chain
 
 The updater runs what it downloads as the daemon identity: root under systemd; on Windows the worker's, SYSTEM in SystemContext mode, else the signed-in user.

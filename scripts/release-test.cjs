@@ -1,0 +1,219 @@
+#!/usr/bin/env node
+// Tests of scripts/release.cjs: a real git repository with a real remote, and a stand-in for GitHub
+// and the site. Each gate is shown holding once and refusing once.
+//
+//   node scripts/release-test.cjs
+'use strict';
+const assert = require('assert');
+const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync, spawn } = require('child_process');
+const rel = require('./release.cjs');
+const { sys, main } = rel;
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'release-test-'));
+let n = 0;
+const LOCK = (v) => `version = 4\n\n[[package]]\nname = "ours-a"\nversion = "${v}"\n\n[[package]]\nname = "ours-b"\nversion = "${v}"\n\n[[package]]\nname = "theirs"\nversion = "9.9.9"\nsource = "registry"\n`;
+const NAMES = (kind, v) => [`${kind}-${v}-x86_64.msi`, `${kind}-${v}-x86_64.msi.sha256`, `${kind}-${v}-x86_64.deb`];
+
+// One world a test: agent-v0.4.1 is published, master has one merged fix after it.
+function world({ file = 'agents/roomlerd/src/fix.rs' } = {}) {
+  const dir = path.join(root, String(n += 1));
+  const git = (...a) => execFileSync('git', a, { cwd: path.join(dir, 'work'), encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+  fs.mkdirSync(path.join(dir, 'work'), { recursive: true });
+  execFileSync('git', ['init', '-q', '--bare', path.join(dir, 'origin.git')]);
+  git('init', '-q', '-b', 'master');
+  for (const [k, v] of [['user.name', 'Test'], ['user.email', 'test@example.com'], ['core.autocrlf', 'false'], ['commit.gpgsign', 'false'], ['tag.gpgsign', 'false']]) git('config', k, v);
+  git('remote', 'add', 'origin', path.join(dir, 'origin.git'));
+  const put = (f, text) => { const p = path.join(dir, 'work', f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); };
+  const commit = (subject) => { git('add', '-A'); git('commit', '-q', '-m', subject); return git('rev-parse', 'HEAD'); };
+  put('Cargo.toml', '[workspace.package]\nversion = "0.4.1"\n'); put('Cargo.lock', LOCK('0.4.1'));
+  put('scripts/install.sh', 'sh\n'); put('scripts/install.ps1', 'ps1\n');
+  put('.github/workflows/release-agent.yml', 'group: agent-test-build-\n');
+  commit('chore: bump workspace version to 0.4.1 (#1)');
+  git('tag', '-a', 'agent-v0.4.1', '-m', 'roomlerd 0.4.1');
+  put(file, 'fn fixed() {}\n');
+  const base = commit('fix: a thing (#2)');
+  git('push', '-q', 'origin', 'master', '--tags');
+
+  const w = { dir, git, put, commit, base, said: [], runs: {}, jobs: {}, prs: [], vendor: ['a'], releases: {}, served: { 'install.sh': 'sh\n', 'install.ps1': 'ps1\n' }, feed: 'agent-v0.4.1', attested: true, dispatched: [] };
+  const run = (wf, r) => { (w.runs[wf] ||= []).unshift({ databaseId: 100 + (n += 1), status: 'completed', conclusion: 'success', headBranch: 'master', event: 'push', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', headSha: base, ...r }); return w.runs[wf][0]; };
+  w.run = run;
+  for (const wf of ['ci.yml', 'integration-tests.yml', 'installer-smoke.yml']) run(wf, {});
+  w.releases['setup-v0.4.1'] = NAMES('roomler-setup', '0.4.1'); w.releases['agent-v0.4.1'] = NAMES('roomlerd', '0.4.1');
+
+  sys.cwd = path.join(dir, 'work'); sys.stateDir = path.join(dir, 'state');
+  sys.log = (m) => w.said.push(m); sys.sleep = async () => {};
+  sys.fetchText = async (u) => Buffer.from(u.endsWith('latest-release') ? JSON.stringify([{ tag_name: w.feed }]) : w.served[u.split('/').pop()]);
+  sys.disposition = async () => `attachment; filename="roomler-setup-${w.wizard || '0.4.1'}-x"`;
+  sys.gh = (a, opt = {}) => {
+    const arg = (k) => a[a.indexOf(k) + 1];
+    const out = (v) => (opt.soft ? { ok: v !== null, out: v === null ? '' : v } : v === null ? (() => { throw new rel.Stop(`gh ${a.join(' ')}`); })() : v);
+    if (a[0] === 'run' && a[1] === 'list') return out(JSON.stringify((w.runs[arg('--workflow')] || []).filter((r) => (!a.includes('--branch') || r.headBranch === arg('--branch')) && (!a.includes('--event') || r.event === arg('--event')))));
+    if (a[0] === 'run' && a[1] === 'view') return out(JSON.stringify(arg('--json') === 'jobs' ? { jobs: w.jobs[a[2]] || [] } : Object.values(w.runs).flat().find((r) => String(r.databaseId) === a[2])));
+    if (a[0] === 'workflow') { w.dispatched.push(a[2]); run(a[2], { event: 'workflow_dispatch', headBranch: arg('--ref'), headSha: git('ls-remote', 'origin', `refs/heads/${arg('--ref')}`).split('\t')[0], createdAt: '2026-01-02T00:00:00Z', updatedAt: '2026-01-02T00:20:00Z' }); return out(''); }
+    if (a[0] === 'api') return out(JSON.stringify([w.prs]));
+    if (a[0] === 'release' && a[1] === 'view') {
+      if (a[2].startsWith('vendored')) return out(JSON.stringify({ assets: w.vendor.map((name) => ({ name, size: 1, digest: 'd', updatedAt: 't' })) }));
+      return out(w.releases[a[2]] ? (a.includes('--jq') ? 'false\n' : JSON.stringify({ isDraft: false, assets: w.releases[a[2]].map((name) => ({ name })) })) : null);
+    }
+    if (a[0] === 'release' && a[1] === 'download') { const d = arg('-D'), f = arg('-p'); fs.writeFileSync(path.join(d, f), 'msi'); fs.writeFileSync(path.join(d, `${f}.sha256`), `${w.badSum ? '0'.repeat(64) : crypto.createHash('sha256').update('msi').digest('hex')}  ${f}\n`); return out(''); }
+    if (a[0] === 'attestation') return out(w.attested ? '' : null);
+    if (a[0] === 'pr' && a[1] === 'create') { w.prCreated = fs.readFileSync(arg('--body-file'), 'utf8'); return out('https://github.com/x/y/pull/77\n'); }
+    throw new Error(`the stand-in does not know: gh ${a.join(' ')}`);
+  };
+  w.remote = (ref) => git('ls-remote', 'origin', ref).split('\t')[0];
+  w.state = () => JSON.parse(fs.readFileSync(path.join(sys.stateDir, '0.4.2.json'), 'utf8'));
+  return w;
+}
+const refuses = (p, re) => assert.rejects(p, (e) => { assert.ok(e instanceof rel.Stop, String(e.stack)); assert.match(e.message, re); return true; });
+const cutIt = async (w) => { await main(['cut', '--go']); return w.state(); };
+const wizardOut = (w) => { w.releases['setup-v0.4.2'] = NAMES('roomler-setup', '0.4.2'); w.wizard = '0.4.2'; };
+
+const tests = {
+  'the version, the lock file and the paths': async () => {
+    assert.equal(rel.nextVersion('0.4.262'), '0.4.263');
+    assert.ok(rel.byVersion('0.4.99', '0.4.100') < 0);
+    assert.deepEqual(rel.bumpLock(LOCK('0.4.1').replace(/\n/g, '\r\n'), '0.4.1', '0.4.2'), { text: LOCK('0.4.2').replace(/\n/g, '\r\n'), count: 2 });
+    assert.throws(() => rel.bumpLock(LOCK('9.9.9'), '9.9.9', '9.9.10'), /registry crate/);
+    const c = rel.classify(['docs/a.md', 'ui/src/x.vue', 'crates/api/src/lib.rs', 'Cargo.lock']);
+    assert.deepEqual([c.shipped, c.needsUpdateFull], [[], false]);
+    for (const f of ['agents/roomlerd/src/updater.rs', 'agents/roomlerd/src/win_service/mod.rs', 'agents/roomlerd/wix/main.wxs', 'agents/roomlerd/packaging/linux/postinst', 'crates/boot-ops/src/lib.rs']) assert.ok(rel.classify([f]).needsUpdateFull, f);
+    assert.ok(!rel.classify(['agents/roomlerd/src/encode/mod.rs']).needsUpdateFull);
+    assert.equal(rel.classify(['crates/a-new-crate/src/lib.rs']).shipped.length, 1, 'an unknown crate counts as shipped');
+  },
+  'a whole release: cut, the wizard, the agent, the bump PR, verify': async () => {
+    const w = world();
+    assert.equal(await main(['plan']), true, w.said.join('\n'));
+    await main(['cut']);
+    assert.equal(w.remote('refs/heads/bump-0.4.2'), '', 'a dry run writes nothing');
+    const s = await cutIt(w);
+    assert.equal(w.remote('refs/heads/bump-0.4.2'), s.commit);
+    assert.equal(w.git('rev-parse', `${s.commit}~1`), w.base);
+    assert.equal(w.git('show', `${s.commit}:Cargo.lock`), LOCK('0.4.2').trim());
+    assert.equal(w.git('status', '--porcelain'), '', 'the checkout is untouched');
+    assert.deepEqual(w.dispatched, ['release-agent.yml', 'release-setup.yml']);
+    // Master stays open: a merge after the cut changes nothing in the tag, and the bump PR names it.
+    w.put('ui/x.vue', 'x'); w.commit('fix(ui): a later one (#3)'); w.git('push', '-q', 'origin', 'master');
+    await refuses(main(['tag', 'agent', '--go']), /1 gate/);
+    await main(['tag', 'setup']);
+    assert.equal(w.remote('refs/tags/setup-v0.4.2'), '', 'a dry run tags nothing');
+    await main(['tag', 'setup', '--go']);
+    assert.equal(w.remote('refs/tags/setup-v0.4.2'), s.commit);
+    await refuses(main(['tag', 'agent', '--go']), /1 gate/);
+    wizardOut(w);
+    await main(['tag', 'agent', '--go']);
+    assert.equal(w.remote('refs/tags/agent-v0.4.2^{}'), s.commit);
+    assert.match(w.prCreated, /- #2: fix: a thing\n/);
+    assert.match(w.prCreated, /rides in the next release\*\*\n\n- #3: fix\(ui\): a later one/);
+    assert.equal(w.state().bumpPr, 77);
+    w.releases['agent-v0.4.2'] = NAMES('roomlerd', '0.4.2');
+    await refuses(main(['verify']), /1 check/);
+    w.feed = 'agent-v0.4.2';
+    await main(['verify']);
+    w.badSum = true; await refuses(main(['verify']), /1 check/); w.badSum = false;
+    w.attested = false; await refuses(main(['verify']), /1 check/); w.attested = true;
+    w.releases['agent-v0.4.2'].pop(); await refuses(main(['verify']), /1 check/);
+  },
+  'run does the whole of it': async () => {
+    const w = world();
+    const gh = sys.gh;
+    sys.gh = (a, opt) => { if (a[0] === 'pr') { w.releases['agent-v0.4.2'] = NAMES('roomlerd', '0.4.2'); w.feed = 'agent-v0.4.2'; } return gh(a, opt); };
+    const git = sys.git;
+    sys.git = (a, opt) => { const r = git(a, opt); if (a[0] === 'push' && a[3].endsWith('setup-v0.4.2')) wizardOut(w); return r; };
+    try { await main(['run', '--go']); } finally { sys.git = git; }
+    assert.ok(w.state().verifiedAt);
+  },
+  'no cut on a base whose CI is not green': async () => {
+    const w = world();
+    w.run('ci.yml', { conclusion: 'failure' }); await refuses(main(['cut', '--go']), /ci\.yml.*failure/);
+    w.run('ci.yml', { status: 'in_progress', conclusion: '' }); await refuses(main(['cut', '--go']), /in_progress/);
+    w.run('ci.yml', {}); w.run('installer-smoke.yml', { conclusion: 'failure' }); await refuses(main(['cut', '--go']), /installer-smoke/);
+    assert.equal(w.remote('refs/heads/bump-0.4.2'), '');
+  },
+  'CI of an older commit counts only when nothing but docs changed since': async () => {
+    const w = world();
+    w.put('docs/a.md', 'a'); w.commit('docs: a (#3)'); w.git('push', '-q', 'origin', 'master');
+    assert.equal(await main(['plan']), true, w.said.join('\n'));
+    w.put('agents/roomlerd/src/b.rs', 'b'); w.commit('fix: b (#4)'); w.git('push', '-q', 'origin', 'master');
+    await refuses(main(['cut', '--go']), /ci\.yml.*changed since/);
+  },
+  'no cut for a change that no package holds': async () => {
+    world({ file: 'ui/src/page.vue' });
+    await refuses(main(['cut', '--go']), /a server roll is enough/);
+  },
+  'no cut beside another release, and a cut beside a test build or a reseed': async () => {
+    const w = world();
+    w.prs = [{ number: 9, title: 'chore: bump workspace version to 0.4.2' }]; await refuses(main(['cut', '--go']), /bump PR #9/); w.prs = [];
+    const r = w.run('release-agent.yml', { status: 'in_progress', headBranch: 'agent-v0.4.1' }); await refuses(main(['cut', '--go']), /in_progress/);
+    Object.assign(r, { headBranch: 'master', event: 'workflow_dispatch' }); await main(['cut']);
+    Object.assign(r, { headBranch: 'field/x' }); await main(['cut']);
+    // A branch from before the test builds had a lane of their own would cancel the rehearsal.
+    w.git('checkout', '-q', '-b', 'old'); w.put('.github/workflows/release-agent.yml', 'group: one\n'); r.headSha = w.commit('old workflow'); w.git('checkout', '-q', 'master');
+    await refuses(main(['cut', '--go']), /field\/x/);
+  },
+  'a change to the updater is not tagged without its full check, for this very commit': async () => {
+    const w = world({ file: 'agents/roomlerd/src/updater.rs' });
+    const s = await cutIt(w);
+    await refuses(main(['tag', 'setup', '--go']), /1 gate/);
+    assert.ok(w.said.some((m) => /none is recorded/.test(m)));
+    await refuses(main(['evidence', 'update-full', '--text', 'ok']), /at least 20/);
+    await refuses(main(['evidence', 'update-full', '--text', 'Windows 11: 0.4.1 took it by itself', '--commit', w.base]), /the candidate is/);
+    await main(['evidence', 'update-full', '--text', 'Windows 11: 0.4.1 took it by itself', '--commit', s.commit]);
+    await main(['tag', 'setup', '--go']);
+    assert.equal(w.remote('refs/tags/setup-v0.4.2'), s.commit);
+  },
+  'what stops a tag': async () => {
+    const w = world();
+    const s = await cutIt(w);
+    const one = async (re) => { w.said.length = 0; await refuses(main(['tag', 'setup', '--go']), /gate/); assert.ok(w.said.some((m) => /^STOP/.test(m) && re.test(m)), `${re} in ${w.said.join('\n')}`); };
+    const agent = w.runs['release-agent.yml'][0];
+    agent.conclusion = 'failure'; await one(/ended failure/); agent.conclusion = 'success';
+    agent.headSha = w.base; await one(/ran on/); agent.headSha = s.commit;
+    w.vendor = ['a', 'b']; await one(/vendored/); w.vendor = ['a'];
+    w.served['install.sh'] = 'older\n'; await one(/install\.sh/);
+    await main(['tag', 'setup', '--scripts-differ', 'a comment only']); w.served['install.sh'] = 'sh\n';
+    const p = w.run('promote.yml', { status: 'in_progress' }); await one(/promote/); p.status = 'completed';
+    const late = w.run('release-agent.yml', { headBranch: 'master', event: 'workflow_dispatch', updatedAt: '2026-01-03T00:00:00Z' });
+    await main(['tag', 'setup']);
+    w.jobs[late.databaseId] = [{ steps: [{ name: 'Save cargo seed (new lockfile generation)', conclusion: 'success' }] }]; await one(/saved the seed/);
+    w.jobs[late.databaseId][0].steps[0].conclusion = 'skipped'; await main(['tag', 'setup']);
+    w.put('Cargo.toml', '[workspace.package]\nversion = "0.4.7"\n'); w.commit('chore: a clash (#5)'); w.git('push', '-q', 'origin', 'master'); await one(/no longer merges/);
+    assert.equal(w.remote('refs/tags/setup-v0.4.2'), '');
+  },
+  'a commit under another identity is not pushed': async () => {
+    const w = world();
+    w.git('config', 'user.email', 'other@example.com');
+    await refuses(main(['cut', '--go']), /identity/);
+    assert.equal(w.remote('refs/heads/bump-0.4.2'), '');
+  },
+  'an unknown option or command stops': async () => {
+    await refuses(main(['cut', '--force']), /unknown option/);
+    await refuses(main(['publish']), /usage/);
+    await refuses(main(['run']), /pass --go/);
+  },
+};
+
+// Each test is a process of its own (release.cjs keeps its doors to the world in one object), four at a time.
+const names = Object.keys(tests);
+async function one(i) {
+  try { await tests[names[i]](); console.log(`ok   ${names[i]}`); } catch (e) { process.exitCode = 1; console.log(`FAIL ${names[i]}\n${e.stack}`); }
+  fs.rmSync(root, { recursive: true, force: true });
+}
+async function all() {
+  fs.rmSync(root, { recursive: true, force: true });
+  let next = 0, bad = 0;
+  const lane = async () => {
+    while (next < names.length) {
+      const i = next; next += 1;
+      const code = await new Promise((done) => spawn(process.execPath, [__filename, String(i)], { stdio: 'inherit' }).on('exit', done));
+      if (code !== 0) bad += 1;
+    }
+  };
+  await Promise.all([lane(), lane(), lane(), lane()]);
+  console.log(bad ? `${bad} of ${names.length} FAILED` : `all ${names.length} passed`);
+  process.exitCode = bad ? 1 : 0;
+}
+if (process.argv[2] === undefined) all(); else one(Number(process.argv[2]));

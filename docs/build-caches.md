@@ -67,10 +67,10 @@ sequenceDiagram
     participant T as Tag run (push agent-v)
     participant S as Post-release reseed (dispatch on master)
     participant W as Setup release and its reseed
-    C->>H: open the bump PR (merge freeze), dispatch with publish_release=false
+    C->>H: push the bump branch, dispatch with publish_release=false
     H->>H: restore seed, accretion GC, compile the new version
     H->>H: stamp target with this tree and job, save the seed
-    C->>T: squash-merge the bump (the same tree), push the tag
+    C->>T: push the tag on the rehearsed commit (the same tree)
     T->>T: restore seed, no GC on a tag, same-tree reuse
     T->>T: nothing compiles, version check, sign, package, publish
     T->>S: reseed job dispatches release-agent.yml on master
@@ -97,10 +97,10 @@ master rehearsal at that point rebuilt the previous version for 17–33 min, ove
 seeds the release had just made, and held the cutter's agent tag until it ended. A missing
 rehearsal, an older seed or a failed call dispatches as before.
 
-> ⚠️ **An open bump PR freezes every merge, docs included.** A merge between the rehearsal
-> and the bump's squash gives the tag a different tree from the one the rehearsal stamped,
-> so nothing reuses and the tag run compiles everything. Agent code also waits for the
-> cutter's "published".
+> **`master` stays open during a release.** The tag goes on the rehearsed commit itself, so a
+> merge after the cut does not change the tree that the rehearsal stamped. Only an open bump PR,
+> between the agent's tag and its merge, holds other merges back for a few minutes
+> ([releasing.md](releasing.md)).
 
 > ⚠️ **A change to `release-agent.yml` or the `seed-cache-*` actions dispatches a master
 > rehearsal by itself** (`.github/workflows/seed-release-caches.yml:27-38`). That run joins

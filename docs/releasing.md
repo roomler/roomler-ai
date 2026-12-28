@@ -1,0 +1,80 @@
+# Cutting an agent release
+
+An agent release is small and frequent: it is cut as soon as a green fix for a device is on
+`master` and no other release is running. No date holds it, and it waits for no pull request:
+what is late rides in the next one, hours later.
+
+One script does it, whatever the version: [`scripts/release.cjs`](../scripts/release.cjs).
+
+```bash
+node scripts/release.cjs plan          # what would ride, and which gates hold; reads only
+node scripts/release.cjs run --go      # the whole release, stopping at the first gate that does not hold
+```
+
+| Command | Does |
+|---|---|
+| `plan [--base <sha>]` | Lists the riders and reads every gate of the cut |
+| `cut [--base <sha>] --go` | Writes the bump commit on the base, pushes `bump-<V>`, starts both rehearsals |
+| `status` | Says where the round stands |
+| `evidence update-full --text "…"` | Records the full update check for this exact commit |
+| `tag setup --go`, then `tag agent --go` | The wizard's tag, then the agent's and the bump PR |
+| `verify` | Reads what was published: the assets, their sums and attestations, the updater's feed |
+
+Without `--go`, `cut` and `tag` check everything and write nothing. The round's state is one JSON
+file a version in `~/.roomler-release` (`ROOMLER_RELEASE_STATE` names another folder). A session
+that takes over a round needs that file.
+
+## The order
+
+```mermaid
+sequenceDiagram
+    participant P as Pull request
+    participant M as master
+    participant B as bump-V
+    participant G as GitHub releases
+    P->>P: CI, review, the field row on a test build
+    P->>M: merge
+    M->>B: cut, one bump commit on the base
+    B->>B: both rehearsals build, sign and package
+    P->>M: later merges go on, they ride in the next release
+    B->>G: setup-v tag, the wizard is published and served
+    B->>G: agent-v tag on the rehearsed commit, the agent is published
+    B->>M: merge the bump PR
+    G->>G: verify
+```
+
+**The tag goes on the rehearsed commit.** So a merge after the cut changes nothing in the release,
+and `master` stays open. It closes only between the agent's tag and the merge of the bump PR,
+because a second bump cannot start before the first is in.
+
+**The wizard goes first**, so that no new install fetches an older wizard than the agent it installs.
+
+## The gates
+
+| Gate | Holds when | Why |
+|---|---|---|
+| CI of the base | `ci.yml` is green on the base, or on an older commit when only docs changed since; the newest `integration-tests.yml` and `installer-smoke.yml` runs that the base contains are green | The installer smoke installs and upgrades the real packages on Windows |
+| Something to ship | A changed file is in a package | A change to the server or the page needs a [roll](deployment.md), not a release |
+| No second release | No bump PR is open, and no release or promote run is in flight | Two rounds would overwrite each other's build seed ([build-caches.md](build-caches.md)) |
+| Both rehearsals | Green, on the candidate itself | They sign, notarise and install what the tag run publishes |
+| **The full update check** | Recorded for this commit, when the release changes the installer, the updater or the service (`UPDATE_PATHS` in the script) | A device that cannot update cannot be repaired by the next release |
+| The build seed | No later run saved one | The tag run reuses the rehearsal's build |
+| The vendored FFmpeg | Its assets are the ones of the cut | They are replaced in place, under one name |
+| The served install scripts | They are the tag's, or `--scripts-differ "<why>"` says why not | The server ships them, not the release (`ship-it` skill §2) |
+
+A gate that cannot be read counts as not holding.
+
+**The full update check** runs on the rehearsal's signed packages, on a Windows guest: the published
+version takes the new one by its own updater, and exactly one daemon of the new version is running
+afterwards, for five minutes and after a restart of Windows.
+
+## What is no gate
+
+- **A field row.** It belongs to the pull request and runs on a test build before the merge. That is
+  where a red row costs one pull request instead of everybody's release.
+- **A read after the publication.** Longer sessions, other systems and the fleet's own numbers are
+  read afterwards. A red one is a fix in the next release.
+
+⚠️ **There is no canary channel**: a published release reaches every device at its next check, within
+about four hours. That is why the update check above has no exception, and why a release stays small:
+the fewer the riders, the sooner a fault has a name.
