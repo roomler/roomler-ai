@@ -44,6 +44,14 @@ const REJOIN_PASSES_MAX = 3
  */
 export const RECONNECT_PAUSES_MS = [0, 5_000, 10_000, 20_000, 40_000, 60_000]
 
+/**
+ * #5410 — a try whose media connection still says `connecting` this long after
+ * the join got nowhere. A browser says so itself, late: on a network that lets
+ * no media through Firefox went to `failed` after 13 s and Chromium after
+ * 133 s (measured), and one that connects does it within a second or two.
+ */
+export const RECONNECT_CONNECT_MS = 20_000
+
 /** #5410 — a connection that failed this long after it came up had held: its tries start from the first pause. */
 export const RECONNECT_HELD_MS = 60_000
 
@@ -192,6 +200,7 @@ export const useConferenceStore = defineStore('conference', () => {
   let mediaUpSince: number | null = null
   let reconnectTries = 0
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  let connectTimer: ReturnType<typeof setTimeout> | null = null
   // The store holds the call in the call page and in the mini view alike, so
   // it takes the folded room's `media:room_closed` itself while in a call.
   // With '0' in `roomler-call-rejoin` it hands the message to the call page's
@@ -424,7 +433,7 @@ export const useConferenceStore = defineStore('conference', () => {
         // Dump stats after a brief delay to let candidates gather
         setTimeout(() => dumpTransportStats(st, 'sendTransport'), state === 'connecting' ? 3000 : 0)
       }
-      onMediaState(st, state)
+      onMediaState(state)
     })
 
     st.on('connect', ({ dtlsParameters }, callback) => {
@@ -470,7 +479,7 @@ export const useConferenceStore = defineStore('conference', () => {
       if (state === 'connecting' || state === 'failed' || state === 'disconnected') {
         setTimeout(() => dumpTransportStats(rt, 'recvTransport'), state === 'connecting' ? 3000 : 0)
       }
-      onMediaState(rt, state)
+      onMediaState(state)
     })
 
     rt.on('connect', ({ dtlsParameters }, callback) => {
@@ -906,7 +915,7 @@ export const useConferenceStore = defineStore('conference', () => {
     sessionOn = null
     mediaLast = null
     heldConnections.clear()
-    stopReconnectTimer()
+    stopReconnectTimers()
     mediaLink.value = 'up'
     mediaWasUp = false
     mediaUpSince = null
@@ -1043,7 +1052,7 @@ export const useConferenceStore = defineStore('conference', () => {
       return rejoining
     }
     // #5410 — this rejoin is the one a try was waiting to make.
-    stopReconnectTimer()
+    stopReconnectTimers()
     if (mediaLink.value === 'lost') mediaLink.value = 'reconnecting'
     // #5280 — what the page had when this began, for every pass (a pass drops
     // it): with no camera the person listens, or the browser still asks them
@@ -1077,14 +1086,14 @@ export const useConferenceStore = defineStore('conference', () => {
     return rejoining
   }
 
-  function stopReconnectTimer() {
+  function stopReconnectTimers() {
     if (reconnectTimer) clearTimeout(reconnectTimer)
-    reconnectTimer = null
+    if (connectTimer) clearTimeout(connectTimer)
+    reconnectTimer = connectTimer = null
   }
 
-  /** #5410 — one of the call's transports changed its state. One that a rejoin closed says nothing more. */
-  function onMediaState(transport: msTypes.Transport, state: string) {
-    if (transport !== sendTransport.value && transport !== recvTransport.value) return
+  /** #5410 — one of the call's transports changed its state. One that is closed says nothing more. */
+  function onMediaState(state: string) {
     if (state === 'connected') {
       mediaWasUp = true
       mediaUpSince ??= Date.now()
@@ -1101,15 +1110,26 @@ export const useConferenceStore = defineStore('conference', () => {
    * so and stays in the call. Without a socket no try is made: its return joins
    * the call again (`onSocketBack`). And a network that has let no media
    * through in this call is left alone: a new join would find it as it is.
-   * Called at every change of a transport and at a rejoin's end.
+   * Called at every change of a transport, at a rejoin's end, and (`late`) when
+   * a try has waited `RECONNECT_CONNECT_MS` for its connection.
    */
-  function followMedia() {
+  function followMedia(late = false) {
     if (!isInCall.value || rejoining || !mediaWasUp || !callRejoinOn()) return
     // No transport: a try got no further than the join.
     const states = [sendTransport.value, recvTransport.value].map((t) => (t ? t.connectionState : 'failed'))
-    if (!states.includes('failed')) {
+    const waits = states.includes('connecting') && mediaLink.value === 'reconnecting'
+    if (!states.includes('failed') && !(late && waits)) {
       if (states.includes('disconnected')) mediaLink.value = 'reconnecting'
-      else if (!states.includes('connecting')) mediaLink.value = 'up'
+      else if (!states.includes('connecting')) {
+        // One that came up late, in the pause before the next try, needs none.
+        stopReconnectTimers()
+        mediaLink.value = 'up'
+      } else if (waits) {
+        connectTimer ??= setTimeout(() => {
+          connectTimer = null
+          followMedia(true)
+        }, RECONNECT_CONNECT_MS)
+      }
       return
     }
     if (mediaUpSince !== null && Date.now() - mediaUpSince >= RECONNECT_HELD_MS) reconnectTries = 0
@@ -1122,10 +1142,9 @@ export const useConferenceStore = defineStore('conference', () => {
       return
     }
     mediaLink.value = 'reconnecting'
-    const ws = useWsStore()
-    if (ws.status !== 'connected') return
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null
+      const ws = useWsStore()
       if (ws.status !== 'connected') return
       reconnectTries += 1
       // The socket may have gone with the media and not know it yet.
