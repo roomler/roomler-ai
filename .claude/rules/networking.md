@@ -59,6 +59,8 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
   - A `TunIo` ends its read when its device is gone.
   - A device around another one (`SplitTun`) hands that end on.
   - `SystemTun::is_alive` says no for such a device, or the process-lifetime cache gives it to the next runtime.
+- ⚠️ **The kernel puts the IPv6 address back after a down, not the daemon** (#5318): the bring-up sets `keep_addr_on_down` for our own interface.
+  - Never for `all` or `default`, and not on a TUN another program made: that one outlives the daemon, with the value and the address.
 - A refused WRITE is one lost packet, never the device's end: a Linux TUN refuses every one while its link is down.
 
 #### A changed LAN address on Linux (`docs/overlay-nat-traversal.md`, #5336)
