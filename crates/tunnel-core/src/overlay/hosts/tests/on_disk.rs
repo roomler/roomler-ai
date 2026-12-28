@@ -235,7 +235,7 @@ fn full_name(test: &str) -> String {
 }
 
 #[cfg(windows)]
-use on_windows::{ATTRIBUTES, attributes, own_rights, rights};
+use on_windows::{ATTRIBUTES, NoDeleting, attributes, own_rights, rights};
 
 /// A file like one that somebody set up: rights that no new file in its folder has.
 fn set_up(s: &Scratch) {
@@ -459,6 +459,68 @@ fn a_read_only_file_stays_as_it_is() {
     set(false);
 }
 
+/// #5353 — the file's rights, which a new one gets, and its folder's let nobody delete
+/// anything there. The rename is refused, the file is written in place and stays the
+/// one it was, and no new file is left beside it.
+#[cfg(windows)]
+#[test]
+fn a_refused_rename_leaves_no_temp_file() {
+    let s = Scratch::with(b"::1 localhost\r\n");
+    let _may_again = NoDeleting::at(&s.0, &s.hosts());
+    let before = rights(&s.hosts());
+    let by_name = std::fs::remove_file(s.hosts()).expect_err("nothing is deleted here");
+    assert_eq!(by_name.kind(), io::ErrorKind::PermissionDenied, "{by_name}");
+    through_the_rung(&s.hosts(), Some("os error 5"), |step| {
+        assert_eq!(listed(&s.0), ["hosts"], "{step}");
+        assert_eq!(rights(&s.hosts()), before, "{step}");
+    });
+    assert_eq!(s.get(), b"::1 localhost\r\n");
+}
+
+/// #5353 — nor is one left where the write stops before its rename.
+#[cfg(windows)]
+#[test]
+fn a_write_that_stops_before_its_rename_leaves_no_temp_file() {
+    let s = Scratch::with(b"::1 localhost\r\n2001:db8::5 new\r\n");
+    let _may_again = NoDeleting::at(&s.0, &s.hosts());
+    let err = file::write(
+        &s.hosts(),
+        b"::1 localhost\r\n",
+        b"::1 localhost\r\nours\r\n",
+    )
+    .expect_err("it is another content");
+    assert!(err.to_string().contains("changed"), "{err}");
+    assert_eq!(listed(&s.0), ["hosts"]);
+    assert_eq!(s.get(), b"::1 localhost\r\n2001:db8::5 new\r\n");
+}
+
+/// #5353 — where the new file has the name by then, and the rename all the same answers
+/// an error, it is the hosts file: it stays.
+#[cfg(windows)]
+#[test]
+fn a_new_file_that_has_the_name_is_never_deleted() {
+    const NEXT: &[u8] = b"::1 localhost\r\nours\r\n";
+    let s = Scratch::with(b"::1 localhost\r\n");
+    let _may_again = NoDeleting::at(&s.0, &s.hosts());
+    let (folder, hosts) = (s.0.clone(), s.hosts());
+    let tmp = hosts.with_extension("roomler-tmp");
+    // The hook is its thread's.
+    let written = std::thread::spawn(move || {
+        let (from, to) = (tmp, hosts.clone());
+        roomler_no_wait::test_support::between_the_opens(move || {
+            // Filled, so right before our own rename: another one takes effect.
+            if std::fs::read(&from).is_ok_and(|filled| filled == NEXT) {
+                NoDeleting::but_for(&folder, || std::fs::rename(&from, &to).unwrap());
+            }
+        });
+        file::write(&hosts, b"::1 localhost\r\n", NEXT)
+    });
+    let err = written.join().unwrap().expect_err("it has other content");
+    assert!(err.to_string().contains("changed"), "{err}");
+    assert_eq!(listed(&s.0), ["hosts"]);
+    assert_eq!(s.get(), NEXT);
+}
+
 /// A link at `at` to `target`. `false` where this account may not make one, which
 /// on Windows is the rule.
 fn link(target: &Path, at: &Path) -> bool {
@@ -668,17 +730,21 @@ mod on_windows {
     use std::path::Path;
     use std::ptr::null_mut;
 
-    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Foundation::{CloseHandle, LUID, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSecurityDescriptorToStringSecurityDescriptorW,
         ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
         SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
     };
     use windows_sys::Win32::Security::{
-        DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
-        GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, UNPROTECTED_DACL_SECURITY_INFORMATION,
+        AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION,
+        GetSecurityDescriptorDacl, GetSecurityDescriptorGroup, GetSecurityDescriptorOwner,
+        LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
+        PROTECTED_DACL_SECURITY_INFORMATION, PrivilegeCheck, SE_RESTORE_NAME,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     const PARTS: u32 =
         OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
@@ -774,6 +840,86 @@ mod on_windows {
             }
             rc => panic!("{}", std::io::Error::from_raw_os_error(rc as i32)),
         }
+    }
+
+    /// All rights on a folder but the one to delete what it holds.
+    const NOT_ITS_FILES: &str = "0x1f01bf";
+
+    /// The file and its folder give this account every right but the one to delete: for
+    /// the file `DELETE`, for the folder `FILE_DELETE_CHILD`, which is that right for
+    /// all it holds. Dropped, the folder gives it again, and can be taken away.
+    pub(super) struct NoDeleting(std::path::PathBuf);
+
+    impl NoDeleting {
+        pub(super) fn at(folder: &Path, file: &Path) -> Self {
+            restore_off();
+            // The file first: it still has from its folder what lets this be set.
+            gives(file, "0x1e01ff");
+            gives(folder, NOT_ITS_FILES);
+            Self(folder.to_path_buf())
+        }
+
+        /// `act`, while the folder lets what it holds be renamed and deleted.
+        pub(super) fn but_for(folder: &Path, act: impl FnOnce()) {
+            gives(folder, "FA");
+            act();
+            gives(folder, NOT_ITS_FILES);
+        }
+    }
+
+    impl Drop for NoDeleting {
+        fn drop(&mut self) {
+            // Not by `gives`: a test that fails already must not panic once more.
+            let me = me();
+            set(&self.0, &format!("O:{me}G:BUD:P(A;;FA;;;{me})"), "D:P");
+        }
+    }
+
+    /// The right to restore files off for this process, as the daemon's service has it.
+    /// A shell can start an administrator's test with it on, and then a file is deleted
+    /// by its name whatever its rights say (#3073). Where it stays on, the test fails
+    /// here: nothing it reads after that would be about the file's rights.
+    fn restore_off() {
+        const WANTED: u32 = TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY;
+        // SAFETY: this process's pseudo-handle, a name that ends in NUL, and
+        // out-parameters; the token is closed once. Without attributes, the right is off.
+        unsafe {
+            let (mut token, mut luid) = (null_mut(), LUID::default());
+            let opened = OpenProcessToken(GetCurrentProcess(), WANTED, &mut token);
+            assert_ne!(opened, 0, "{}", std::io::Error::last_os_error());
+            let known = LookupPrivilegeValueW(std::ptr::null(), SE_RESTORE_NAME, &mut luid);
+            assert_ne!(known, 0, "{}", std::io::Error::last_os_error());
+            let right = [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: 0,
+            }];
+            let off = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: right,
+            };
+            let done = AdjustTokenPrivileges(token, 0, &off, 0, null_mut(), null_mut());
+            assert_ne!(done, 0, "{}", std::io::Error::last_os_error());
+            let mut asked = PRIVILEGE_SET {
+                PrivilegeCount: 1,
+                Control: 0,
+                Privilege: right,
+            };
+            let mut on = 1;
+            let told = PrivilegeCheck(token, &mut asked, &mut on);
+            assert_ne!(told, 0, "{}", std::io::Error::last_os_error());
+            CloseHandle(token);
+            assert_eq!(
+                on, 0,
+                "this process may still delete against a file's rights"
+            );
+        }
+    }
+
+    /// This account gets `rights` at `path`, and nobody else any.
+    fn gives(path: &Path, rights: &str) {
+        let me = me();
+        let sddl = format!("O:{me}G:BUD:P(A;;{rights};;;{me})");
+        assert_eq!(set(path, &sddl, "D:P"), 0, "{}", path.display());
     }
 
     /// Set the rights in `sddl`. The error, or 0.
