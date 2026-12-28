@@ -235,7 +235,7 @@ fn full_name(test: &str) -> String {
 }
 
 #[cfg(windows)]
-use on_windows::{ATTRIBUTES, attributes, own_rights, rights};
+use on_windows::{ATTRIBUTES, NoDeleting, attributes, own_rights, rights};
 
 /// A file like one that somebody set up: rights that no new file in its folder has.
 fn set_up(s: &Scratch) {
@@ -457,6 +457,41 @@ fn a_read_only_file_stays_as_it_is() {
     assert_eq!((rights(&s.hosts()), attributes(&s.hosts())), before);
     assert_eq!(listed(&s.0), ["hosts"]);
     set(false);
+}
+
+/// #5353 — the file's rights, which a new one gets, and its folder's let nobody delete
+/// anything there. The rename is refused, the file is written in place and stays the
+/// one it was, and no new file is left beside it.
+#[cfg(windows)]
+#[test]
+fn a_refused_rename_leaves_no_temp_file() {
+    let s = Scratch::with(b"::1 localhost\r\n");
+    let _may_again = NoDeleting::at(&s.0, &s.hosts());
+    let before = rights(&s.hosts());
+    let by_name = std::fs::remove_file(s.hosts()).expect_err("nothing is deleted here");
+    assert_eq!(by_name.kind(), io::ErrorKind::PermissionDenied, "{by_name}");
+    through_the_rung(&s.hosts(), Some("os error 5"), |step| {
+        assert_eq!(listed(&s.0), ["hosts"], "{step}");
+        assert_eq!(rights(&s.hosts()), before, "{step}");
+    });
+    assert_eq!(s.get(), b"::1 localhost\r\n");
+}
+
+/// #5353 — nor is one left where the write stops before its rename.
+#[cfg(windows)]
+#[test]
+fn a_write_that_stops_before_its_rename_leaves_no_temp_file() {
+    let s = Scratch::with(b"::1 localhost\r\n2001:db8::5 new\r\n");
+    let _may_again = NoDeleting::at(&s.0, &s.hosts());
+    let err = file::write(
+        &s.hosts(),
+        b"::1 localhost\r\n",
+        b"::1 localhost\r\nours\r\n",
+    )
+    .expect_err("it is another content");
+    assert!(err.to_string().contains("changed"), "{err}");
+    assert_eq!(listed(&s.0), ["hosts"]);
+    assert_eq!(s.get(), b"::1 localhost\r\n2001:db8::5 new\r\n");
 }
 
 /// A link at `at` to `target`. `false` where this account may not make one, which
@@ -773,6 +808,32 @@ mod on_windows {
                 );
             }
             rc => panic!("{}", std::io::Error::from_raw_os_error(rc as i32)),
+        }
+    }
+
+    /// The file and its folder give this account every right but the one to delete: for
+    /// the file `DELETE`, for the folder `FILE_DELETE_CHILD`, which is that right for
+    /// all it holds. Dropped, the folder gives it again, and can be taken away.
+    pub(super) struct NoDeleting(std::path::PathBuf);
+
+    impl NoDeleting {
+        pub(super) fn at(folder: &Path, file: &Path) -> Self {
+            let me = me();
+            let gives = |path: &Path, rights: &str| {
+                let sddl = format!("O:{me}G:BUD:P(A;;{rights};;;{me})");
+                assert_eq!(set(path, &sddl, "D:P"), 0, "{}", path.display());
+            };
+            // The file first: it still has from its folder what lets this be set.
+            gives(file, "0x1e01ff");
+            gives(folder, "0x1f01bf");
+            Self(folder.to_path_buf())
+        }
+    }
+
+    impl Drop for NoDeleting {
+        fn drop(&mut self) {
+            let me = me();
+            set(&self.0, &format!("O:{me}G:BUD:P(A;;FA;;;{me})"), "D:P");
         }
     }
 
