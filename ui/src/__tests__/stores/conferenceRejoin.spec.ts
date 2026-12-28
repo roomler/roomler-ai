@@ -77,6 +77,7 @@ const rest = vi.hoisted(() => ({
   gate: null as Promise<void> | null,
   startFails: null as Error | null,
   joinFails: null as Error | null,
+  leave: null as (() => Promise<void>) | null,
   onStart: null as (() => void) | null,
   onJoin: null as (() => void) | null,
 }))
@@ -99,6 +100,7 @@ vi.mock('@/stores/rooms', () => ({
     },
     leaveCall: async (_t: string, rid: string) => {
       rest.calls.push(`leave ${rid} on ${wire.connectionId}`)
+      await rest.leave?.()
     },
     fetchParticipants: async () => {},
   }),
@@ -202,12 +204,14 @@ vi.mock('@/api/client', () => ({ api: { get: vi.fn(), post: vi.fn(async () => ({
 vi.mock('@/plugins/router', () => ({
   default: { push: vi.fn(), currentRoute: { value: { meta: { auth: true } } } },
 }))
+vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn() }) }))
 vi.mock('@/composables/usePush', () => ({
   subscribePush: vi.fn(async () => {}),
   unsubscribePush: vi.fn(async () => {}),
 }))
 
 import { clearSignedIn, markSignedIn } from '@/api/session'
+import { useCallControls } from '@/composables/useCallControls'
 import { useAuthStore } from '@/stores/auth'
 import { useConferenceStore } from '@/stores/conference'
 
@@ -286,6 +290,7 @@ beforeEach(() => {
   rest.gate = null
   rest.startFails = null
   rest.joinFails = null
+  rest.leave = null
   rest.onStart = null
   rest.onJoin = null
   shown.errors.length = 0
@@ -821,6 +826,69 @@ describe('#5410: a media connection that failed while the socket is open', () =>
     expect(streams[0].tracks.every((t) => t.stopped)).toBe(true)
   })
 
+  it('keeps a muted person muted through every try', async () => {
+    const store = await running()
+    store.toggleMute()
+    wire.answers.delete('media:transport_created')
+    turn('failed', ...open())
+    await vi.advanceTimersByTimeAsync(6_000)
+    expect(store.isMuted).toBe(true)
+
+    wire.answers.set('media:transport_created', transportCreated())
+    wire.sent.length = 0
+    await vi.advanceTimersByTimeAsync(10_000)
+    const mic = media.produced[2]
+    expect([mic.kind, mic.enabledAtProduce, mic.paused]).toEqual(['audio', false, true])
+    expect(wire.sent.filter((m) => m.type === 'media:producer_pause').map((m) => m.data)).toEqual([
+      { room_id: 'r1', producer_id: mic.id, paused: true },
+    ])
+    expect(store.isMuted).toBe(true)
+  })
+
+  for (const [word, after] of [
+    ['reconnecting', 2_000],
+    ['lost', 10 * MINUTES],
+  ] as const) {
+    it(`a leave while the page says "${word}" stops the camera and the microphone`, async () => {
+      const store = await running()
+      wire.answers.delete('media:transport_created')
+      turn('failed', ...open())
+      await vi.advanceTimersByTimeAsync(after)
+      expect(store.mediaLink).toBe(word)
+      expect(streams[0].tracks.some((t) => t.stopped)).toBe(false)
+
+      store.leaveRoom()
+      expect(streams[0].tracks.every((t) => t.stopped)).toBe(true)
+      expect(store.localStream).toBeNull()
+    })
+  }
+
+  for (const [what, answer] of [
+    ['fails', () => Promise.reject(new Error('API error 502'))],
+    ['never answers', () => new Promise<void>(() => {})],
+  ] as const) {
+    it(`a hang-up in the pause whose request ${what}: nothing is sent any more, and the call stays left`, async () => {
+      const store = await running()
+      wire.answers.delete('media:transport_created')
+      turn('failed', ...open())
+      await vi.advanceTimersByTimeAsync(2_000)
+      wire.answers.set('media:transport_created', transportCreated())
+      wire.sent.length = 0
+      rest.leave = answer
+
+      useCallControls()
+        .hangUp()
+        .catch(() => {})
+      await vi.advanceTimersByTimeAsync(10 * MINUTES)
+
+      expect(joins()).toEqual([])
+      expect(media.produced).toHaveLength(2)
+      expect(streams.flatMap((s) => s.tracks).every((t) => t.stopped)).toBe(true)
+      expect(store.isInCall).toBe(false)
+      expect(rest.calls.at(-1)).toBe('leave r1 on c1')
+    })
+  }
+
   it('opens the camera again when it ended meanwhile', async () => {
     await running()
     Object.assign(streams[0].tracks[1], { readyState: 'ended' })
@@ -1053,6 +1121,48 @@ describe('#5410: a media connection that failed while the socket is open', () =>
     expect(joinedAt()).toEqual([0, 4])
     expect(media.produced).toHaveLength(4)
     expect(store.isInCall).toBe(true)
+  })
+
+  it('a socket that comes back and is gone twice more within one join: the call is followed to the last one', async () => {
+    const store = await running()
+    wire.silent.add('media:router_capabilities').add('media:transport_created')
+    socketBack('c2')
+    await vi.advanceTimersByTimeAsync(2_000)
+    socketBack('c3')
+    await vi.advanceTimersByTimeAsync(2_000)
+    wire.silent.clear()
+    socketBack('c4')
+    await vi.advanceTimersByTimeAsync(MINUTES)
+
+    expect(store.isInCall).toBe(true)
+    expect(shown.errors).toEqual([])
+    expect(joins().map((m) => [m.on, m.data.replaces])).toEqual([
+      ['c2', 'c1'],
+      ['c3', 'c1'],
+      ['c4', 'c1'],
+    ])
+    expect(media.produced.slice(2).map((p) => p.kind)).toEqual(['audio', 'video'])
+    // The camera of before was stopped with the socket it rode; the one that runs is one.
+    expect(streams.map((s) => s.tracks.every((t) => t.stopped))).toEqual([true, false])
+  })
+
+  it('a room that moves once more while a join for the last move gets no answer: the call is followed', async () => {
+    const store = await running()
+    const moved = () => wire.handlers.get('media:room_closed')!({ room_id: 'r1', reason: 'rehomed' })
+    wire.silent.add('media:router_capabilities').add('media:transport_created')
+    moved()
+    await vi.advanceTimersByTimeAsync(2_000)
+    moved()
+    await vi.advanceTimersByTimeAsync(9_000)
+    expect(joins()).toHaveLength(2)
+    // The second wait was begun in silence, and ends with none.
+    wire.silent.clear()
+    await vi.advanceTimersByTimeAsync(MINUTES)
+
+    expect(store.isInCall).toBe(true)
+    expect(shown.errors).toEqual([])
+    expect(joins()).toHaveLength(3)
+    expect(media.produced.slice(2).map((p) => p.kind)).toEqual(['audio', 'video'])
   })
 
   it('a try that failed leaves the next rejoin what it needs: the camera, and the seat to replace', async () => {

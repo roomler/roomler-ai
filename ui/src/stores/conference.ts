@@ -1242,8 +1242,10 @@ export const useConferenceStore = defineStore('conference', () => {
       return true
     } catch (e) {
       if (left()) return undo()
-      if (reason === 'failed') {
-        // #5410 — not left over it: `followMedia` tries again, or the socket's return does.
+      if (reason === 'failed' || rejoinAgain) {
+        // #5410 — not left over it: `followMedia` tries again, or the socket's
+        // return does. Nor when the socket came back once more, or the room
+        // moved once more, under any pass: `rejoin` makes the next one.
         console.warn('[conference] this try to join the call again failed:', e)
         dropMedia(mediaOn !== null && mediaOn === (ws.connectionId ?? null), true)
         if (speaking) startActiveSpeaker()
