@@ -1936,4 +1936,428 @@ mod tests {
         assert!(rtt < Duration::from_secs(3), "rtt within the timeout");
         let _keep = b;
     }
+
+    // ── Several clients on one listened port ──
+
+    /// More clients than one port has places for handshakes under way.
+    const MANY: usize = 40;
+
+    /// Echo on `port` for every client that gets in, for as long as the stack runs.
+    async fn serve_echo(ns: &Netstack, port: u16) {
+        let mut listener = ns.handle.listen(port).await.unwrap();
+        tokio::spawn(async move {
+            while let Some(s) = listener.accept().await {
+                tokio::spawn(echo(s));
+            }
+        });
+    }
+
+    /// `n` clients of `a` connect to `dst` at once, and each has its own bytes
+    /// echoed. Gives back what each was told, in their order.
+    async fn at_once(a: &Netstack, dst: SocketAddr, n: usize) -> Vec<Result<(), String>> {
+        let clients = (0..n).map(|i| {
+            let handle = a.handle.clone();
+            async move {
+                let mut s = handle.connect(dst).await.map_err(|e| e.to_string())?;
+                let msg = format!("client {i}");
+                s.write_all(msg.as_bytes())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let mut got = vec![0u8; msg.len()];
+                s.read_exact(&mut got).await.map_err(|e| e.to_string())?;
+                if got != msg.as_bytes() {
+                    return Err("another client's bytes".into());
+                }
+                Ok(())
+            }
+        });
+        futures::future::join_all(clients).await
+    }
+
+    /// Clients whose SYNs arrive before any of their handshakes is finished all
+    /// get in: a handshake under way takes a place of its own, not the port.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clients_that_connect_at_the_same_moment_all_get_in() {
+        let a_ip = Ipv4Addr::new(10, 9, 5, 1);
+        let b_ip = Ipv4Addr::new(10, 9, 5, 2);
+        let a = Netstack::start(a_ip, 24, 1280);
+        let b = Netstack::start(b_ip, 24, 1280);
+        link(&a, &b, None, Duration::from_millis(25));
+        serve_echo(&b, 9500).await;
+
+        let got = at_once(&a, SocketAddr::from((b_ip, 9500)), 8).await;
+        assert!(got.iter().all(Result::is_ok), "{got:?}");
+    }
+
+    /// More clients at once than there are places: the ones left over are not
+    /// refused, their next SYN finds a place.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn more_clients_than_places_get_in_too() {
+        let a_ip = Ipv4Addr::new(10, 9, 6, 1);
+        let b_ip = Ipv4Addr::new(10, 9, 6, 2);
+        let a = Netstack::start(a_ip, 24, 1280);
+        let b = Netstack::start(b_ip, 24, 1280);
+        link(&a, &b, None, Duration::from_millis(25));
+        serve_echo(&b, 9600).await;
+
+        let got = at_once(&a, SocketAddr::from((b_ip, 9600)), MANY).await;
+        assert!(got.iter().all(Result::is_ok), "{got:?}");
+    }
+
+    use smoltcp::phy::ChecksumCapabilities as Checksums;
+    use smoltcp::wire::{
+        IpProtocol, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber,
+    };
+    use std::net::SocketAddrV4;
+
+    /// A client that sends only the segments a test tells it to, into a netstack
+    /// whose outbound packets the test reads itself (or hands to a [`link`]).
+    struct Segments {
+        tun: Arc<NetstackTun>,
+        me: SocketAddrV4,
+        to: SocketAddrV4,
+        /// The next sequence number of this client.
+        seq: TcpSeqNumber,
+        /// What it acknowledges, once the stack has answered its SYN.
+        ack: Option<TcpSeqNumber>,
+    }
+
+    impl Segments {
+        fn new(ns: &Netstack, me: SocketAddrV4, to: SocketAddrV4) -> Self {
+            Self {
+                tun: ns.tun.clone(),
+                me,
+                to,
+                seq: TcpSeqNumber(1000),
+                ack: None,
+            }
+        }
+
+        async fn send(&mut self, control: TcpControl, payload: &[u8]) {
+            let tcp = TcpRepr {
+                src_port: self.me.port(),
+                dst_port: self.to.port(),
+                control,
+                seq_number: self.seq,
+                ack_number: self.ack,
+                window_len: 64000,
+                window_scale: None,
+                max_seg_size: (control == TcpControl::Syn).then_some(1240),
+                sack_permitted: false,
+                sack_ranges: [None; 3],
+                timestamp: None,
+                payload,
+            };
+            let ip = Ipv4Repr {
+                src_addr: *self.me.ip(),
+                dst_addr: *self.to.ip(),
+                next_header: IpProtocol::Tcp,
+                payload_len: tcp.buffer_len(),
+                hop_limit: 64,
+            };
+            let mut buf = vec![0u8; ip.buffer_len() + tcp.buffer_len()];
+            let mut packet = Ipv4Packet::new_unchecked(&mut buf);
+            ip.emit(&mut packet, &Checksums::default());
+            tcp.emit(
+                &mut TcpPacket::new_unchecked(packet.payload_mut()),
+                &IpAddress::Ipv4(*self.me.ip()),
+                &IpAddress::Ipv4(*self.to.ip()),
+                &Checksums::default(),
+            );
+            self.seq += payload.len() + control.len();
+            self.tun.write_packet(&buf).await.unwrap();
+        }
+
+        /// The next segment the stack sends to this client: its flags and its
+        /// data. What it sends to others meanwhile is passed over.
+        async fn next(&mut self) -> (TcpControl, Vec<u8>) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let pkt = self.tun.read_packet().await.unwrap();
+                    let ip = Ipv4Packet::new_checked(&pkt[..]).unwrap();
+                    let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+                    let (src, dst) = (ip.src_addr().into(), ip.dst_addr().into());
+                    let tcp = TcpRepr::parse(&tcp, &src, &dst, &Checksums::default()).unwrap();
+                    if ip.dst_addr() != *self.me.ip() || tcp.dst_port != self.me.port() {
+                        continue;
+                    }
+                    if tcp.control != TcpControl::Rst {
+                        let len = tcp.payload.len() + tcp.control.len();
+                        self.ack = Some(tcp.seq_number + len);
+                    }
+                    return (tcp.control, tcp.payload.to_vec());
+                }
+            })
+            .await
+            .expect("the stack answers this client")
+        }
+
+        /// The first segment that is not a bare acknowledgement.
+        async fn next_said(&mut self) -> (TcpControl, Vec<u8>) {
+            loop {
+                let (control, data) = self.next().await;
+                if control != TcpControl::None || !data.is_empty() {
+                    return (control, data);
+                }
+            }
+        }
+
+        /// SYN, and the SYN|ACK that answers it. The handshake stays unfinished.
+        async fn begin(&mut self) {
+            self.send(TcpControl::Syn, b"").await;
+            assert_eq!(self.next().await.0, TcpControl::Syn);
+        }
+
+        /// The whole handshake.
+        async fn connect(&mut self) {
+            self.begin().await;
+            self.send(TcpControl::None, b"").await;
+        }
+    }
+
+    /// The next connection of `listener`, which has to come.
+    async fn accepted(listener: &mut NsListener) -> NsTcpStream {
+        tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("a connection comes")
+            .expect("the listener is open")
+    }
+
+    /// `client`'s bytes arrive at `stream`.
+    async fn hears(stream: &mut NsTcpStream, client: &mut Segments, msg: &[u8]) {
+        client.send(TcpControl::Psh, msg).await;
+        let mut got = vec![0u8; msg.len()];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut got))
+            .await
+            .expect("the client's bytes come in time")
+            .expect("the session is whole");
+        assert_eq!(got, msg);
+    }
+
+    /// An unfinished handshake gives its place back, and the next client gets in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unfinished_handshake_gives_its_place_back() {
+        for gone in [1, MANY] {
+            let a_ip = Ipv4Addr::new(10, 9, 7, 1);
+            let b_ip = Ipv4Addr::new(10, 9, 7, 2);
+            let a = Netstack::start(a_ip, 24, 1280);
+            let b = Netstack::start(b_ip, 24, 1280);
+            serve_echo(&b, 9700).await;
+            // Their SYNs arrive, and what answers them reaches nobody.
+            for i in 0..gone {
+                let me = SocketAddrV4::new(Ipv4Addr::new(10, 9, 7, 77), 5000 + i as u16);
+                let mut client = Segments::new(&b, me, SocketAddrV4::new(b_ip, 9700));
+                client.send(TcpControl::Syn, b"").await;
+            }
+            link(&a, &b, None, Duration::from_millis(5));
+
+            let got = at_once(&a, SocketAddr::from((b_ip, 9700)), 1).await;
+            assert_eq!(got, [Ok(())], "after {gone} unfinished");
+        }
+    }
+
+    /// The bound itself: a handshake finished in its time is a connection, one
+    /// finished long after it has no place any more and is told so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_handshake_has_its_time_and_no_more() {
+        let b_ip = Ipv4Addr::new(10, 9, 8, 2);
+        let b = Netstack::start(b_ip, 24, 1280);
+        let mut listener = b.handle.listen(9800).await.unwrap();
+        let to = SocketAddrV4::new(b_ip, 9800);
+        let peer = |port| SocketAddrV4::new(Ipv4Addr::new(10, 9, 8, 1), port);
+
+        let mut slow = Segments::new(&b, peer(5001), to);
+        slow.begin().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        slow.send(TcpControl::None, b"").await;
+        let mut s = accepted(&mut listener).await;
+        assert_eq!(s.peer_addr(), SocketAddr::V4(slow.me));
+        hears(&mut s, &mut slow, b"slow").await;
+
+        let mut late = Segments::new(&b, peer(5002), to);
+        late.begin().await;
+        // Its SYN|ACK is sent again meanwhile; what comes after is the answer.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        late.send(TcpControl::None, b"").await;
+        let answer = loop {
+            match late.next().await.0 {
+                TcpControl::Syn => continue,
+                other => break other,
+            }
+        };
+        assert_eq!(answer, TcpControl::Rst);
+        // The session beside it goes on.
+        hears(&mut s, &mut slow, b"still here").await;
+    }
+
+    /// A client that connects and closes at once is a connection however its
+    /// last segments arrive, and the port answers the next one: closed by a
+    /// stack beside it, with ACK and FIN in one go, and with the FIN alone (the
+    /// ACK before it was lost).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_closes_at_once_is_a_connection_too() {
+        let a_ip = Ipv4Addr::new(10, 9, 9, 1);
+        let b_ip = Ipv4Addr::new(10, 9, 9, 2);
+        let a = Netstack::start(a_ip, 24, 1280);
+        let b = Netstack::start(b_ip, 24, 1280);
+        link(&a, &b, None, Duration::ZERO);
+        serve_echo(&b, 9900).await;
+        let dst = SocketAddr::from((b_ip, 9900));
+        for i in 0..MANY {
+            let s = a.handle.connect(dst).await;
+            drop(s.unwrap_or_else(|e| panic!("connect {i}: {e}")));
+        }
+        assert_eq!(at_once(&a, dst, 1).await, [Ok(())]);
+
+        for ack_first in [true, false] {
+            let b = Netstack::start(b_ip, 24, 1280);
+            let mut listener = b.handle.listen(9900).await.unwrap();
+            for i in 0..10 {
+                let me = SocketAddrV4::new(a_ip, 5000 + i);
+                let mut client = Segments::new(&b, me, SocketAddrV4::new(b_ip, 9900));
+                client.begin().await;
+                if ack_first {
+                    client.send(TcpControl::None, b"").await;
+                }
+                client.send(TcpControl::Fin, b"").await;
+                let mut s = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                    .await
+                    .unwrap_or_else(|_| panic!("client {i} is lost, its ACK first: {ack_first}"))
+                    .expect("the listener is open");
+                let mut buf = Vec::new();
+                let end = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut buf));
+                assert_eq!(end.await.expect("it ends").expect("as EOF"), 0);
+            }
+        }
+    }
+
+    /// A SYN that comes twice (the first answer was lost or late) belongs to the
+    /// handshake or the session its client already has, and starts nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_syn_that_comes_again_starts_nothing() {
+        let b_ip = Ipv4Addr::new(10, 9, 10, 2);
+        let b = Netstack::start(b_ip, 24, 1280);
+        let mut listener = b.handle.listen(9010).await.unwrap();
+        let mut clients = Vec::new();
+        // The first two end again, so the stack has room in front of the third.
+        for i in 0..3 {
+            let me = SocketAddrV4::new(Ipv4Addr::new(10, 9, 10, 1), 5000 + i);
+            let mut client = Segments::new(&b, me, SocketAddrV4::new(b_ip, 9010));
+            client.begin().await;
+            // Again, before its ACK: no second handshake, one connection.
+            client.seq = TcpSeqNumber(1000);
+            let ack = client.ack.take();
+            client.send(TcpControl::Syn, b"").await;
+            client.ack = ack;
+            client.send(TcpControl::None, b"").await;
+            clients.push((accepted(&mut listener).await, client));
+        }
+        let (mut third, mut client) = clients.pop().unwrap();
+        for (mut s, mut client) in clients {
+            client.send(TcpControl::Fin, b"").await;
+            assert_eq!(s.read(&mut [0u8; 1]).await.unwrap(), 0);
+            drop(s);
+            assert_eq!(client.next_said().await.0, TcpControl::Fin);
+            client.send(TcpControl::None, b"").await;
+        }
+        let fourth = SocketAddrV4::new(Ipv4Addr::new(10, 9, 10, 1), 5003);
+        let mut other = Segments::new(&b, fourth, SocketAddrV4::new(b_ip, 9010));
+        other.connect().await;
+        let mut other_s = accepted(&mut listener).await;
+        assert_eq!(other_s.peer_addr(), SocketAddr::V4(fourth));
+
+        // The third's SYN again, long after it is in.
+        let (seq, ack) = (client.seq, client.ack.take());
+        client.seq = TcpSeqNumber(1000);
+        client.send(TcpControl::Syn, b"").await;
+        (client.seq, client.ack) = (seq, ack);
+        hears(&mut third, &mut client, b"the session goes on").await;
+        hears(&mut other_s, &mut other, b"and so does the other").await;
+        let more = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+        assert!(more.is_err(), "one connection a client");
+    }
+
+    /// Nobody accepts: the clients the queue has no room for see their
+    /// connection end, the ones in it are served once somebody does, and the
+    /// port answers the next one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_accept_queue_ends_the_connections_it_has_no_room_for() {
+        let a_ip = Ipv4Addr::new(10, 9, 11, 1);
+        let b_ip = Ipv4Addr::new(10, 9, 11, 2);
+        let a = Netstack::start(a_ip, 24, 1280);
+        let b = Netstack::start(b_ip, 24, 1280);
+        link(&a, &b, None, Duration::ZERO);
+        let mut listener = b.handle.listen(9011).await.unwrap();
+        let dst = SocketAddr::from((b_ip, 9011));
+
+        let mut streams = Vec::new();
+        for _ in 0..CHAN_CAP + 3 {
+            streams.push(a.handle.connect(dst).await.expect("connect"));
+        }
+        for s in &mut streams[CHAN_CAP..] {
+            let mut buf = [0u8; 1];
+            let end = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf));
+            assert_eq!(end.await.expect("it ends").expect("as EOF"), 0);
+        }
+        tokio::spawn(async move {
+            while let Some(s) = listener.accept().await {
+                tokio::spawn(echo(s));
+            }
+        });
+        for s in &mut streams[..CHAN_CAP] {
+            s.write_all(b"served").await.expect("write");
+            let mut got = [0u8; 6];
+            s.read_exact(&mut got).await.expect("read");
+        }
+        assert_eq!(at_once(&a, dst, 1).await, [Ok(())]);
+    }
+
+    /// A dropped listener closes its port: the handshakes under way and the next
+    /// clients are refused, a session that is in goes on, and the port can be
+    /// listened on again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_listener_closes_its_port_and_no_session() {
+        let b_ip = Ipv4Addr::new(10, 9, 12, 2);
+        let b = Netstack::start(b_ip, 24, 1280);
+        let to = SocketAddrV4::new(b_ip, 9012);
+        let peer = |port| SocketAddrV4::new(Ipv4Addr::new(10, 9, 12, 1), port);
+        let mut listener = b.handle.listen(9012).await.unwrap();
+
+        let mut inside = Segments::new(&b, peer(5001), to);
+        inside.connect().await;
+        let mut s = accepted(&mut listener).await;
+        let mut half = Segments::new(&b, peer(5002), to);
+        half.begin().await;
+
+        drop(listener);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        half.send(TcpControl::None, b"").await;
+        assert_eq!(half.next_said().await.0, TcpControl::Rst);
+        let mut next = Segments::new(&b, peer(5003), to);
+        next.send(TcpControl::Syn, b"").await;
+        assert_eq!(next.next().await.0, TcpControl::Rst);
+        hears(&mut s, &mut inside, b"the session goes on").await;
+        s.write_all(b"both ways").await.unwrap();
+        assert_eq!(inside.next_said().await.1, b"both ways");
+
+        let mut listener = b.handle.listen(9012).await.unwrap();
+        let mut again = Segments::new(&b, peer(5004), to);
+        again.connect().await;
+        let s = accepted(&mut listener).await;
+        assert_eq!(s.peer_addr(), SocketAddr::V4(again.me));
+    }
+
+    /// A port that cannot be listened on is an error for the caller, not a
+    /// listener nobody will ever reach.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_port_that_cannot_be_listened_on_is_refused() {
+        let b = Netstack::start(Ipv4Addr::new(10, 9, 13, 2), 24, 1280);
+        assert!(b.handle.listen(0).await.is_err(), "port 0");
+        let first = b.handle.listen(9013).await.unwrap();
+        let second = b.handle.listen(9013).await.map(|_| ());
+        assert_eq!(second.unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(b.handle.listen(9013).await.is_ok(), "free again");
+    }
 }
