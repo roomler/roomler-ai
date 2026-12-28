@@ -10,17 +10,15 @@
 //   node scripts/release.cjs notes    [--dir <folder>] [--go]  the words for people, above the release's PR list
 //   node scripts/release.cjs run      [--base <sha>] --go   all of it, stopping at the first gate that does not hold
 //
-// Without --go, `cut` and `tag` check everything and write nothing.
+// Without --go, `cut`, `tag` and `notes` check everything and write nothing. A file HOLD in the state folder
+// (~/.roomler-release) stops both tags; `run` waits while it is there. Its first line says why.
 //
-// The rules it encodes (docs/deployment.md, "Cutting an agent release"):
+// The rules it encodes (docs/releasing.md):
 //   - The tag goes on the REHEARSED commit: one bump commit on a commit of master. A merge after the cut
 //     changes nothing in the release, so master stays open. The bump PR lists what merged meanwhile.
-//   - The gate of a release is CI on its base, both rehearsals and the installer smoke. A change to the
-//     installer, the updater or the service also needs `evidence update-full` for the exact package: a
-//     device that cannot update cannot be repaired by the next release. Any other file under agents/
-//     that CANNOT_STOP_AN_UPDATE does not name asks for `evidence update-short`. Both are for the
-//     per-user package; a change to the Windows service or to the per-machine package asks for
-//     `evidence update-machine` as well.
+//   - The gate of a release is CI on its base, both rehearsals and the installer smoke, and the update checks
+//     that its files ask for (FULL_CHECK, MACHINE_CHECK, CANNOT_STOP_AN_UPDATE): a device that cannot update
+//     cannot be repaired by the next release.
 //   - A field row belongs to the pull request, before its merge. It is no gate here.
 //
 // Every gate that cannot be read counts as not holding.
@@ -35,47 +33,56 @@ const REPO = process.env.ROOMLER_RELEASE_REPO || 'roomler/roomler-ai';
 const SITE = process.env.ROOMLER_RELEASE_SITE || 'https://roomler.ai';
 const VENDOR_RELEASE = 'vendored-ffmpeg-9.0.1';
 
-// These install, replace, start or watch the daemon: the FULL update check.
+// These install, replace, start or watch the daemon, or decide whether a release is taken: the FULL check.
+// The shared crates' files are the ones that the updater calls or keeps its records through.
 const FULL_CHECK = [
   /^agents\/roomlerd\/(wix|wix-perMachine|packaging)\//,
   /^agents\/roomlerd\/(Cargo\.toml|build\.rs)$/,
-  /^agents\/roomlerd\/src\/(updater|update_holds|update_push|post_install|install_detect|install_cleanup|old_folder|held_files|replaced_binary|version_sweep|artifact_version|code_signature|service|win_service|system_context|supervision|macos_supervisor)(\.rs$|\/)/,
+  /^agents\/roomlerd\/src\/(updater|update_holds|update_push|post_install|install_detect|install_cleanup|old_folder|held_files|held_release|replaced_binary|version_sweep|artifact_version|code_signature|service|win_service|system_context|supervision|macos_supervisor)(\.rs$|\/)/,
   /^agents\/(roomler-msi-ca|roomlerdw|roomler-setup)\//,
-  /^crates\/(boot-ops|no-wait)\//,
+  /^crates\/(boot-ops|no-wait|roomler-setup-core)\//,
+  /^crates\/tunnel-core\/src\/(pgp_verify|dpkg|child|env|liveness)(\.rs$|\/)/,
+  /^crates\/agent-core\/src\/(machine_tree|logging|appdirs|config)(\.rs$|\/)/,
+  /^crates\/localapi\/src\/update_push\.rs$/,
   /^\.github\/actions\/sign-windows\//,
   /^\.github\/workflows\/release-(agent|setup)\.yml$/,
 ];
-// These are in play only where the daemon is a service of the whole computer. No check of the per-user
-// package reaches them, so they ask for one of their own, beside the full one.
+// These take another road where the daemon is a service of the whole computer: an elevated start, the
+// service's mode, repairs that do nothing for a per-user install. No check of the per-user package reaches
+// that road, so they ask for one of their own, beside the full one.
 const MACHINE_CHECK = [
   /^agents\/roomlerd\/wix-perMachine\//,
-  /^agents\/roomlerd\/src\/(service|win_service|system_context)(\.rs$|\/)/,
-  /^agents\/roomler-msi-ca\//,
+  /^agents\/roomlerd\/src\/(service|win_service|system_context|updater|update_holds|update_push|post_install|install_detect|held_files|held_release|replaced_binary)(\.rs$|\/)/,
+  /^agents\/(roomler-msi-ca|roomlerdw)\//,
+  /^crates\/boot-ops\//,
 ];
 const CHECKS = ['update-full', 'update-short', 'update-machine'];
-// What a session does once the daemon runs, the other programs, and tests: the installer smoke in CI is
-// enough. Every other file under agents/, a new one too, asks for the SHORT check: one device takes the
-// release by its own updater and runs it.
+// Every other file of a package, a new one too, asks for the SHORT check: one device takes the release by
+// its own updater and runs it. Only these do not: other programs, tests, and what a session does that
+// neither runs before the first connection nor counts as live work, which puts an update off.
 const CANNOT_STOP_AN_UPDATE = [
   /^agents\/(roomler-cli|roomler-cli-shim|roomler-desktop)\//,
   /^agents\/roomlerd\/(tests|examples)\//,
-  /^agents\/roomlerd\/src\/[^/]+_tests\.rs$/,
+  /^crates\/([^/]+|vendored\/[^/]+)\/(tests|benches|examples)\//,
+  /_tests\.rs$/,
   new RegExp(`^agents/roomlerd/src/(${[
-    'apps', 'audio', 'audio_source', 'capture', 'clipboard', 'consent', 'consent_relay', 'encode', 'indicator', 'input', 'recording',
-    'display_match', 'displays', 'dpi', 'virtual_desktop', 'win32_monitors', 'xwayland', 'fp16', 'gpu_clock', 'privacy', 'self_view',
-    'files', 'pty', 'ssh', 'ssh_end', 'ssh_mint', 'ssh_origin', 'exec', 'lock_on_end', 'lock_overlay', 'lock_state', 'key_order', 'keep_busy',
+    'apps', 'audio', 'audio_source', 'clipboard', 'consent', 'consent_relay', 'indicator', 'input',
+    'displays', 'dpi', 'win32_monitors', 'xwayland', 'fp16', 'self_view', 'pty', 'ssh_end', 'ssh_origin', 'lock_on_end', 'lock_overlay', 'key_order',
     'media_deadline', 'media_delivery', 'media_inflight', 'media_pair_memory', 'media_paths', 'media_plan', 'media_probe', 'media_share', 'media_sink', 'media_train', 'media_window', 'rtp_playout',
-    'peer', 'peer_auth', 'peer_close', 'rc_local_turn', 'rc_overlay', 'rc_sessions', 'rc_transport', 'relay_probe', 'relay_server', 'carrier_rank', 'derp', 'overlay', 'tunnel', 'probe_target', 'subnet_detect', 'mdns_resolve', 'icmp_win',
+    'peer', 'peer_auth', 'peer_close', 'rc_local_turn', 'rc_overlay', 'rc_transport', 'relay_probe', 'carrier_rank', 'probe_target',
     'session_carrier', 'session_idle', 'session_notices', 'session_policy', 'session_setup', 'session_setup_cells', 'session_table', 'session_telemetry',
   ].join('|')})(\\.rs$|/)`),
 ];
-// What no package of the release holds. A path that no line names counts as shipped.
+// What no package of the release holds. A path that no line names counts as shipped: Cargo.lock and the
+// toolchain too, and scripts/install.sh, which the wizard carries on Linux and macOS.
 const NOT_SHIPPED = [
-  /^(docs|ui|files|k8s|\.github|\.claude|scripts)\//,
-  /^crates\/(api|db|services|modules|tests|derp-relay)\//,
+  /^(docs|ui|files|k8s|\.github|\.claude)\//,
+  /^scripts\/(?!install\.sh$)/,
+  /^crates\/(api|db|services|modules|tests|derp-relay|log-capture)\//,
   /^[^/]+\.(md|yml|yaml)$/,
   /^(Dockerfile[^/]*|LICENSE[^/]*|\.[^/]+)$/,
 ];
+const BUMP_TITLE = /bump workspace version/i;
 const DOCS_ONLY = /^(docs\/|[^/]+\.md$)/;
 
 class Stop extends Error {}
@@ -135,11 +142,11 @@ function bumpLock(lock, from, to) {
 }
 
 function classify(files) {
-  const shipped = files.filter((f) => !NOT_SHIPPED.some((r) => r.test(f)) && f !== 'Cargo.lock' && f !== 'Cargo.toml');
-  const full = files.filter((f) => FULL_CHECK.some((r) => r.test(f)) && !/_tests\.rs$/.test(f));
-  const short = files.filter((f) => /^agents\//.test(f) && !CANNOT_STOP_AN_UPDATE.some((r) => r.test(f)));
-  const machine = full.filter((f) => MACHINE_CHECK.some((r) => r.test(f)));
-  const checks = [{ kind: 'update-full', paths: full }, { kind: 'update-short', paths: full.length ? [] : short }, { kind: 'update-machine', paths: machine }];
+  const has = (list, f) => list.some((r) => r.test(f));
+  const shipped = files.filter((f) => !has(NOT_SHIPPED, f));
+  const full = files.filter((f) => has(FULL_CHECK, f) && !/_tests\.rs$/.test(f));
+  const short = shipped.filter((f) => !has(CANNOT_STOP_AN_UPDATE, f));
+  const checks = [{ kind: 'update-full', paths: full }, { kind: 'update-short', paths: full.length ? [] : short }, { kind: 'update-machine', paths: full.filter((f) => has(MACHINE_CHECK, f)) }];
   return { shipped, checks: checks.filter((c) => c.paths.length) };
 }
 
@@ -182,11 +189,23 @@ const remoteRefs = (...pats) => lines(sys.git(['ls-remote', 'origin', ...pats]))
 const log = (range) => lines(sys.git(['log', '--format=%H%x09%s', range])).map((l) => { const i = l.indexOf('\t'); const subject = l.slice(i + 1); return { sha: l.slice(0, i), subject, pr: prNumber(subject) }; })
   .filter((c) => !/^chore: bump workspace version to /.test(c.subject));
 
-function previousRelease(version) {
-  const tags = remoteRefs('refs/tags/agent-v*').filter(([, r]) => r.endsWith('^{}')).map(([sha, r]) => ({ sha, v: r.slice('refs/tags/agent-v'.length, -3) }))
-    .filter((t) => /^\d+\.\d+\.\d+$/.test(t.v) && byVersion(t.v, version) < 0).sort((a, b) => byVersion(a.v, b.v));
-  return tags.length ? tags.pop() : stop(`no published agent tag below ${version}`);
+// Every agent tag, the newest first.
+const agentTags = () => remoteRefs('refs/tags/agent-v*').filter(([, r]) => r.endsWith('^{}')).map(([sha, r]) => ({ sha, v: r.slice('refs/tags/agent-v'.length, -3) }))
+  .filter((t) => /^\d+\.\d+\.\d+$/.test(t.v)).sort((a, b) => byVersion(b.v, a.v));
+
+// A tag can have published nothing. What it carried has reached no device, and rides in the next release.
+function previousRelease(tags) {
+  for (const t of tags) {
+    const r = sys.gh(['release', 'view', `agent-v${t.v}`, '-R', REPO, '--json', 'isDraft'], { soft: true });
+    if (r.ok && !JSON.parse(r.out).isDraft) return t;
+    if (!r.ok && !/release not found/i.test(r.err)) stop(`the release of agent-v${t.v} cannot be read: ${String(r.err).trim().slice(0, 200)}`);
+    say(`NOTE agent-v${t.v} is a tag without a published release: what it carried counts as not released`);
+  }
+  return stop('no published agent release');
 }
+
+// With --no-renames a file that moved shows its old place too.
+const changed = (a, b) => lines(sys.git(['diff', '--name-only', '--no-renames', a, b]));
 
 function context(baseArg, versionArg) {
   sys.git(['fetch', '-q', 'origin', '+refs/heads/*:refs/remotes/origin/*']);
@@ -195,13 +214,17 @@ function context(baseArg, versionArg) {
   if (!isAncestor(base, head)) stop(`the base ${base} is not on origin/master`);
   const old = workspaceVersion(sys.git(['show', `${base}:Cargo.toml`]));
   const version = versionArg || nextVersion(old);
-  const prev = previousRelease(version);
+  const tags = agentTags();
+  const prev = previousRelease(tags);
   sys.git(['fetch', '-q', 'origin', `refs/tags/agent-v${prev.v}`]);
   const riders = log(`${prev.sha}..${base}`);
-  return { head, base, old, version, prev, riders, ...classify(lines(sys.git(['diff', '--name-only', prev.sha, base]))) };
+  return { head, base, old, version, prev, newestTag: tags[0].v, riders, ...classify(changed(prev.sha, base)) };
 }
 
 const runs = (workflow, ...more) => ghJson(['run', 'list', '-R', REPO, '--workflow', workflow, '--json', 'databaseId,status,conclusion,headSha,headBranch,event,createdAt,updatedAt', ...more]);
+
+// Each of these workflows has runs. A list without one is a wrong answer, not "nothing in flight".
+const allRuns = (workflow, count) => { const r = runs(workflow, '-L', String(count)); return r.length ? r : stop(`GitHub lists no run of ${workflow}: that answer cannot be right`); };
 
 // The newest finished-or-running push run of master that the base contains. For a workflow with a path
 // filter that is the last commit it had anything to say about.
@@ -212,7 +235,7 @@ function masterCheck(workflow, base, exact) {
   if (r.status !== 'completed') return { ok: false, pending: true, why: `${at} is ${r.status}` };
   if (r.conclusion !== 'success') return { ok: false, why: `${at} ended ${r.conclusion}` };
   if (exact && r.headSha !== base) {
-    const f = lines(sys.git(['diff', '--name-only', r.headSha, base])).filter((x) => !DOCS_ONLY.test(x));
+    const f = changed(r.headSha, base).filter((x) => !DOCS_ONLY.test(x));
     if (f.length) return { ok: false, why: `${at} is not the base's, and ${f[0]} changed since` };
   }
   return { ok: true, why: `${at} is green` };
@@ -224,7 +247,7 @@ const hasOwnLane = (sha) => { const r = sys.git(['show', `${sha}:.github/workflo
 function inFlight(stage) {
   const bad = [];
   for (const w of ['release-agent.yml', 'release-setup.yml', ...(stage === 'tag' ? ['release-tunnel.yml', 'promote.yml'] : [])]) {
-    for (const r of runs(w, '-L', '20').filter((x) => x.status !== 'completed')) {
+    for (const r of allRuns(w, 20).filter((x) => x.status !== 'completed')) {
       if (w === 'release-agent.yml' && r.event === 'workflow_dispatch' && r.headBranch !== 'master' && !r.headBranch.startsWith('bump-') && hasOwnLane(r.headSha)) continue;
       // The reseed after a release: a rehearsal takes its place in the same concurrency group.
       if (stage === 'cut' && w === 'release-agent.yml' && r.headBranch === 'master' && r.event !== 'push') continue;
@@ -233,8 +256,19 @@ function inFlight(stage) {
   }
   return bad;
 }
-const openBumpPrs = () => ghJson(['api', '--paginate', '--slurp', `repos/${REPO}/pulls?state=open&per_page=100`]).flat().filter((p) => /bump workspace version/i.test(p.title)).map((p) => p.number);
+function openBumpPrs() {
+  const pages = ghJson(['api', '--paginate', '--slurp', `repos/${REPO}/pulls?state=open&per_page=100`]);
+  if (!pages.length) stop('GitHub gives no page of open pull requests: that answer cannot be right');
+  return pages.flat().filter((p) => BUMP_TITLE.test(p.title)).map((p) => `bump PR #${p.number} is open`);
+}
 const vendorAssets = () => ghJson(['release', 'view', VENDOR_RELEASE, '-R', REPO, '--json', 'assets']).assets.map((a) => `${a.name} ${a.size} ${a.digest} ${a.updatedAt}`).sort();
+// The active login of gh is one for the whole computer and the repository is public: a pull request of the
+// wrong account names it.
+function loginGate(prevSha) {
+  const by = ghJson(['api', `repos/${REPO}/commits/${prevSha}/pulls`]).filter((p) => BUMP_TITLE.test(p.title));
+  if (by.length !== 1) return `the bump PR of the previous release is not found (${by.length}), so nothing says which account releases`;
+  return sys.gh(['api', 'user', '--jq', '.login']).trim() === by[0].user.login ? null : `gh is logged in as another account than the author of bump PR #${by[0].number}`;
+}
 const identity = (sha) => git1('log', '-1', '--format=%an|%ae|%cn|%ce', sha);
 const assetNames = (tag) => { const r = ghJson(['release', 'view', tag, '-R', REPO, '--json', 'isDraft,assets']); if (r.isDraft) stop(`${tag} is still a draft`); return r.assets.map((a) => a.name); };
 
@@ -261,8 +295,13 @@ function report(c, checks, flight) {
 }
 
 function cutGates(c) {
-  const flight = [...inFlight('cut'), ...openBumpPrs().map((n) => `bump PR #${n} is open`)];
+  const flight = [...inFlight('cut'), ...openBumpPrs()];
   if (remoteRefs(`refs/heads/bump-${c.version}`, `refs/tags/agent-v${c.version}`, `refs/tags/setup-v${c.version}`).length) flight.push(`a branch or a tag of ${c.version} is on the remote already`);
+  if (byVersion(c.version, c.newestTag) <= 0) flight.push(`${c.version} is not above the newest tag, agent-v${c.newestTag}`);
+  const own = git1('hash-object', '--path', 'scripts/release.cjs', __filename);
+  if (own !== sys.git(['rev-parse', '-q', '--verify', `${c.head}:scripts/release.cjs`], { soft: true }).out.trim()) flight.push("this copy of the script is not master's, and its lists can be old: run master's own");
+  const login = loginGate(c.prev.sha);
+  if (login) flight.push(login);
   if (!c.shipped.length) flight.push(`nothing in ${c.prev.v}..base reaches a package: a server roll is enough`);
   return { checks: baseChecks(c.base), flight };
 }
@@ -310,8 +349,38 @@ async function findRun(workflow, branch, sha) {
   return stop(`no ${workflow} run on ${branch} at ${sha.slice(0, 10)} after 2 min`);
 }
 
+// Both rehearsals of a cut. A run that is there already is taken, never started twice.
+async function rehearse(s) {
+  const branch = `bump-${s.version}`;
+  for (const [key, w] of [['agentRun', 'release-agent.yml'], ['setupRun', 'release-setup.yml']]) {
+    if (s[key]) continue;
+    const there = runs(w, '--branch', branch, '-L', '5').find((x) => x.headSha === s.commit);
+    if (!there) sys.gh(['workflow', 'run', w, '-R', REPO, '--ref', branch, '-f', `version=${s.version}`]);
+    s[key] = there ? there.databaseId : await findRun(w, branch, s.commit);
+    save(s);
+  }
+  say(`CUT ${s.version}: ${s.commit}, rehearsals ${s.agentRun} and ${s.setupRun} (${s.cutAt})`);
+  return s;
+}
+
+// A cut that pushed its branch and then broke: the same commit goes on.
+function halfCut(version) {
+  if (!fs.existsSync(stateFile(version))) return null;
+  const s = load(version);
+  return !(s.agentRun && s.setupRun) && (remoteRefs(`refs/heads/bump-${version}`)[0] || [])[0] === s.commit ? s : null;
+}
+
 async function cut(o) {
   const c = context(o.base, o.version);
+  const half = halfCut(c.version);
+  if (half) {
+    const login = loginGate(half.prevCommit);
+    if (login) stop(login);
+    say(`the cut of ${half.version} at ${half.commit.slice(0, 10)} is not finished`);
+    if (o.go) return rehearse(half);
+    say('(dry run: --go finishes it)');
+    return null;
+  }
   const g = cutGates(c);
   report(c, g.checks, g.flight);
   const bad = [...g.checks.filter((k) => !k.ok).map((k) => k.why), ...g.flight];
@@ -320,16 +389,10 @@ async function cut(o) {
   if (!vendor.length) stop(`${VENDOR_RELEASE} lists no asset`);
   if (!o.go) { say('(dry run: --go cuts)'); return null; }
   const b = bumpCommit(c);
-  const branch = `bump-${c.version}`;
   const s = { version: c.version, prev: c.prev.v, prevCommit: c.prev.sha, base: c.base, ...b, riders: c.riders, after: [], checks: c.checks, vendor, evidence: {}, cutAt: stamp() };
-  sys.git(['push', '-q', 'origin', `${b.commit}:refs/heads/${branch}`]);
   save(s);
-  for (const w of ['release-agent.yml', 'release-setup.yml']) sys.gh(['workflow', 'run', w, '-R', REPO, '--ref', branch, '-f', `version=${c.version}`]);
-  s.agentRun = await findRun('release-agent.yml', branch, b.commit);
-  s.setupRun = await findRun('release-setup.yml', branch, b.commit);
-  save(s);
-  say(`CUT ${s.version}: ${s.commit}, rehearsals ${s.agentRun} and ${s.setupRun} (${s.cutAt})`);
-  return s;
+  sys.git(['push', '-q', 'origin', `${b.commit}:refs/heads/bump-${c.version}`]);
+  return rehearse(s);
 }
 
 const runView = (id) => ghJson(['run', 'view', String(id), '-R', REPO, '--json', 'status,conclusion,headSha,createdAt']);
@@ -355,6 +418,7 @@ function evidence(o) {
   const kind = o._[1];
   if (!CHECKS.includes(kind)) stop(`evidence ${CHECKS.join(', or evidence ')}`);
   if (!o.text || o.text.length < 20) stop('--text says what was seen, on which system, in at least 20 characters');
+  if (/\bRED\b|\bNOT ?RUN\b/.test(o.text)) stop('the text speaks of a red check, or of one that did not run: that is no evidence');
   if (o.commit && o.commit !== s.commit) stop(`the evidence is for ${o.commit}, the candidate is ${s.commit}`);
   if (!/^[0-9a-f]{64}$/.test(o.sha256 || '')) stop('--sha256 is the sum of the .msi that was tested, 64 characters');
   const artifact = msiArtifact(s);
@@ -373,7 +437,7 @@ function evidence(o) {
 
 // A later run that saved the cache seed replaces the build that the tag run reuses.
 function seedKept(s, createdAt) {
-  for (const r of runs('release-agent.yml', '-L', '40').filter((x) => x.updatedAt > createdAt && x.databaseId !== s.agentRun)) {
+  for (const r of allRuns('release-agent.yml', 40).filter((x) => x.updatedAt > createdAt && x.databaseId !== s.agentRun)) {
     const jobs = ghJson(['run', 'view', String(r.databaseId), '-R', REPO, '--json', 'jobs']).jobs;
     const saved = jobs.flatMap((j) => j.steps || []).filter((x) => /^Save cargo seed/.test(x.name) && x.conclusion && x.conclusion !== 'skipped');
     if (saved.length) return `release-agent run ${r.databaseId} (${r.headBranch}) saved the seed after the rehearsal: rehearse again`;
@@ -381,8 +445,10 @@ function seedKept(s, createdAt) {
   return null;
 }
 
+const held = () => { const f = path.join(sys.stateDir, 'HOLD'); return fs.existsSync(f) ? `${f} is there: ${lines(fs.readFileSync(f, 'utf8'))[0] || 'no reason given'}` : null; };
+
 async function tagGates(s, stage, o) {
-  const bad = [];
+  const bad = [held(), loginGate(s.prevCommit)].filter(Boolean);
   const agent = rehearsal(s, 'agentRun');
   for (const r of [agent, rehearsal(s, 'setupRun')]) { say(`${r.ok ? 'ok  ' : 'STOP'} ${r.why}`); if (!r.ok) bad.push(r.why); }
   for (const c of s.checks) {
@@ -396,7 +462,7 @@ async function tagGates(s, stage, o) {
   const seed = seedKept(s, agent.createdAt);
   if (seed) bad.push(seed);
   if (!sameList(vendorAssets(), s.vendor)) bad.push(`the assets of ${VENDOR_RELEASE} changed since the cut`);
-  bad.push(...inFlight('tag'), ...openBumpPrs().map((n) => `bump PR #${n} is open`));
+  bad.push(...inFlight('tag'), ...openBumpPrs());
   sys.git(['fetch', '-q', 'origin', '+refs/heads/*:refs/remotes/origin/*']);
   if ((remoteRefs(`refs/heads/bump-${s.version}`)[0] || [])[0] !== s.commit) bad.push('the bump branch is not at the candidate');
   if (!sys.git(['merge-tree', '--write-tree', 'origin/master', s.commit], { soft: true }).ok) bad.push('the bump no longer merges into master: cut again on the new master');
@@ -419,7 +485,7 @@ async function tagGates(s, stage, o) {
 async function wizardServed(s, setupTag) {
   if (!setupTag) return `setup-v${s.version} is not on the remote: tag setup comes first`;
   const view = sys.gh(['release', 'view', `setup-v${s.version}`, '-R', REPO, '--json', 'isDraft'], { soft: true });
-  if (!view.ok) return `setup-v${s.version} is not published yet`;
+  if (!view.ok || JSON.parse(view.out).isDraft) return `setup-v${s.version} is not published yet`;
   if (!sameList(renamed(assetNames(`setup-v${s.prev}`), s.prev, s.version), assetNames(`setup-v${s.version}`).sort())) return `setup-v${s.version} has other assets than setup-v${s.prev}`;
   for (const p of ['windows', 'linux', 'macos']) {
     const d = await sys.disposition(`${SITE}/api/setup/${p}`);
@@ -443,15 +509,16 @@ async function tag(o) {
     return s;
   }
   const name = `agent-v${s.version}`;
-  sys.git(['tag', '-a', name, '-m', `roomlerd ${s.version}`, s.commit]);
+  // -f: the gate saw that the remote has none, so one that is here is left from a push that failed.
+  sys.git(['tag', '-f', '-a', name, '-m', `roomlerd ${s.version}`, s.commit]);
   sys.git(['push', '-q', 'origin', `refs/tags/${name}`]);
   s.taggedAt = stamp();
   save(s);
   say(`TAGGED ${name} at ${s.taggedAt}`);
   const body = path.join(sys.stateDir, `${s.version}-pr-body.md`);
   fs.writeFileSync(body, prBody(s));
-  const url = sys.gh(['pr', 'create', '-R', REPO, '--base', 'master', '--head', `bump-${s.version}`, '--title', `chore: bump workspace version to ${s.version}`, '--body-file', body]).trim().split('\n').pop();
-  s.bumpPr = Number((url.match(/\/pull\/(\d+)$/) || [])[1]) || stop(`gh pr create printed no address: ${url}. The tag IS pushed; open the bump PR by hand with ${body}`);
+  const pr = sys.gh(['pr', 'create', '-R', REPO, '--base', 'master', '--head', `bump-${s.version}`, '--title', `chore: bump workspace version to ${s.version}`, '--body-file', body], { soft: true });
+  s.bumpPr = Number((pr.out.match(/\/pull\/(\d+)/) || [])[1]) || stop(`the tag IS pushed and the release goes on, but there is no bump PR (${String(pr.err || pr.out).trim().slice(0, 200)}). Open it by hand: branch bump-${s.version}, text ${body}`);
   save(s);
   say(`BUMP PR #${s.bumpPr}: merge it as soon as its checks are green, then master is open again`);
   return s;
@@ -506,6 +573,8 @@ function notes(o) {
   const text = notesText(s, o.dir || path.join(sys.stateDir, 'notes'));
   say(text);
   if (!o.go) { say('(dry run: --go puts this above the list of the published release)'); return; }
+  const login = loginGate(s.prevCommit);
+  if (login) stop(login);
   const name = `agent-v${s.version}`;
   const now = ghJson(['release', 'view', name, '-R', REPO, '--json', 'body']).body.replace(/\r\n/g, '\n');
   const at = now.indexOf(NOTES_END);
@@ -542,10 +611,13 @@ async function run(o) {
   const v = { ...o, version: s.version };
   for (const k of ['agentRun', 'setupRun']) await waitFor(k, 90, () => rehearsal(s, k));
   for (const c of s.checks) await waitFor(`evidence ${c.kind}`, 240, () => (recorded(load(s.version), c.kind) ? { ok: true } : { pending: true, why: `record it for ${s.commit.slice(0, 10)}` }));
+  const noHold = () => waitFor('the hold to end', 720, () => { const h = held(); return h ? { pending: true, why: h } : { ok: true }; });
+  await noHold();
   await tag({ ...v, _: ['tag', 'setup'] });
   await waitFor('the wizard', 60, async () => { const w = await wizardServed(s, s.commit); return w ? { pending: true, why: w } : { ok: true }; });
   // A reseed of the wizard may still run; the agent's tag waits for it.
   await waitFor('the release lanes', 60, () => { const f = inFlight('tag'); return f.length ? { pending: true, why: f[0] } : { ok: true }; });
+  await noHold();
   await tag({ ...v, _: ['tag', 'agent'] });
   await waitFor('the publication', 60, () => (sys.gh(['release', 'view', `agent-v${s.version}`, '-R', REPO, '--json', 'isDraft', '--jq', '.isDraft'], { soft: true }).out || '').trim() === 'false' ? { ok: true } : { pending: true, why: 'not published yet' });
   await waitFor("the updater's feed", 20, async () => ((await sys.fetchText(`${SITE}/api/agent/latest-release`)).toString('utf8').includes(`"agent-v${s.version}"`) ? { ok: true } : { pending: true, why: 'the older release is served' }));

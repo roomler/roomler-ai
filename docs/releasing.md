@@ -25,6 +25,11 @@ Without `--go`, `cut`, `tag` and `notes` check everything and write nothing. The
 file a version in `~/.roomler-release` (`ROOMLER_RELEASE_STATE` names another folder). A session
 that takes over a round needs that file.
 
+- **To hold a release**, write a file `HOLD` into that folder, with the reason as its first line. No tag is
+  pushed while it is there, and `run` waits for its end.
+- **A cut that broke half way** goes on with the same `cut --go`: it takes the commit and the runs that are there.
+- **After the publication** the self-host images are dispatched for the new tag; the script does not do that.
+
 ## The order
 
 ```mermaid
@@ -56,6 +61,8 @@ because a second bump cannot start before the first is in.
 |---|---|---|
 | CI of the base | `ci.yml` is green on the base, or on an older commit when only docs changed since; the newest `integration-tests.yml` and `installer-smoke.yml` runs that the base contains are green | The installer smoke installs and upgrades the real packages on Windows |
 | Something to ship | A changed file is in a package | A change to the server or the page needs a [roll](deployment.md), not a release |
+| Who releases | `gh` is logged in as the author of the last bump PR | The login is one for the whole computer, and a pull request in a public repository names it |
+| Which script, which number | The script is `master`'s own, and the number is above every tag | An old copy judges by old lists |
 | No second release | No bump PR is open, and no release or promote run is in flight | Two rounds would overwrite each other's build seed ([build-caches.md](build-caches.md)) |
 | Both rehearsals | Green, on the candidate itself | They sign, notarise and install what the tag run publishes |
 | **The update checks** | Each one that `plan` names is recorded, for a package that the rehearsal holds now | A device that cannot update cannot be repaired by the next release. A second attempt of a rehearsal signs again, so its packages need the check again |
@@ -63,19 +70,28 @@ because a second bump cannot start before the first is in.
 | The vendored FFmpeg | Its assets are the ones of the cut | They are replaced in place, under one name |
 | The served install scripts | They are the tag's, or `--scripts-differ "<why>"` says why not | The server ships them, not the release (`ship-it` skill §2) |
 
-A gate that cannot be read counts as not holding.
+A gate that cannot be read counts as not holding, and so does a list of runs that comes back empty. What
+rides is counted from the last release that was **published**: a tag that published nothing released nothing.
 
 ### The update check
 
 It runs on the rehearsal's signed packages, on a Windows guest. The changed files decide how much of it
-a release needs (`FULL_CHECK` and `CANNOT_STOP_AN_UPDATE` in the script):
+a release needs (`FULL_CHECK`, `MACHINE_CHECK` and `CANNOT_STOP_AN_UPDATE` in the script):
 
 | A release that changes | Needs | Which is |
 |---|---|---|
-| What installs, replaces, starts or watches the daemon, or the wizard | `update-full` | A person installs the new package over the published version, and the published version takes it by its own updater. Each time exactly one daemon runs, of the new version, for five minutes and after a restart of Windows |
-| The Windows service, or the package for the whole computer (`MACHINE_CHECK`) | `update-machine` as well | The same for the per-machine package. The two checks beside this row are for the per-user package and say nothing about it, so the script refuses the sum of the wrong package |
-| Any other file under `agents/` that is not known to be harmless, a new one too | `update-short` | The published version takes the new one by its own updater, and one daemon of the new version runs for five minutes |
-| Only what a session does once the daemon runs (picture, input, files, SSH, tunnels), or the shared crates | none | The installer smoke in CI, which installs and upgrades the real packages |
+| What installs, replaces, starts or watches the daemon, decides whether a release is taken, or the wizard | `update-full` | A person installs the new package over the published version, and the published version takes it by its own updater. Each time exactly one daemon runs, of the new version, for five minutes and after a restart of Windows |
+| The Windows service, the per-machine package, the updater, the watcher after an install, or held files | `update-machine` as well | The per-machine package, taken by the device's own updater and with a file of it held open. That road has an elevated start, the service's mode and repairs of its own. The other two checks are for the per-user package and say nothing about it, so the script refuses the sum of the wrong package |
+| Any other file of a package, a new one too: the shared crates, vendored code, `Cargo.lock`, the toolchain | `update-short` | The published version takes the new one by its own updater, and one daemon of the new version runs for five minutes |
+| Only other programs, tests, or what a session does that neither runs before the first connection nor counts as live work | none | The installer smoke in CI, which installs and upgrades the real packages |
+
+- **`update-full` and `update-short`** are one command of the lab, `vmtest/update-check.sh` in the deploy
+  repository. It prints the `evidence` line.
+- **`update-machine`** has no command there yet. It is done by hand on a per-machine guest, and its evidence
+  is written by whoever did it.
+- **What a Windows guest cannot show:** the Linux and macOS packaging, the Mac's supervisor, and the wizard
+  itself with the `install.sh` that it carries. The field row of the pull request stands for those, on the
+  system that it changes.
 
 ## The notes
 
