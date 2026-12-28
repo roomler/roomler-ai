@@ -146,7 +146,7 @@ mod by_name {
     pub(super) type Opened = File;
     pub(super) use std::fs::{read, remove_file as remove};
 
-    pub(super) fn to_fill(new: File) -> io::Result<Opened> {
+    pub(super) fn to_fill(new: File, _tmp: &Path) -> io::Result<Opened> {
         Ok(new)
     }
 
