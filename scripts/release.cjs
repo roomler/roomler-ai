@@ -4,9 +4,10 @@
 //   node scripts/release.cjs plan     [--base <sha>]        what would ride, and which gates hold. Reads only.
 //   node scripts/release.cjs cut      [--base <sha>] [--go] the bump commit, its branch, both rehearsals
 //   node scripts/release.cjs status                         where the round stands
-//   node scripts/release.cjs evidence update-full --text "<what was seen>"
+//   node scripts/release.cjs evidence update-full|update-short --sha256 <of the tested .msi> --text "<what was seen>"
 //   node scripts/release.cjs tag setup|agent [--go]         the wizard's tag, then the agent's and the bump PR
 //   node scripts/release.cjs verify                         what was published
+//   node scripts/release.cjs notes    [--dir <folder>] [--go]  the words for people, above the release's PR list
 //   node scripts/release.cjs run      [--base <sha>] --go   all of it, stopping at the first gate that does not hold
 //
 // Without --go, `cut` and `tag` check everything and write nothing.
@@ -15,8 +16,9 @@
 //   - The tag goes on the REHEARSED commit: one bump commit on a commit of master. A merge after the cut
 //     changes nothing in the release, so master stays open. The bump PR lists what merged meanwhile.
 //   - The gate of a release is CI on its base, both rehearsals and the installer smoke. A change to the
-//     installer, the updater or the service also needs `evidence update-full` for the exact commit: a
-//     device that cannot update cannot be repaired by the next release.
+//     installer, the updater or the service also needs `evidence update-full` for the exact package: a
+//     device that cannot update cannot be repaired by the next release. Any other file under agents/
+//     that CANNOT_STOP_AN_UPDATE does not name asks for `evidence update-short`.
 //   - A field row belongs to the pull request, before its merge. It is no gate here.
 //
 // Every gate that cannot be read counts as not holding.
@@ -31,15 +33,31 @@ const REPO = process.env.ROOMLER_RELEASE_REPO || 'roomler/roomler-ai';
 const SITE = process.env.ROOMLER_RELEASE_SITE || 'https://roomler.ai';
 const VENDOR_RELEASE = 'vendored-ffmpeg-9.0.1';
 
-// A change under one of these can leave a device unable to install, start or update.
-const UPDATE_PATHS = [
-  /^agents\/roomlerd\/wix(-perMachine)?\//,
-  /^agents\/roomlerd\/packaging\//,
-  /^agents\/roomlerd\/src\/(updater|update_holds|update_push|post_install|install_detect|install_cleanup|service|win_service|system_context)(\.rs$|\/)/,
-  /^agents\/(roomler-msi-ca|roomlerdw)\//,
+// These install, replace, start or watch the daemon: the FULL update check.
+const FULL_CHECK = [
+  /^agents\/roomlerd\/(wix|wix-perMachine|packaging)\//,
+  /^agents\/roomlerd\/(Cargo\.toml|build\.rs)$/,
+  /^agents\/roomlerd\/src\/(updater|update_holds|update_push|post_install|install_detect|install_cleanup|old_folder|held_files|replaced_binary|version_sweep|artifact_version|code_signature|service|win_service|system_context|supervision|macos_supervisor)(\.rs$|\/)/,
+  /^agents\/(roomler-msi-ca|roomlerdw|roomler-setup)\//,
   /^crates\/(boot-ops|no-wait)\//,
   /^\.github\/actions\/sign-windows\//,
   /^\.github\/workflows\/release-(agent|setup)\.yml$/,
+];
+// What a session does once the daemon runs, the other programs, and tests: the installer smoke in CI is
+// enough. Every other file under agents/, a new one too, asks for the SHORT check: one device takes the
+// release by its own updater and runs it.
+const CANNOT_STOP_AN_UPDATE = [
+  /^agents\/(roomler-cli|roomler-cli-shim|roomler-desktop)\//,
+  /^agents\/roomlerd\/(tests|examples)\//,
+  /^agents\/roomlerd\/src\/[^/]+_tests\.rs$/,
+  new RegExp(`^agents/roomlerd/src/(${[
+    'apps', 'audio', 'audio_source', 'capture', 'clipboard', 'consent', 'consent_relay', 'encode', 'indicator', 'input', 'recording',
+    'display_match', 'displays', 'dpi', 'virtual_desktop', 'win32_monitors', 'xwayland', 'fp16', 'gpu_clock', 'privacy', 'self_view',
+    'files', 'pty', 'ssh', 'ssh_end', 'ssh_mint', 'ssh_origin', 'exec', 'lock_on_end', 'lock_overlay', 'lock_state', 'key_order', 'keep_busy',
+    'media_deadline', 'media_delivery', 'media_inflight', 'media_pair_memory', 'media_paths', 'media_plan', 'media_probe', 'media_share', 'media_sink', 'media_train', 'media_window', 'rtp_playout',
+    'peer', 'peer_auth', 'peer_close', 'rc_local_turn', 'rc_overlay', 'rc_sessions', 'rc_transport', 'relay_probe', 'relay_server', 'carrier_rank', 'derp', 'overlay', 'tunnel', 'probe_target', 'subnet_detect', 'mdns_resolve', 'icmp_win',
+    'session_carrier', 'session_idle', 'session_notices', 'session_policy', 'session_setup', 'session_setup_cells', 'session_table', 'session_telemetry',
+  ].join('|')})(\\.rs$|/)`),
 ];
 // What no package of the release holds. A path that no line names counts as shipped.
 const NOT_SHIPPED = [
@@ -108,8 +126,10 @@ function bumpLock(lock, from, to) {
 
 function classify(files) {
   const shipped = files.filter((f) => !NOT_SHIPPED.some((r) => r.test(f)) && f !== 'Cargo.lock' && f !== 'Cargo.toml');
-  const update = files.filter((f) => UPDATE_PATHS.some((r) => r.test(f)));
-  return { shipped, update, needsUpdateFull: update.length > 0 };
+  const full = files.filter((f) => FULL_CHECK.some((r) => r.test(f)) && !/_tests\.rs$/.test(f));
+  const short = files.filter((f) => /^agents\//.test(f) && !CANNOT_STOP_AN_UPDATE.some((r) => r.test(f)));
+  const check = full.length ? 'update-full' : short.length ? 'update-short' : null;
+  return { shipped, check, checkPaths: full.length ? full : short };
 }
 
 const prNumber = (subject) => { const m = subject.match(/\(#(\d+)\)$/); return m ? Number(m[1]) : null; };
@@ -223,7 +243,7 @@ function report(c, checks, flight) {
   if (c.base !== c.head) say(`  master is ${log(`${c.base}..${c.head}`).length} commit(s) past this base; they ride in the next release`);
   say(`riders: ${c.riders.length}`);
   c.riders.forEach((r) => say(`  ${r.sha.slice(0, 10)} ${r.subject.slice(0, 120)}`));
-  if (c.needsUpdateFull) say(`UPDATE CHECK: the full one is wanted before the tag (${c.update.length} path(s), first ${c.update[0]})`);
+  say(c.check ? `${c.check} is wanted before the tag (${c.checkPaths.length} path(s), first ${c.checkPaths[0]})` : 'no update check by hand: the installer smoke is enough');
   checks.forEach((k) => say(`${k.ok ? 'ok  ' : k.pending ? 'WAIT' : 'STOP'} ${k.why}`));
   flight.forEach((f) => say(`STOP ${f}`));
 }
@@ -289,7 +309,7 @@ async function cut(o) {
   if (!o.go) { say('(dry run: --go cuts)'); return null; }
   const b = bumpCommit(c);
   const branch = `bump-${c.version}`;
-  const s = { version: c.version, prev: c.prev.v, prevCommit: c.prev.sha, base: c.base, ...b, riders: c.riders, after: [], needsUpdateFull: c.needsUpdateFull, updatePaths: c.update, vendor, evidence: {}, cutAt: stamp() };
+  const s = { version: c.version, prev: c.prev.v, prevCommit: c.prev.sha, base: c.base, ...b, riders: c.riders, after: [], check: c.check, checkPaths: c.checkPaths, vendor, evidence: {}, cutAt: stamp() };
   sys.git(['push', '-q', 'origin', `${b.commit}:refs/heads/${branch}`]);
   save(s);
   for (const w of ['release-agent.yml', 'release-setup.yml']) sys.gh(['workflow', 'run', w, '-R', REPO, '--ref', branch, '-f', `version=${c.version}`]);
@@ -309,14 +329,33 @@ function rehearsal(s, key) {
   return { ok: r.conclusion === 'success', why: `${key} ${s[key]} ended ${r.conclusion}`, createdAt: r.createdAt };
 }
 
+// The full check holds the short one.
+const recorded = (s) => s.evidence['update-full'] || (s.check === 'update-short' ? s.evidence['update-short'] : undefined);
+
+// The digest of the rehearsal's Windows packages. A second attempt of a run signs again: other bytes.
+function msiArtifact(s) {
+  const a = ghJson(['api', `repos/${REPO}/actions/runs/${s.agentRun}/artifacts?per_page=100`]).artifacts.filter((x) => x.name === 'windows-msi' && !x.expired);
+  return a.length === 1 && a[0].digest ? a[0].digest : stop(`run ${s.agentRun} has ${a.length} usable windows-msi artifact(s), not 1`);
+}
+
 function evidence(o) {
   const s = load(o.version);
-  if (o._[1] !== 'update-full') stop('the one kind of evidence is update-full');
+  const kind = o._[1];
+  if (!['update-full', 'update-short'].includes(kind)) stop('evidence update-full, or evidence update-short');
   if (!o.text || o.text.length < 20) stop('--text says what was seen, on which system, in at least 20 characters');
   if (o.commit && o.commit !== s.commit) stop(`the evidence is for ${o.commit}, the candidate is ${s.commit}`);
-  s.evidence['update-full'] = { commit: s.commit, text: o.text, at: stamp() };
+  if (!/^[0-9a-f]{64}$/.test(o.sha256 || '')) stop('--sha256 is the sum of the .msi that was tested, 64 characters');
+  const artifact = msiArtifact(s);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'roomler-release-'));
+  let tested;
+  try {
+    sys.gh(['run', 'download', String(s.agentRun), '-R', REPO, '-n', 'windows-msi', '-D', dir]);
+    tested = fs.readdirSync(dir).filter((f) => f.endsWith('.msi')).find((f) => crypto.createHash('sha256').update(fs.readFileSync(path.join(dir, f))).digest('hex') === o.sha256);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  if (!tested) stop(`no package of rehearsal ${s.agentRun} has that sum: the check ran on other bytes`);
+  s.evidence[kind] = { commit: s.commit, file: tested, sha256: o.sha256, artifact, text: o.text, at: stamp() };
   save(s);
-  say(`update-full recorded for ${s.commit}`);
+  say(`${kind} recorded for ${tested} of ${s.commit}`);
 }
 
 // A later run that saved the cache seed replaces the build that the tag run reuses.
@@ -333,11 +372,12 @@ async function tagGates(s, stage, o) {
   const bad = [];
   const agent = rehearsal(s, 'agentRun');
   for (const r of [agent, rehearsal(s, 'setupRun')]) { say(`${r.ok ? 'ok  ' : 'STOP'} ${r.why}`); if (!r.ok) bad.push(r.why); }
-  if (s.needsUpdateFull) {
-    const e = s.evidence['update-full'];
-    if (!e) bad.push(`the full update check is wanted (${s.updatePaths[0]}) and none is recorded`);
+  if (s.check) {
+    const e = recorded(s);
+    if (!e) bad.push(`${s.check} is wanted (${s.checkPaths[0]}) and none is recorded`);
     else if (e.commit !== s.commit) bad.push(`the update check is for ${e.commit}, the candidate is ${s.commit}`);
-    else say(`ok   update-full: ${e.text.slice(0, 120)}`);
+    else if (e.artifact !== msiArtifact(s)) bad.push(`the update check is for other packages than rehearsal ${s.agentRun} holds now`);
+    else say(`ok   ${s.check} on ${e.file} (${e.sha256.slice(0, 12)}): ${e.text.slice(0, 120)}`);
   }
   if (!agent.ok) return bad;
   const seed = seedKept(s, agent.createdAt);
@@ -431,11 +471,44 @@ async function verify(o) {
   say(`VERIFIED ${name}: ${got.length} assets, sums and attestations right, the feed serves it (${s.verifiedAt})`);
 }
 
+// ── the words for people ────────────────────────────────────────────────────
+// <pr>.md holds what changed for the people who use it, in their words; an empty one keeps the PR out.
+// known.md is the list of known faults. Without a file, a fix or a feature that is in a package is named
+// by its title.
+const NOTES_END = '<!-- end of the notes -->';
+const titleNote = (r) => `- ${r.subject.replace(/^\w+(\([^)]*\))?!?: /, '').replace(/ \(#\d+\)$/, '').replace(/^(#\d+ )+/, '').replace(/^./, (c) => c.toUpperCase())}. (#${r.pr})`;
+function notesText(s, dir) {
+  const read = (f) => { const p = path.join(dir, f); return fs.existsSync(p) ? fs.readFileSync(p, 'utf8').replace(/\r\n/g, '\n').trim() : null; };
+  const own = [], titles = [];
+  for (const r of s.riders.filter((x) => x.pr)) {
+    const t = read(`${r.pr}.md`);
+    if (t !== null) { if (t) own.push(t); } else if (/^(feat|fix|perf)\b/.test(r.subject) && classify(lines(sys.git(['diff-tree', '-r', '--no-commit-id', '--name-only', r.sha]))).shipped.length) titles.push(titleNote(r));
+  }
+  const known = read('known.md');
+  return [`## Notes for ${s.version}`, ...own, ...(titles.length ? [titles.join('\n')] : []), ...(known ? ['**Known**', known] : []), NOTES_END].join('\n\n') + '\n\n';
+}
+
+function notes(o) {
+  const s = load(o.version);
+  const text = notesText(s, o.dir || path.join(sys.stateDir, 'notes'));
+  say(text);
+  if (!o.go) { say('(dry run: --go puts this above the list of the published release)'); return; }
+  const name = `agent-v${s.version}`;
+  const now = ghJson(['release', 'view', name, '-R', REPO, '--json', 'body']).body.replace(/\r\n/g, '\n');
+  const at = now.indexOf(NOTES_END);
+  const body = text + (at < 0 ? now : now.slice(at + NOTES_END.length).trimStart());
+  if (body.length > 124000) stop(`the release text would have ${body.length} characters, GitHub takes 125,000`);
+  const f = path.join(sys.stateDir, `${s.version}-release-notes.md`);
+  fs.writeFileSync(f, body);
+  sys.gh(['release', 'edit', name, '-R', REPO, '--notes-file', f]);
+  say(`NOTES are on ${name}`);
+}
+
 function status(o) {
   const s = load(o.version);
   say(`${s.version} at ${s.commit}, cut ${s.cutAt} on ${s.base.slice(0, 10)}, ${s.riders.length} rider(s)`);
   for (const k of ['agentRun', 'setupRun']) say(`  ${rehearsal(s, k).why}`);
-  say(`  full update check: ${!s.needsUpdateFull ? 'not wanted' : s.evidence['update-full'] ? 'recorded' : 'WANTED, none recorded'}`);
+  say(`  update check: ${!s.check ? 'none wanted' : recorded(s) ? `${s.check}, recorded` : `${s.check} WANTED, none recorded`}`);
   say(`  tagged: ${s.taggedAt || 'no'}; bump PR: ${s.bumpPr || 'none'}; verified: ${s.verifiedAt || 'no'}`);
 }
 
@@ -455,7 +528,7 @@ async function run(o) {
   const s = await cut(o);
   const v = { ...o, version: s.version };
   for (const k of ['agentRun', 'setupRun']) await waitFor(k, 90, () => rehearsal(s, k));
-  if (s.needsUpdateFull) await waitFor('evidence update-full', 240, () => (load(s.version).evidence['update-full'] ? { ok: true } : { pending: true, why: `record it for ${s.commit.slice(0, 10)}` }));
+  if (s.check) await waitFor(`evidence ${s.check}`, 240, () => (recorded(load(s.version)) ? { ok: true } : { pending: true, why: `record it for ${s.commit.slice(0, 10)}` }));
   await tag({ ...v, _: ['tag', 'setup'] });
   await waitFor('the wizard', 60, async () => { const w = await wizardServed(s, s.commit); return w ? { pending: true, why: w } : { ok: true }; });
   // A reseed of the wizard may still run; the agent's tag waits for it.
@@ -464,6 +537,7 @@ async function run(o) {
   await waitFor('the publication', 60, () => (sys.gh(['release', 'view', `agent-v${s.version}`, '-R', REPO, '--json', 'isDraft', '--jq', '.isDraft'], { soft: true }).out || '').trim() === 'false' ? { ok: true } : { pending: true, why: 'not published yet' });
   await waitFor("the updater's feed", 20, async () => ((await sys.fetchText(`${SITE}/api/agent/latest-release`)).toString('utf8').includes(`"agent-v${s.version}"`) ? { ok: true } : { pending: true, why: 'the older release is served' }));
   await verify(v);
+  notes(v);
 }
 
 function parse(argv) {
@@ -471,14 +545,14 @@ function parse(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--go') o.go = true;
-    else if (['--base', '--version', '--text', '--commit', '--scripts-differ'].includes(a)) { i += 1; if (argv[i] === undefined) stop(`${a} needs a value`); o[a.slice(2)] = argv[i]; }
+    else if (['--base', '--version', '--text', '--commit', '--sha256', '--dir', '--scripts-differ'].includes(a)) { i += 1; if (argv[i] === undefined) stop(`${a} needs a value`); o[a.slice(2)] = argv[i]; }
     else if (a.startsWith('-')) stop(`unknown option ${a}`);
     else o._.push(a);
   }
   return o;
 }
 
-const COMMANDS = { plan, cut, status, evidence, tag, verify, run };
+const COMMANDS = { plan, cut, status, evidence, tag, verify, notes, run };
 async function main(argv) {
   const o = parse(argv);
   const f = COMMANDS[o._[0]];
@@ -486,7 +560,7 @@ async function main(argv) {
   return f(o);
 }
 
-module.exports = { sys, main, Stop, nextVersion, byVersion, workspaceVersion, bumpLock, classify, prNumber, renamed, prBody };
+module.exports = { sys, main, Stop, nextVersion, byVersion, workspaceVersion, bumpLock, classify, prNumber, renamed, prBody, titleNote };
 if (require.main === module) {
   main(process.argv.slice(2)).then((r) => { if (r === false) process.exitCode = 1; })
     .catch((e) => { console.error(e instanceof Stop ? `STOP: ${e.message}` : e); process.exitCode = e instanceof Stop ? 1 : 2; });

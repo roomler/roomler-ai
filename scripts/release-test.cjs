@@ -19,7 +19,7 @@ const LOCK = (v) => `version = 4\n\n[[package]]\nname = "ours-a"\nversion = "${v
 const NAMES = (kind, v) => [`${kind}-${v}-x86_64.msi`, `${kind}-${v}-x86_64.msi.sha256`, `${kind}-${v}-x86_64.deb`];
 
 // One world a test: agent-v0.4.1 is published, master has one merged fix after it.
-function world({ file = 'agents/roomlerd/src/fix.rs' } = {}) {
+function world({ file = 'agents/roomlerd/src/peer.rs' } = {}) {
   const dir = path.join(root, String(n += 1));
   const git = (...a) => execFileSync('git', a, { cwd: path.join(dir, 'work'), encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
   fs.mkdirSync(path.join(dir, 'work'), { recursive: true });
@@ -54,7 +54,11 @@ function world({ file = 'agents/roomlerd/src/fix.rs' } = {}) {
     if (a[0] === 'run' && a[1] === 'list') return out(JSON.stringify((w.runs[arg('--workflow')] || []).filter((r) => (!a.includes('--branch') || r.headBranch === arg('--branch')) && (!a.includes('--event') || r.event === arg('--event')))));
     if (a[0] === 'run' && a[1] === 'view') return out(JSON.stringify(arg('--json') === 'jobs' ? { jobs: w.jobs[a[2]] || [] } : Object.values(w.runs).flat().find((r) => String(r.databaseId) === a[2])));
     if (a[0] === 'workflow') { w.dispatched.push(a[2]); run(a[2], { event: 'workflow_dispatch', headBranch: arg('--ref'), headSha: git('ls-remote', 'origin', `refs/heads/${arg('--ref')}`).split('\t')[0], createdAt: '2026-01-02T00:00:00Z', updatedAt: '2026-01-02T00:20:00Z' }); return out(''); }
+    if (a[0] === 'api' && a[1].includes('/artifacts')) return out(JSON.stringify({ artifacts: [{ name: 'windows-msi', digest: w.artifact || 'one', expired: false }] }));
     if (a[0] === 'api') return out(JSON.stringify([w.prs]));
+    if (a[0] === 'run' && a[1] === 'download') { fs.writeFileSync(path.join(arg('-D'), 'roomlerd-0.4.2-x86_64.msi'), 'signed'); return out(''); }
+    if (a[0] === 'release' && a[1] === 'edit') { w.body = fs.readFileSync(arg('--notes-file'), 'utf8'); return out(''); }
+    if (a[0] === 'release' && a[1] === 'view' && arg('--json') === 'body') return out(JSON.stringify({ body: w.body }));
     if (a[0] === 'release' && a[1] === 'view') {
       if (a[2].startsWith('vendored')) return out(JSON.stringify({ assets: w.vendor.map((name) => ({ name, size: 1, digest: 'd', updatedAt: 't' })) }));
       return out(w.releases[a[2]] ? (a.includes('--jq') ? 'false\n' : JSON.stringify({ isDraft: false, assets: w.releases[a[2]].map((name) => ({ name })) })) : null);
@@ -79,9 +83,10 @@ const tests = {
     assert.deepEqual(rel.bumpLock(LOCK('0.4.1').replace(/\n/g, '\r\n'), '0.4.1', '0.4.2'), { text: LOCK('0.4.2').replace(/\n/g, '\r\n'), count: 2 });
     assert.throws(() => rel.bumpLock(LOCK('9.9.9'), '9.9.9', '9.9.10'), /registry crate/);
     const c = rel.classify(['docs/a.md', 'ui/src/x.vue', 'crates/api/src/lib.rs', 'Cargo.lock']);
-    assert.deepEqual([c.shipped, c.needsUpdateFull], [[], false]);
-    for (const f of ['agents/roomlerd/src/updater.rs', 'agents/roomlerd/src/win_service/mod.rs', 'agents/roomlerd/wix/main.wxs', 'agents/roomlerd/packaging/linux/postinst', 'crates/boot-ops/src/lib.rs']) assert.ok(rel.classify([f]).needsUpdateFull, f);
-    assert.ok(!rel.classify(['agents/roomlerd/src/encode/mod.rs']).needsUpdateFull);
+    assert.deepEqual([c.shipped, c.check], [[], null]);
+    for (const f of ['agents/roomlerd/src/updater.rs', 'agents/roomlerd/src/win_service/mod.rs', 'agents/roomlerd/wix/main.wxs', 'agents/roomlerd/packaging/linux/postinst', 'agents/roomler-setup/src/main.rs', 'crates/boot-ops/src/lib.rs']) assert.equal(rel.classify([f, 'agents/roomlerd/src/app.rs']).check, 'update-full', f);
+    for (const f of ['agents/roomlerd/src/encode/mod.rs', 'agents/roomlerd/src/peer.rs', 'agents/roomler-desktop/src/lib.rs', 'agents/roomlerd/src/old_folder_tests.rs', 'crates/tunnel-core/src/lib.rs']) assert.equal(rel.classify([f]).check, null, f);
+    for (const f of ['agents/roomlerd/src/a_new_module.rs', 'agents/roomlerd/src/ssh_service.rs', 'agents/roomlerd/src/app.rs', 'agents/a-new-program/src/main.rs']) assert.equal(rel.classify([f]).check, 'update-short', `${f}: an unknown path asks for a check`);
     assert.equal(rel.classify(['crates/a-new-crate/src/lib.rs']).shipped.length, 1, 'an unknown crate counts as shipped');
   },
   'a whole release: cut, the wizard, the agent, the bump PR, verify': async () => {
@@ -123,8 +128,10 @@ const tests = {
     sys.gh = (a, opt) => { if (a[0] === 'pr') { w.releases['agent-v0.4.2'] = NAMES('roomlerd', '0.4.2'); w.feed = 'agent-v0.4.2'; } return gh(a, opt); };
     const git = sys.git;
     sys.git = (a, opt) => { const r = git(a, opt); if (a[0] === 'push' && a[3].endsWith('setup-v0.4.2')) wizardOut(w); return r; };
+    w.body = 'LIST';
     try { await main(['run', '--go']); } finally { sys.git = git; }
     assert.ok(w.state().verifiedAt);
+    assert.match(w.body, /^## Notes for 0\.4\.2\n\n- A thing\. \(#2\)/);
   },
   'no cut on a base whose CI is not green': async () => {
     const w = world();
@@ -160,10 +167,23 @@ const tests = {
     await refuses(main(['tag', 'setup', '--go']), /1 gate/);
     assert.ok(w.said.some((m) => /none is recorded/.test(m)));
     await refuses(main(['evidence', 'update-full', '--text', 'ok']), /at least 20/);
-    await refuses(main(['evidence', 'update-full', '--text', 'Windows 11: 0.4.1 took it by itself', '--commit', w.base]), /the candidate is/);
-    await main(['evidence', 'update-full', '--text', 'Windows 11: 0.4.1 took it by itself', '--commit', s.commit]);
+    const seen = ['evidence', 'update-full', '--text', 'Windows 11: 0.4.1 took it by itself', '--sha256'];
+    const sum = crypto.createHash('sha256').update('signed').digest('hex');
+    await refuses(main([...seen, sum, '--commit', w.base]), /the candidate is/);
+    await refuses(main([...seen, '0'.repeat(64)]), /other bytes/);
+    await refuses(main(seen.slice(0, -1)), /--sha256/);
+    await main([...seen, sum, '--commit', s.commit]);
+    w.artifact = 'a second attempt'; await refuses(main(['tag', 'setup', '--go']), /1 gate/); w.artifact = 'one';
     await main(['tag', 'setup', '--go']);
     assert.equal(w.remote('refs/tags/setup-v0.4.2'), s.commit);
+  },
+  'the short check does for a start file, not for the updater': async () => {
+    const sum = crypto.createHash('sha256').update('signed').digest('hex');
+    const short = ['evidence', 'update-short', '--text', 'Windows 11: 0.4.1 took it by itself', '--sha256', sum];
+    world({ file: 'agents/roomlerd/src/app.rs' }); await main(['cut', '--go']);
+    await refuses(main(['tag', 'setup']), /1 gate/); await main(short); await main(['tag', 'setup']);
+    world({ file: 'agents/roomlerd/src/updater.rs' }); await main(['cut', '--go']);
+    await main(short); await refuses(main(['tag', 'setup']), /1 gate/);
   },
   'what stops a tag': async () => {
     const w = world();
@@ -188,6 +208,24 @@ const tests = {
     w.git('config', 'user.email', 'other@example.com');
     await refuses(main(['cut', '--go']), /identity/);
     assert.equal(w.remote('refs/heads/bump-0.4.2'), '');
+  },
+  'the notes: own words first, a title without them, and a second run replaces them': async () => {
+    const w = world();
+    assert.equal(rel.titleNote({ subject: 'fix(overlay): #12 #13 a pair finds its way (#14)', pr: 14 }), '- A pair finds its way. (#14)');
+    w.put('ui/a.vue', 'a'); w.commit('fix(ui): on the page only (#3)');
+    w.put('agents/roomlerd/src/ssh.rs', 'a'); w.commit('feat(ssh): in short words (#4)');
+    w.put('agents/roomlerd/src/pty.rs', 'a'); w.base = w.commit('fix: nobody needs to know (#5)'); w.git('push', '-q', 'origin', 'master');
+    for (const wf of ['ci.yml', 'integration-tests.yml', 'installer-smoke.yml']) w.run(wf, { headSha: w.base });
+    await cutIt(w);
+    const dir = path.join(sys.stateDir, 'notes'); fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, '4.md'), '- **SSH is quicker.** (#4)\r\n'); fs.writeFileSync(path.join(dir, '5.md'), ''); fs.writeFileSync(path.join(dir, 'known.md'), '- One thing.');
+    w.body = 'LIST';
+    await main(['notes']); assert.equal(w.body, 'LIST', 'a dry run writes nothing');
+    await main(['notes', '--go']);
+    const want = '## Notes for 0.4.2\n\n- **SSH is quicker.** (#4)\n\n- A thing. (#2)\n\n**Known**\n\n- One thing.\n\n<!-- end of the notes -->\n\nLIST';
+    assert.equal(w.body, want);
+    await main(['notes', '--go']); assert.equal(w.body, want);
+    w.body = 'x'.repeat(124000); await refuses(main(['notes', '--go']), /125,000/);
   },
   'an unknown option or command stops': async () => {
     await refuses(main(['cut', '--force']), /unknown option/);

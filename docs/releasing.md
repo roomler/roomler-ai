@@ -16,11 +16,12 @@ node scripts/release.cjs run --go      # the whole release, stopping at the firs
 | `plan [--base <sha>]` | Lists the riders and reads every gate of the cut |
 | `cut [--base <sha>] --go` | Writes the bump commit on the base, pushes `bump-<V>`, starts both rehearsals |
 | `status` | Says where the round stands |
-| `evidence update-full --text "…"` | Records the full update check for this exact commit |
+| `evidence update-full` or `update-short`, `--sha256 <sum> --text "…"` | Records the update check, for the very package that was tested |
 | `tag setup --go`, then `tag agent --go` | The wizard's tag, then the agent's and the bump PR |
 | `verify` | Reads what was published: the assets, their sums and attestations, the updater's feed |
+| `notes [--dir <folder>] --go` | Puts the words for people above the release's list of pull requests |
 
-Without `--go`, `cut` and `tag` check everything and write nothing. The round's state is one JSON
+Without `--go`, `cut`, `tag` and `notes` check everything and write nothing. The round's state is one JSON
 file a version in `~/.roomler-release` (`ROOMLER_RELEASE_STATE` names another folder). A session
 that takes over a round needs that file.
 
@@ -57,16 +58,35 @@ because a second bump cannot start before the first is in.
 | Something to ship | A changed file is in a package | A change to the server or the page needs a [roll](deployment.md), not a release |
 | No second release | No bump PR is open, and no release or promote run is in flight | Two rounds would overwrite each other's build seed ([build-caches.md](build-caches.md)) |
 | Both rehearsals | Green, on the candidate itself | They sign, notarise and install what the tag run publishes |
-| **The full update check** | Recorded for this commit, when the release changes the installer, the updater or the service (`UPDATE_PATHS` in the script) | A device that cannot update cannot be repaired by the next release |
+| **The update check** | The one that `plan` names is recorded, for a package that the rehearsal holds now | A device that cannot update cannot be repaired by the next release. A second attempt of a rehearsal signs again, so its packages need the check again |
 | The build seed | No later run saved one | The tag run reuses the rehearsal's build |
 | The vendored FFmpeg | Its assets are the ones of the cut | They are replaced in place, under one name |
 | The served install scripts | They are the tag's, or `--scripts-differ "<why>"` says why not | The server ships them, not the release (`ship-it` skill §2) |
 
 A gate that cannot be read counts as not holding.
 
-**The full update check** runs on the rehearsal's signed packages, on a Windows guest: the published
-version takes the new one by its own updater, and exactly one daemon of the new version is running
-afterwards, for five minutes and after a restart of Windows.
+### The update check
+
+It runs on the rehearsal's signed packages, on a Windows guest. The changed files decide how much of it
+a release needs (`FULL_CHECK` and `CANNOT_STOP_AN_UPDATE` in the script):
+
+| A release that changes | Needs | Which is |
+|---|---|---|
+| What installs, replaces, starts or watches the daemon, or the wizard | `update-full` | A person installs the new package over the published version, and the published version takes it by its own updater. Each time exactly one daemon runs, of the new version, for five minutes and after a restart of Windows |
+| Any other file under `agents/` that is not known to be harmless, a new one too | `update-short` | The published version takes the new one by its own updater, and one daemon of the new version runs for five minutes |
+| Only what a session does once the daemon runs (picture, input, files, SSH, tunnels), or the shared crates | none | The installer smoke in CI, which installs and upgrades the real packages |
+
+## The notes
+
+The release page lists the pull requests by itself. What changed for the people who use it stands above
+that list, in plain words:
+
+- `~/.roomler-release/notes/<pull request>.md` holds the words for one pull request, and `known.md` the
+  known faults. `--dir` names another folder.
+- Without a file, a `fix`, `feat` or `perf` that is in a package is named by its title.
+- An empty file keeps a pull request out of the notes.
+
+`notes --go` can run again: it replaces what it wrote before.
 
 ## What is no gate
 
@@ -76,5 +96,5 @@ afterwards, for five minutes and after a restart of Windows.
   read afterwards. A red one is a fix in the next release.
 
 ⚠️ **There is no canary channel**: a published release reaches every device at its next check, within
-about four hours. That is why the update check above has no exception, and why a release stays small:
+about four hours. That is why the update check has no exception, and why a release stays small:
 the fewer the riders, the sooner a fault has a name.
