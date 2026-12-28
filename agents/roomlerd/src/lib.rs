@@ -21,6 +21,20 @@
 // file's `roomlerd::` spelling valid inside the lib, so an edit in flight on
 // the old file still applies and compiles once its branch rebases.
 extern crate self as roomlerd;
+/// #4640, planted: taken out by the next commit.
+#[cfg(target_os = "linux")]
+pub fn planted_on_linux(d: std::time::Duration) -> std::time::Instant {
+    std::time::Instant::now() - d
+}
+/// #4640, planted: taken out by the next commit.
+#[cfg(windows)]
+pub fn planted_on_windows(d: std::time::Duration) -> std::time::Instant {
+    std::time::Instant::now() - d
+}
+/// #4640, planted: taken out by the next commit.
+pub fn planted_tokio(d: std::time::Duration) -> tokio::time::Instant {
+    tokio::time::Instant::now() - d
+}
 pub mod app;
 
 // P3e lever E: the daemon-free building blocks (appdirs, machine, config,
