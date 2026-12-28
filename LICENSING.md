@@ -14,8 +14,10 @@ carries no copyleft obligation on anything you build around it.**
 ### Can I self-host it for free?
 
 **Yes.** Unlimited devices, unlimited users, no licence key, no activation, no
-phone-home. The self-hosted edition is not a crippled build — it is the same code
-that runs the hosted service.
+licence check, no telemetry; devices check `roomler.ai` for updates
+([what they ask, and how to change it](docs/self-hosting.md#agent-updates)). The
+self-hosted edition is not a crippled build — it is the same code that runs the
+hosted service.
 
 We do not collect telemetry from self-hosted deployments. That is a deliberate
 design property, not a current-version limitation: the product asks you to run a
