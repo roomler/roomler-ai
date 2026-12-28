@@ -2515,7 +2515,8 @@ impl TraySteps {
 /// #4054 — how long one `launchctl` of the start may take, the app's opening
 /// among them: twice what a question waits for the start ([`TRAY_START_WAIT`]).
 /// One start is in flight for everybody, so one that hangs would hold the next
-/// person's start for as long as it hung.
+/// person's start for as long as it hung. #5375 — launchd is asked again for as
+/// long as a person signs in, so the wait of a question is over first.
 #[cfg(target_os = "macos")]
 const LAUNCHCTL_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -2573,11 +2574,29 @@ fn no_such_service(out: &std::process::Output) -> bool {
             && String::from_utf8_lossy(&out.stderr).contains("Could not find service"))
 }
 
+/// What `launchctl` exits with while launchd takes no start for a person
+/// (`Domain does not support specified action`). Read on macOS 15.7.7 from the
+/// moment the screen was theirs as they signed in; launchd knew the app's job
+/// 0.4 to 1.5 s after that moment.
+#[cfg(target_os = "macos")]
+const NO_START_YET: i32 = 125;
+
+/// #5375 — whether launchd takes no start for that person yet, by
+/// [`NO_START_YET`] or by its words.
+#[cfg(target_os = "macos")]
+fn takes_no_start_yet(out: &std::process::Output) -> bool {
+    out.status.code() == Some(NO_START_YET)
+        || (!out.status.success()
+            && String::from_utf8_lossy(&out.stderr)
+                .contains("Domain does not support specified action"))
+}
+
 /// #4054 — how long after launchd knew no such service it is asked once more,
 /// before the app is opened by root. While a person signs in, the console is
 /// theirs before launchd has loaded their LaunchAgents. An app opened in that
 /// gap is started a second time by launchd, and an app that is started again
-/// shows its window, over the question.
+/// shows its window, over the question. #5375 — and between two asks while it
+/// takes no start for them yet.
 #[cfg(target_os = "macos")]
 const LAUNCHD_ASKED_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -2666,8 +2685,26 @@ fn start_persons_tray(
     step(TrayStep::Launchctl);
     let mut out = kickstart()?;
     let opens = steps.as_root && steps.one_row;
-    if opens && no_such_service(&out) {
+    // #5375 — as a person signs in, launchd takes no start for them yet, and
+    // then knows no such service for a moment. It is asked again through both,
+    // while they are at the screen and past the time a question waits for the
+    // start ([`TRAY_START_WAIT`]): to that question the app is late, not
+    // missing. An app that launchd has started by itself meanwhile is left
+    // alone, since `-k` would end it.
+    let asked = std::time::Instant::now();
+    let mut once_more = opens;
+    loop {
+        let signing_in = takes_no_start_yet(&out) && asked.elapsed() < LAUNCHCTL_WITHIN;
+        if !signing_in && !(once_more && no_such_service(&out)) {
+            break;
+        }
+        once_more = signing_in;
         std::thread::sleep(LAUNCHD_ASKED_AGAIN_AFTER);
+        step(TrayStep::Running);
+        if (steps.running)(uid) {
+            return Ok(EnsureOutcome::AlreadyRunning);
+        }
+        step(TrayStep::Launchctl);
         out = kickstart()?;
     }
     if out.status.success() {
@@ -3044,6 +3081,8 @@ fn start_tray(
 /// after another start began (`one_in_flight`'s cost). #4054 — a Mac's start
 /// that opens the app takes half a second more ([`LAUNCHD_ASKED_AGAIN_AFTER`]);
 /// the opening itself took 0.2 s on a hosted Mac whose person had run it before.
+/// #5375 — and one that comes as a person signs in takes until launchd has their
+/// jobs, which can be longer than this.
 #[cfg(any(target_os = "windows", unix))]
 const TRAY_START_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
 
@@ -5474,7 +5513,7 @@ mod tray_start_tests {
         let no_agent = || TwoPeople::with_the_app_of(ANA).only_with_a_launch_agent(ANA);
 
         for (code, says) in [
-            (125, "Domain does not support specified action"),
+            (5, "Input/output error"),
             (112, "Could not find domain for user gui: 502"),
         ] {
             let mac = no_agent();
@@ -5607,7 +5646,7 @@ mod tray_start_tests {
         let mut left = mac.steps();
         left.account = hands_over(&mac, |_| ANA);
         assert_eq!(ask(&mac, left), Ok(EnsureOutcome::AlreadyRunning), "ana's");
-        assert_eq!(mac.asked_about(), [BEN, ANA]);
+        assert_eq!(mac.asked_about(), [BEN, BEN, ANA], "launchd asked again");
         assert!(mac.opened().is_empty(), "nothing for ben, who left");
 
         let mac = TwoPeople::with_the_app_of(ANA);
@@ -5835,6 +5874,22 @@ mod tray_start_tests {
         assert!(!no_such_service(&exited(0, SERVICE)));
     }
 
+    /// #5375 — and so is its answer that it takes no start for a person yet,
+    /// which is neither of the others.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launchds_no_start_yet_is_its_number_or_its_words() {
+        let (code, says) = on_mac::NOT_YET;
+        assert!(takes_no_start_yet(&exited(code, "")));
+        assert!(takes_no_start_yet(&exited(3, says)));
+        assert!(!takes_no_start_yet(&exited(0, says)));
+        assert!(!takes_no_start_yet(&exited(112, "Could not find domain\n")));
+        assert!(!takes_no_start_yet(&exited(
+            113,
+            "Could not find service\n"
+        )));
+    }
+
     /// #4054 — the daemon's own steps, which the cells above stand in, on this
     /// Mac: whose verdict a question asks for, the account database, and
     /// `launchctl`'s own answers. A hosted Mac has somebody at its screen, so
@@ -5897,6 +5952,12 @@ mod tray_start_tests {
         crate::consent_relay::register(&crate::delegate::DelegateHost::new());
         let one_row = TraySteps::real();
         assert_eq!((one_row.as_root, one_row.one_row), (true, true));
+        // #5375 — launchd's own words where it takes no start, here for root.
+        let mut cmd = std::process::Command::new("launchctl");
+        cmd.args(["kickstart", "-k", "gui/0/com.roomler.no-such-service"]);
+        let no_start = (one_row.launchctl)(cmd).expect("launchctl runs");
+        assert!(takes_no_start_yet(&no_start), "{no_start:?}");
+        assert_eq!(no_start.status.code(), Some(NO_START_YET), "{no_start:?}");
         let refused = (one_row.bundle)();
         if std::path::Path::new(MAC_BUNDLE).exists() {
             assert_eq!(refused, None, "as the package installed it");
