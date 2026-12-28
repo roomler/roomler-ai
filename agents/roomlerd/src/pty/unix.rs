@@ -187,8 +187,7 @@ impl PtyProcess {
     /// privilege story for interactive sessions.
     ///
     /// #3822 — `async`: `console_user` asks who is at the screen from the
-    /// caller's task (`exec::apply_run_as_at_home`). Windows' spawn takes the
-    /// person's token itself and stays a plain call.
+    /// caller's task (`exec::apply_run_as_at_home`).
     pub async fn spawn(
         command: Option<&str>,
         term: &str,

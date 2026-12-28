@@ -421,7 +421,8 @@ impl<T: Clone + Send + 'static> Remembered<T> {
 ///
 /// Windows has no account lookup of this kind. There it holds the tray's
 /// start again in each session a refresh stopped one in (#3844), one start
-/// in flight per session.
+/// in flight per session, and the question for the console person's token
+/// (`win_service::console_token`, #3471), one per console session.
 #[cfg(any(unix, target_os = "windows", test))]
 pub(crate) struct OneInFlightPerKey<K, T> {
     /// What each lookup's thread is called.
@@ -440,9 +441,7 @@ impl<K: Ord + Clone + Send + 'static, T: Clone + Send + 'static> OneInFlightPerK
     }
 
     /// The answer of a lookup for `key` that began at or after this call,
-    /// within `wait`: [`OneInFlight::ask`]'s rules, for `key` alone. Not on
-    /// Windows, which asks from a blocking thread alone.
-    #[cfg(any(unix, test))]
+    /// within `wait`: [`OneInFlight::ask`]'s rules, for `key` alone.
     pub(crate) async fn ask<F>(&'static self, key: K, wait: Duration, lookup: F) -> Asked<T>
     where
         F: FnOnce() -> T + Send + 'static,

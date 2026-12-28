@@ -2018,7 +2018,7 @@ service is not registered`, or `… is marked for deletion (1072)`). They used t
 fall back to the service's pre-rename name whenever `Roomler` was missing, and
 failed on the registry key of a service retired months before
 (`agents/roomlerd/src/win_service/environment.rs:179`,
-`agents/roomlerd/src/win_service/mod.rs:118`).
+`agents/roomlerd/src/win_service/mod.rs:119`).
 
 ```mermaid
 sequenceDiagram
@@ -2081,7 +2081,7 @@ in a new release changes the update into it:
 | one with #5110 → any later one, an MSI without #5110 among them | stops it and keeps it | nothing is lost. `RegisterService` rewrites an entry in place since #3115 |
 | a downgrade | `MajorUpgrade` refuses one, so it is an uninstall and an install | the service is deleted, as in every uninstall |
 
-**What the rewrite in place leaves and what it sets** (`agents/roomlerd/src/win_service/mod.rs:209`,
+**What the rewrite in place leaves and what it sets** (`agents/roomlerd/src/win_service/mod.rs:210`,
 `service_info`), the same as in a reinstall:
 
 | Of the service | After an upgrade |

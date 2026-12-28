@@ -4257,6 +4257,7 @@ mod win_console {
     use std::sync::atomic::AtomicU64;
 
     use super::{Chunk, ExecOutcome, OutStream, Output};
+    use crate::win_service::console_token::{self, NoToken};
     use crate::win_service::supervisor;
 
     /// Build the command line `CreateProcessAsUserW` receives.
@@ -4375,22 +4376,22 @@ mod win_console {
     ) -> ExecOutcome {
         let with_stdin = stdin.is_some();
 
-        let Some(session) = supervisor::active_console_session_id() else {
-            return ExecOutcome::failed(
-                "no user is signed in at the console, so there is no session to run as. \
-                 Set the device's SSH policy to `daemon` if a SYSTEM session is intended.",
-            );
-        };
-
-        let token = match supervisor::query_user_token(session) {
-            Ok(Some(t)) => t,
-            Ok(None) => {
+        let (session, token) = match console_token::of_the_person_at_the_console().await {
+            Ok(theirs) => theirs,
+            Err(NoToken::NoConsole) => {
+                return ExecOutcome::failed(
+                    "no user is signed in at the console, so there is no session to run as. \
+                     Set the device's SSH policy to `daemon` if a SYSTEM session is intended.",
+                );
+            }
+            Err(NoToken::NotTold(why)) => return ExecOutcome::failed(why),
+            Err(NoToken::Nobody { session }) => {
                 return ExecOutcome::failed(format!(
                     "console session {session} has no user token (nobody is signed in at the \
                      console); nothing to run as"
                 ));
             }
-            Err(e) => {
+            Err(NoToken::Refused(e)) => {
                 // The overwhelmingly likely cause is this process not running
                 // as SYSTEM, so say that rather than echoing a bare error
                 // number — and not "install perMachine": an attended
