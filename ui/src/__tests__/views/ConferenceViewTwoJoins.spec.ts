@@ -20,7 +20,7 @@ import * as directives from 'vuetify/directives'
 import { createMemoryHistory, createRouter, type Router } from 'vue-router'
 
 type Frame = { type: string; data?: Record<string, unknown> }
-type Request = 'start' | 'join' | 'leave'
+type Request = 'start' | 'join' | 'leave' | 'room'
 
 const server = vi.hoisted(() => ({
   n: 0,
@@ -31,7 +31,7 @@ const server = vi.hoisted(() => ({
   joinMs: 20,
   silent: false,
   /** The next requests of a kind, each waiting for the cell. */
-  gates: { start: [], join: [], leave: [] } as Record<Request, Promise<void>[]>,
+  gates: { start: [], join: [], leave: [], room: [] } as Record<Request, Promise<void>[]>,
 }))
 const media = vi.hoisted(() => ({
   transports: [] as { id: string; closed: boolean; connectionState: string; say: (state: string) => void }[],
@@ -47,6 +47,7 @@ vi.mock('@/api/client', () => ({
   api: {
     get: async (url: string) => {
       const room = url.match(/\/room\/(\w+)$/)
+      if (room) await server.gates.room.shift()
       if (room) return { id: room[1], name: `Room ${room[1]}`, conference_status: 'in_progress', participant_count: 1 }
       return url.endsWith('/participant') ? [] : { items: [] }
     },
@@ -114,7 +115,7 @@ vi.mock('mediasoup-client', () => {
     async consume({ id, producerId, kind }: { id: string; producerId: string; kind: string }) {
       if (this.closed) throw new Error('closed')
       this.connect()
-      return { id, producerId, kind, track: { kind, over: this.id }, close() {} }
+      return { id, producerId, kind, track: Object.assign(new Track(kind), { over: this.id }), close() {} }
     }
     close() {
       this.closed = true
@@ -304,7 +305,7 @@ beforeEach(async () => {
   vi.stubGlobal('WebSocket', Socket)
   vi.stubGlobal('MediaStream', Stream)
   for (const level of ['log', 'warn', 'error'] as const) vi.spyOn(console, level).mockImplementation(() => {})
-  Object.assign(server, { n: 0, joinMs: 20, silent: false, gates: { start: [], join: [], leave: [] } })
+  Object.assign(server, { n: 0, joinMs: 20, silent: false, gates: { start: [], join: [], leave: [], room: [] } })
   server.members.clear()
   server.seats.clear()
   media.transports.length = 0
@@ -554,6 +555,21 @@ describe('a call that is joined twice', () => {
     })
   }
 
+  it('the first answers while the second reads the room: it does not take the second out of the call', async () => {
+    const first = hold('join')
+    await callPage()
+    await join()
+    await home()
+    await callPage()
+    const read = hold('room')
+    await join()
+    await first()
+    await read()
+    expectWholeCall()
+    await leave()
+    await expectNothingLeft()
+  })
+
   it('the media room is slow: one camera, and none after a leave', async () => {
     server.joinMs = 3_000
     await callPage()
@@ -562,6 +578,26 @@ describe('a call that is joined twice', () => {
     await callPage()
     await join(15_000)
     expectWholeCall()
+    expect(words).toEqual([])
+    await leave()
+    await expectNothingLeft()
+  })
+
+  it('a switch whose button is pressed twice: one camera in the new call, and none after a leave', async () => {
+    await callPage('B')
+    await join()
+    await home()
+    await callPage('A')
+    await join()
+    const left = hold('leave')
+    const press = button((x) => x.dataset.testid === 'call-switch-confirm')
+    expect(press, 'the page asks').toBeTruthy()
+    press!.click()
+    press!.click()
+    await go(2_000)
+    await left()
+    await go(2_000)
+    expectWholeCall('A')
     expect(words).toEqual([])
     await leave()
     await expectNothingLeft()
@@ -610,6 +646,20 @@ describe('hung up while the call is joined again by itself, and joined once more
     expect(words).toEqual([])
     await leave()
     await go(5_000)
+    await expectNothingLeft()
+  })
+
+  it('and once more, while that one still waits: the last one has sound and picture', async () => {
+    await inCall()
+    server.joinMs = 5_000
+    await mediaGone()
+    await go(500)
+    await hangUpAndJoin(500)
+    await home()
+    await callPage()
+    await join(15_000)
+    expectWholeCall()
+    await leave()
     await expectNothingLeft()
   })
 

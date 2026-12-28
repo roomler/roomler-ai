@@ -676,6 +676,7 @@ async function doJoin() {
   const tid = tenantId.value
   const rid = roomId.value
   const anotherCallPage = () => route.name === 'room-call' && roomId.value !== rid
+  const join = conferenceStore.beginJoin(rid)
   // #5070 — the join belongs to the session that began it. Each step waits, the
   // first on the page's socket, and one that ends in another session's time
   // must not be followed by the next.
@@ -686,6 +687,7 @@ async function doJoin() {
   const step = async <T,>(work: Promise<T>): Promise<T> => {
     const done = await work
     if (sessionEnded) throw new Error('signed out')
+    if (join.replaced()) throw new Error('joined again')
     // #5274 — the person opened another room's call page meanwhile, which
     // would not show this call.
     if (anotherCallPage()) throw new Error('another call was opened')
@@ -734,16 +736,20 @@ async function doJoin() {
     // The login page needs no word about a call nobody there was joining, and
     // the store has left the call by itself.
     if (sessionEnded) return
+    // A newer join has the page, and says what there is to say. Where the
+    // person is not in this room by it, this one's place in it ends below.
+    if (join.replaced() && conferenceStore.holdsRoom(rid)) return
     // #5280 — nor is there a word to add when the store's rejoin failed: it
     // left the call and said why.
     const said = (err as { said?: boolean }).said === true
     const say = () => {
-      if (!sessionEnded && !said && !anotherCallPage()) sayJoinFailed(err as Error)
+      if (!sessionEnded && !said && !join.replaced() && !anotherCallPage()) sayJoinFailed(err as Error)
     }
     await leaveFailedJoin(tid, rid, memberAsked, say, () => sessionEnded)
     return
   } finally {
     stopListening()
+    join.end()
     joining.value = false
   }
 
