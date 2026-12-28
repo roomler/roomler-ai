@@ -133,7 +133,7 @@ its org over the Free allowance, each run a 1 MiB `scp` over roomler SSH:
 ⚠️ A zero-RTT test link hid this one. The old stack passed the policed test at
 0.97 Mbit/s, while over a 30 ms round trip a policed copy fell to 34 kbit/s,
 the field's number. The harness link carries a delay now
-(`netstack.rs:1553-1587`).
+(`netstack.rs:1556-1590`).
 
 ⚠️ A lower RTO floor is not the fix. On that link a 200 ms floor alone
 collapsed the same way (28 kbit/s, RTO at 60 s): the doubling, not the floor,
@@ -171,7 +171,7 @@ sequenceDiagram
 
 Locked by three tests that each failed on the old stack. Two stacks are
 cross-linked through a bucket like the relay's, with a one-way delay
-(`netstack.rs:1532-1587`):
+(`netstack.rs:1535-1590`):
 
 | test | what it holds |
 |---|---|

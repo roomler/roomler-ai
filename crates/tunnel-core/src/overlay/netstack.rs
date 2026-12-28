@@ -82,7 +82,7 @@ const CHUNK: usize = 16 * 1024;
 /// Depth of each app⇄stack byte channel (in chunks). Backpressure kicks in
 /// past this; the smoltcp window then closes and the peer slows.
 const CHAN_CAP: usize = 32;
-/// First ephemeral local port handed to outbound connects (IANA dynamic range).
+/// The lowest local port the stack gives out itself (IANA dynamic range, up to 65535).
 const EPHEMERAL_BASE: u16 = 49152;
 /// Backstop cap on the poll-loop sleep. smoltcp's own `poll_delay` drives
 /// timers precisely; this only guarantees liveness if a wake is ever missed.
@@ -1436,7 +1436,10 @@ impl Netstack {
             ping_ident,
             pending_pings: HashMap::new(),
             next_ping_seq: 0,
-            next_port: EPHEMERAL_BASE,
+            // A random place to begin: a stack that starts again keeps its address,
+            // and a peer may still hold a session of the one before. The first connect
+            // must not meet it on the same port.
+            next_port: rand::random_range(EPHEMERAL_BASE..=u16::MAX),
             base,
             self_v6,
         };
@@ -2461,5 +2464,99 @@ mod tests {
         drop(first);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(b.handle.listen(9013).await.is_ok(), "free again");
+    }
+
+    /// A SYN that comes again during the handshake starts nothing, also when there
+    /// is room for a socket in front of its client's: the client gets in with the
+    /// numbers it was given first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_syn_that_comes_again_during_the_handshake_starts_nothing() {
+        let b_ip = Ipv4Addr::new(10, 9, 14, 2);
+        let b = Netstack::start(b_ip, 24, 1280);
+        let mut listener = b.handle.listen(9014).await.unwrap();
+        let to = SocketAddrV4::new(b_ip, 9014);
+        let peer = |port| SocketAddrV4::new(Ipv4Addr::new(10, 9, 14, 1), port);
+
+        let mut first = Segments::new(&b, peer(5001), to);
+        first.connect().await;
+        let _first = accepted(&mut listener).await;
+        let mut client = Segments::new(&b, peer(5002), to);
+        client.begin().await;
+        // The first one's session ends, and leaves room in front of the second.
+        first.send(TcpControl::Rst, b"").await;
+
+        client.seq = TcpSeqNumber(1000);
+        let ack = client.ack.take();
+        client.send(TcpControl::Syn, b"").await;
+        client.ack = ack;
+        client.send(TcpControl::None, b"").await;
+        let mut s = accepted(&mut listener).await;
+        assert_eq!(s.peer_addr(), SocketAddr::V4(client.me));
+        hears(&mut s, &mut client, b"in").await;
+    }
+
+    /// A client that takes its SYN back and starts over gets in, however often it
+    /// did so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_starts_over_gets_in() {
+        let b_ip = Ipv4Addr::new(10, 9, 15, 2);
+        let b = Netstack::start(b_ip, 24, 1280);
+        let mut listener = b.handle.listen(9015).await.unwrap();
+        let client = |i: usize| {
+            let me = SocketAddrV4::new(Ipv4Addr::new(10, 9, 15, 1), 5000 + i as u16);
+            Segments::new(&b, me, SocketAddrV4::new(b_ip, 9015))
+        };
+        for i in 0..MANY {
+            let mut client = client(i);
+            client.begin().await;
+            client.send(TcpControl::Rst, b"").await;
+        }
+        let mut client = client(MANY);
+        client.connect().await;
+        let mut s = accepted(&mut listener).await;
+        hears(&mut s, &mut client, b"in").await;
+    }
+
+    /// Each port has its own places: the clients on their way into one take none
+    /// of the other's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_port_has_its_own_places() {
+        let b_ip = Ipv4Addr::new(10, 9, 16, 2);
+        let b = Netstack::start(b_ip, 24, 1280);
+        let _one = b.handle.listen(9016).await.unwrap();
+        let mut other = b.handle.listen(9017).await.unwrap();
+        let client = |i: usize, port| {
+            let me = SocketAddrV4::new(Ipv4Addr::new(10, 9, 16, 1), 5000 + i as u16);
+            Segments::new(&b, me, SocketAddrV4::new(b_ip, port))
+        };
+        for i in 0..HANDSHAKES {
+            client(i, 9016).begin().await;
+        }
+        let mut client = client(HANDSHAKES, 9017);
+        client.connect().await;
+        let mut s = accepted(&mut other).await;
+        hears(&mut s, &mut client, b"in").await;
+    }
+
+    /// A client that comes back after a restart, on the same address, begins at
+    /// another port, so it does not meet its own old session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_comes_back_begins_at_another_port() {
+        let mut ports = Vec::new();
+        // Eight starts: two of them can draw the same port, all of them never do.
+        for _ in 0..8 {
+            let a = Netstack::start(Ipv4Addr::new(10, 9, 18, 1), 24, 1280);
+            let handle = a.handle.clone();
+            let connect = tokio::spawn(async move {
+                let dst = SocketAddr::from((Ipv4Addr::new(10, 9, 18, 2), 9018));
+                handle.connect(dst).await.map(|_| ())
+            });
+            let first = tokio::time::timeout(Duration::from_secs(5), a.tun.read_packet());
+            let first = first.await.expect("it sends").unwrap();
+            ports.push(syn_of(&first).expect("its SYN").0.port);
+            connect.abort();
+        }
+        assert!(ports.iter().all(|p| *p >= EPHEMERAL_BASE), "{ports:?}");
+        assert!(ports.iter().any(|p| *p != ports[0]), "{ports:?}");
     }
 }
