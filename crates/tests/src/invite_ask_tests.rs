@@ -398,6 +398,19 @@ async fn one_person_asks_about_five_links_of_an_org_in_a_day() {
     ask_ok(&app, &there, &asker).await;
     assert_eq!(told(&app, &elsewhere.admin.id).await.len(), 1);
 
+    // Nor does a burst pass: whoever asks about many at the same moment may end
+    // with fewer than five, and never with more.
+    let burst = person(&app, "links-burst", "Carol").await;
+    let mut many = Vec::new();
+    for _ in 0..12 {
+        many.push(expired_invite(&app, &org).await);
+    }
+    let before = told_anyone(&app).await;
+    let answers = join_all(many.iter().map(|code| ask(&app, code, &burst))).await;
+    let sent = answers.iter().filter(|(status, _)| *status == 200).count();
+    assert!(sent <= 5, "{sent} of 12 at once: {answers:?}");
+    assert_eq!(told_anyone(&app).await - before, sent as u64);
+
     // A day later the sixth is asked about, too.
     let yesterday = DateTime::from_millis(DateTime::now().timestamp_millis() - 25 * HOUR_MS);
     for code in &codes[..5] {

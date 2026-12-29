@@ -199,6 +199,18 @@ describe('InviteLandingView — asking for a new invitation', () => {
     expect(ask()).toBeUndefined()
   })
 
+  it('a renewed session that may not ask is told why, and not left with a page gone quiet', async () => {
+    const lapsed = { ...works, is_valid: false, already_member: undefined, asked: undefined }
+    const { ask, text } = await open(lapsed)
+    mockApi.post.mockRejectedValueOnce(new Error('This invite is for a different email address'))
+    mockApi.get.mockResolvedValue({ ...lapsed, already_member: false, asked: false })
+    await ask()!.trigger('click')
+    await flushPromises()
+    expect(text()).toContain('This invite is no longer valid.')
+    expect(text()).toContain('This invite is for a different email address')
+    expect(ask()).toBeUndefined()
+  })
+
   it('signed out, an invite past its day does not call itself active', async () => {
     auth.isAuthenticated = false
     const { find, text } = await open({ ...works, is_valid: false, already_member: undefined, asked: undefined })

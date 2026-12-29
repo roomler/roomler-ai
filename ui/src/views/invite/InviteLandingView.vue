@@ -68,6 +68,8 @@
                 <!-- Nothing writes `expired`: past its day an invite still reads `active`. -->
                 This invite is no longer valid{{ info.status === 'active' ? '' : ` (${info.status})` }}.
               </v-alert>
+              <!-- The answer to a request that the page then stopped offering. -->
+              <v-alert v-if="askError" type="error" density="compact">{{ askError }}</v-alert>
               <v-btn
                 v-if="!auth.isAuthenticated"
                 color="primary"

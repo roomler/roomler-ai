@@ -224,9 +224,10 @@ impl InviteDao {
     /// once within the window, and at most [`ASKS_MAX`] people.
     ///
     /// One atomic update that also drops what the window is past, so two pods
-    /// asked at once cannot both record, and the list stays bounded. Only
-    /// [`ASKS_PER_PERSON`], which is about the person's other invites, is counted
-    /// before it: requests about several at the same moment can pass it by a few.
+    /// asked at once cannot both record, and the list stays bounded.
+    /// [`ASKS_PER_PERSON`] is about the person's other invites, which one update
+    /// cannot hold: it is counted before, and again after, when a burst that all
+    /// passed the first count is taken back.
     pub async fn record_ask(
         &self,
         tenant_id: ObjectId,
@@ -235,17 +236,20 @@ impl InviteDao {
     ) -> DaoResult<AskOutcome> {
         let now = DateTime::now();
         let since = DateTime::from_millis(now.timestamp_millis() - ASK_WINDOW_MS);
-        let others = self
-            .base
-            .collection()
-            .count_documents(doc! {
-                "tenant_id": tenant_id,
-                "_id": { "$ne": invite_id },
-                "asks": { "$elemMatch": { "user_id": user_id, "at": { "$gt": since } } },
-            })
-            .await
-            .map_err(DaoError::Mongo)?;
-        if others >= ASKS_PER_PERSON {
+        let others = doc! {
+            "tenant_id": tenant_id,
+            "_id": { "$ne": invite_id },
+            "asks": { "$elemMatch": { "user_id": user_id, "at": { "$gt": since } } },
+        };
+        let asked_enough = async || {
+            self.base
+                .collection()
+                .count_documents(others.clone())
+                .await
+                .map(|n| n >= ASKS_PER_PERSON)
+                .map_err(DaoError::Mongo)
+        };
+        if asked_enough().await? {
             let invite = self.base.find_by_id(invite_id).await?;
             return Ok(if Self::asked_lately(&invite, user_id) {
                 AskOutcome::AskedAlready
@@ -279,22 +283,25 @@ impl InviteDao {
             .await
             .map_err(DaoError::Mongo)?;
         if recorded.is_some() {
+            if asked_enough().await? {
+                self.forget_ask(invite_id, user_id).await?;
+                return Ok(AskOutcome::TooMany);
+            }
             return Ok(AskOutcome::Recorded);
         }
-        // Refused by one of the two. The full list is what is told as such: a read
-        // that lags behind the update must not turn away someone who is on it.
+        // Refused by one of the two, and the row says which. A read that lags
+        // behind the update shows neither, and then nothing is claimed.
         let invite = self.base.find_by_id(invite_id).await?;
-        let full = invite
-            .asks
-            .iter()
-            .filter(|a| a.user_id != user_id && a.at > since)
-            .count()
-            >= ASKS_MAX;
-        Ok(if full {
-            AskOutcome::TooMany
+        let recent = invite.asks.iter().filter(|a| a.at > since);
+        if Self::asked_lately(&invite, user_id) {
+            Ok(AskOutcome::AskedAlready)
+        } else if recent.count() >= ASKS_MAX {
+            Ok(AskOutcome::TooMany)
         } else {
-            AskOutcome::AskedAlready
-        })
+            Err(DaoError::Conflict(
+                "Your request could not be recorded: try again".to_string(),
+            ))
+        }
     }
 
     /// Take back what [`Self::record_ask`] recorded, for a request nobody heard
