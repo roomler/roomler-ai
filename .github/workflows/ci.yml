@@ -3821,9 +3821,9 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
     runs-on: windows-latest
-    # The clipboard build and runs took 4.7 min warm on master; tunnel-core's
-    # and the CLI's audited runs may take up to 10 and 5 more, past their build.
-    timeout-minutes: 40
+    # The other steps took up to 11 min warm on master; tunnel-core's and the
+    # CLI's audited runs may take up to 15 and 5 more, and a cold build more yet.
+    timeout-minutes: 60
     # #3352 — the first failing command fails the step; see windows-overlay-clippy.
     defaults:
       run:
@@ -3904,10 +3904,10 @@ jobs:
       # rust-agent-overlay runs both on Linux, with these same commands. On a
       # master push, and on a PR that changes what they are built from (the
       # changes job's `binds`). After the clipboard step, with `!cancelled()`,
-      # so a red in one suite never hides another's report. Built first,
-      # outside the audit; each run is cut off by GNU `timeout`, by path
-      # (Windows has a timeout.exe that only waits), so the report still runs
-      # after a test that hangs on Windows.
+      # so a red in one suite never hides another's report. Built first, outside
+      # the audit; each run is cut off by GNU `timeout`, by path (Windows has a
+      # timeout.exe that only waits), so a test that hangs still leaves a report:
+      # tunnel-core's at 900 s, where the run took 545 to 589 s on 2026-12-29.
       - name: Build tunnel-core's and the CLI's tests (#4550)
         id: binds-build
         if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.binds == 'true') }}
@@ -3916,7 +3916,7 @@ jobs:
           cargo test -p roomler-cli --lib --no-run
       - name: tunnel-core's tests on Windows, every bind on loopback (#4550)
         if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
-        run: bash scripts/test-binds-run.sh 'tunnel_core-*.exe' /usr/bin/timeout 600 cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- --test-threads=1
+        run: bash scripts/test-binds-run.sh 'tunnel_core-*.exe' /usr/bin/timeout 900 cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- --test-threads=1
       - name: The CLI's tests on Windows, every bind on loopback (#4550)
         if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
         run: bash scripts/test-binds-run.sh 'roomler_cli-*.exe' /usr/bin/timeout 300 cargo test -p roomler-cli --lib
