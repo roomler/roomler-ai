@@ -1037,7 +1037,7 @@ async fn the_check_closes_a_socket_the_rule_refuses_within_one_period() {
 /// close frame's code and reason. A Ping or a Pong is passed over; any other
 /// frame, or a socket that ends without a close frame, is an `Err` naming
 /// what came.
-async fn the_upgrades_goodbye(ws: &mut TunnelWs) -> Result<(String, u16, String), String> {
+pub async fn the_upgrades_goodbye(ws: &mut TunnelWs) -> Result<(String, u16, String), String> {
     let until = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut reason: Option<String> = None;
     loop {

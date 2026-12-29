@@ -6,10 +6,11 @@
 //! credential as `Authorization: Bearer <jwt>`, and keep taking it from the
 //! query for every released client. Both forms reach the same checks, so each
 //! check runs here through the header with the query form beside it:
-//! audience, the `tid` affinity key, the row's status and the FR-103 token
-//! generation. A header and a query that disagree get exactly what the header
-//! alone would. Every refusal carries the challenge a new client reads before
-//! it ever puts a credential in a URL (`upgrade_auth::asks_for_query_form`).
+//! audience, the `tid` affinity key, the row's status (removed, quarantined
+//! and, for a tunnel client, unenrolled) and the FR-103 token generation. A
+//! header and a query that disagree get exactly what the header alone would.
+//! Every refusal carries the challenge a new client reads before it ever puts
+//! a credential in a URL (`upgrade_auth::asks_for_query_form`).
 //!
 //! Integration tests, because what matters is the upgrade's wiring: which
 //! carrier the role gate reads and whether the refusal goes out with it.
@@ -358,6 +359,58 @@ async fn a_removed_device_is_refused_in_the_header_form_too() {
     }
 }
 
+/// A device an operator quarantined is refused whichever carrier brought its
+/// token: its socket upgrades and hears why, and DERP refuses it before the
+/// upgrade. Both opened with the same token before the quarantine.
+#[tokio::test]
+async fn a_quarantined_device_is_refused_in_the_header_form_too() {
+    use roomler_ai_remote_control::models::AgentStatus;
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("hdr-quarantined").await;
+    let (agent_id, token) = enroll_agent(&app, &seeded, "m-hdr-quarantined").await;
+    let ws = format!("/ws?role=agent&tid={}", seeded.tenant_id);
+    let derp = format!("/derp?role=agent&tid={}", seeded.tenant_id);
+    let header = bearer(&token);
+    for base in [&ws, &derp] {
+        assert_eq!(
+            answer(&app, base, Some(&header)).await,
+            Answer::Upgraded,
+            "{base}: before the quarantine"
+        );
+    }
+
+    assert!(
+        app.state
+            .fleet()
+            .agents
+            .mark_status(
+                bson::oid::ObjectId::parse_str(&agent_id).unwrap(),
+                AgentStatus::Quarantined
+            )
+            .await
+            .expect("the quarantine"),
+        "the row is quarantined"
+    );
+
+    for (form, query, authorization) in [
+        ("the header form", String::new(), Some(header.as_str())),
+        ("the query form", format!("&token={token}"), None),
+    ] {
+        let mut socket = dial(&app, &format!("{ws}{query}"), authorization)
+            .await
+            .unwrap_or_else(|a| panic!("{form}: the socket upgrades to hear why: {a:?}"));
+        let goodbye = first_text(&mut socket).await;
+        assert_eq!(goodbye["t"], "rc:goodbye", "{form}: {goodbye}");
+        assert_eq!(goodbye["reason"], "agent_deleted", "{form}: {goodbye}");
+        assert_eq!(
+            answer(&app, &format!("{derp}{query}"), authorization).await,
+            refused_with(CHALLENGE_REFUSED),
+            "{form}: DERP refuses a quarantined device before the upgrade"
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_tunnel_client_socket_takes_its_token_in_a_header() {
     let app = TestApp::spawn().await;
@@ -420,6 +473,84 @@ async fn the_tunnel_client_socket_takes_its_token_in_a_header() {
         Answer::Refused(403, None),
         "a tid for another tenant"
     );
+}
+
+/// The upgrade reads the tunnel client's row for a token in the header as for
+/// one in the query (#4671's cell,
+/// `the_upgrade_tells_a_client_refused_for_its_row_the_rules_own_reason`): one
+/// client per refusal the rule gives, deleted, quarantined, unenrolled and an
+/// older token generation, hears the rule's reason and the close 4003. Each
+/// was served on its header before its row changed.
+#[tokio::test]
+async fn a_tunnel_client_refused_for_its_row_hears_why_in_the_header_form_too() {
+    use crate::tunnel_tests::{
+        enroll_tunnel_client_with_token, served_unrevoked, the_upgrades_goodbye, tunnel_client_row,
+    };
+    use bson::{doc, oid::ObjectId};
+    use roomler_ai_mod_network::tunnel_admission::refusal;
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("hdr-tunnel-row").await;
+    let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    let clients = app.db.collection::<bson::Document>("tunnel_clients");
+    let enforced = app.state.settings.rc.token_generation_check;
+    assert!(enforced, "the generation's case needs the switch on");
+    let base = format!("/ws?role=tunnel-client&tid={}", seeded.tenant_id);
+
+    let mut wrong = Vec::new();
+    for (case, close_reason) in [
+        ("deleted", "tunnel_client_deleted"),
+        ("quarantined", "tunnel_client_deleted"),
+        ("unenrolled", "tunnel_client_deleted"),
+        ("generation", "tunnel_client_superseded"),
+    ] {
+        let machine = format!("m-hdr-tunnel-{case}");
+        let (id, token) = enroll_tunnel_client_with_token(&app, &seeded, &machine, case).await;
+        let cid = ObjectId::parse_str(&id).unwrap();
+        let header = bearer(&token);
+        let mut before = dial(&app, &base, Some(&header))
+            .await
+            .unwrap_or_else(|a| panic!("{case}: its row live, the header upgrades: {a:?}"));
+        served_unrevoked(&mut before)
+            .await
+            .unwrap_or_else(|e| panic!("{case}: its row live, the socket is served: {e}"));
+        drop(before);
+
+        let token_gen = tunnel_client_row(&app, tid, cid).await.token_gen;
+        let rows = &app.state.network().tunnel_clients;
+        let changed = match case {
+            "deleted" => rows.soft_delete(tid, cid).await.unwrap(),
+            "quarantined" => rows.quarantine(tid, cid).await.unwrap(),
+            _ => {
+                let change = if case == "unenrolled" {
+                    doc! { "$set": { "status": "unenrolled" } }
+                } else {
+                    doc! { "$inc": { "token_gen": 1 } }
+                };
+                let done = clients.update_one(doc! { "_id": cid }, change).await;
+                done.unwrap().modified_count == 1
+            }
+        };
+        assert!(changed, "{case}: the row changed");
+        let want = refusal(
+            &tunnel_client_row(&app, tid, cid).await,
+            token_gen,
+            enforced,
+        )
+        .unwrap_or_else(|| panic!("{case}: the rule refuses the changed row"))
+        .reason();
+
+        let mut ws = dial(&app, &base, Some(&header))
+            .await
+            .unwrap_or_else(|a| panic!("{case}: the socket upgrades to hear why: {a:?}"));
+        match the_upgrades_goodbye(&mut ws).await {
+            Ok((reason, 4003, close)) if reason == want && close == close_reason => {}
+            told => wrong.push(format!(
+                "{case}: {told:?}; the rule's reason is {want:?}, then close 4003 {close_reason:?}"
+            )),
+        }
+    }
+    assert!(wrong.is_empty(), "in the header form: {wrong:#?}");
 }
 
 // ── The clients that present it ─────────────────────────────────────────────
