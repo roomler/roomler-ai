@@ -3542,8 +3542,8 @@ mod tests {
         let took = stage.took().expect("what it stands for");
         assert!(took.captured_at >= opened, "captured once the gate opened");
         assert!(
-            took.captured_at.elapsed() <= interval_of(20),
-            "no older than one cadence interval when taken"
+            took.captured_at.elapsed() < ms(250), // the kept one is 500 ms old
+            "a fresh frame when taken, not one from before the hold"
         );
         assert!(
             took.motion.len() >= 2,
@@ -3994,8 +3994,11 @@ mod tests {
     }
 
     /// #4782's second review, A8 — a rate that rises is asked at once: with a
-    /// pace of 2 lifted, or raised to 20, the stage asks at the new rate from
-    /// then on, and does not wait out the half second its last tick put down.
+    /// pace of 1 lifted, or raised to 20, the stage asks at the new rate from
+    /// then on, and does not wait out the second its last tick put down.
+    ///
+    /// Asked at once is a few ms, and 59 on one slow Windows runner. Waited out
+    /// it is the second less the 50 ms slept here. The bar stands between.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_rate_that_rises_is_asked_at_once() {
         let seen = Arc::new(Seen::default());
@@ -4010,8 +4013,8 @@ mod tests {
         let stage = stage.expect("a stage");
         let _ = ask_until(&mut capture, ms(2000), is_frame).await;
         for rise in [None, Some(20)] {
-            stage.pace(Some(2));
-            assert!(asks_past(&seen, 1).await, "an ask at a pace of 2");
+            stage.pace(Some(1));
+            assert!(asks_past(&seen, 1).await, "an ask at a pace of 1");
             tokio::time::sleep(ms(50)).await;
             let risen = Instant::now();
             stage.pace(rise);
@@ -4022,8 +4025,8 @@ mod tests {
                 .find(|at| *at >= risen)
                 .expect("an ask after the rise");
             assert!(
-                first - risen < ms(50),
-                "{:?} after the rise to {rise:?}; the tick put down was 400 ms or more away",
+                first - risen < ms(500),
+                "{:?} after the rise to {rise:?}; the tick put down was about 950 ms away",
                 first - risen
             );
         }
