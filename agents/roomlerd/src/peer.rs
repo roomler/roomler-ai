@@ -4153,7 +4153,7 @@ async fn media_pump_vp9_444_dc(
     let mut media_window = media_paths
         .is_new(crate::media_paths::MediaPath::Stats)
         .then(|| crate::media_window::MediaWindow::new(std::time::Instant::now()));
-    let mut delivery = crate::media_delivery::DeliverySampler::from_env(); // FR-148 P0
+    let mut delivery = crate::media_delivery::DeliverySampler::for_paths(&media_paths); // FR-148 P0
     let _probe =
         crate::media_probe::start_session(session_id, &pc, &control_dc, &mut delivery).await; // FR-148 P3-3
     let pump_started = std::time::Instant::now();
@@ -4835,7 +4835,7 @@ async fn media_pump_vp9_444_dc(
                         if let Some(burst) =
                             settle_kf.should_fire_on_settle(std::time::Instant::now())
                         {
-                            if constrained_transport && relay_idr_thrift {
+                            if delivery.holds_settle(constrained_transport, relay_idr_thrift) {
                                 settle_kf_suppressed += 1;
                             } else {
                                 keyframe_requested
@@ -6959,7 +6959,7 @@ async fn media_pump_ffmpeg_dc(
     // FR-167 D37 — `fresh_park`, which stands on `dc_sink`: on a relayed path
     // the pass also waits out the frame on the wire before it takes the next.
     let fresh_park_on = dc_sink_on && media_paths.is_new(crate::media_paths::MediaPath::FreshPark);
-    let mut delivery = crate::media_delivery::DeliverySampler::from_env(); // FR-148 P0
+    let mut delivery = crate::media_delivery::DeliverySampler::for_paths(&media_paths); // FR-148 P0
     let pump_started = std::time::Instant::now();
     let mut first_frame_noted = false;
 
@@ -9076,7 +9076,7 @@ async fn media_pump_ffmpeg_dc(
                     // still consumed so episode accounting stays identical.
                     if let Some(burst) = settle_kf.should_fire_on_settle(std::time::Instant::now())
                     {
-                        if constrained && relay_idr_thrift {
+                        if delivery.holds_settle(constrained, relay_idr_thrift) {
                             settle_kf_suppressed += 1;
                         } else {
                             keyframe_requested.store(true, std::sync::atomic::Ordering::SeqCst);

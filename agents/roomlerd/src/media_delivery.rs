@@ -798,6 +798,20 @@ impl DeliverySampler {
         sampler
     }
 
+    /// #5465 — [`Self::from_env`], for a session on `paths`: what the pumps
+    /// call.
+    pub fn for_paths(_paths: &crate::media_paths::MediaPaths) -> Self {
+        Self::from_env()
+    }
+
+    /// #5465 — whether the settle key frame the pump would ask for now is
+    /// withheld: the pumps' one question of it, asked where a motion burst has
+    /// ended and nowhere else, so no other key frame is ever held back. FR-10's
+    /// answer: on a relay under `relay_idr_thrift`.
+    pub fn holds_settle(&self, constrained: bool, relay_idr_thrift: bool) -> bool {
+        constrained && relay_idr_thrift
+    }
+
     /// FR-148 P3-3 — a sampler whose pump probes in the session keeps the
     /// probe task's facts between heartbeats.
     fn watch_session(&mut self) {
