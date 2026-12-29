@@ -75,6 +75,9 @@ exclude = [
     # Vendored upstream turn 0.9.0 (#4964) — see the turn patch note above
     # [patch.crates-io].
     "crates/vendored/turn",
+    # Vendored upstream webrtc-dtls 0.11.0 (#5459) — see its patch note above
+    # [patch.crates-io].
+    "crates/vendored/webrtc-dtls",
 ]
 
 # Patch webrtc-rs's rtp-0.12.0 dependency with our local vendored copy
@@ -162,6 +165,14 @@ exclude = [
 # webrtc-ice, so this one row moves all of them. Its deltas are listed atop
 # crates/vendored/turn/Cargo.toml. One canonical diff:
 # crates/vendored/turn.patch (scripts/revendor-turn.sh).
+#
+# webrtc-dtls-0.11.0 (#5459): the end that sends the last flight of the DTLS
+# handshake ended its handshaker with it, so a last flight lost once was never
+# sent again, and the other end repeated its own for good: a webrtc-dc-v1
+# tunnel stood still for 30 s. Our vendored copy keeps that flight for 60 s
+# and answers a repeat with it, as upstream does since dtls 0.17.4. Its deltas
+# are listed atop crates/vendored/webrtc-dtls/Cargo.toml. One canonical diff:
+# crates/vendored/webrtc-dtls.patch (scripts/revendor-webrtc-dtls.sh).
 [patch.crates-io]
 rtp = { path = "crates/vendored/rtp" }
 webrtc-ice = { path = "crates/vendored/webrtc-ice" }
@@ -170,6 +181,7 @@ webrtc-sctp = { path = "crates/vendored/webrtc-sctp" }
 wintun-bindings = { path = "crates/vendored/wintun-bindings" }
 scrap = { path = "crates/vendored/scrap" }
 turn = { path = "crates/vendored/turn" }
+webrtc-dtls = { path = "crates/vendored/webrtc-dtls" }
 
 [workspace.package]
 version = "0.4.266"

@@ -1087,7 +1087,7 @@ crate's in-memory bridge, with a queue of a few KiB, and close the pair at the e
 | `test_pending_queue_a_pop_split_around_a_drop_frees_at_most_its_chunk` (`:820`) | the race that is left: a `pop` on another thread, held between what it pays and the room it gives back while a drop records its debt and reads the room, leaves at most its own chunk free while the rest is owed; a large message that begins on it and is cut adds one rest, within (1 + races) times the largest message; every later `pop` pays first; the queue drains whole, in order, to rest | uses the fix's accessors |
 
 **CI** runs these in the check "Vendored webrtc-sctp tests", the `webrtc-sctp` entry
-(`.github/workflows/ci.yml:3473`) of the `vendored-tests` job (`:3403`), one of the
+(`.github/workflows/ci.yml:3499`) of the `vendored-tests` job (`:3429`), one of the
 checks the `rust` aggregator needs. The fork is not a workspace member, so no other
 `cargo test` builds it. The entry seeds the fork's standalone build with the workspace's
 `Cargo.lock`, so the tests run against the tokio the agent ships, and skips the two
@@ -1148,6 +1148,50 @@ on 0.4.221 with a 5.4 s cut delivered its notice, so the counted runs used 6.4 s
 **Not covered:** the unlock direction (a locked session sends no video on this guest, so
 nothing fills the queue), a relayed path, a Windows or macOS host. The change is in the SCTP
 layer all of them share.
+
+### The last packet of the handshake is sent again (#5459)
+
+A `webrtc-dc-v1` session opens with a DTLS handshake. The end that offers the connection, the
+tunnel client, is the DTLS server, so it sends the handshake's last flight, one datagram, and
+is up at once. The exit is up only when that datagram has arrived.
+
+```mermaid
+sequenceDiagram
+    participant S as Tunnel client (DTLS server)
+    participant C as Exit (DTLS client)
+    C->>S: its last flight: certificate, key, Finished
+    S--xC: the last flight of all: ChangeCipherSpec, Finished (lost)
+    Note over S: up, and the flight is kept for 60 s
+    C->>S: 1 s later, its flight again
+    S->>C: the kept flight again
+    Note over C: up
+```
+
+An end that waits repeats its own flight once a second, and the other end has to answer with its
+last one (RFC 6347, section 4.2.4). webrtc-dtls 0.11.0 did not: its handshaker ended with the
+flight, and each repeat was dropped. **One datagram lost at that moment stood the session still
+until the 30 s limit of its open.** Every other datagram of the handshake was sent again already.
+
+webrtc-dtls is a fork since, `crates/vendored/webrtc-dtls`: upstream 0.11.0 plus one patch,
+`crates/vendored/webrtc-dtls.patch`, drift-checked in CI. It follows upstream's own change in
+dtls 0.17.4:
+
+| Rule | Why |
+|---|---|
+| the flight is kept before it goes out (`LastFlight`) | a repeat that arrives at once finds it |
+| it goes out again only as the answer to a repeat, at most once in 100 ms | nothing is sent by a timer |
+| only a repeat that decrypted counts, which upstream does not ask | the other end wrote it, and just now: a copy or a record without the keys draws nothing |
+| it is kept for 60 s, or until `close` | the other end has given up long before |
+
+An end without the patch gets on with one that has it. A server without it leaves the lost
+packet lost, as before; a client without it passes over a last flight it gets twice.
+
+**The cells**, `crates/vendored/webrtc-dtls/src/conn/last_flight_test.rs`, run by the check
+"Vendored webrtc-dtls tests": the last flight lost once, lost five times, and asked for after the
+application's data has begun; each other flight lost once; nothing sent unasked; a copy and a
+record without the keys, which draw nothing; the end of the 60 s; a close that lets go of the
+flight, both tasks and the link, and of the flight on a broken link too; and a client that gets
+the flight twice. Without the answer five of the ten fail.
 
 ### ⚠️ Every client path that ends a session must tell the exit agent (#1754)
 

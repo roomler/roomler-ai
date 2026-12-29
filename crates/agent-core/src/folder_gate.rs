@@ -1806,6 +1806,7 @@ const NOT_SCANNED: &[(&str, &str)] = &[
     ("scrap", VENDORED),
     ("turn", VENDORED),
     ("webrtc", VENDORED),
+    ("webrtc-dtls", VENDORED),
     ("webrtc-ice", VENDORED),
     ("webrtc-sctp", VENDORED),
     ("wintun-bindings", VENDORED),

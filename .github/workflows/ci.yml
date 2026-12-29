@@ -334,12 +334,12 @@ jobs:
       # gate is the part that can run here.
       - name: Vendored scrap drift check
         run: bash scripts/revendor-scrap.sh --check
-      # Same invariant for the webrtc-sctp and turn (#4964) forks (each lists
-      # its deltas atop its Cargo.toml; their tests: vendored-tests).
+      # Same invariant for the webrtc-sctp, turn (#4964) and webrtc-dtls (#5459)
+      # forks (each lists its deltas atop its Cargo.toml; tests: vendored-tests).
       - name: Vendored webrtc-sctp drift check
         run: bash scripts/revendor-webrtc-sctp.sh --check
-      - name: Vendored turn drift check
-        run: bash scripts/revendor-turn.sh --check
+      - name: Vendored turn and webrtc-dtls drift checks
+        run: bash scripts/revendor-turn.sh --check && bash scripts/revendor-webrtc-dtls.sh --check
 
       # The GTK/WebKit set (workspace clippy, the tray and wizard crates) and
       # the libvpx / xcb / alsa / cmake / libclang set (vp9-444, capture,
@@ -3486,7 +3486,7 @@ jobs:
           - crate: webrtc
             runner: ubuntu-latest
             timeout: 15
-            patches: webrtc-sctp webrtc-ice rtp
+            patches: webrtc-sctp webrtc-ice rtp webrtc-dtls
             args: --lib
           # agent_carrier_rank_test.rs is the only proof of FR-148 P4's rank,
           # against a real TURN server on vnet; #2781's gather cell reads what
@@ -3522,6 +3522,12 @@ jobs:
           # The fork's whole suite runs here, upstream's tests too.
           - crate: turn
             runner: windows-latest
+            timeout: 15
+            args: --lib
+          # last_flight_test.rs loses, holds and copies single datagrams of the
+          # handshake (#5459), over a link in memory: no socket is opened.
+          - crate: webrtc-dtls
+            runner: ubuntu-latest
             timeout: 15
             args: --lib
     steps:

@@ -1,0 +1,208 @@
+# Vendored copy of webrtc-dtls 0.11.0 from crates.io (#5459), the release the
+# workspace's Cargo.lock resolves for the vendored webrtc. The root
+# Cargo.toml's [patch.crates-io] puts this copy in its place.
+# Upstream is verbatim EXCEPT (the delta IS `crates/vendored/webrtc-dtls.patch`;
+# re-derive with `scripts/revendor-webrtc-dtls.sh`, drift-checked in CI):
+#   - this header, in place of the one cargo generates.
+#   - the last flight of a handshake is sent again when the other end repeats
+#     its own (#5459, RFC 6347 section 4.2.4). The end that sends it is up at
+#     once and its handshaker is gone, so upstream's 0.11.0 dropped each repeat
+#     and a last flight lost once was lost for good. src/handshaker.rs keeps
+#     it (`LastFlight`) before it goes out; src/conn/mod.rs answers a repeat
+#     with it (`send_last_flight_again`) for 60 s, at most once in 100 ms, and
+#     lets go of it in `close`. It follows upstream's own change in dtls
+#     0.17.4, with one difference: only a repeat that decrypted counts, so
+#     nothing but the other end itself is answered. The change goes when the
+#     workspace moves to an upstream that has it.
+#   - src/conn/last_flight_test.rs, declared in src/conn/mod.rs: its cells;
+#     src/conn/conn_test.rs names the new field where it builds a `DTLSConn`.
+
+[package]
+edition = "2021"
+name = "webrtc-dtls"
+version = "0.11.0"
+authors = ["Rain Liu <yuliu@webrtc.rs>"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "A pure Rust implementation of DTLS"
+homepage = "https://webrtc.rs"
+documentation = "https://docs.rs/webrtc-dtls"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/webrtc-rs/webrtc/tree/master/dtls"
+
+[lib]
+name = "webrtc_dtls"
+path = "src/lib.rs"
+
+[[example]]
+name = "dial_psk"
+path = "examples/dial/psk/dial_psk.rs"
+bench = false
+
+[[example]]
+name = "dial_selfsign"
+path = "examples/dial/selfsign/dial_selfsign.rs"
+bench = false
+
+[[example]]
+name = "dial_verify"
+path = "examples/dial/verify/dial_verify.rs"
+bench = false
+
+[[example]]
+name = "listen_psk"
+path = "examples/listen/psk/listen_psk.rs"
+bench = false
+
+[[example]]
+name = "listen_selfsign"
+path = "examples/listen/selfsign/listen_selfsign.rs"
+bench = false
+
+[[example]]
+name = "listen_verify"
+path = "examples/listen/verify/listen_verify.rs"
+bench = false
+
+[dependencies.aes]
+version = "0.8"
+
+[dependencies.aes-gcm]
+version = "0.10"
+
+[dependencies.async-trait]
+version = "0.1"
+
+[dependencies.bincode]
+version = "1"
+
+[dependencies.byteorder]
+version = "1"
+
+[dependencies.cbc]
+version = "0.1"
+features = [
+    "block-padding",
+    "alloc",
+]
+
+[dependencies.ccm]
+version = "0.5"
+
+[dependencies.der-parser]
+version = "9.0"
+
+[dependencies.hkdf]
+version = "0.12"
+
+[dependencies.hmac]
+version = "0.12"
+
+[dependencies.log]
+version = "0.4"
+
+[dependencies.p256]
+version = "0.13"
+features = [
+    "default",
+    "ecdh",
+    "ecdsa",
+]
+
+[dependencies.p384]
+version = "0.13"
+
+[dependencies.pem]
+version = "3"
+optional = true
+
+[dependencies.portable-atomic]
+version = "1.6"
+
+[dependencies.rand]
+version = "0.8"
+
+[dependencies.rand_core]
+version = "0.6"
+
+[dependencies.rcgen]
+version = "0.13"
+
+[dependencies.ring]
+version = "0.17"
+
+[dependencies.rustls]
+version = "0.23.10"
+features = [
+    "std",
+    "ring",
+]
+default-features = false
+
+[dependencies.sec1]
+version = "0.7"
+features = ["std"]
+
+[dependencies.serde]
+version = "1"
+features = ["derive"]
+
+[dependencies.sha1]
+version = "0.10"
+
+[dependencies.sha2]
+version = "0.10"
+
+[dependencies.subtle]
+version = "2"
+
+[dependencies.thiserror]
+version = "1"
+
+[dependencies.tokio]
+version = "1.32.0"
+features = [
+    "fs",
+    "io-util",
+    "io-std",
+    "macros",
+    "net",
+    "parking_lot",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+]
+
+[dependencies.util]
+version = "0.10.0"
+features = ["conn"]
+default-features = false
+package = "webrtc-util"
+
+[dependencies.x25519-dalek]
+version = "2"
+features = ["static_secrets"]
+
+[dependencies.x509-parser]
+version = "0.16"
+
+[dev-dependencies.chrono]
+version = "0.4.28"
+
+[dev-dependencies.clap]
+version = "3"
+
+[dev-dependencies.env_logger]
+version = "0.11.3"
+
+[dev-dependencies.tokio-test]
+version = "0.4"
+
+[features]
+pem = ["dep:pem"]
