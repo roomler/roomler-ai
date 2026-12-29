@@ -128,7 +128,7 @@ impl FrameCadence {
         if interval < self.interval
             && let (Some(next), Some(last)) = (self.next, self.last)
         {
-            self.next = Some(next.min(last + interval));
+            let _ = (next, last); // the pull-in taken out
         }
         self.interval = interval;
     }

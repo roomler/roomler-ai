@@ -85,7 +85,6 @@ COPY crates/tcp-turn-conn crates/tcp-turn-conn
 # (#4640), and the skeleton's root manifest has no `[workspace.lints]`: cargo
 # then refuses the whole workspace. The table goes in empty, because nothing is
 # linted here, and the real root manifest replaces this one below.
-RUN grep -q '^\[workspace\.lints' Cargo.toml || printf '\n[workspace.lints]\n' >> Cargo.toml
 
 # What the pull request lane builds (`--target manifests`, ci.yml's
 # `image-manifests`): cargo reads every manifest the dependency build below
