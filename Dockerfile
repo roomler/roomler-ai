@@ -81,6 +81,11 @@ COPY crates/vendored crates/vendored
 RUN cargo chef cook --no-build --release --recipe-path recipe.json -p roomler-ai-api -p derp-relay --no-default-features \
       --features "roomler-ai-api/profile-${PROFILE}$( [ "$SAAS" = "1" ] && printf ',roomler-ai-api/saas' )"
 COPY crates/tcp-turn-conn crates/tcp-turn-conn
+# That real manifest says `[lints] workspace = true`, as every member's does
+# (#4640), and the skeleton's root manifest has no `[workspace.lints]`: cargo
+# then refuses the whole workspace. The table goes in empty, because nothing is
+# linted here, and the real root manifest replaces this one below.
+RUN grep -q '^\[workspace\.lints' Cargo.toml || printf '\n[workspace.lints]\n' >> Cargo.toml
 RUN cargo build --release -p roomler-ai-api -p derp-relay --no-default-features \
       --features "roomler-ai-api/profile-${PROFILE}$( [ "$SAAS" = "1" ] && printf ',roomler-ai-api/saas' )" \
  && cargo metadata --no-deps --format-version 1 \

@@ -331,7 +331,7 @@ container starts exactly as before.
 | Site | Reason |
 |---|---|
 | `vendor-ffmpeg-windows.yml`'s two apt steps | Dispatch-only. The FR-24 gate hashes the file whole (`release-agent.yml:506-510`), so one byte turns every release-agent run red until `lgpl-source-offer.yml` is re-dispatched |
-| `Dockerfile:29`, `:135` | Debian mirrors inside a buildx build of the server image: a different resolver path |
+| `Dockerfile:29`, `:140` | Debian mirrors inside a buildx build of the server image: a different resolver path |
 | `scripts/install.sh` | Product code on customers' hosts |
 | `install-sh-output-check.sh`, `macos-postinstall-check.sh` | Their containers run `--network none` |
 
