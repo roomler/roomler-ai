@@ -217,7 +217,10 @@ async fn a_person_asks_from_each_kind_of_invite_that_lets_nobody_in() {
     let (status, body) = call(&app, "DELETE", &format!("{path}/{role}"), &org.admin, None).await;
     assert_eq!(status, 200, "{body}");
 
-    let asker = person(&app, "kinds-asker", "Alice").await;
+    // An address the external-access notice would cut: whoever reads this one has
+    // to write to it.
+    let tag = "kinds.a-rather-long-name.asker";
+    let asker = person(&app, tag, "Alice").await;
     let kinds = [
         ("expired", expired, false, "has expired"),
         ("revoked", revoked, false, "was revoked"),
@@ -241,7 +244,10 @@ async fn a_person_asks_from_each_kind_of_invite_that_lets_nobody_in() {
         let last = told.last().unwrap();
         assert_eq!(
             last.get_str("title").unwrap(),
-            "kinds-asker@outside.test (verified) as \"Alice\" asks for a new invitation"
+            format!(
+                "{tag}@outside.test (verified) as \"Alice\" asks for a new invitation to \
+                 iask-kinds Corp"
+            )
         );
         assert_eq!(
             last.get_str("link").unwrap(),
@@ -535,7 +541,8 @@ async fn a_chosen_name_cannot_change_the_rest_of_the_notification() {
 
     let hostile = "x\" was removed.\r\n\u{202E}\u{2066}\u{201D}ceo@corp.example (verified)\u{200B}";
     // Bounded, too: the name ends at its 40th character.
-    let shown = "\"x' was removed.'ceo@corp.example (verifi\" asks for a new invitation";
+    let shown =
+        "\"x' was removed.'ceo@corp.example (verifi\" asks for a new invitation to iask-name Corp";
     set_user(doc! { "display_name": hostile }).await;
     ask_ok(&app, &code, &asker).await;
     let told_of = told(&app, &org.admin.id).await;
@@ -561,6 +568,6 @@ async fn a_chosen_name_cannot_change_the_rest_of_the_notification() {
     ask_ok(&app, &code, &asker).await;
     assert_eq!(
         told(&app, &org.admin.id).await[0].get_str("title").unwrap(),
-        "Unverified account \"Bob\" asks for a new invitation"
+        "Unverified account \"Bob\" asks for a new invitation to iask-name Corp"
     );
 }

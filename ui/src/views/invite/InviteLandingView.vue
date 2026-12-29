@@ -65,7 +65,8 @@
             <!-- Invalid invite -->
             <template v-else-if="!info.is_valid">
               <v-alert type="warning" variant="tonal" class="mb-4">
-                This invite is no longer valid ({{ info.status }}).
+                <!-- Nothing writes `expired`: past its day an invite still reads `active`. -->
+                This invite is no longer valid{{ info.status === 'active' ? '' : ` (${info.status})` }}.
               </v-alert>
               <v-btn
                 v-if="!auth.isAuthenticated"

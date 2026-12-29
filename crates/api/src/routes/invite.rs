@@ -22,7 +22,7 @@ use roomler_ai_services::dao::{
     user::proven_address,
 };
 use roomler_core::{
-    chosen_text::asked_by,
+    chosen_text::asked_by_writable,
     notify::{NotifyParams, PushTo, notify_users},
 };
 
@@ -519,9 +519,10 @@ async fn request_notice(
     };
     people.retain(|id| *id != asker);
 
-    // ⚠️ The list shows the title alone, and the name in it is a stranger's
-    // text: what the server knows comes first, and the name after it, in quotes.
-    let who = asked_by(
+    // ⚠️ The list shows the title alone, so it holds what the reader needs to
+    // answer: the whole address and the org. The name in it is a stranger's text:
+    // what the server knows comes first, and the name after it, in quotes.
+    let who = asked_by_writable(
         proven_address(&user.email, user.is_verified),
         &user.display_name,
     );
@@ -542,7 +543,7 @@ async fn request_notice(
     let params = NotifyParams {
         tenant_id: invite.tenant_id,
         notification_type: NotificationType::Invite,
-        title: format!("{who} asks for a new invitation"),
+        title: format!("{who} asks for a new invitation to {}", tenant.name),
         body: format!(
             "{which} {state_of_it}. Asking gave them no access. If you know them, send a new \
              invitation from the Invites page."

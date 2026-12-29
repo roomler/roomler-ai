@@ -187,6 +187,14 @@ describe('InviteLandingView — asking for a new invitation', () => {
     expect(sessionStorage.getItem('pending_invite_code')).toBe('abc123')
   })
 
+  it('signed out, an invite past its day does not call itself active', async () => {
+    auth.isAuthenticated = false
+    const { find, text } = await open({ ...works, is_valid: false, already_member: undefined, asked: undefined })
+    expect(text()).toContain('This invite is no longer valid.')
+    expect(text()).not.toContain('active')
+    expect(find('Sign in to ask for a new invitation')).toBeDefined()
+  })
+
   it('signed out, an invite that still stands offers what it always did', async () => {
     auth.isAuthenticated = false
     const { ask, find } = await open({ ...works, already_member: undefined, asked: undefined })

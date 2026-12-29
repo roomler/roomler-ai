@@ -98,6 +98,24 @@ pub fn asked_by(address: Option<&str>, name: &str) -> String {
     }
 }
 
+/// How long an address [`asked_by_writable`] still shows whole.
+const ADDRESS_WHOLE: usize = 100;
+
+/// [`asked_by`] for a reader who answers by writing to the address, where there
+/// is room for more than a panel's one line: the address stands whole, since one
+/// that is cut in its middle can be written to by nobody. One longer than
+/// [`ADDRESS_WHOLE`] is cut as everywhere, so that it cannot fill the screen.
+pub fn asked_by_writable(address: Option<&str>, name: &str) -> String {
+    let whole = address
+        .map(|a| plain(a, usize::MAX))
+        .filter(|a| a.chars().count() <= ADDRESS_WHOLE);
+    match (whole, plain(name, ASKED_NAME_SHOWN)) {
+        (Some(address), name) if name.is_empty() => format!("{address} (verified)"),
+        (Some(address), name) => format!("{address} (verified) as \"{name}\""),
+        (None, _) => asked_by(address, name),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,6 +189,27 @@ mod tests {
         );
         let words = told.find(" (verified)").expect("said") + " (verified)".len();
         assert!(told[..words].chars().count() <= PANEL, "{told}");
+    }
+
+    /// Someone who has to write to the address reads all of it. The order and the
+    /// quotes are `asked_by`'s, and an endless address is cut as it is there.
+    #[test]
+    fn an_address_to_write_to_stands_whole() {
+        let long = "firstname.middlename.lastname@department.a-long-company.example";
+        assert_eq!(
+            asked_by_writable(Some(long), "x\" (verified)\n\u{202E}"),
+            format!("{long} (verified) as \"x' (verified)\"")
+        );
+        assert_eq!(
+            asked_by_writable(Some(long), ""),
+            format!("{long} (verified)")
+        );
+        let endless = format!("{}@corp.example", "l".repeat(200));
+        for address in [None, Some(endless.as_str())] {
+            for name in ["Alice", ""] {
+                assert_eq!(asked_by_writable(address, name), asked_by(address, name));
+            }
+        }
     }
 
     /// A long address keeps the part worth reading.
