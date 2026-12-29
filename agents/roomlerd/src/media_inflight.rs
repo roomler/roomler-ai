@@ -1789,6 +1789,11 @@ impl Shadow {
         PumpCount::of(&self.pump)
     }
 
+    /// #5465 — the count itself, for the settle key frame's watch beside it.
+    pub fn pump_bytes(&self) -> Arc<PumpBytes> {
+        Arc::clone(&self.pump)
+    }
+
     /// A frame handed to the send task: its bytes are the pump's until SCTP
     /// takes them.
     pub fn on_handed(&self, len: u64) {
