@@ -1731,7 +1731,8 @@ jobs:
       # step above's build does not carry, and the pty's own tests ride it.
       - name: What a stop of the daemon ends on a Mac (#5457)
         if: matrix.part == 1
-        run: cargo test -p roomlerd --lib --features clipboard,enigo-input,ssh-server -- session_stop pty::
+        run: |
+          cargo test -p roomlerd --lib --features clipboard,enigo-input,ssh-server -- session_stop pty::
 
       # #4054 — a root daemon's own steps of the menu-bar app's start: it opens
       # the app on a one-row Mac alone, and reads the bundle's owner and mode
