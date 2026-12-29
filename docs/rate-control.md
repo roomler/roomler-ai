@@ -950,7 +950,7 @@ flowchart LR
 
 | Question | Answer |
 |---|---|
-| What is timed | One load at a time, by SCTP's acknowledged count (`SettleFit`, `media_settle.rs:138`). It starts with the frame's hand-off, so the send channel, SCTP's 128 KiB pending queue and the wire are all in it. The session's opening key frame is the first load, so the first settle key frame is judged already |
+| What is timed | One load at a time, by SCTP's acknowledged count (`SettleFit`, `media_settle.rs:141`). It starts with the frame's hand-off, so the send channel, SCTP's 128 KiB pending queue and the wire are all in it. The session's opening key frame is the first load, so the first settle key frame is judged already |
 | Why not the send wait | It ends when SCTP takes the last byte in. A key frame of 200 KB on a path that carries 4 Mbit/s reads 0 there |
 | Why not the bytes over the goodput | FR-79's gate rejects the windows that hold such a key frame, so in the worst ones there is no goodput to divide by |
 | What is the path's own | The least acknowledgement delay of the last one to two minutes, and one more for each doubling by which slow start opens the window beyond the largest the association has had. A window that comes back after a loss is not the path's own: each key frame after a loss waits for it. Nor is one that creeps by a packet a round trip, as after the peer's COOKIE ECHO opened the association, where slow start never runs |
@@ -984,7 +984,7 @@ On a link of 100 Mbit/s and 20 ms, how SCTP was opened decides:
 | Opened by | The opening key frame | The next one | Settle key frames of three that went |
 |---|---|---|---|
 | the peer's INIT ACK | 278 ms, the window's opening | 108, 94 and 93 ms | 3 |
-| the peer's COOKIE ECHO, no slow start | 1.20 s | 308 ms, once the 20 s were up | 1 |
+| the peer's COOKIE ECHO, no slow start | 1.20 s | 308 to 325 ms, once the 20 s were up | 1 |
 
 **In a log.** `whether the path carries a settle key frame unnoticed` says each turn: `carries`, the load's
 bytes, what it took over the path's own delay, what a key frame weighs, and for how long none goes
