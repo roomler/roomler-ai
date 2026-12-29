@@ -1415,6 +1415,7 @@ fn is_staging_dir(dir: &std::path::Path) -> bool {
 /// does not follow symlinks (std ≥ 1.58.1); nobody else could have planted one
 /// in a directory only we own (Linux: 0755 and caller-owned; Windows: SYSTEM
 /// is the caller, or the per-user `%TEMP%` already keeps everyone else out).
+/// On Windows it waits [`DISCARD_WAIT`] at most (#5372).
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn discard_staging(installer_path: &std::path::Path) {
     let Some(dir) = installer_path.parent() else {
@@ -1423,6 +1424,9 @@ pub(crate) fn discard_staging(installer_path: &std::path::Path) {
     if !is_staging_dir(dir) {
         return;
     }
+    #[cfg(target_os = "windows")]
+    discard_aside(dir, |dir| std::fs::remove_dir_all(dir));
+    #[cfg(target_os = "linux")]
     match std::fs::remove_dir_all(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1432,6 +1436,77 @@ pub(crate) fn discard_staging(installer_path: &std::path::Path) {
             "update: could not remove the private staging dir"
         ),
     }
+}
+
+/// #5372 — how long [`discard_staging`] waits for its removal. Most take
+/// milliseconds, and the wait is for them: `roomlerd self-update` ends right
+/// after a download it does not use, and no daemon sweeps the temp dir of a
+/// person whose account it does not run as.
+#[cfg(target_os = "windows")]
+const DISCARD_WAIT: Duration = Duration::from_secs(2);
+
+/// [`discard_staging`] of `dir`, a staging dir of ours. A removal that takes
+/// longer than [`DISCARD_WAIT`] goes on without the updater, which looks for the
+/// next update meanwhile.
+#[cfg(target_os = "windows")]
+fn discard_aside(
+    dir: &std::path::Path,
+    remove: impl Fn(&std::path::Path) -> std::io::Result<()> + Send + 'static,
+) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let removed = remove_aside(vec![dir.to_path_buf()], "the private staging dir", remove);
+    if removed.recv_timeout(DISCARD_WAIT) == Err(RecvTimeoutError::Timeout) {
+        tracing::info!(
+            dir = %dir.display(),
+            "update: the private staging dir is not removed yet, and the updater goes on. What \
+             is left of it when this process ends stays until a later start finds it in its temp \
+             dir, more than an hour old"
+        );
+    }
+}
+
+/// #5372 — remove `dirs` with `remove`, one after another, on a thread of its
+/// own. The caller judged them: this thread looks for nothing. The receiver
+/// disconnects once it is through.
+///
+/// Windows can take more than a minute for one folder, so neither a start nor the
+/// updater waits for that thread. A stop does not either, which is why it is none
+/// of the runtime's: it ends with the process, and what it has not removed by then
+/// stays for a later start. So do all of `dirs` where the thread does not start:
+/// they are never removed on the caller's own.
+#[cfg(target_os = "windows")]
+fn remove_aside(
+    dirs: Vec<PathBuf>,
+    what: &'static str,
+    remove: impl Fn(&std::path::Path) -> std::io::Result<()> + Send + 'static,
+) -> std::sync::mpsc::Receiver<()> {
+    let (through, removed) = std::sync::mpsc::channel();
+    let started = std::thread::Builder::new()
+        .name("old-downloads".into())
+        .spawn(move || {
+            let _through: std::sync::mpsc::Sender<()> = through;
+            for dir in dirs {
+                let began = std::time::Instant::now();
+                let done = remove(&dir);
+                let took_ms = began.elapsed().as_millis() as u64;
+                match done {
+                    Ok(()) => {
+                        tracing::info!(dir = %dir.display(), took_ms, "update: removed {what}");
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        dir = %dir.display(),
+                        took_ms,
+                        "update: could not remove {what}"
+                    ),
+                }
+            }
+        });
+    if let Err(e) = started {
+        tracing::warn!(error = %e, "update: no thread to remove {what}, so it stays");
+    }
+    removed
 }
 
 /// How old an abandoned Windows staging directory must be before
@@ -1474,12 +1549,38 @@ fn is_stale(age: Duration) -> bool {
 /// directory younger than the gate is left for a later start to reconsider
 /// rather than risk deleting what that watcher is still using.
 ///
+/// ⚠️ #5372 — the start waits for no removal ([`remove_aside`]), but the list is
+/// made and judged here, before that thread exists. On the thread it could hold a
+/// directory this process made meanwhile, which a sleep or a step of the clock
+/// makes older than the gate while its download is in use.
+///
 /// Best-effort: nothing to sweep is the normal case on every start, and a
 /// removal failure — most likely a file a surviving watcher still holds open
 /// — is logged and skipped, never fatal, exactly like Linux's
 /// [`discard_staging`].
 #[cfg(target_os = "windows")]
 pub fn sweep_stale_update_staging_at_start() {
+    sweep_with(|dir| std::fs::remove_dir_all(dir));
+}
+
+/// [`sweep_stale_update_staging_at_start`], with what removes a folder handed in.
+#[cfg(target_os = "windows")]
+fn sweep_with(remove: impl Fn(&std::path::Path) -> std::io::Result<()> + Send + 'static) {
+    let stale = stale_staging_dirs();
+    if stale.is_empty() {
+        return;
+    }
+    tracing::info!(
+        count = stale.len(),
+        "update: removing the staging dirs left by prior updates, beside the start"
+    );
+    remove_aside(stale, "a staging dir left by a prior update", remove);
+}
+
+/// The staging dirs the sweep removes: ours, and older than the gate.
+#[cfg(target_os = "windows")]
+fn stale_staging_dirs() -> Vec<PathBuf> {
+    let mut stale = Vec::new();
     let base = std::env::temp_dir();
     let entries = match std::fs::read_dir(&base) {
         Ok(e) => e,
@@ -1489,7 +1590,7 @@ pub fn sweep_stale_update_staging_at_start() {
                 dir = %base.display(),
                 "update: could not list the temp dir for the staging sweep"
             );
-            return;
+            return stale;
         }
     };
     for entry in entries.flatten() {
@@ -1507,18 +1608,9 @@ pub fn sweep_stale_update_staging_at_start() {
         if !age.is_some_and(is_stale) {
             continue;
         }
-        match std::fs::remove_dir_all(&dir) {
-            Ok(()) => tracing::info!(
-                dir = %dir.display(),
-                "update: removed a staging dir left by a prior update"
-            ),
-            Err(e) => tracing::warn!(
-                error = %e,
-                dir = %dir.display(),
-                "update: could not remove a stale staging dir"
-            ),
-        }
+        stale.push(dir);
     }
+    stale
 }
 
 /// Discard a staged download that will not be installed (a failed verification,
@@ -3827,6 +3919,12 @@ fn spawn_watcher(
     crate::post_install::missing_service::hand_over(&mut cmd, service_before);
     #[cfg(not(target_os = "windows"))]
     let _ = service_before;
+    // #5362 — and which process this is. Only a copy of this very program is told:
+    // the installed file can be another release's by now, which would not know it.
+    #[cfg(target_os = "windows")]
+    if staged {
+        crate::post_install::starter::hand_over(&mut cmd);
+    }
     // ...and it keeps nothing else of ours either.
     #[cfg(unix)]
     tunnel_core::child::inherit_only_stdio(&mut cmd);
@@ -8906,7 +9004,7 @@ mod tests {
         let installer = ours.join("roomlerd-0.4.0-x86_64-pc-windows-msvc.msi");
         std::fs::write(&installer, b"x").expect("write installer");
         discard_staging(&installer);
-        assert!(!ours.exists(), "our own staging dir is removed");
+        assert!(is_gone(&ours), "our own staging dir is removed");
 
         let not_ours = tempfile::Builder::new()
             .prefix("not-ours.")
@@ -8934,22 +9032,142 @@ mod tests {
     /// the sweep must leave it alone (this is the regression test for the
     /// hazard [`sweep_stale_update_staging_at_start`]'s doc comment names:
     /// never race a directory that could still be in use). A non-staging
-    /// sibling is untouched regardless of age.
+    /// sibling is untouched regardless of age. An old one of ours goes.
     #[cfg(target_os = "windows")]
     #[test]
     fn sweep_leaves_a_fresh_staging_dir_alone() {
+        let _alone = OLD_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+        let old = old_staging_dir();
         let ours = stage_dir().expect("stage_dir");
         let sibling = tempfile::Builder::new()
             .prefix("not-ours.")
             .tempdir_in(std::env::temp_dir())
             .expect("sibling dir");
+        make_two_hours_old(sibling.path());
+        let stale = stale_staging_dirs();
+        assert!(stale.contains(&old), "an old one of ours is on the list");
+        assert!(!stale.contains(&ours), "a fresh one is not");
+        assert!(!stale.iter().any(|dir| dir == sibling.path()), "not ours");
         sweep_stale_update_staging_at_start();
+        assert!(is_gone(&old), "an old staging dir is removed");
         assert!(ours.exists(), "a fresh staging dir survives the sweep");
         assert!(
             sibling.path().exists(),
             "a non-staging sibling is never touched"
         );
         let _ = std::fs::remove_dir_all(&ours);
+    }
+
+    /// One test at a time has old staging dirs: a sweep removes every one there is.
+    #[cfg(target_os = "windows")]
+    static OLD_DIRS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A staging dir with a download in it, made two hours ago.
+    #[cfg(target_os = "windows")]
+    fn old_staging_dir() -> PathBuf {
+        let dir = stage_dir().expect("stage_dir");
+        std::fs::write(dir.join("pkg.msi"), b"no package").expect("write the installer");
+        make_two_hours_old(&dir);
+        dir
+    }
+
+    #[cfg(target_os = "windows")]
+    fn make_two_hours_old(dir: &std::path::Path) {
+        use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+        };
+        let made = std::time::SystemTime::now() - STALE_STAGING_DIR_AGE * 2;
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+            .and_then(|dir| dir.set_times(std::fs::FileTimes::new().set_created(made)))
+            .expect("set the time it was made");
+    }
+
+    /// Whether `dir` goes: its removal runs on a thread of its own.
+    #[cfg(target_os = "windows")]
+    fn is_gone(dir: &std::path::Path) -> bool {
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while dir.exists() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        !dir.exists()
+    }
+
+    /// #5372 — a removal that ends only once the sender is dropped, and what it was
+    /// asked to remove.
+    #[cfg(target_os = "windows")]
+    fn a_removal_that_does_not_end() -> (
+        impl Fn(&std::path::Path) -> std::io::Result<()> + Send + 'static,
+        std::sync::mpsc::Receiver<PathBuf>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (ask, asked) = std::sync::mpsc::channel();
+        let (let_go, until) = std::sync::mpsc::channel::<()>();
+        let remove = move |dir: &std::path::Path| {
+            let _ = ask.send(dir.to_path_buf());
+            let _ = until.recv();
+            Ok(())
+        };
+        (remove, asked, let_go)
+    }
+
+    /// #5372 — a start goes on while an old download folder is being removed,
+    /// however long that takes. A folder made after it is never removed with them,
+    /// not even one that the clock makes look old.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_start_goes_on_while_an_old_download_folder_is_removed() {
+        let _alone = OLD_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+        let old = old_staging_dir();
+        let (remove, asked, let_go) = a_removal_that_does_not_end();
+        assert!(
+            within(AT_ONCE, move || sweep_with(remove)).is_some(),
+            "the start waited for the removal"
+        );
+        let first = asked.recv_timeout(AT_ONCE).expect("a removal has begun");
+        let new = old_staging_dir();
+        drop(let_go);
+        let all: Vec<PathBuf> = std::iter::once(first).chain(asked).collect();
+        assert!(all.contains(&old), "{all:?}");
+        assert!(!all.contains(&new), "a new download's folder: {all:?}");
+        for dir in [old, new] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// #5372 — nor does the updater wait for the folder of a download it does not
+    /// use, and the log says that it stays. A quick removal is over when it goes on.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_updater_goes_on_while_an_unused_download_is_removed() {
+        let dir = stage_dir().expect("stage_dir");
+        let (remove, asked, let_go) = a_removal_that_does_not_end();
+        let (log, unused) = (roomler_log_capture::Captured::default(), dir.clone());
+        let to = roomler_log_capture::fmt(log.clone()).finish();
+        let went_on = within(DISCARD_WAIT + AT_ONCE, move || {
+            roomler_log_capture::with_default(to, || discard_aside(&unused, remove));
+        });
+        assert!(went_on.is_some(), "the updater waited for the removal");
+        assert_eq!(asked.try_recv().as_ref(), Ok(&dir));
+        let said = log.text();
+        assert!(
+            said.contains("not removed yet, and the updater goes on"),
+            "{said}"
+        );
+        assert!(said.contains("until a later start"), "{said}");
+        drop(let_go);
+
+        let (over, quick) = std::sync::mpsc::channel();
+        discard_aside(&dir, move |dir| {
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = over.send(());
+            std::fs::remove_dir_all(dir)
+        });
+        assert_eq!(quick.try_recv(), Ok(()), "the updater did not wait");
+        assert!(is_gone(&dir));
     }
 
     // ── FR-96 security review (#2055): the run-spacing gate ──────────
@@ -11975,7 +12193,7 @@ mod tests {
             assert!(e.is::<NotBegun>(), "{kind:?}: {e:#}");
             assert!(no_wait::comes_from_held(&e), "{kind:?}: {e:#}");
             assert!(format!("{e:#}").contains(used), "{e:#}");
-            assert!(!installer.exists(), "{kind:?}: the download was left");
+            assert!(is_gone(&installer), "{kind:?}: the download was left");
             // Put off, it is no failed update, and nobody is called to look.
             assert_eq!(failed_spawn_words("0.4.1", "agent-v0.4.999", &e), None);
 

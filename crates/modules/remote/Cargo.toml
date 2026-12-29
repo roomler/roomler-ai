@@ -37,3 +37,6 @@ tracing.workspace = true
 [dev-dependencies]
 # #3840 — the relay's unit tests build a `BusError::Redis`.
 redis.workspace = true
+
+[lints]
+workspace = true

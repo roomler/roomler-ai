@@ -78,8 +78,9 @@ fresh one. Anything pinned to the old address needs updating.
 
 ### 5 · Did an update go wrong?
 
-The daemon rolls back a version that crash-loops. If the machine reports a
-crash-loop warning:
+After three crashes within 10 minutes, a Linux or macOS device goes back to the
+last version that ran well there. A Windows device stays on the version it has
+and takes the next release as usual. If the machine reports a crash-loop warning:
 
 ```bash
 roomler status      # what version is actually running?

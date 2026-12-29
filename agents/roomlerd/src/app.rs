@@ -109,9 +109,9 @@ enum Command {
         /// perMachine + SystemContext hosts so the LocalSystem worker
         /// can load its config pre-logon. Windows-only; requires an
         /// elevated (Administrator) terminal — a non-elevated enroll
-        /// cannot write `%PROGRAMDATA%` and will fail loudly rather
-        /// than silently falling back to a path the SC worker can't
-        /// read. The installer wizard's `permachine-system-context`
+        /// cannot write `%PROGRAMDATA%` and is refused before its token
+        /// is sent, rather than silently falling back to a path the SC
+        /// worker can't read. The installer wizard's `permachine-system-context`
         /// flavour passes this automatically.
         #[arg(long)]
         machine_global: bool,
@@ -764,6 +764,11 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// (internal) Delete what an older per-user package left in a folder
+    /// chosen by hand, and take that folder out of the account's PATH
+    /// (#5330). The per-user MSI's last step, once the install is committed.
+    #[command(hide = true, name = "clean-old-folder")]
+    CleanOldFolder,
     // RETIRED-NAME-ANCHOR: names the OLD MSI product this sweep exists to remove.
     // docs/fr/FR-21
     /// Uninstall older roomler-agent MSI versions left behind on this
@@ -776,6 +781,10 @@ enum Command {
     ///
     /// perMachine uninstall needs elevation — run from an admin shell.
     /// Start with `--dry-run` to see exactly what would be removed.
+    ///
+    /// perUser: run it on the computer itself or with `roomler exec`, not over
+    /// `roomler ssh`, whose command ends with the daemon that a removal stops.
+    /// If it was cut short, run `roomlerd service install`.
     #[command(name = "sweep-old-versions")]
     SweepOldVersions {
         /// List each installed product and what WOULD happen to it; remove nothing.
@@ -956,6 +965,15 @@ enum Command {
         /// the very event that kills this process. FR-67 (#1267).
         #[arg(long)]
         installer_already_exited: bool,
+        /// #5362 — the process that started this watcher (Windows), which
+        /// ends only after the installer has begun. Absent = the watcher
+        /// waits for no such process.
+        #[arg(long, requires = "starter_created")]
+        starter_pid: Option<u32>,
+        /// When that process was created: its number alone can be another
+        /// one's by the time the watcher looks.
+        #[arg(long, requires = "starter_pid")]
+        starter_created: Option<u64>,
     },
 }
 
@@ -1802,6 +1820,7 @@ fn is_per_user_step(command: &Command) -> bool {
         Command::CleanupLegacyInstall { target_flavour, .. } => {
             TargetFlavour::parse(target_flavour) == Some(TargetFlavour::PerUser)
         }
+        Command::CleanOldFolder => true,
         _ => false,
     }
 }
@@ -2017,7 +2036,7 @@ async fn daemon_main() -> Result<()> {
             requested = "per-monitor-v2",
             set_succeeded = dpi_outcome.set,
             actual = dpi_outcome.actual.as_str(),
-            "DPI awareness configured at process start (rc.41 diagnostic — surfaces residual the field-test host mouse-misposition cause)"
+            "DPI awareness configured at process start (rc.41 diagnostic - surfaces residual the field-test host mouse-misposition cause)"
         );
         // rc.92 — surface the timer-resolution request so the field log
         // confirms 1 ms is in force. If `active=false` the OS refused the
@@ -2570,6 +2589,11 @@ async fn daemon_main() -> Result<()> {
             target_flavour,
             dry_run,
         } => cleanup_legacy_install_cmd(&target_flavour, dry_run),
+        Command::CleanOldFolder => {
+            #[cfg(target_os = "windows")]
+            logging::answer(roomlerd::old_folder::run());
+            Ok(())
+        }
         Command::SweepOldVersions { dry_run, flavour } => {
             sweep_old_versions_cmd(dry_run, flavour.as_deref())
         }
@@ -2605,13 +2629,19 @@ async fn daemon_main() -> Result<()> {
             expected_version,
             origin_exe,
             installer_already_exited,
+            starter_pid,
+            starter_created,
         } => {
+            let starter = starter_pid
+                .zip(starter_created)
+                .map(|(pid, created)| post_install::starter::Starter { pid, created });
             post_install_watch_cmd(
                 installer_pid,
                 installer_path,
                 expected_version,
                 origin_exe,
                 installer_already_exited,
+                starter,
             )
             .await
         }
@@ -2778,7 +2808,9 @@ fn sweep_old_versions_cmd(dry_run: bool, flavour: Option<&str>) -> Result<()> {
         None => None,
     };
     let report = roomlerd::version_sweep::run_sweep(dry_run, flavour_override)?;
-    println!("{}", report.text());
+    // The removal of an older per-user version stops the daemon, and with it whoever
+    // reads this under `roomler exec` (#5348).
+    roomlerd::logging::say_on_stdout(format_args!("{}", report.text()));
     if !report.errors.is_empty() {
         for e in &report.errors {
             tracing::warn!(error = %e, "sweep-old-versions: partial failure");
@@ -2969,6 +3001,7 @@ async fn post_install_watch_cmd(
     expected_version: String,
     origin_exe: Option<PathBuf>,
     already_exited: bool,
+    starter: Option<post_install::starter::Starter>,
 ) -> Result<()> {
     tracing::info!(
         installer_pid,
@@ -2976,6 +3009,7 @@ async fn post_install_watch_cmd(
         expected = %expected_version,
         origin = ?origin_exe,
         already_exited,
+        ?starter,
         "post-install watcher started"
     );
     // `watch` is blocking — spin a blocking task so we don't hold
@@ -2987,6 +3021,7 @@ async fn post_install_watch_cmd(
             expected_version,
             origin_exe,
             already_exited,
+            starter,
         )
     })
     .await
@@ -3147,6 +3182,11 @@ struct EnrollOptions<'a> {
     install_scope: Option<&'a str>,
 }
 
+/// What a person does whose `enroll --machine-global` may not write there.
+const MACHINE_CONFIG_ADVICE: &str = "Writing the machine-global config requires an elevated \
+    (Administrator) terminal. Re-run this command from an elevated prompt — do not retry \
+    without --machine-global, that would write a config the SystemContext service cannot read.";
+
 async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
     let EnrollOptions {
         server,
@@ -3187,6 +3227,12 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
     } else {
         config_path.to_path_buf()
     };
+
+    // #5354 — asked before the pairing and before the token is sent.
+    #[cfg(target_os = "windows")]
+    if machine_global {
+        enroll_rights::ask(&target_path, &token)?;
+    }
 
     // FR-129 A4 — `--pair` waits, minutes if need be, for a person in a
     // browser, so the pairing runs HERE: after the refusals above (the
@@ -3367,10 +3413,10 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
     }
 
     // rc.52: a machine-global write needs admin (%PROGRAMDATA% +, on
-    // the installer path, an ACL-restricted parent dir). On a
-    // non-elevated shell `config::save` fails with ACCESS_DENIED —
-    // surface an actionable error rather than letting the operator
-    // think they enrolled. We must NOT fall back to %APPDATA%: a
+    // the installer path, an ACL-restricted parent dir). That was
+    // asked before the token was sent (`enroll_rights`); a save that is
+    // refused all the same surfaces an actionable error rather than
+    // letting the operator think they enrolled. We must NOT fall back to %APPDATA%: a
     // SystemContext worker would never find the config there and
     // would crash-loop pre-logon (rc.51 Finding 3).
     // `--overlay`: set BEFORE the save, so the first start already has it.
@@ -3440,12 +3486,7 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
         }
         .map_err(|e| {
             if machine_global {
-                anyhow::anyhow!(
-                    "{e}\n\nWriting the machine-global config requires an elevated \
-                     (Administrator) terminal. Re-run this command from an elevated \
-                     prompt — do not retry without --machine-global, that would write \
-                     a config the SystemContext service cannot read."
-                )
+                anyhow::anyhow!("{e}\n\n{MACHINE_CONFIG_ADVICE}")
             } else {
                 anyhow::anyhow!(e).context("saving config")
             }
@@ -8574,6 +8615,56 @@ mod tests {
 
     use clap::Parser;
 
+    /// #5362 — the watcher's two arguments that say who started it come together, and
+    /// what the updater hands over is what the watcher reads. Without them it knows
+    /// of nobody to wait for.
+    #[test]
+    fn the_post_install_watcher_is_told_who_started_it() {
+        type Told = (Option<u32>, Option<u64>);
+        let told = |more: &[&str]| -> Result<Told, clap::Error> {
+            let watch = [
+                "roomlerd",
+                "post-install-watch",
+                "--installer-pid",
+                "1",
+                "--installer-path",
+                "no-package.msi",
+                "--expected-version",
+                "agent-v0.4.999",
+            ];
+            match Cli::try_parse_from(watch.iter().chain(more))?.command {
+                Some(Command::PostInstallWatch {
+                    starter_pid,
+                    starter_created,
+                    ..
+                }) => Ok((starter_pid, starter_created)),
+                other => panic!("expected PostInstallWatch, got {other:?}"),
+            }
+        };
+        assert_eq!(told(&[]).unwrap(), (None, None));
+        let both = [
+            "--starter-pid",
+            "4711",
+            "--starter-created",
+            "134000000000000000",
+        ];
+        assert_eq!(
+            told(&both).unwrap(),
+            (Some(4711), Some(134_000_000_000_000_000))
+        );
+        assert!(told(&both[..2]).is_err() && told(&both[2..]).is_err());
+
+        #[cfg(target_os = "windows")]
+        {
+            let mut cmd = std::process::Command::new("roomlerd-watch.exe");
+            post_install::starter::hand_over(&mut cmd);
+            let args: Vec<&str> = cmd.get_args().filter_map(|arg| arg.to_str()).collect();
+            let (pid, created) = told(&args).unwrap();
+            assert_eq!(pid, Some(std::process::id()));
+            assert!(created.is_some());
+        }
+    }
+
     #[test]
     fn parses_enable_system_context_default() {
         let cli = Cli::try_parse_from(["roomlerd", "enable-system-context"]).unwrap();
@@ -9131,7 +9222,10 @@ mod tests {
         );
         // Spooled ahead of RemoveExistingProducts with no flush, those two fail every
         // upgrade with Error 2613. Measured on signed candidates; ICE63 only warns.
-        assert!(wxs.contains("<InstallExecute After='AutostartBackOnRollback' />"));
+        // #5348: only in an update.
+        assert!(wxs.contains(
+            "<InstallExecute After='AutostartBackOnRollback'>WIX_UPGRADE_DETECTED</InstallExecute>"
+        ));
         assert!(wxs.contains("Schedule='afterInstallExecute'"));
     }
 
@@ -10631,6 +10725,10 @@ mod adopt_line;
 
 /// #4157 — what a `run` does with its config before it takes the lock.
 mod config_at_start;
+
+/// #5354 — `enroll --machine-global` asks for its rights before it sends anything.
+#[cfg(target_os = "windows")]
+mod enroll_rights;
 
 /// #4370 — `org set-primary` through the command's own arm, on a config file.
 #[cfg(test)]

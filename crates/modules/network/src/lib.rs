@@ -19,6 +19,13 @@
 //! the host's and reach the engine through `AppState::network()`; that is
 //! why the host links this crate unconditionally until P7b, when they move
 //! and `network` becomes a feature.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unchecked_time_subtraction,
+        reason = "tests take times apart and back-date on purpose (#4640)"
+    )
+)]
 
 use std::sync::Arc;
 

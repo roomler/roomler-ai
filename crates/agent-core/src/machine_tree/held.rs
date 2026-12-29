@@ -100,6 +100,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO_EX, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_NAME_NORMALIZED,
@@ -216,6 +217,19 @@ impl Seal {
             });
         }
         aces
+    }
+
+    /// #5354 — whether a folder with this seal lets this thread make files and
+    /// folders in it. Asked of the seal (`AccessCheck`), by the token this
+    /// thread acts with, so nothing is opened or made: a group that is in the
+    /// token for denials alone, as Administrators is in an administrator's
+    /// limited one, lets nobody in.
+    pub fn lets_us_write(self) -> std::io::Result<bool> {
+        /// `FILE_ADD_FILE` and `FILE_ADD_SUBDIRECTORY`.
+        const MAKE: u32 = 0x2 | APPEND;
+        let aces = self.aces(OBJECT_INHERIT | CONTAINER_INHERIT);
+        let folder = win::descriptor_of(ADMINISTRATORS, true, &aces)?;
+        grants(&folder, FOLDER | MAKE, true)
     }
 
     /// The seal as SDDL, with Administrators as the owner when `owner`.
@@ -350,9 +364,21 @@ pub struct HeldEntry {
     pub is_dir: bool,
     /// A junction or a symbolic link (any reparse point).
     pub is_link: bool,
+    /// Its content is on this disk ([`content_is_here`]).
+    pub is_here: bool,
     pub len: u64,
     /// The last write, in seconds since the Unix epoch.
     pub modified_unix: i64,
+}
+
+/// #5330 — is the content of a file with these attributes on this disk? Windows
+/// fetches that of a cloud client's file, or an archive's, for whoever opens or
+/// reads it.
+fn content_is_here(attributes: u32) -> bool {
+    const ELSEWHERE: u32 = FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    attributes & ELSEWHERE == 0
 }
 
 /// What [`HeldPath::remove_tree`] did.
@@ -751,6 +777,11 @@ impl HeldPath {
     /// This folder's final path, as checked.
     pub fn path(&self) -> &Path {
         &self.folder.path
+    }
+
+    /// The folder's own number on its volume, whatever name led to it.
+    pub fn id(&self) -> Result<FileId, Refusal> {
+        id_of(&self.folder.entry.file).map_err(|e| self.refuse(Why::Io(e)))
     }
 
     /// The leaf was there, SYSTEM's or Administrators', and this walk sealed
@@ -1798,6 +1829,17 @@ fn restore_on_this_thread() -> std::io::Result<()> {
 /// kind is an `Err`, which a start's check refuses first (`verdict`).
 pub(super) fn the_look_may_open(sd: &Sd) -> std::io::Result<bool> {
     const ASKED: u32 = FOLDER & !READ_ATTRIBUTES;
+    let Some(aces) = &sd.dacl else {
+        return Ok(true);
+    };
+    let descriptor = win::descriptor_of(&sd.owner, sd.protected, aces)?;
+    grants(&descriptor, ASKED, false)
+}
+
+/// Whether an entry with this `descriptor` grants all of `asked` to this
+/// process's own token or, `as_the_thread`, to the token this thread acts with.
+fn grants(descriptor: &win::Descriptor, asked: u32, as_the_thread: bool) -> std::io::Result<bool> {
+    const ERROR_NO_TOKEN: i32 = 1008;
     // The file rights each generic right stands for.
     const FILE_MAPPING: GENERIC_MAPPING = GENERIC_MAPPING {
         GenericRead: 0x0012_0089,
@@ -1805,27 +1847,33 @@ pub(super) fn the_look_may_open(sd: &Sd) -> std::io::Result<bool> {
         GenericExecute: 0x0012_00a0,
         GenericAll: 0x001f_01ff,
     };
-    let Some(aces) = &sd.dacl else {
-        return Ok(true);
-    };
-    let descriptor = win::descriptor_of(&sd.owner, sd.protected, aces)?;
-    let mut process: HANDLE = std::ptr::null_mut();
-    // SAFETY: this process's pseudo-handle; `process` is written on success
-    // and closed below.
-    if unsafe { OpenProcessToken(CURRENT_PROCESS, TOKEN_DUPLICATE | TOKEN_QUERY, &mut process) }
-        == 0
-    {
+    const ASKS: TOKEN_ACCESS_MASK = TOKEN_DUPLICATE | TOKEN_QUERY;
+    let mut own: HANDLE = std::ptr::null_mut();
+    let mut opened = 0;
+    if as_the_thread {
+        // SAFETY: this thread's pseudo-handle; `own` is written on success and
+        // closed below.
+        opened = unsafe { OpenThreadToken(CURRENT_THREAD, ASKS, 1, &mut own) };
+        let error = std::io::Error::last_os_error();
+        if opened == 0 && error.raw_os_error() != Some(ERROR_NO_TOKEN) {
+            return Err(error);
+        }
+    }
+    // A thread that acts as nobody else has no token of its own.
+    // SAFETY: this process's pseudo-handle; `own` is written on success and
+    // closed below.
+    if opened == 0 && unsafe { OpenProcessToken(CURRENT_PROCESS, ASKS, &mut own) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
     let mut token: HANDLE = std::ptr::null_mut();
-    // SAFETY: the process token, opened for TOKEN_DUPLICATE; `token`, an
-    // impersonation token at the identification level, as the check needs
-    // one, is written on success and closed below.
-    let duplicated = unsafe { DuplicateToken(process, SecurityIdentification, &mut token) };
+    // SAFETY: a token opened for TOKEN_DUPLICATE; `token`, an impersonation
+    // token at the identification level, as the check needs one, is written on
+    // success and closed below.
+    let duplicated = unsafe { DuplicateToken(own, SecurityIdentification, &mut token) };
     // Read before CloseHandle, which may set it again.
     let error = std::io::Error::last_os_error();
-    // SAFETY: the handle OpenProcessToken gave, closed once.
-    unsafe { CloseHandle(process) };
+    // SAFETY: the handle one of the two opens gave, closed once.
+    unsafe { CloseHandle(own) };
     if duplicated == 0 {
         return Err(error);
     }
@@ -1841,7 +1889,7 @@ pub(super) fn the_look_may_open(sd: &Sd) -> std::io::Result<bool> {
         AccessCheck(
             descriptor.0,
             token,
-            ASKED,
+            asked,
             &FILE_MAPPING,
             privileges.as_mut_ptr().cast::<PRIVILEGE_SET>(),
             &mut length,
@@ -1855,7 +1903,7 @@ pub(super) fn the_look_may_open(sd: &Sd) -> std::io::Result<bool> {
     if checked == 0 {
         return Err(error);
     }
-    Ok(status != 0 && granted & ASKED == ASKED)
+    Ok(status != 0 && granted & asked == asked)
 }
 
 #[cfg(test)]
@@ -2289,6 +2337,7 @@ fn list(dir: &File) -> std::io::Result<Vec<HeldEntry>> {
                     id: FileId(entry.FileId.Identifier),
                     is_dir: entry.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
                     is_link: entry.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+                    is_here: content_is_here(entry.FileAttributes),
                     len: entry.EndOfFile.max(0) as u64,
                     modified_unix: (entry.LastWriteTime - WINDOWS_TO_UNIX_100NS) / 10_000_000,
                 });

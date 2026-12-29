@@ -725,7 +725,7 @@ pub fn stop_system() -> Result<String> {
 #[cfg(target_os = "windows")]
 pub(crate) mod user_task;
 #[cfg(target_os = "windows")]
-pub(crate) use windows::Schtasks;
+pub(crate) use windows::{Schtasks, autostart_runs};
 
 #[cfg(target_os = "windows")]
 pub(crate) mod windows {
@@ -771,16 +771,7 @@ pub(crate) mod windows {
         /// one. A query this process is refused, a document that does not
         /// parse and a name the system cannot resolve are `None`: not its own.
         fn principal(&self, name: &str) -> Option<String> {
-            let out = schtasks(&["/Query", "/TN", name, "/XML"]).ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let user = user_task::principal_user_id(&user_task::console_text(&out.stdout))?;
-            if user_task::is_sid(&user) {
-                Some(user)
-            } else {
-                account_sid(&user)
-            }
+            principal_of(name).ok().flatten()
         }
 
         fn names(&self) -> Option<Vec<String>> {
@@ -806,6 +797,50 @@ pub(crate) mod windows {
         fn may_replace(&self, name: &str) -> Option<bool> {
             task_file_may_be_replaced(name)
         }
+    }
+
+    /// [`Schtasks`]' `principal`. An error: `schtasks` was not run, so the question
+    /// was not asked.
+    fn principal_of(name: &str) -> std::io::Result<Option<String>> {
+        let out = schtasks(&["/Query", "/TN", name, "/XML"])?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let user = user_task::principal_user_id(&user_task::console_text(&out.stdout));
+        Ok(user.and_then(|user| {
+            if user_task::is_sid(&user) {
+                Some(user)
+            } else {
+                account_sid(&user)
+            }
+        }))
+    }
+
+    /// #5330 — the programs this account's autostart task runs, from the task's
+    /// own file under `System32\Tasks`: that is UTF-16, while `schtasks` writes
+    /// a definition in the console's code page, which has no letters for many a
+    /// folder's name. `Ok` and empty: the account has no such task.
+    pub(crate) fn autostart_runs() -> Result<Vec<String>> {
+        let account = own_account()?;
+        let Some(name) = user_task::own_autostart(&Schtasks, &account) else {
+            user_task::none_is_own(principal_of, &account)?;
+            return Ok(Vec::new());
+        };
+        task_runs(&name)
+    }
+
+    /// The programs the task `name` runs, from its own file ([`autostart_runs`]).
+    fn task_runs(name: &str) -> Result<Vec<String>> {
+        use roomler_node_core::no_wait::{self, Deadline};
+        let file = crate::appdirs::system32_tool(&format!(r"Tasks\{name}"));
+        let xml = no_wait::read(&file, Deadline::for_a_start())
+            .context("reading the task's definition")?;
+        let commands = user_task::commands(&user_task::console_text(&xml));
+        anyhow::ensure!(
+            !commands.is_empty(),
+            "the task's definition names no program"
+        );
+        Ok(commands)
     }
 
     /// FR-150 P1a — may this account, from a medium token, replace and delete
@@ -888,14 +923,20 @@ pub(crate) mod windows {
         if !own_descriptor {
             return (xml, None);
         }
-        let descriptor = task_descriptor(account);
-        let start = (!start_soon.is_empty()).then(|| {
-            with_descriptor(
-                &render_start_task_xml(&user_task::start_task(account), command, account, now),
-                &descriptor,
-            )
-        });
-        (with_descriptor(&xml, &descriptor), start)
+        let start = (!start_soon.is_empty()).then(|| start_definition(command, account, now));
+        (with_descriptor(&xml, &task_descriptor(account)), start)
+    }
+
+    /// The definition of `account`'s start task, which has `command` start the daemon.
+    fn start_definition(
+        command: &str,
+        account: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> String {
+        with_descriptor(
+            &render_start_task_xml(&user_task::start_task(account), command, account, now),
+            &task_descriptor(account),
+        )
     }
 
     /// The accounts Windows keeps for its services: LocalSystem, LocalService and
@@ -1096,17 +1137,53 @@ pub(crate) mod windows {
     /// person's log, which records each step since P1a, would read every
     /// healthy update as a failed one (#4128's C10). The MSI ignores this
     /// step's exit code either way.
+    ///
+    /// #5330 — an update that fails after this step brings back the old version's
+    /// files, and the MSI's rollback steps bring back its task and its daemon, but
+    /// only in the default folder: Windows Installer has no record of another. For a
+    /// version elsewhere the start is left here, ahead of the stop
+    /// ([`user_task::keep_a_start`]), on a device with a config. The update that
+    /// goes through deletes it when it registers the task. `ROOMLERD_TASK_SD=0`
+    /// leaves none, as a registration then neither makes a start task nor deletes
+    /// one. A start that could not be left does not keep the update from its stop.
     pub fn stop_for_upgrade(config_path: &Path) -> Result<String> {
         use crate::win_service::stop_event::{user_stop_event_held, user_stop_event_name};
         let name = user_stop_event_name(&crate::instance_lock::instance_id(config_path));
-        if user_task::nothing_to_stop(&Schtasks, &own_account()?, user_stop_event_held(&name)) {
+        let account = own_account()?;
+        if user_task::nothing_to_stop(&Schtasks, &account, user_stop_event_held(&name)) {
             return Ok(
                 "No daemon for this config holds a stop event this process can see, and this \
                  account has no task to end: nothing to stop before the upgrade."
                     .into(),
             );
         }
+        if config_path.exists() && own_descriptor_wanted() {
+            match keep_a_start(&account) {
+                Ok(Some(program)) => tracing::info!(
+                    task = %user_task::start_task(&account),
+                    program = %program,
+                    "the older version is in a folder of its own: if this update fails, the start \
+                     task starts its daemon again"
+                ),
+                Ok(None) => {}
+                Err(e) => tracing::warn!(
+                    error = %format!("{e:#}"),
+                    "no start could be left for the older version: if this update fails, its \
+                     daemon is down until the next sign-in or `roomlerd service start`"
+                ),
+            }
+        }
         stop(config_path)
+    }
+
+    /// [`user_task::keep_a_start`] for this process's account and folder.
+    fn keep_a_start(account: &str) -> Result<Option<String>> {
+        let exe = std::env::current_exe().context("locating current exe")?;
+        let own = exe.parent().context("this program is in no folder")?;
+        let now = chrono::Utc::now();
+        user_task::keep_a_start(&mut Schtasks, account, own, task_runs, |program| {
+            start_definition(program, account, now)
+        })
     }
 
     /// The Terminal Services session this process runs in. 0 is the services
@@ -1446,7 +1523,8 @@ pub(crate) mod windows {
     const START_TASK_LIFETIME_SECS: i64 = 3600;
 
     /// FR-150 P1a — `Roomler start-<SID>` (`user_task::start_task`): what a
-    /// self-update leaves when the account's task could not be replaced. A
+    /// self-update leaves when the account's task could not be replaced, and,
+    /// ahead of its end, for an older version in another folder (#5330). A
     /// medium process may run a task it cannot replace (#4128's C2), so its
     /// action is the launcher with `service start`, a `/Run` of the account's
     /// task: the daemon runs under its own task, whose `IgnoreNew` drops the
@@ -1482,7 +1560,7 @@ pub(crate) mod windows {
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Author>roomlerd</Author>
-    <Description>Roomler Daemon — starts this account's Roomler task after an update that could not register it again, then deletes itself.</Description>
+    <Description>Roomler Daemon — starts this account's Roomler task after an update that failed or could not register it again, then deletes itself.</Description>
     <URI>\{name_xml}</URI>
   </RegistrationInfo>
   <Triggers>
@@ -1827,6 +1905,29 @@ pub(crate) mod windows {
             );
             assert!(!xml.contains("SecurityDescriptor"), "{xml}");
             assert!(start.is_none());
+        }
+
+        /// #5330 — the start left for an older version elsewhere is the start task's
+        /// definition with that version's program: the account's own, with its
+        /// descriptor, and no other argument than a refused registration's has.
+        #[test]
+        fn the_start_kept_for_an_older_version_is_the_start_task_with_its_program() {
+            let older = r"D:\R & D\Roomler\roomlerdw.exe";
+            let start = start_definition(older, SID, at_noon());
+            let soon = start_soon_triggers(at_noon());
+            let (_, refused) = definitions(TASK, older, SID, &soon, at_noon(), true);
+            assert_eq!(Some(&start), refused.as_ref());
+            assert_eq!(user_task::commands(&start), [older]);
+            assert_eq!(
+                user_task::principal_user_id(&start).as_deref(),
+                Some(SID),
+                "{start}"
+            );
+            assert!(start.contains(&task_descriptor(SID)), "{start}");
+            assert!(
+                start.contains("<RunLevel>LeastPrivilege</RunLevel>"),
+                "{start}"
+            );
         }
 
         /// FR-150 P1a — `Roomler start-<SID>`: the task's three one-shots, each

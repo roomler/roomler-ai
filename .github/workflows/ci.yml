@@ -3693,6 +3693,28 @@ jobs:
         # individually fast (<1s), so the whole step stays well under a minute.
         run: cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- --test-threads=1
 
+      - name: The direct sockets follow a real kernel's addresses (#5336)
+        # The network monitor's own `ip`, its sample, the rule, two runtimes and
+        # the sockets, with addresses that come and go as containers, services and
+        # VPNs make them. The test changes addresses, so it runs in a network namespace of
+        # its own (a fresh sysfs shows that one's interfaces) and fails in any
+        # other. It takes about 3 min: a rebuild has a pace, and the test waits
+        # for it three times.
+        run: |
+          set -o pipefail
+          BIN=$(cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib \
+                  --no-run --message-format=json \
+                | jq -r 'select(.profile.test == true) | .executable' | head -1)
+          echo "test binary: $BIN"
+          sudo unshare -nmp --fork --mount-proc sh -c 'mount -t sysfs sysfs /sys && exec "$0" "$@"' \
+            "$BIN" --ignored --exact --nocapture \
+            overlay::runtime::tests::the_sockets_follow_a_real_kernels_addresses \
+            2>&1 | tee follow-lan.txt
+          if ! grep -qE '^test result: ok\. 1 passed' follow-lan.txt; then
+            echo "::error::the test did not run in a namespace of its own"
+            exit 1
+          fi
+
       - name: Test the tunnel CLI (roomler-cli --lib)
         # FR-97 P6b: no lane ran the CLI's own tests before this one, so its
         # self-update (the artifact picked per host, the version an archive
@@ -3997,3 +4019,45 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run every case
         run: bash scripts/signing/codesign-retry-test.sh
+
+  release-script:
+    # scripts/release.cjs cuts the agent releases. Its tests run it against a
+    # real git remote and a stand-in for GitHub: each gate holds once and
+    # refuses once. It takes seconds, so it runs on every pull request.
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: The release script holds each of its gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run every case
+        run: node scripts/release-test.cjs
+
+  instant-lint-audit:
+    # #4640 — `Instant::now() - d` panics on Windows while the host has been up
+    # for less than `d`, and on no other system. The root Cargo.toml denies
+    # clippy's `unchecked_time_subtraction`, so every clippy step above refuses
+    # one in the code it compiles. scripts/instant-lint-audit.cjs holds what that
+    # leaves open: a workspace member without `[lints] workspace = true`, which
+    # no lane would lint; tokio's `Instant`, which panics the same way and which
+    # clippy does not report; `t -= d` on std's, which clippy does not report
+    # either; and an `#[allow]` of the lint without a reason. The job takes
+    # seconds, so it runs on every pull request, docs-only ones too, with no
+    # `needs`. The self-test runs first, so a green job means the audit caught
+    # every planted fault.
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: Every crate denies a back-dated Instant, tokio's too (#4640)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prove the audit catches what it says (planted faults)
+        run: node scripts/instant-lint-audit.cjs --selftest
+      - name: Every member has the lint, and no tokio Instant is back-dated
+        run: node scripts/instant-lint-audit.cjs

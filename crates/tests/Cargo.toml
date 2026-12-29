@@ -87,3 +87,6 @@ ring = "0.17"
 # (see roomlerd's Cargo.toml for why it cannot be the workspace rand).
 opaque-ke = { version = "4", default-features = false, features = ["ristretto255", "serde", "argon2", "std"] }
 rand_opaque = { package = "rand", version = "0.8" }
+
+[lints]
+workspace = true

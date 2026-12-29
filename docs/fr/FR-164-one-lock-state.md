@@ -1,10 +1,18 @@
 # FR-164: One lock state — every part of the agent reads the console's lock from the session's own lock state
 
-**Issue:** [#4853](https://github.com/roomler/roomler-ai/issues/4853) · **Status:** claimed with #4853. P1 merged as
+**CLOSED 2026-12-29, field-verified** (#4853) on agents 0.4.246 to 0.4.263. The lock after a drop (AC9) was read on
+Windows and on Linux. Its clause about another account was read on Linux alone; on Windows the unit cells hold it. How it
+works today: [`remote-control.md`](../remote-control.md#windows-one-lock-state-fr-164) §5.1d, and
+[`privacy-mode.md`](../privacy-mode.md#a-dropped-session-the-lock-waits-20-seconds-4853) for the 20 s after a drop.
+
+**Anchors:** master `c8db06e895` (closed 2026-12-29): this spec is the record of the work, and its line anchors read at that
+commit, except where a section names another.
+
+**Issue:** [#4853](https://github.com/roomler/roomler-ai/issues/4853) · **Status before the close:** claimed with #4853. P1 merged as
 #4862 and rides agent-v0.4.245; P2a merged as #4882, gives each kind of lock read one read in flight, bounded, with a
-ceiling for a read that never returns and a kill switch of its own, and rides agent-v0.4.246; P2's field reads run on
-that release, and #4853 records each one. P3 lets the lock at a session's end wait up to 20 s after a drop (D7); its
-field read (AC9) needs an agent release and a server that both carry it.
+ceiling for a read that never returns and a kill switch of its own, and rides agent-v0.4.246; P2's field reads are of 2026-12-10
+and 2026-12-26. P3 lets the lock at a session's end wait up to 20 s after a drop (D7), merged as #5289 and rides
+agent-v0.4.262; its field reads (AC9) are of 2026-12-27 and 2026-12-29 (the field log).
 
 ## Goal
 
@@ -56,7 +64,7 @@ caller. Its precedence is one pure function over stand-ins, `answer` (`:570`):
 1. **The session's own state first.** WTS's lock state for the session the device shows (`win::session_lock_probe`,
    `lock_state.rs:1201`), whatever this process's window station. One pure function picks that session,
    `session_to_ask` (`lock_state.rs:449`), over the daemon's one definition, `localapi::screen_session`
-   (`crates/localapi/src/lib.rs:2834`): this process's own session when it is not session 0, else the console's.
+   (`crates/localapi/src/lib.rs:3023`): this process's own session when it is not session 0, else the console's.
    Locked or unlocked is the answer, `source=wts`.
 2. **The input desktop's name only when WTS cannot answer:** no session to ask (this process's own session could not
    be read, or a daemon in session 0 finds no session on the console), a failed query, or a state WTS reports as
@@ -91,11 +99,11 @@ Every caller that asks "is the console locked": what its own documentation says 
 
 | Caller | Reads at | Its question | Before FR-164 | Now | `source=none` |
 |---|---|---|---|---|---|
-| `lock_on_end`'s `auto` (FR-99) | `lock_on_end.rs:479`, through presence (`presence.rs:588`); at a session's start, from its kind's read in flight through presence's tracker (`found_with`, `lock_on_end.rs:496`, P2a) | locked or on the secure desktop (`lock_on_end.rs:49`), and nobody at the computer | the input desktop's name; the raw idle clock | `console_lock_or_secure_desktop`; the idle from presence's tracker (`found_from`, `lock_on_end.rs:432`) | read as locked, so the end locks; the line says `lock=unknown source=none` |
+| `lock_on_end`'s `auto` (FR-99) | `lock_on_end.rs:599`, through presence (`presence.rs:588`); at a session's start, from its kind's read in flight through presence's tracker (`found_with`, `lock_on_end.rs:616`, P2a) | locked or on the secure desktop (`lock_on_end.rs:60`), and nobody at the computer | the input desktop's name; the raw idle clock | `console_lock_or_secure_desktop`; the idle from presence's tracker (`found_from`, `lock_on_end.rs:560`) | read as locked, so the end locks; the line says `lock=unknown source=none` |
 | keep busy's gate (FR-92) | `keep_busy/host_win.rs:88` | the lock screen or a secure desktop (`keep_busy/host_win.rs:84`) | the input desktop's name | `console_lock_or_secure_desktop` (`session_of`, `keep_busy/host_win.rs:50`) | waits as `locked` |
 | presence's sampler (FR-108) | `presence.rs:380` | the secure desktop is up: locked, or the logon screen (`presence.rs:18`, `:72`) | the input desktop's name | `console_lock_or_secure_desktop` | `Locked` (`decided`, `presence.rs:573`); the tracker records no lock (`lock_seen`, `:429`) |
 | display match (FR-108) | through presence (`display_match.rs:1700`) | presence's | presence's | presence's | refuses as `locked`, and waits for the unlock |
-| consent's notice, `rc:consent.pending{host_locked}` (FR-34) | `signaling.rs:5857`, on a task of its own (`tell_if_locked`, `:10438`, P2a) | the console is locked | WTS about the console session, then the input desktop's name (FR-34 P3b) | `console_lock`, through its form for an async caller (`console_lock_soon`, `lock_state.rs:639`) | no notice: it is advisory |
+| consent's notice, `rc:consent.pending{host_locked}` (FR-34) | `signaling.rs:5847`, on a task of its own (`tell_if_locked`, `:10702`, P2a) | the console is locked | WTS about the console session, then the input desktop's name (FR-34 P3b) | `console_lock`, through its form for an async caller (`console_lock_soon`, `lock_state.rs:639`) | no notice: it is advisory |
 | the cross-adapter trigger (FR-135 R17) | `system_context/gpu_cross.rs:451` | the console is locked, then its own desktop question | WTS about the console session alone | `console_lock`, then its own desktop question, unchanged | waits, in its own words: `the console's lock cannot be read (source=none)` |
 | the capture path's monitor (M3's Z-path) | `lock_state.rs:1404`, started at `peer.rs:1224` | both questions, a row each (D1) | the input desktop's name | both readings, in `Observed` | a User worker holds on its desktop reading (a probe error stays locked); the SystemContext arm holds nothing and shows no chip |
 
@@ -114,7 +122,7 @@ the cross-adapter child's own bind, and the capture smoke test. Off Windows the 
 |---|---|---|---|---|
 | 7a the "Host locked" overlay | `Observed::holds` (`lock_state.rs:904`) | the console locked, or input not on its desktop, a failed probe included | never: its capture follows the input desktop | `peer.rs:3163`, `:5015` |
 | 7b the input hold | `holds` for the session's own input, `host_holds` (`lock_state.rs:913`) for every other session's | the same; a failed probe holds the session whose read it was, and no other (#3316) | never: its input follows the input desktop | `input/arbiter.rs:1320` (`SessionInput::takes`), `input/held_back.rs:196`; its first line names `source=` (`input/arbiter.rs:1343`) |
-| 7c keyframe edges | `keyframe_edge` (`lock_state.rs:947`) | an edge of either reading | an edge of either reading | `peer.rs:3163`, `:5015`, `:9889` (`encode/kf_policy.rs:233`) |
+| 7c keyframe edges | `keyframe_edge` (`lock_state.rs:947`) | an edge of either reading | an edge of either reading | `peer.rs:3163`, `:5015`, `:9936` (`encode/kf_policy.rs:233`) |
 | 7d `rc:host_locked`, the viewer's chip | `chip` (`lock_state.rs:922`) | what holds it | the console's lock alone | `peer.rs:1464`, `:1468` |
 | 7e display match's re-decision | `presence_released_since` (`lock_state.rs:985`) | the falling edge of what presence reads: the console locked, or input not on this worker's desktop | the same | `peer.rs:1476`, `display_match.rs:1619` |
 
@@ -163,15 +171,15 @@ monitor's reading is a constant (AC6): it is read on the monitor's own task, wit
 whatever the switch (`Pace::inline`, `lock_state.rs:137`).
 
 `lock_on_end`'s `auto` reads at a session's start, which the signalling loop awaits before the session goes live
-(`read_start`, `lock_on_end.rs:325`; `signaling.rs:6398`). On Windows the start joins its kind's read
-(`read_in_flight`, `lock_on_end.rs:230`) and reads presence's tracker once the lock is in (`found_with`, `:496`); off
-Windows it reads on the blocking pool under the same bound, as before (`read_off_runtime`, `:274`). Past the bound
+(`read_start`, `lock_on_end.rs:333`; `signaling.rs:6399`). On Windows the start joins its kind's read
+(`read_in_flight`, `lock_on_end.rs:234`) and reads presence's tracker once the lock is in (`found_with`, `:616`); off
+Windows it reads on the blocking pool under the same bound, as before (`read_off_runtime`, `:278`). Past the bound
 `auto` reads nothing answered, so it locks at the end, with one WARN that names the bound and the caller. At its kind's
 cap no read starts, and `auto` reads nothing answered with no line of its own: the cap's line says so
 (`lock_on_end.rs:259`). The session's start takes the reading and records the decision synchronously
-(`session_started`, `lock_on_end.rs:410`), so no end can come between the reading and the record.
+(`session_started`, `lock_on_end.rs:524`), so no end can come between the reading and the record.
 
-Consent's notice reads on a task of its own (`tell_if_locked`, `signaling.rs:10438`, started at `:5856`): the
+Consent's notice reads on a task of its own (`tell_if_locked`, `signaling.rs:10702`, started at `:5846`): the
 signalling loop goes on at once, and the notice follows when the console reads locked within the bound. Past the
 bound, after a read whose probe panicked, or at its kind's cap, there is no notice: it is advisory. A late notice is
 harmless, since the viewer takes it only while it awaits consent and the server relays it to a live session only.
@@ -199,19 +207,19 @@ the bound.
 ### A person's idle time (AC3)
 
 `auto`'s "nobody at the computer" is presence's tracker: no person's input for `UNATTENDED_AFTER` (`unattended`,
-`lock_on_end.rs:444`). The tracker leaves out the controller's injected input and keep busy's own moves
+`lock_on_end.rs:572`). The tracker leaves out the controller's injected input and keep busy's own moves
 (`Tracker::observe`, `presence.rs:126`), so neither counts as a person's. Presence starts before
-keep busy when the daemon starts (`app.rs:5545`), so the tracker's first reading, which it counts as a
+keep busy when the daemon starts (`app.rs:5944`), so the tracker's first reading, which it counts as a
 person's, comes before any move of keep busy's. No person's input known is never an empty chair, as before.
 
 ### Each decision line names its source
 
 | Line | Adds |
 |---|---|
-| `lock_on_end: decided at the session's start` (`lock_on_end.rs:422`) | `lock=` (`locked`, `secure_desktop`, `unlocked` or `unknown`) and `source=` (`wts`, `desktop`, `hint` or `none`); `-` for a policy that reads nothing |
+| `lock_on_end: decided at the session's start` (`lock_on_end.rs:538`) | `lock=` (`locked`, `secure_desktop`, `unlocked` or `unknown`) and `source=` (`wts`, `desktop`, `hint` or `none`); `-` for a policy that reads nothing |
 | `keep-busy: state` (`keep_busy/mod.rs:718`) | `lock=` and `source=` from the gate's last reading |
 | `display-match: not switched`, `display-match: switched host display mode`, `display-match: the screen is handed back` (`display_match.rs:1432`, `:1445`, `:1692`) | `lock=` and `source=` of presence's reading; `-` when the decision read none |
-| consent's `consent prompt on a LOCKED host` (`signaling.rs:10454`) | `source=` |
+| consent's `consent prompt on a LOCKED host` (`signaling.rs:10721`) | `source=` |
 | the cross-adapter trigger's wait (`system_context/gpu_cross.rs:451`) | `(source=wts)` or `(source=desktop)` in its words, and `(source=none)` when neither answered |
 | `lock_state: monitor starting`, `lock_state: transition observed` | `console=` and `source=` |
 | `input: lock_state=Locked — suppressing input` | `source=` |
@@ -240,19 +248,19 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
 
 ### The kill switch: `lock_from_session` (D4)
 
-- **The key:** `lock_from_session`, a tribool on `AgentConfig` (`crates/agent-core/src/config.rs:1711`). Unset
+- **The key:** `lock_from_session`, a tribool on `AgentConfig` (`crates/agent-core/src/config.rs:1717`). Unset
   or `true` reads the session's own state first; `false` gives each caller the reading it had before. On the config
-  surface: remote desktop, advanced, live (`crates/agent-core/src/config_surface.rs:1918`).
+  surface: remote desktop, advanced, live (`crates/agent-core/src/config_surface.rs:1926`).
 - **Set at the device, as `lock_on_end` is, never pushed.** It is not on the server's pushable list, and a test pins
-  that (`crates/remote_control/src/models.rs:11092`). It is not on the person socket's list. On the daemon's own
-  endpoint only the console person may set it, as for `lock_on_end` (`crates/localapi/src/lib.rs:3756`).
+  that (`crates/remote_control/src/models.rs:11552`). It is not on the person socket's list. On the daemon's own
+  endpoint only the console person may set it, as for `lock_on_end` (`crates/localapi/src/lib.rs:3959`).
 - **`ROOMLERD_LOCK_FROM_SESSION` wins when set** (`0`, `false`, `no` or `off` switch it off). One pure function resolves
   the switch: the variable, then the key, then on (`from_session_setting`, `lock_state.rs:473`). The variable
   is read directly at each seed, not through the config bridge, whose values are read once at start, so a set made
   since never reads stale. It reaches only a process whose own environment carries it: on Windows a per-user worker
   does not inherit the service's environment (#3814), so the key is what a lab or field read sets.
-- **Live.** The start seeds it (`app.rs:5537`), and a local `ConfigSet` of the key re-seeds it
-  (`localapi_state.rs:1766`). Only a set of that key does, by equality, as `files_dir`'s rule (#2886): a hand
+- **Live.** The start seeds it (`app.rs:5934`), and a local `ConfigSet` of the key re-seeds it
+  (`localapi_state.rs:1814`). Only a set of that key does, by equality, as `files_dir`'s rule (#2886): a hand
   edit of the file is picked up at the next start, as every key's is. A change is logged (`adopt_from_session`,
   `lock_state.rs:485`).
 - **Its reach:** each caller reads exactly what it read before (`Caller::before`, `lock_state.rs:365`): the
@@ -293,11 +301,11 @@ is often back within seconds. What the owner sees, and each end in a table:
   (`asleep`) and the switch turned off. `every_way_out_takes_a_lock_that_waits` reads each of those places. A crash or
   a kill inside the wait takes no lock, as one inside a live session never did; the Windows service's own kill of its
   worker is one: when the console moves to another session, and, with the same person's screen still on, when a person's
-  own enrollment gives way to the machine's (`decide_spawn`'s swap up, `win_service/supervisor.rs:794`). That one is
+  own enrollment gives way to the machine's (`decide_spawn`'s swap up, `win_service/supervisor.rs:823`). That one is
   accepted: the worker's stop event would take the lock, and an ephemeral enrollment out of its organization with it.
 - **The time is this device's own** (`Instant`), from the moment it knew of the loss. A session FR-138 kept has had it
   already, so the two waits never add up.
-- **The kill switch** is `lock_on_end_grace` (`crates/agent-core/src/config.rs:1736`), a tribool set, gated and re-seeded as
+- **The kill switch** is `lock_on_end_grace` (`crates/agent-core/src/config.rs:1742`), a tribool set, gated and re-seeded as
   `lock_one_flight` is (D6), on when unset. Off, every end locks at once, and a lock that waits is taken at the set
   (`adopt_grace`, `lock_on_end.rs:474`). `ROOMLERD_LOCK_ON_END_GRACE` wins when set.
 
@@ -319,19 +327,19 @@ is often back within seconds. What the owner sees, and each end in a table:
 | `slow_reads_in_a_row_warn_once_and_a_read_in_time_ends_the_run` | `lock_state.rs:3594` | the slow-read WARN, once per run of slow reads: a second poll in a row whose read is past the bound says nothing, and a read that ends within the bound ends the run; a bound of 1 s, so a read that returns at once is within it on a busy host |
 | `a_probe_that_keeps_panicking_is_read_again_only_after_a_wait` | `lock_state.rs:3652` | after a read whose probe panicked the next waits, the row stays a failed probe's, and the run WARNs once |
 | `lock_edge_fires_on_either_reading` | `encode/kf_policy.rs:451` | D1 row 7c in the FFmpeg pump's gate |
-| `auto_finds_a_lock_a_secure_desktop_or_a_lock_it_cannot_read` | `lock_on_end.rs:632` | D3, D5 for `auto` |
-| `keep_busy_s_moves_alone_leave_the_console_unattended` | `lock_on_end.rs:652` | AC3 |
-| `auto_s_start_reads_the_lock_off_the_runtime_s_threads`, `a_sessions_start_is_taken_once` | `lock_on_end.rs:833`, `:782` | `auto`'s reading at a session's start off Windows (`read_off_runtime`), off the runtime's threads and nothing under `never` or `always`; taken once by the session's start |
-| `auto_s_start_reading_past_its_bound_is_nothing_answered` | `lock_on_end.rs:879` | the bound off Windows: `auto`'s reading past it is nothing answered, so `auto` locks at the end, with one WARN |
+| `auto_finds_a_lock_a_secure_desktop_or_a_lock_it_cannot_read` | `lock_on_end.rs:798` | D3, D5 for `auto` |
+| `keep_busy_s_moves_alone_leave_the_console_unattended` | `lock_on_end.rs:818` | AC3 |
+| `auto_s_start_reads_the_lock_off_the_runtime_s_threads`, `a_sessions_start_is_taken_once` | `lock_on_end.rs:1294`, `:894` | `auto`'s reading at a session's start off Windows (`read_off_runtime`), off the runtime's threads and nothing under `never` or `always`; taken once by the session's start |
+| `auto_s_start_reading_past_its_bound_is_nothing_answered` | `lock_on_end.rs:1340` | the bound off Windows: `auto`'s reading past it is nothing answered, so `auto` locks at the end, with one WARN |
 | `keep_busy_waits_on_a_lock_or_a_secure_desktop`, `keep_busy_waits_when_nothing_answers` | `keep_busy/host_win.rs:193`, `:210` | D3, D5 for keep busy |
 | `a_lock_a_secure_desktop_or_no_answer_reads_locked` | `presence.rs:795` | D3, D5 for presence |
 | `no_code_outside_lock_state_reads_a_raw_probe` | `lock_state.rs:5452` | AC2: the guard |
 | `the_guard_reads_a_comment_only_outside_a_literal` | `lock_state.rs:5411` | AC2: the guard's reader of comments, strings and `#[path]` |
 | `the_guard_reads_each_file_a_line_pulls_in_or_stops` | `lock_state.rs:5338` | AC2: each file a `#[path]` or an `include!` (any of its brackets) pulls in, an attribute read whole on the lines `cargo fmt` wraps it on, whatever whitespace stands between its `#`, `!` and `[`, and a stop at a line the guard cannot read that way or at an attribute still open at the end |
 | `off_windows_the_monitor_reads_nothing` | `lock_state.rs:3237` | AC6: off Windows the monitor reads nothing |
-| `config_set_lock_from_session_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:4766` | D4: live, and only a set of the key moves it |
-| `lock_from_session_set_echo_clear` | `crates/agent-core/src/config_surface.rs:4007` | D4: the key on the surface |
-| `only_the_console_user_sets_how_the_lock_is_read` | `crates/localapi/src/lib.rs:13256` | D4, D6: the console gate, for both keys |
+| `config_set_lock_from_session_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:4917` | D4: live, and only a set of the key moves it |
+| `lock_from_session_set_echo_clear` | `crates/agent-core/src/config_surface.rs:4032` | D4: the key on the surface |
+| `only_the_console_user_sets_how_the_lock_is_read` | `crates/localapi/src/lib.rs:13715` | D4, D6: the console gate, for both keys |
 | `each_caller_is_a_kind_of_its_own`, `a_read_past_its_bound_reads_as_nothing_answered` | `lock_state.rs:3740`, `:3759` | AC8: a kind per caller; a caller past its bound, or after a read whose probe panicked, reads nothing answered (`source=none`) |
 | `a_wts_that_does_not_answer_leaves_one_read_in_flight_per_kind` | `lock_state.rs:3775` | AC8: eight monitors, eight callers on threads and eight on the runtime, on a stand-in that never answers: one probe entry and one reader per kind, and each caller answered within its bound |
 | `joiners_take_the_answer_of_the_one_read_in_flight` | `lock_state.rs:3909` | AC8: callers that join a read take its one answer from one probe entry, and none fails; the read is let go only once every caller holds it, each counted as it is handed the read; two monitors of different arms that join one read each hold as their own arm does (D1) |
@@ -350,10 +358,10 @@ is often back within seconds. What the owner sees, and each end in a table:
 | `at_the_cap_a_monitor_starts_on_a_failed_probe_with_no_line_of_its_own` | `lock_state.rs:4864` | D6: at the cap a monitor's first read starts none, and the monitor starts on a failed probe's row with no line that says a bound was missed; the cap says so once, with `caller=Monitor` |
 | `with_the_switch_off_a_poll_waits_on_its_read_past_any_ceiling` | `lock_state.rs:4919` | D6's kill switch: the monitor's poll waits on its read past a ceiling a poll with the switch on would stop at, starts no other read, takes its answer when it returns, and touches no slot |
 | `where_a_read_is_a_constant_the_monitor_reads_it_on_its_own_task` | `lock_state.rs:4995` | AC6: where the reading is a constant, the monitor reads it on its own task, the switch on or off, with no read in flight and no reader |
-| `many_auto_reads_leave_one_read_in_flight` | `lock_on_end.rs:924` | AC8 for `auto` on Windows: eight session starts, one probe entry, each nothing answered within its bound with one WARN; nothing read under `never` or `always`; a start at the cap reads nothing answered with no WARN of its own |
-| `consent_s_notice_waits_off_the_signalling_loop_s_thread` | `signaling.rs:10477` | consent's notice on a task of its own: the call returns while its read waits at a gate only a task on the runtime opens, and the notice follows; no notice after a read past its bound, a panicked read, a kind at its cap, or a console that reads unlocked |
-| `config_set_lock_one_flight_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:4847` | D6: live, and only a set of the key moves it |
-| `lock_one_flight_set_echo_clear` | `crates/agent-core/src/config_surface.rs:4029` | D6: the key on the surface |
+| `many_auto_reads_leave_one_read_in_flight` | `lock_on_end.rs:1385` | AC8 for `auto` on Windows: eight session starts, one probe entry, each nothing answered within its bound with one WARN; nothing read under `never` or `always`; a start at the cap reads nothing answered with no WARN of its own |
+| `consent_s_notice_waits_off_the_signalling_loop_s_thread` | `signaling.rs:10741` | consent's notice on a task of its own: the call returns while its read waits at a gate only a task on the runtime opens, and the notice follows; no notice after a read past its bound, a panicked read, a kind at its cap, or a console that reads unlocked |
+| `config_set_lock_one_flight_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:4998` | D6: live, and only a set of the key moves it |
+| `lock_one_flight_set_echo_clear` | `crates/agent-core/src/config_surface.rs:4054` | D6: the key on the surface |
 | `a_dropped_sessions_lock_waits_and_falls_when_nobody_is_back`, `the_wait_ends_in_the_lock_by_itself` | `lock_on_end/grace.rs:789`, `:1215` | P3: the wait after a drop, and its end in the lock, on a stand-in clock and by the thread that waits |
 | `every_end_but_a_drop_locks_at_once`, `the_servers_end_is_a_drop_only_when_something_was_lost` | `lock_on_end/grace.rs:777`, `:1095` | P3: which end is a drop; every other reason and every word this build does not know locks at once |
 | `a_return_in_time_cancels_and_the_first_decision_carries`, `a_session_begun_in_the_grace_locks_at_its_own_end`, `a_return_leaves_the_screen_open_until_that_session_ends` | `lock_on_end/grace.rs:806`, `:865`, `:1239` | P3: the return, and the lock that stays owed |
@@ -368,8 +376,8 @@ is often back within seconds. What the owner sees, and each end in a table:
 | `the_shipped_hooks_wait_after_a_drop_and_lose_no_lock`, `only_a_peer_that_connects_ends_the_wait` | `lock_on_end/shipped_tests.rs:119`, `:217` | P3: the hooks the daemon itself calls, on its one keeper and in a process of their own: a drop waits, and a return, another controller, the exits, a sleep, the switch and a stop each end it; and a real peer on loopback, whose connecting is what cancels |
 | `every_way_out_takes_a_lock_that_waits`, `the_grace_is_on_unless_the_device_or_its_environment_says_off` | `lock_on_end.rs:961`, `:945` | P3: each exit, the sleep and the peer say so in the code; the switch |
 | `a_session_closed_with_its_socket_was_dropped_unless_the_exit_ends_it`, `a_kept_session_that_comes_to_nothing_was_dropped_when_its_socket_went`, `the_word_for_a_redial_never_reaches_a_viewer` | `session_table.rs:3255`, `:3300`, `:3234` | P3: what the table closes itself, and the word that no viewer hears |
-| `config_set_lock_on_end_grace_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:5069` | P3: live, and only a set of the key moves it |
-| `only_a_controllers_hangup_says_it_redials` | `crates/modules/fleet/src/hub.rs:5011` | P3: the hub takes the word from a controller only, with that hang-up only |
+| `config_set_lock_on_end_grace_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:5077` | P3: live, and only a set of the key moves it |
+| `only_a_controllers_hangup_says_it_redials` | `crates/modules/fleet/src/hub.rs:5047` | P3: the hub takes the word from a controller only, with that hang-up only |
 | `a_redials_hangup_says_so_to_the_device_alone`, `an_end_for_a_viewer_that_is_gone_says_so_to_the_device` | `crates/modules/fleet/src/hub/hold.rs:565`, `:600` | P3: the device hears it; the viewer, the row and the audit do not |
 
 The callers' cells read stand-ins of each source (`lock_state::stand_in`, `lock_state.rs:2374`), never a
@@ -385,30 +393,40 @@ live probe.
 
 ## Acceptance criteria
 
-- [ ] **AC1:** On Windows one function answers the lock question: WTS first, the desktop name only when WTS cannot
+- [x] **AC1:** On Windows one function answers the lock question: WTS first, the desktop name only when WTS cannot
   answer, with its source in the answer. Unit cells cover locked, unlocked, unknown and each fallback, on a stand-in.
-- [ ] **AC2:** Every caller in the caller table that asks the lock question reads that function, and the guard test
+  Met 2026-12-11, by its cells in CI.
+- [x] **AC2:** Every caller in the caller table that asks the lock question reads that function, and the guard test
   fails on a raw probe called outside `lock_state` (shown red on a planted call).
-- [ ] **AC3:** `auto`'s idle reading leaves out the agent's own input: a unit cell where keep busy's moves alone leave
+  Met 2026-12-11: the table read against the code, and the guard shown red on a planted call.
+- [x] **AC3:** `auto`'s idle reading leaves out the agent's own input: a unit cell where keep busy's moves alone leave
   the console unattended.
-- [ ] **AC4:** Field, on two Windows 11 hosts on different builds, with the console locked and then unlocked: the
+  Met 2026-12-26: its cell in CI, and the same read on a lab guest.
+- [x] **AC4:** Field, on two Windows 11 hosts on different builds, with the console locked and then unlocked: the
   decision lines of `lock_on_end`, keep busy and display match name `source=wts` and the state the console is in.
   Read from the decision lines only.
-- [ ] **AC5:** The kill switch restores today's reading on one device, read from the same lines.
-- [ ] **AC6:** macOS and Linux: today's tests hold, unchanged.
-- [ ] **AC7:** Docs: the lock-state section with the caller table (mermaid, `file:line` anchors) and a
-  `docs/README.md` row.
-- [ ] **AC8:** A WTS that does not answer leaves at most one read of each kind in flight across sessions, and at most
+  Met: the first host on 2026-12-10, the second, on another build, on 2026-12-26.
+- [x] **AC5:** The kill switch restores today's reading on one device, read from the same lines.
+  Met 2026-12-10.
+- [x] **AC6:** macOS and Linux: today's tests hold, unchanged. Met 2026-12-11.
+- [x] **AC7:** Docs: the lock-state section with the caller table (mermaid, `file:line` anchors) and a
+  `docs/README.md` row. Met with P1's PR; the lines the section names were read again at the close.
+- [x] **AC8:** A WTS that does not answer leaves at most one read of each kind in flight across sessions, and at most
   two stale ones (in flight past 30 s). A read that finds a fresh one of its kind joins it and takes its answer within
   its own bound. A read past the cap starts none and answers at once, as nothing answered. A stuck read never stops
   later reads: a kind stops reading only while all three of its reads are stuck, and reads again as soon as one
   returns. Unit cells cover a stand-in that never answers and one whose first read never returns.
-- [ ] **AC9:** Field, on an agent release and a server that both carry P3, with a lock owed: a viewer whose browser is
+  Met by those cells in CI. Not read in the field: no host was met whose WTS does not answer.
+- [x] **AC9:** Field, on an agent release and a server that both carry P3, with a lock owed: a viewer whose browser is
   killed and who is back within 15 s finds the screen open, and their Disconnect then locks at once. Killed and not
   back, the screen locks 20 s after the device's line of the drop (`why=nobody_back`). Another account that comes in
   the wait finds the screen locked. A restart of the daemon in the wait locks first (`why=stopping`). With
   `lock_on_end_grace` off the drop locks at once. On Linux, with the screen switched to a text console in the wait, the
   desktop session the viewer left reads locked.
+  Met 2026-12-27 on 0.4.262, on Windows 11 and on Ubuntu 24.04 (GNOME, Wayland), all but the clause about another account.
+  That clause was read on 2026-12-29 on 0.4.263, on Ubuntu 24.04 alone (two rounds and a control, 3 of 3). Not read: the same clause on Windows. Its
+  cells hold it there (`another_controller_takes_the_waiting_lock_first`,
+  `another_controllers_start_reads_the_screen_after_the_lock_fell`).
 
 ## Decisions
 
@@ -490,22 +508,28 @@ presence), FR-99 (#2091: `lock_on_end`), FR-97 P2d-1 (a Mac's lock hint), FR-135
 
 ## Field log
 
-Open read for P2: what WTS reports as the lock state of a session that shows the logon screen with nobody signed in,
+Not read, and no criterion asks for it: what WTS reports as the lock state of a session that shows the logon screen with nobody signed in,
 as the console session does on a client edition once a Remote Desktop connection has moved the person's session off
 it. A service install's worker sits in the console session and asks about that session then; locked, unlocked and
-unknown each read as the caller table says, and P2 reads which one Windows gives.
+unknown each read as the caller table says; which one Windows gives was not read before the close.
 
 The reads a WTS that does not answer leaves parked, for P2 (AC8). Before P2a nothing capped them across session
 starts: while WTS did not answer, each session's start could leave up to three threads of the blocking pool parked
 (the monitor's first read past its bound, the poll's read after it, which the session's end left in flight, and
 `auto`'s read past its bound), and display match's presence reads (`display_match.rs:1701`) parked threads the same
 way, each through `spawn_blocking`: the 250 ms watcher's (`peer.rs:1584`) and a viewer's request's (`peer.rs:12120`,
-`:12040`). P2a gives each kind of lock read one read in flight in the process, which every caller of that kind joins
+`:12135`). P2a gives each kind of lock read one read in flight in the process, which every caller of that kind joins
 and waits for its own bound at most, with a ceiling for a read that never returns and a cap on the parked ones (the
 design's bound paragraph, D6). A WTS that never answers so leaves at most 1 + `STALE_CAP` reads in flight per kind,
 whatever the number of sessions, and display match's `spawn_blocking` threads (the mode switch) each wait the bound
 at most. When a session starts while its kind's read is past its bound, its start waits its bound at most, and its
-lock row then waits for that read, or for that read's ceiling. AC8 stays open until it is read in the field.
+lock row then waits for that read, or for that read's ceiling. A WTS that does not answer was not met in the field and
+cannot be made on purpose, so AC8 rests on its cells.
 
 | Date | Version | Read | Result |
 |---|---|---|---|
+| 2026-12-10 16:53Z | 0.4.246 | P2, the first Windows 11 host, the agent as the SYSTEM service, `lock_on_end = auto`. The console was locked, a session was started, and the console was unlocked through it. The same again with `lock_from_session` off. | Every decision line of `lock_on_end`, keep busy and display match named `source=wts` and the state the console was in. With the switch off, every one named `source=desktop`. At most 4 `lock-read` threads in one process (the cap is 6). 🟢 **AC5**, and half of **AC4**. |
+| 2026-12-11 | master `f5f2609ca` | The cells and the docs of P1 and P2a, read against the code and in CI. A raw WTS read planted in `presence.rs`. | The cells are green on Windows and on Linux. The guard was red on the plant, and green again without it. 🟢 **AC1, AC2, AC6, AC7.** |
+| 2026-12-26 03:49Z | 0.4.260 | P2, a second Windows 11 host on another build, a lab guest with nobody at it: unlocked, locked and unlocked again, with a session started in each state. Then keep busy moved the pointer for 330 s and nobody touched the guest. | The decision lines at a session's start named `source=wts` and the right state each time. Within about a second of a lock keep busy also wrote `lock=secure_desktop source=desktop` (2 of 2), the documented answer while the session still reads unlocked. After keep busy's 330 s the next session began with `unattended=true`. 🟢 **AC3, AC4.** AC8 was not met in the field; its cells are green. |
+| 2026-12-27 04:47Z | 0.4.262; red on 0.4.261, on Ubuntu alone | P3 with `lock_on_end = always`, on Windows 11 and on Ubuntu 24.04 (GNOME, Wayland). The viewer's browser was killed; the lock was read from the session itself beside the daemon's lines. | RED: 0.4.261 locks at the drop, and who comes back meets a locked screen. GREEN on both: back 3 to 5 s after the device's line of the drop, the screen stays open and their Disconnect locks it; nobody back, it locks 20.0 s after that line (`nobody_back`); a restart in the wait locks first (`stopping`); with `lock_on_end_grace` off it locks at the drop. On Ubuntu, with a text console on the screen, the session the viewer left is the one locked. The device learnt of a killed browser 8 to 40 s after it. **AC9 waits for one clause, another account in the wait.** |
+| 2026-12-29 07:48Z to 07:52Z | 0.4.263, on the server `hosted-20261227-9b8486b` | P3, the clause about another account: a Linux guest (Ubuntu 24.04, GNOME, Wayland) with `lock_on_end = always`. The first person's browser was killed, and somebody connected about 4.5 s after the device's line of the drop. Two rounds with another account, one in each direction, and a control where the same person comes back. | Both rounds: the lock fell 0.1 s before the other person's session began (`why=another_controller`), the screen read locked at its start and 12 s later, and they saw no picture of the desktop. The control: the screen stayed open for the 25 s until their Disconnect, which locked it. No red is claimed: 0.4.261 locks at the drop, whoever comes. Not read with a second account: Windows. 🟢 **AC9.** |

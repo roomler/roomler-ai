@@ -219,14 +219,16 @@ pub fn stop_text(mac: &OneRowMac, server: &str) -> String {
     )
 }
 
-/// The server a command for Terminal names: the one the person chose, with
-/// no trailing slash, or the default when none was chosen. Every text that
-/// tells the person to run the script uses it, so the line works as typed.
+/// The server a command for Terminal names: the one the person chose, as
+/// every step uses it ([`crate::features::origin`]), or the default when none
+/// was chosen. Every text that tells the person to run the script uses it, so
+/// the line works as typed.
 pub fn terminal_server(server: &str) -> String {
-    match server.trim().trim_end_matches('/') {
-        "" => crate::commands::cmd_default_server_url(),
-        chosen => chosen.to_string(),
+    let chosen = crate::features::origin(server);
+    if chosen.is_empty() {
+        return crate::commands::cmd_default_server_url();
     }
+    chosen
 }
 
 #[cfg(test)]
@@ -319,6 +321,13 @@ mod tests {
         // A trailing slash makes no `//api`, and a blank server names the
         // wizard's default.
         assert!(stop_text(&mac(), "https://roomler.example/").contains(UNINSTALL));
+        for (typed, used) in crate::features::TYPED_AND_USED {
+            assert_eq!(terminal_server(typed), *used, "{typed}");
+            let said = stop_text(&mac(), typed);
+            let command =
+                format!("`curl -fsSL {used}/api/setup/install.sh | sh -s -- --uninstall`");
+            assert!(said.contains(&command), "{typed}: {said}");
+        }
         assert!(stop_text(&mac(), " ").contains(
             "`curl -fsSL https://roomler.ai/api/setup/install.sh | sh -s -- --uninstall`"
         ));

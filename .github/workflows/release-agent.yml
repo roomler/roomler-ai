@@ -80,20 +80,20 @@ permissions:
 # account's concurrent-job cap. Rehearsals exist only for their final
 # cache save and only the NEWEST one matters, so they share one
 # cancel-in-progress group: a fresh reseed cancels its superseded
-# predecessor instead of queueing behind it. Tag builds and explicit
-# publishes get a unique group and are NEVER cancelled. (A cancelled
+# predecessor instead of queueing behind it. Tag builds, explicit
+# publishes and a branch's test build (no seed) are NEVER cancelled. (A cancelled
 # rehearsal triggers no seed-failure alert — the alert keys on
 # failure, not cancellation — and its lost save is exactly the
 # generation the newer rehearsal supersedes.)
 concurrency:
   group: >-
     ${{ (github.event_name == 'schedule' ||
-         (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release != 'true'))
+         (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release != 'true' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))))
         && 'agent-seed-rehearsal'
-        || format('agent-run-{0}', github.run_id) }}
+        || format(github.ref_type == 'tag' && 'agent-run-{0}' || 'agent-test-build-{0}', github.run_id) }}
   cancel-in-progress: >-
     ${{ github.event_name == 'schedule' ||
-        (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release != 'true') }}
+        (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release != 'true' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))) }}
 
 # P3e Phase 2: single-codegen-unit release artifacts. Set as WORKFLOW env
 # (cargo reads CARGO_PROFILE_RELEASE_* like a Cargo.toml [profile.release]
@@ -750,10 +750,10 @@ jobs:
       - name: Save cargo seed (new lockfile generation)
         # always(): preserves cache-on-failure semantics -- a rehearsal
         # that builds and then dies later must still seed (the 07-28
-        # incident). Non-tag only: tag-ref saves are unrestorable dead
+        # incident). master and bump-* only: a tag-ref save is unrestorable dead
         # weight. A same-lockfile twin save loses the reservation and
         # warns -- harmless.
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         # GH_TOKEN powers the action's generation-retirement step (keeps
@@ -941,7 +941,7 @@ jobs:
 
       - name: Save cargo seed (new lockfile generation)
         # always() and non-tag only, for the reasons on build-linux's save.
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         env:
@@ -1062,7 +1062,7 @@ jobs:
           retention-days: 30
 
       - name: Save cargo seed (new lockfile generation)
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         env:
@@ -1297,10 +1297,10 @@ jobs:
       - name: Save cargo seed (new lockfile generation)
         # always(): preserves cache-on-failure semantics -- a rehearsal
         # that builds and then dies later must still seed (the 07-28
-        # incident). Non-tag only: tag-ref saves are unrestorable dead
+        # incident). master and bump-* only: a tag-ref save is unrestorable dead
         # weight. A same-lockfile twin save loses the reservation and
         # warns -- harmless.
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         # GH_TOKEN powers the action's generation-retirement step (keeps
@@ -2384,10 +2384,10 @@ jobs:
       - name: Save cargo seed (new lockfile generation)
         # always(): preserves cache-on-failure semantics -- a rehearsal
         # that builds and then dies later must still seed (the 07-28
-        # incident). Non-tag only: tag-ref saves are unrestorable dead
+        # incident). master and bump-* only: a tag-ref save is unrestorable dead
         # weight. A same-lockfile twin save loses the reservation and
         # warns -- harmless.
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         # GH_TOKEN powers the action's generation-retirement step (keeps
@@ -2534,10 +2534,10 @@ jobs:
       - name: Save cargo seed (new lockfile generation)
         # always(): preserves cache-on-failure semantics -- a rehearsal
         # that builds and then dies later must still seed (the 07-28
-        # incident). Non-tag only: tag-ref saves are unrestorable dead
+        # incident). master and bump-* only: a tag-ref save is unrestorable dead
         # weight. A same-lockfile twin save loses the reservation and
         # warns -- harmless.
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         # GH_TOKEN powers the action's generation-retirement step (keeps
@@ -2614,10 +2614,10 @@ jobs:
       - name: Save cargo seed (new lockfile generation)
         # always(): preserves cache-on-failure semantics -- a rehearsal
         # that builds and then dies later must still seed (the 07-28
-        # incident). Non-tag only: tag-ref saves are unrestorable dead
+        # incident). master and bump-* only: a tag-ref save is unrestorable dead
         # weight. A same-lockfile twin save loses the reservation and
         # warns -- harmless.
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         env:
@@ -3690,10 +3690,10 @@ jobs:
       - name: Save cargo seed (new lockfile generation)
         # always(): preserves cache-on-failure semantics -- a rehearsal
         # that builds and then dies later must still seed (the 07-28
-        # incident). Non-tag only: tag-ref saves are unrestorable dead
+        # incident). master and bump-* only: a tag-ref save is unrestorable dead
         # weight. A same-lockfile twin save loses the reservation and
         # warns -- harmless.
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         # GH_TOKEN powers the action's generation-retirement step (keeps
@@ -3861,13 +3861,13 @@ jobs:
   #    FIX commit touched only wix/ so nothing re-dispatched, and
   #    rc.266→277 all built cold (~23 min vs ~9). cache-on-failure above
   #    fixes the wasted-compile half; this job fixes the nobody-noticed
-  #    half. Tag-run failures stay out — those are already loud.
+  #    half. Tag runs (already loud) and a branch's test build (no seed) stay out.
   # ---------------------------------------------------------------------------
   seed-failure-alert:
     name: Alert on failed seed rehearsal
     if: >-
       always() &&
-      needs.validate-version.outputs.is_release == 'false' &&
+      needs.validate-version.outputs.is_release == 'false' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-')) &&
       (needs.build-linux.result == 'failure' ||
        needs.build-linux-companion.result == 'failure' ||
        needs.build-linux-companion-arm64.result == 'failure' ||
@@ -3931,7 +3931,7 @@ jobs:
     name: Close the seed alert on a green rehearsal
     if: >-
       always() &&
-      needs.validate-version.outputs.is_release == 'false' &&
+      needs.validate-version.outputs.is_release == 'false' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-')) &&
       needs.build-linux.result == 'success' &&
       needs.build-linux-companion.result == 'success' &&
       needs.build-linux-companion-arm64.result == 'success' &&

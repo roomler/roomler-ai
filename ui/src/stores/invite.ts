@@ -13,6 +13,12 @@ interface InviteInfo {
   is_valid: boolean
   status: string
   already_member?: boolean
+  /** #5442 — why only a new invitation lets this signed-in person in: expired,
+   *  revoked, exhausted or role. Absent while the invite works, for anyone
+   *  else, and on an older server. */
+  ask_again?: string
+  /** They asked for one within the last 24 hours. */
+  asked?: boolean
 }
 
 interface Invite {
@@ -118,17 +124,30 @@ export const useInviteStore = defineStore('invite', () => {
     }
   }
 
-  async function acceptInvite(code: string): Promise<AcceptResult> {
-    loading.value = true
-    error.value = null
+  /** #5442 — read the invite again under the page that shows it: no spinner in
+   *  its place, and a read that fails leaves what is there. An answer for an
+   *  invite the page has left is dropped. */
+  async function refreshInviteInfo(code: string) {
     try {
-      return await api.post<AcceptResult>(`/invite/${code}/accept`)
-    } catch (e) {
-      error.value = (e as Error).message
-      throw e
-    } finally {
-      loading.value = false
+      const fresh = await api.get<InviteInfo>(`/invite/${code}`)
+      if (inviteInfo.value?.code === code) inviteInfo.value = fresh
+    } catch {
+      // The page keeps what it knew.
     }
+  }
+
+  /** A refusal goes to the caller alone. The invite page reads `error` as "the
+   *  invite could not be loaded" and shows that in place of the invite (#5407).
+   *  `loading` is left alone for the same reason: it takes the card away. */
+  async function acceptInvite(code: string): Promise<AcceptResult> {
+    return await api.post<AcceptResult>(`/invite/${code}/accept`)
+  }
+
+  /** #5442 — ask for a new invitation in place of this one. A refusal goes to
+   *  the caller alone, as for `acceptInvite`. */
+  async function askForInvite(code: string) {
+    await api.post(`/invite/${code}/ask`)
+    if (inviteInfo.value?.code === code) inviteInfo.value.asked = true
   }
 
   async function listInvites(tenantId: string, opts: InviteFetchOpts | number = {}) {
@@ -244,7 +263,9 @@ export const useInviteStore = defineStore('invite', () => {
     loading,
     error,
     fetchInviteInfo,
+    refreshInviteInfo,
     acceptInvite,
+    askForInvite,
     listInvites,
     createInvite,
     batchCreateInvites,

@@ -612,7 +612,7 @@ elements are muted.
 - **Dev proxy**: Vite proxies `/api` + `/ws` to `http://localhost:5001`.
 - ⚠️ **The ws store holds ONE handler per frame type** (`onMediaMessage` is a `Map.set`,
   `stores/ws.ts:989`): a second registration of a type takes the first's frames away. Conference
-  registers its `media:*` types through it (`stores/conference.ts:218-223`).
+  registers its `media:*` types through it (`stores/conference.ts:222-227`).
 
 ## Conventions
 
@@ -651,7 +651,7 @@ stores that record their org: the devices and the org's people (`stores/agents.t
 `:1331`), rooms (`stores/rooms.ts:110`), roles (`stores/role.ts:29`), members
 (`stores/members.ts:49`), tunnel clients (`stores/tunnelClients.ts:67`), overlay nodes
 (`stores/overlayRoutes.ts:86`), the two policy lists (`stores/tunnelPolicies.ts:159`,
-`stores/overlayAcl.ts:78`), files (`stores/files.ts:49`), invites (`stores/invite.ts:95`), and
+`stores/overlayAcl.ts:78`), files (`stores/files.ts:49`), invites (`stores/invite.ts:101`), and
 the dashboard's overview and mesh (`stores/stats.ts:344-345`).
 
 **A single value a store holds for an org is that org's too (#4332).** The store records the
@@ -715,16 +715,16 @@ room B's URL: a message typed there went to B, and Leave left B, a call it was n
 while the server still listed the person in A. A remount alone would leave A's call
 running with nothing on the page to say so, because the mini-call widget hides on every
 call page. So the page settles its own call first, in `onBeforeRouteUpdate`
-(`views/conference/ConferenceView.vue:834`), with the question the Join button asks:
+(`views/conference/ConferenceView.vue:912`), with the question the Join button asks:
 
 | The page, when another room's call is pushed onto it | What happens |
 |---|---|
-| in its room's call, **Switch Call** | it leaves that call (`leaveThisCall`, `:784`), then the page for the other room joins that room's call |
+| in its room's call, **Switch Call** | it leaves that call (`leaveThisCall`, `:846`), waiting 5 s at most for the server ([#5440](real-time.md#a-hang-up-without-a-network-5440)), then the page for the other room joins that room's call |
 | in its room's call, **Cancel**, Escape or a click outside | the navigation is refused. The call and the URL stay where they were |
 | in no call here | it remounts for the other room with no question, and joins nothing |
 
 The join crosses the remount as a one-shot hand-off (`composables/callSwitch.ts:22`,
-taken at `ConferenceView.vue:917`). It is for that one room, spent by the next mount
+taken at `ConferenceView.vue:994`). It is for that one room, spent by the next mount
 whatever its room, and void after 10 s. It is never a query or `history.state`, so a reload
 or a back-and-forward cannot put a camera into a call nobody just asked to join.
 `ConferenceViewRoomSwitch.spec.ts` runs the real page against the real route record.

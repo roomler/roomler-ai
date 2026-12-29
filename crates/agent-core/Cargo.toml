@@ -130,3 +130,6 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security",
     "Win32_System_Threading",
 ] }
+
+[lints]
+workspace = true

@@ -43,3 +43,6 @@ url = "2"
 # private key in the repository. The version already in the lock file
 # (through web-push).
 rsa = { version = "0.7", features = ["getrandom"] }
+
+[lints]
+workspace = true

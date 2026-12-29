@@ -150,7 +150,7 @@ The server logs each revive: `enroll: a removed device enrolled again and starts
 
 ### A connected device is told at once, and its socket ends within 5 s (#2267, #4670)
 
-A removal ends with a **kick**, run on the pod the request landed on and, through the control channel, on the pod that holds the device's socket (`kick`, `crates/modules/fleet/src/removal.rs:121`). It takes the device out of the hub and queues `rc:goodbye AgentDeleted` on its socket (`Hub::kick_removed_agent`, `crates/modules/fleet/src/hub.rs:1394`). The daemon stops on it exactly as it does when a connection is refused: it closes its peers, closes its control socket with a close frame (#4774, `end_on_goodbye`, `agents/roomlerd/src/signaling.rs:10345`), raises the needs-attention sentinel, drops any exit-node routes and exits 7 (`agents/roomlerd/src/signaling.rs:1904`).
+A removal ends with a **kick**, run on the pod the request landed on and, through the control channel, on the pod that holds the device's socket (`kick`, `crates/modules/fleet/src/removal.rs:121`). It takes the device out of the hub and queues `rc:goodbye AgentDeleted` on its socket (`Hub::kick_removed_agent`, `crates/modules/fleet/src/hub.rs:1394`). The daemon stops on it exactly as it does when a connection is refused: it closes its peers, closes its control socket with a close frame (#4774, `end_on_goodbye`, `agents/roomlerd/src/signaling.rs:10346`), raises the needs-attention sentinel, drops any exit-node routes and exits 7 (`agents/roomlerd/src/signaling.rs:1904`).
 
 Before #2267 the kick took the device out of the hub, with no goodbye.
 
@@ -312,7 +312,7 @@ sequenceDiagram
 
 ### The route: `POST /api/agent/self/rotate`
 
-The device trades its agent token for one of the row's next generation (`self_rotate`, `crates/modules/fleet/src/agent.rs:994`, routed at `crates/modules/fleet/src/lib.rs:630`). Its body is `{"rotation_key": "<base64 of 32 random bytes>"}`, of which the server keeps only the sha256. Admission is a path of its own (`authenticate_for_rotation`, `crates/modules/fleet/src/auth_agent.rs:154`): the agent audience and the signature, `exp` with no grace (an expired token renews first), a live row that is not quarantined, then the call's kind (`rotation_admission`, `:231`):
+The device trades its agent token for one of the row's next generation (`self_rotate`, `crates/modules/fleet/src/agent.rs:994`, routed at `crates/modules/fleet/src/lib.rs:637`). Its body is `{"rotation_key": "<base64 of 32 random bytes>"}`, of which the server keeps only the sha256. Admission is a path of its own (`authenticate_for_rotation`, `crates/modules/fleet/src/auth_agent.rs:154`): the agent audience and the signature, `exp` with no grace (an expired token renews first), a live row that is not quarantined, then the call's kind (`rotation_admission`, `:231`):
 
 | The call | What the server does | Answer |
 |---|---|---|

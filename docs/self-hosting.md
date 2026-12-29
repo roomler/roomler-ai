@@ -1,8 +1,9 @@
 # Self-hosting Roomler
 
 Everything, on your own machine, with no licence key, no activation, no device
-cap and no phone-home. The self-hosted edition is the same code that runs the
-hosted service — there is no crippled community build. See
+cap, no licence check and no telemetry; devices check `roomler.ai` for updates
+([Agent updates](#agent-updates)). The self-hosted edition is the same code that
+runs the hosted service — there is no crippled community build. See
 [`LICENSING.md`](../LICENSING.md) for why that is a licence commitment rather
 than a current-version promise.
 
@@ -641,7 +642,7 @@ media arrived, and no page showed an error. Nothing recovered: 2 ports came free
 and nobody took them, and when the first participant left and freed its last one, the other
 two were as they had been 60 s later. A connection that gathered no relay never asks again,
 and the app does not restart one: both transports only log the change
-(`ui/src/stores/conference.ts:370` for sending, `:416` for receiving). Joining the call again
+(`ui/src/stores/conference.ts:406` for sending, `:452` for receiving). Joining the call again
 makes new connections, and they ask the relay again.
 
 ### What a vanished client leaves behind
@@ -793,13 +794,58 @@ another project's may hold its data.
 
 ### Agent updates
 
-⚠️ **Agent updates are a separate track from your server.** Enrolled agents ask
-*your* server for the current release, but that endpoint proxies the upstream
-[GitHub releases](https://github.com/roomler/roomler-ai/releases) — it does not
-serve builds you produced. Your server is the download host (so corporate
-allow-lists only need to trust your hostname, and `github.com` need not be
-reachable from the endpoint), while the *version* your fleet converges on is the
-upstream one. Rebuilding the server image does not change what agents install.
+⚠️ **Your server does not update your devices.** Each daemon looks for its updates on
+`roomler.ai`, whichever server it is enrolled with, and installs the newest upstream
+[release](https://github.com/roomler/roomler-ai/releases). Updating or rebuilding your
+server image changes nothing on the devices.
+
+**What a device asks, and where.** The first row is asked when the daemon starts and then
+every 4 hours; on a Mac and on a per-user Linux install a helper asks every 6 hours instead.
+
+| What | Host | In `agents/roomlerd/src/updater.rs` |
+|---|---|---|
+| the list of releases | `roomler.ai` | `DEFAULT_PROXY_URL`, `update_feed_url` |
+| the same list, when that address gives no usable answer | `api.github.com` | `fetch_latest_release` |
+| the package, and on Linux and macOS its signature file, at the address in the list | `github.com`, which sends the download on to `release-assets.githubusercontent.com` | `download_asset` |
+
+So a device behind an allow-list needs, beside your own server, `roomler.ai`, `github.com`
+and `release-assets.githubusercontent.com`; `api.github.com` only helps while `roomler.ai`
+does not answer. On 2026-12-27 every address in the list was on `github.com`, and a request
+for one was redirected to `release-assets.githubusercontent.com`. A device that cannot reach
+them keeps the version it has and tries again later.
+
+The desktop companion on Windows and Linux is found in the same list and downloaded from the
+same hosts. What an *install* fetches, and from where, is in
+[installation.md](installation.md#enrollment--what-every-path-does). The standalone tunnel
+client is different: `roomler self-update` asks the server it is enrolled with for the list
+and the program, and only the signature file comes from GitHub.
+
+**To have the devices ask your server for the list**, set `ROOMLERD_UPDATE_URL` to
+`https://<your-host>/api/agent/latest-release` in the environment of the process that
+updates (there is no key for it in `config.toml`):
+
+| Install | Where to set it | Then | Tried? |
+|---|---|---|---|
+| Windows | a variable of the whole machine, in an elevated PowerShell: `[Environment]::SetEnvironmentVariable('ROOMLERD_UPDATE_URL', '<address>', 'Machine')` | restart Windows | yes, on a machine-wide install whose daemon runs as SYSTEM: it updated from the list it was given. For the other installs only read in the code |
+| Linux, system install | the line `ROOMLERD_UPDATE_URL=<address>` in `/etc/default/roomlerd` | `sudo systemctl restart roomlerd` | yes: the daemon asked the list it was given |
+| Linux, per-user install | `sudo systemctl edit roomler-update.service`, with `[Service]` and `Environment=ROOMLERD_UPDATE_URL=<address>` | nothing: the helper reads it at its next run | no, only read in the code |
+| macOS | the key `ROOMLERD_UPDATE_URL` under `EnvironmentVariables` in `/Library/LaunchDaemons/com.roomler.update.plist` | `sudo launchctl bootout system/com.roomler.update`, then `sudo launchctl bootstrap system` with that file. ⚠️ Every update writes the file anew, so after the first one the Mac asks `roomler.ai` again | no, only read in the code |
+
+The tries used a stand-in list on the machine itself. No device has been read yet that takes its
+list from a self-hosted server.
+
+- **It replaces `roomler.ai` and nothing else.** Your server answers with a copy of GitHub's
+  list, which it fetches from `api.github.com` itself and keeps for 15 minutes by default. The
+  addresses in it are still GitHub's, so the devices still need both GitHub hosts, and the
+  version they move to is still the upstream one.
+- **The second address stays.** When your server gives no usable answer, the check asks
+  `api.github.com`, as in the table above.
+- **A build of your own does not install this way.** Whatever the list says, the daemon installs
+  only a package that carries the publisher's signature: `G ROX LTD` on Windows, the release
+  key built into the daemon elsewhere.
+- On Windows, `roomlerd set-service-env-var` reaches the `Roomler` service and a daemon that
+  runs as SYSTEM (tried too). A daemon the service starts as the signed-in person does not read
+  this variable from there, so set it for the whole machine.
 
 ### What is pinned, and what that costs you
 
@@ -814,7 +860,7 @@ dropped a flag this file passed (#3287).
 | `redis` | `redis:7.4.12-alpine` | digest |
 | `minio`, `minio-init` | `ghcr.io/gjovanov/minio:RELEASE.2026-09-22T19-25-18Z` | digest, on our own registry |
 | `coturn` | `coturn/coturn:4.18.0-r0` | digest |
-| `roomler` | `ghcr.io/roomler/roomler-ai:v0.4.247` | exact tag |
+| `roomler` | `ghcr.io/roomler/roomler-ai:v0.4.264` | exact tag |
 
 **The cost.** Upstream fixes, security fixes included, reach you only when this file
 moves. Nothing updates on its own: `git pull` moves the pins, and `pull` then fetches

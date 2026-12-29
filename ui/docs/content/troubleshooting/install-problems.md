@@ -40,9 +40,10 @@ The Windows installer (the MSI) and the tunnel CLI are served through
 Linux and macOS daemon packages, the desktop companion and every automatic
 update come from GitHub's release downloads, so an allow-list also needs
 `github.com` and `release-assets.githubusercontent.com`, the host GitHub
-redirects downloads to. On Windows the installer script also fetches
-Microsoft's Visual C++ runtime from `aka.ms` when it is missing. If a download
-is blocked, allow-list those and retry.
+redirects downloads to. The daemon finds its updates on `roomler.ai`, also when
+your server is your own, so allow that host too. On Windows the installer script
+also fetches Microsoft's Visual C++ runtime from `aka.ms` when it is missing. If
+a download is blocked, allow-list those and retry.
 :::
 
 Every Windows binary is Authenticode-signed by **G ROX LTD**, and Linux/macOS

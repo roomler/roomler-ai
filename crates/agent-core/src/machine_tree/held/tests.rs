@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{Below, HeldPath, Seal, Why};
+use super::{Below, HeldPath, Seal, Why, content_is_here};
 use crate::machine_tree::test_support::{
     between_check_and_use, elevated_or_skip, icacls, junction, local_guest, me, owner, protected,
     same_account, sddl, sealed,
@@ -258,6 +258,43 @@ fn short_path(path: &Path) -> PathBuf {
     } as usize;
     assert!(n > 0 && n < buf.len(), "GetShortPathNameW");
     PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]))
+}
+
+/// #5330 — each of the three attributes says that a file's content is elsewhere,
+/// and a listing says it of the file, without opening it. Of the three only
+/// "offline" can be set by hand; the others are a cloud client's.
+#[test]
+fn a_listing_says_whose_content_is_not_on_this_disk() {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW,
+    };
+    for here in [0, FILE_ATTRIBUTE_NORMAL, 0x20, 0x8_0020, 0x10_0020] {
+        assert!(content_is_here(here), "{here:#x}");
+    }
+    for elsewhere in [0x1000, 0x4_0000, 0x40_0000] {
+        assert!(!content_is_here(elsewhere | 0x20), "{elsewhere:#x}");
+    }
+    let root = tempfile::tempdir().unwrap();
+    for name in ["here.txt", "away.txt"] {
+        std::fs::write(root.path().join(name), name).unwrap();
+    }
+    let away = root.path().join("away.txt");
+    let away: Vec<u16> = away.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: a NUL-terminated name that outlives the call.
+    let set = unsafe { SetFileAttributesW(away.as_ptr(), FILE_ATTRIBUTE_OFFLINE) };
+    assert_ne!(set, 0);
+    let mut listed: Vec<(String, bool)> = base_of(root.path())
+        .entries()
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.name, e.is_here))
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [("away.txt".to_string(), false), ("here.txt".into(), true)]
+    );
 }
 
 /// #5131 — one certain file is removed, and nothing else that is at its name by
@@ -790,6 +827,26 @@ fn nothing_is_made_for_the_account_a_thread_acts_as() {
         "{shape} {held:?}"
     );
     println!("{CHECKED}: impersonation");
+}
+
+/// #5354 — the seal is asked by the token the thread acts with: a group that is in
+/// it for denials alone, as Administrators is in an administrator's limited one, lets
+/// nobody write. Under every seal, for each has SYSTEM and Administrators alone as
+/// writers. Control: the thread that is itself, elevated, may.
+#[test]
+fn a_seal_lets_only_a_token_with_the_rights_write() {
+    for seal in [Seal::Private, Seal::Readable] {
+        let limited = as_restricted(|| seal.lets_us_write());
+        assert!(matches!(limited, Ok(false)), "{limited:?}");
+    }
+    if !elevated_or_skip("#5354: a token with the rights may write") {
+        return;
+    }
+    for seal in [Seal::Private, Seal::Readable] {
+        let ours = seal.lets_us_write();
+        assert!(matches!(ours, Ok(true)), "{ours:?}");
+    }
+    println!("{CHECKED}: #5354");
 }
 
 /// T18, D10 — a reader that runs as the person reaches the `Readable`

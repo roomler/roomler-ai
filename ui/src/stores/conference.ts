@@ -24,11 +24,36 @@ export function callRejoinOn(): boolean {
   }
 }
 
-/** Why the call is entered again: its socket came back, or its media room moved pods. */
-export type RejoinReason = 'reconnected' | 'rehomed'
+/** Why the call is entered again: its socket came back, its media room moved pods, or its media connection failed. */
+export type RejoinReason = 'reconnected' | 'rehomed' | 'failed'
 
 /** How many times one rejoin runs, counting the passes for sockets that came back while it ran. */
 const REJOIN_PASSES_MAX = 3
+
+/**
+ * #5410 — the pause before each try to join again over a media connection that
+ * failed while the page's socket is open. A pod that crashed tells nobody, so
+ * its silence is all the page has, and it is the same silence as a network
+ * that lets no media through: hence the pauses, and an end. The first try is
+ * at once: a browser says `failed` only when it has given the connection up
+ * (16 s after the last packet in Chromium, 26 s in Firefox, measured), and
+ * `disconnected`, 5 to 8 s after it, which mostly heals by itself, starts no
+ * try. A dead pod's claim on the room, up to 30 s old, holds no try up: the
+ * join itself takes it away (`forward_media_cmd`, `media_cluster.rs`). Each
+ * try shows the others a person who leaves and comes back.
+ */
+export const RECONNECT_PAUSES_MS = [0, 5_000, 10_000, 20_000, 40_000, 60_000]
+
+/**
+ * #5410 — a try whose media connection still says `connecting` this long after
+ * the join got nowhere. A browser says so itself, late: on a network that lets
+ * no media through Firefox went to `failed` after 13 s and Chromium after
+ * 133 s (measured), and one that connects does it within a second or two.
+ */
+export const RECONNECT_CONNECT_MS = 20_000
+
+/** #5410 — a connection that failed this long after it came up had held: its tries start from the first pause. */
+export const RECONNECT_HELD_MS = 60_000
 
 /** `media:room_closed`: the call's media room closed on its pod, `rehomed` when it moved to another. */
 export interface RoomClosed {
@@ -133,6 +158,11 @@ export const useConferenceStore = defineStore('conference', () => {
   // Private internals
   let screenProducerId: string | null = null
   let consumeChain = Promise.resolve()
+  // #5410 — the tracks this media asked for. One that starts while the page's
+  // join is seated is announced twice, to every seat and in the join's own
+  // list, and was then received twice. People whose media failed with one pod
+  // join again within the same second, so that is no rare case.
+  const askedFor = new Set<string>()
   const consumerStreamKey = new Map<string, string>()
 
   // #5041 — the call follows the page's socket. The server ends a
@@ -143,6 +173,8 @@ export const useConferenceStore = defineStore('conference', () => {
   // opened the session: that one names the socket the media joined on.
   let mediaOn: string | null = null
   let sessionOn: string | null = null
+  /** #5410 — the connection the media rode last, kept after a try that failed: the next join names it. */
+  let mediaLast: string | null = null
   // Every connection this page's media rode in this call. The server may still
   // list an old one's producers to the new join, when that socket's close has
   // not reached it yet; they are this page's own, and are never consumed.
@@ -163,8 +195,21 @@ export const useConferenceStore = defineStore('conference', () => {
   /** #5280 — the leave (its `callEpoch`) a failed rejoin made and told the
    *  person about: a join that it ends says nothing more. */
   let leaveSaid = -1
+  /** The page's join that runs, by the room it is for: one at a time, the newest. */
+  let pageJoin: { room: string } | null = null
+  /** The last `media:join`: its connection, and the end of its wait, by its answer or by the wait's own 10 s. */
+  let joinAsked: { on: string | null; over: Promise<unknown> } | null = null
   let rejoining: Promise<void> | null = null
   let rejoinAgain: RejoinReason | null = null
+  /** #5410 — what the page says of the call's media connection. `lost`: the tries are used up. */
+  const mediaLink = ref<'up' | 'reconnecting' | 'lost'>('up')
+  // Whether media ever ran in this call, since when it runs, how many tries
+  // went since it last held, and the next one's pause.
+  let mediaWasUp = false
+  let mediaUpSince: number | null = null
+  let reconnectTries = 0
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  let connectTimer: ReturnType<typeof setTimeout> | null = null
   // The store holds the call in the call page and in the mini view alike, so
   // it takes the folded room's `media:room_closed` itself while in a call.
   // With '0' in `roomler-call-rejoin` it hands the message to the call page's
@@ -204,6 +249,28 @@ export const useConferenceStore = defineStore('conference', () => {
   const POLL_MS = 200
   const SPEAK_THRESHOLD = 0.08
 
+  /**
+   * A page's join begins, and it is the only one: what an earlier one brought up
+   * closes here, and that one stops at its next step, once it is `replaced`. A
+   * camera could stay on after leaving a call that was joined twice.
+   */
+  function beginJoin(room: string) {
+    leaveRoom()
+    const mine = { room }
+    pageJoin = mine
+    return {
+      replaced: () => pageJoin !== mine,
+      end: () => {
+        if (pageJoin === mine) pageJoin = null
+      },
+    }
+  }
+
+  /** Whether the page is in this room's call, or joins it: then an older join of it may not leave it. */
+  function holdsRoom(rid: string): boolean {
+    return roomId.value === rid || pageJoin?.room === rid
+  }
+
   // ============ MediaSoup Methods ============
 
   /**
@@ -217,6 +284,14 @@ export const useConferenceStore = defineStore('conference', () => {
     tenantId.value = tid
     roomId.value = rid
     roomName.value = rName
+
+    // An answer does not name its join, and a connection gets them in the order
+    // of its joins: one still on its way, for a call that was left, would be
+    // taken for this join's, whose call then had no sound and no picture.
+    if (joinAsked && joinAsked.on === ws.connectionId) {
+      await joinAsked.over
+      stopIfLeft()
+    }
 
     // Register handlers FIRST — buffer new_producer messages
     const pendingProducers: Array<{
@@ -254,8 +329,12 @@ export const useConferenceStore = defineStore('conference', () => {
     // then the others saw a frozen tile of this person beside the live one.
     // It ends only the caller's own seat in this room. An older server reads
     // past the field.
-    if (replaces && replaces !== ws.connectionId) joinData.replaces = replaces
-    ws.send('media:join', joinData)
+    const sendJoin = () => {
+      if (replaces && replaces !== ws.connectionId) joinData.replaces = replaces
+      joinAsked = { on: ws.connectionId, over: Promise.allSettled([capabilitiesPromise, transportPromise]) }
+      ws.send('media:join', joinData)
+    }
+    sendJoin()
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let capsMsg: any
@@ -293,15 +372,17 @@ export const useConferenceStore = defineStore('conference', () => {
       await useRoomStore()
         .joinCall(tid, rid)
         .catch(() => {})
+      stopIfLeft() // a join sent now would take the place of the next one's
       capabilitiesPromise = ws.waitForMessage('media:router_capabilities')
       transportPromise = ws.waitForMessage('media:transport_created')
-      ws.send('media:join', joinData)
+      sendJoin()
       ;[capsMsg, transportMsg] = await Promise.all([capabilitiesPromise, transportPromise])
       console.warn('[conference] join retry succeeded on the reconnected socket')
     }
     stopIfLeft()
     // #5041 — the media's connection: the one the join was answered on.
     mediaOn = ws.connectionId ?? null
+    mediaLast = mediaOn
     if (mediaOn) heldConnections.add(mediaOn)
 
     const dev = new Device()
@@ -393,6 +474,7 @@ export const useConferenceStore = defineStore('conference', () => {
         // Dump stats after a brief delay to let candidates gather
         setTimeout(() => dumpTransportStats(st, 'sendTransport'), state === 'connecting' ? 3000 : 0)
       }
+      onMediaState(state)
     })
 
     st.on('connect', ({ dtlsParameters }, callback) => {
@@ -438,6 +520,7 @@ export const useConferenceStore = defineStore('conference', () => {
       if (state === 'connecting' || state === 'failed' || state === 'disconnected') {
         setTimeout(() => dumpTransportStats(rt, 'recvTransport'), state === 'connecting' ? 3000 : 0)
       }
+      onMediaState(state)
     })
 
     rt.on('connect', ({ dtlsParameters }, callback) => {
@@ -552,6 +635,8 @@ export const useConferenceStore = defineStore('conference', () => {
   /** Send a stream's microphone and camera on the current transport, and stop
    *  where another one takes its place: that one's own join sends then. */
   async function sendCamera(stream: MediaStream) {
+    // Before the person's own preview shows it: its producer comes after the microphone's.
+    stream.getVideoTracks().forEach((t) => (t.enabled = isVideoOn.value))
     localStream.value = stream
     const transport = sendTransport.value
     if (!transport) return
@@ -568,6 +653,8 @@ export const useConferenceStore = defineStore('conference', () => {
       const audioProducer = await transport.produce({
         track: audioTrack,
         appData: { source: 'audio' },
+        // #5410 — `dropMedia` stops the camera and the microphone, not the producer's close.
+        stopTracks: false,
         // FR-127 P1 — Opus DTX when the server asks for it: a microphone that
         // hears silence then sends about one packet every 400 ms instead of
         // fifty a second, and the SFU forwards exactly what it gets. Fifty
@@ -589,6 +676,7 @@ export const useConferenceStore = defineStore('conference', () => {
       const videoProducer = await transport.produce({
         track: videoTrack,
         appData: { source: 'camera' },
+        stopTracks: false,
       })
       if (moved()) return videoProducer.close()
       producers.set('video', videoProducer)
@@ -679,6 +767,8 @@ export const useConferenceStore = defineStore('conference', () => {
     // before in this call, which the server lists until that socket's close
     // reaches it: consumed, they were a frozen tile of the person themself.
     if (data.connection_id && heldConnections.has(data.connection_id)) return
+    if (askedFor.has(data.producer_id)) return
+    askedFor.add(data.producer_id)
     const source = data.source || (data.kind === 'audio' ? 'audio' : 'camera')
     const connectionId = data.connection_id || data.user_id
     consumeChain = consumeChain
@@ -858,6 +948,7 @@ export const useConferenceStore = defineStore('conference', () => {
   function leaveRoom() {
     // #5041 — a rejoin in flight sees this and stops.
     callEpoch += 1
+    rejoining = null // nor does the next call wait for it: a request of it can hang
     answered?.getTracks().forEach((t) => t.stop())
     dropMedia(true)
     // FR-127 P1 — the tiles on screen belong to the call that just ended. (A
@@ -868,7 +959,13 @@ export const useConferenceStore = defineStore('conference', () => {
     }
     useWsStore().offMediaMessage('media:room_closed')
     sessionOn = null
+    mediaLast = null
     heldConnections.clear()
+    stopReconnectTimers()
+    mediaLink.value = 'up'
+    mediaWasUp = false
+    mediaUpSince = null
+    reconnectTries = 0
 
     // Reset state
     isInCall.value = false
@@ -890,12 +987,16 @@ export const useConferenceStore = defineStore('conference', () => {
    * leaving. The call itself (`isInCall`, the room) and the person's
    * microphone and camera choices stay. `announce` sends `media:leave` first;
    * media that went with an earlier socket has no connection left to name.
+   * `keepCamera` (#5410) leaves the camera and the microphone running, for the
+   * next join to send: the person is not asked for them again at every try.
    */
-  function dropMedia(announce: boolean) {
+  function dropMedia(announce: boolean, keepCamera = false) {
     // #5274 — the camera, the microphone and a shared screen stop first: if
     // something after this throws, none of them may stay live.
-    localStream.value?.getTracks().forEach((t) => t.stop())
-    localStream.value = null
+    if (!keepCamera) {
+      localStream.value?.getTracks().forEach((t) => t.stop())
+      localStream.value = null
+    }
     producers.get('screen')?.track?.stop()
 
     const ws = useWsStore()
@@ -931,6 +1032,7 @@ export const useConferenceStore = defineStore('conference', () => {
     remoteAudioPaused.clear()
     device.value = null
     consumeChain = Promise.resolve()
+    askedFor.clear()
 
     // FR-127 P1 — the view belongs to the media that just closed. `viewSeq`
     // stays: it only ever grows.
@@ -966,8 +1068,16 @@ export const useConferenceStore = defineStore('conference', () => {
   /** The page's socket came back (`ws:reconnected`): the call follows it. */
   function onSocketBack() {
     if (!callRejoinOn()) return
+    // #5410 — a new socket may be a new network: the tries start again.
+    reconnectTries = 0
     if (rejoining) {
       rejoinAgain ??= 'reconnected'
+      // #5410 — a join sent on the old socket gets its answer there: ask on
+      // this one now, not when the wait runs out. A laptop that wakes finds
+      // its media failed before it finds its socket gone.
+      for (const answer of ANSWERS_TO['media:join'] ?? []) {
+        useWsStore().failWait(answer, new Error('The connection changed while the call was joined'))
+      }
       return
     }
     if (!isInCall.value || ridesThisSocket()) return
@@ -988,11 +1098,14 @@ export const useConferenceStore = defineStore('conference', () => {
       else rejoinAgain ??= 'reconnected'
       return rejoining
     }
+    // #5410 — this rejoin is the one a try was waiting to make.
+    stopReconnectTimers()
+    if (mediaLink.value === 'lost') mediaLink.value = 'reconnecting'
     // #5280 — what the page had when this began, for every pass (a pass drops
     // it): with no camera the person listens, or the browser still asks them
     // for the page's own join, which brings it. Switched off is not none.
     const camera = localStream.value !== null
-    rejoining = (async () => {
+    const mine: Promise<void> = (async () => {
       let why = reason
       for (let pass = 1; ; pass++) {
         rejoinAgain = null
@@ -1014,9 +1127,79 @@ export const useConferenceStore = defineStore('conference', () => {
         why = again
       }
     })().finally(() => {
+      if (rejoining !== mine) return
       rejoining = null
+      followMedia()
     })
-    return rejoining
+    rejoining = mine
+    return mine
+  }
+
+  function stopReconnectTimers() {
+    if (reconnectTimer) clearTimeout(reconnectTimer)
+    if (connectTimer) clearTimeout(connectTimer)
+    reconnectTimer = connectTimer = null
+  }
+
+  /** #5410 — one of the call's transports changed its state. One that is closed says nothing more. */
+  function onMediaState(state: string) {
+    if (state === 'connected') {
+      mediaWasUp = true
+      mediaUpSince ??= Date.now()
+    }
+    followMedia()
+  }
+
+  /**
+   * #5410 — what the call's media connection needs now. One that `failed` does
+   * not come back by itself, whatever ended it: a pod that crashed, whose
+   * people on other pods nobody tells, or the person's own network. So the
+   * call is joined again, by the rejoin every other trigger uses, after the
+   * next pause of `RECONNECT_PAUSES_MS`; when they are used up the page says
+   * so and stays in the call. Without a socket no try is made: its return joins
+   * the call again (`onSocketBack`). And a network that has let no media
+   * through in this call is left alone: a new join would find it as it is.
+   * Called at every change of a transport, at a rejoin's end, and (`late`) when
+   * a try has waited `RECONNECT_CONNECT_MS` for its connection.
+   */
+  function followMedia(late = false) {
+    if (!isInCall.value || rejoining || !mediaWasUp || !callRejoinOn()) return
+    // No transport: a try got no further than the join.
+    const states = [sendTransport.value, recvTransport.value].map((t) => (t ? t.connectionState : 'failed'))
+    const waits = states.includes('connecting') && mediaLink.value === 'reconnecting'
+    if (!states.includes('failed') && !(late && waits)) {
+      if (states.includes('disconnected')) mediaLink.value = 'reconnecting'
+      else if (!states.includes('connecting')) {
+        // One that came up late, in the pause before the next try, needs none.
+        stopReconnectTimers()
+        mediaLink.value = 'up'
+      } else if (waits) {
+        connectTimer ??= setTimeout(() => {
+          connectTimer = null
+          followMedia(true)
+        }, RECONNECT_CONNECT_MS)
+      }
+      return
+    }
+    if (mediaUpSince !== null && Date.now() - mediaUpSince >= RECONNECT_HELD_MS) reconnectTries = 0
+    mediaUpSince = null
+    if (reconnectTimer) return
+    const pause = RECONNECT_PAUSES_MS[reconnectTries]
+    if (pause === undefined) {
+      if (mediaLink.value !== 'lost') console.warn('[conference] the media connection did not come back; no more tries')
+      mediaLink.value = 'lost'
+      return
+    }
+    mediaLink.value = 'reconnecting'
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null
+      const ws = useWsStore()
+      if (ws.status !== 'connected') return
+      reconnectTries += 1
+      // The socket may have gone with the media and not know it yet.
+      ws.checkDownward()
+      void rejoin('failed')
+    }, pause)
   }
 
   /** One pass of `rejoin`. False when there is no call to follow, or it was left. */
@@ -1029,20 +1212,24 @@ export const useConferenceStore = defineStore('conference', () => {
     const left = () => epoch !== callEpoch
     const name = roomName.value ?? 'Call'
     const speaking = pollInterval !== null
-    console.warn(
-      reason === 'rehomed'
-        ? "[conference] the call's media room moved to another pod: joining it again"
-        : `[conference] the page's socket came back as ${ws.connectionId}: joining the call again on it (its old socket took the call's media and session with it)`,
-    )
+    const said: Record<RejoinReason, string> = {
+      rehomed: "the call's media room moved to another pod: joining it again",
+      failed: `the call's media connection failed: joining it again, try ${reconnectTries} of ${RECONNECT_PAUSES_MS.length}`,
+      reconnected: `the page's socket came back as ${ws.connectionId}: joining the call again on it (its old socket took the call's media and session with it)`,
+    }
+    console.warn(`[conference] ${said[reason]}`)
     // #5325 — a room that moved took the media and nothing else: the call and
     // this page's session in it are on the socket it still has, so it asks for
     // the media alone. The requests for the other two go to the pod the
     // organisation is pinned to, often the very one that stops, and a page that
-    // hung on their answer left a call it was in.
-    const mediaAlone = reason === 'rehomed' && ridesThisSocket()
+    // hung on their answer left a call it was in. #5410 — nor does a media
+    // connection that failed take more than the media.
+    const here = ws.connectionId ?? null
+    sessionOn ??= mediaOn
+    const mediaAlone = reason !== 'reconnected' && here !== null && sessionOn === here
     // The connection the media rode, which the join names for the server to end.
-    const was = mediaOn
-    dropMedia(mediaOn !== null && mediaOn === (ws.connectionId ?? null))
+    const was = mediaLast
+    dropMedia(mediaOn !== null && mediaOn === here, reason === 'failed')
 
     const { useRoomStore } = await import('./rooms')
     const rooms = useRoomStore()
@@ -1057,7 +1244,7 @@ export const useConferenceStore = defineStore('conference', () => {
         localStream.value.getTracks().forEach((t) => t.stop())
         localStream.value = null
       }
-      if (session && !(isInCall.value && roomId.value === rid)) {
+      if (session && !holdsRoom(rid)) {
         void rooms.leaveCall(tid, rid).catch(() => {})
       }
       return false
@@ -1079,7 +1266,11 @@ export const useConferenceStore = defineStore('conference', () => {
       mine = sendTransport.value
       if (left()) return undo()
       if (camera) {
-        const stream = await openCamera()
+        // #5410 — the camera that ran on, unless the computer's sleep ended it.
+        const kept = localStream.value
+        const runs = kept?.getTracks().every((t) => t.readyState !== 'ended')
+        if (!runs) kept?.getTracks().forEach((t) => t.stop())
+        const stream = kept && runs ? kept : await openCamera()
         if (left()) {
           stream.getTracks().forEach((t) => t.stop())
           return undo()
@@ -1092,6 +1283,15 @@ export const useConferenceStore = defineStore('conference', () => {
       return true
     } catch (e) {
       if (left()) return undo()
+      if (reason === 'failed' || rejoinAgain) {
+        // #5410 — not left over it: `followMedia` tries again, or the socket's
+        // return does. Nor when the socket came back once more, or the room
+        // moved once more, under any pass: `rejoin` makes the next one.
+        console.warn('[conference] this try to join the call again failed:', e)
+        dropMedia(mediaOn !== null && mediaOn === (ws.connectionId ?? null), true)
+        if (speaking) startActiveSpeaker()
+        return true
+      }
       console.warn('[conference] joining the call again failed; the call is left:', e)
       leaveRoom()
       leaveSaid = callEpoch
@@ -1343,6 +1543,7 @@ export const useConferenceStore = defineStore('conference', () => {
     remoteVideoPaused,
     remoteAudioPaused,
     meeting,
+    mediaLink,
     localStream,
     isMuted,
     isVideoOn,
@@ -1359,6 +1560,8 @@ export const useConferenceStore = defineStore('conference', () => {
 
     // Methods
     enumerateDevices,
+    beginJoin,
+    holdsRoom,
     joinRoom,
     produceLocalMedia,
     leaveRoom,

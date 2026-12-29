@@ -1302,7 +1302,7 @@ async fn open_session(
         .as_ref()
         .filter(|u| u.deleted_at.is_none())
         .and_then(|u| roomler_ai_services::dao::user::proven_address(&u.email, u.is_verified));
-    let asked_by = crate::extauth_notice::asked_by(address, actor);
+    let asked_by = roomler_core::chosen_text::asked_by(address, actor);
     let session = state.fleet.rc_hub.create_session_full(
         device,
         principal,

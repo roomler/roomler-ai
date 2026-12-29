@@ -45,7 +45,7 @@ logs ERROR from every target. Three directives are added whatever the spec says:
 `turn::client::relay_conn=error` (`crates/agent-core/src/logging.rs:510`),
 `tunnel_core::overlay::sockbuf=info` (`crates/agent-core/src/logging.rs:521`) and
 `tunnel_core::overlay::route_guard=info` (`crates/agent-core/src/logging.rs:533`), the
-target of the overlay route guard's two INFO lines (#4380,
+target of the overlay route guard's INFO lines (#4380, #5318,
 [overlay-communication.md §8](overlay-communication.md#8-failure-handling)).
 
 ## Transport
@@ -118,7 +118,7 @@ answers `rc:rpc.cancel` with an `rc:rpc.result` carrying `error`
 the command has reached. On an agent from the release that carries this change
 (FR-163 P2), a question still waiting on the device's person is withdrawn and
 its panel taken down, and a command approved and not started does not start
-(`withdraw_exec`, [`signaling.rs:10421`](../agents/roomlerd/src/signaling.rs#L10421)).
+(`withdraw_exec`, [`signaling.rs:10422`](../agents/roomlerd/src/signaling.rs#L10422)).
 Its SYSTEM service keeps each cancel for as long as a request may run, the last
 256 of them, so a command it claims after its cancel does not start either, and
 its result says the caller cancelled it (`cancelled_first`,
@@ -694,7 +694,7 @@ run the command as root:
 | The policy `PUT` | `console_user` off Windows needs the agent's stored `console-user` word | [`agent_exec.rs:1108`](../crates/modules/fleet/src/agent_exec.rs#L1108) |
 | Every command (`authorize`) | the connection on this pod advertises `console-user`, else `run_as_unavailable` | [`agent_exec.rs:407`](../crates/modules/fleet/src/agent_exec.rs#L407) |
 | The push itself | the hub refuses a frame carrying `run_as` to a connection without the word, whoever the caller | [`hub.rs:3439`](../crates/modules/fleet/src/hub.rs#L3439) |
-| The device | `run_as` is honoured through `exec_service::run_as_of`; an unknown word is refused before the consent prompt | [`signaling.rs:7315`](../agents/roomlerd/src/signaling.rs#L7315) |
+| The device | `run_as` is honoured through `exec_service::run_as_of`; an unknown word is refused before the consent prompt | [`signaling.rs:7316`](../agents/roomlerd/src/signaling.rs#L7316) |
 
 The word is kept per connection, never read from the stored row, for the reason
 `ssh-grant-ack` is: after a rollback the row still promises what the running
@@ -802,7 +802,7 @@ flowchart TD
   socket authenticated, never anything in the frame. Every inbound frame is a
   task of its own (`crates/modules/fleet/src/socket.rs:828`), so without the
   window each refused frame wrote a row. The decision is made in memory
-  (`FleetState::exec_cli_refusal_audited`, `crates/modules/fleet/src/lib.rs:162`)
+  (`FleetState::exec_cli_refusal_audited`, `crates/modules/fleet/src/lib.rs:169`)
   before the write (`agent_exec.rs:640`), so a refusal past the first costs
   no write, and its log line is at `debug`. The update push's CLI leg keeps
   its `rate_limited` row the same way
@@ -973,7 +973,7 @@ beside their `force`.
 
 No permission bit is added. The right is `MANAGE_AGENTS`, the one the web
 route asks, so `no_managed_role_below_administrator_seeds_a_root_shell`
-(`crates/db/src/models/role.rs:422`) is untouched
+(`crates/db/src/models/role.rs:440`) is untouched
 ([permissions.md §6](permissions.md#6--permission-bits-that-are-deliberately-not-implied)).
 
 ### The origin flag

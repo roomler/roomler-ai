@@ -142,10 +142,10 @@ impl std::error::Error for ConfigDoesNotLoad {}
 
 /// #4023 — a worker's crash record for the error its `run` ended with. `record`
 /// writes it, with the summary it always had (`worker exit: ` and the whole
-/// chain), for every error but [`NoConfig`], even under a context. That one is
-/// the device's state and not a crash: one line says why, and nothing is
-/// recorded. The exit code is the caller's and stays what it was. On Windows
-/// `record` is the crash recorder (`app.rs`, `record_worker_exit_failure`).
+/// chain), for every error but [`NoConfig`], [`MachineHeld`], [`ConfigInUse`] and
+/// [`InstallInFlight`], even under a context. Those are the device's state and not
+/// a crash: one line says why, and nothing is recorded. The exit code stays. On
+/// Windows `record` is the crash recorder (`app.rs`, `record_worker_exit_failure`).
 pub fn record_worker_exit(err: &anyhow::Error, record: impl FnOnce(&str)) {
     if let Some(no_config) = err.downcast_ref::<NoConfig>() {
         tracing::info!(
@@ -162,7 +162,7 @@ pub fn record_worker_exit(err: &anyhow::Error, record: impl FnOnce(&str)) {
         );
         return;
     }
-    if err.downcast_ref::<ConfigInUse>().is_some() {
+    if err.is::<ConfigInUse>() || err.is::<InstallInFlight>() {
         tracing::info!(error = %format!("{err:#}"), "worker exit: no crash record is written");
         return;
     }
@@ -389,14 +389,24 @@ pub const INSTALL_IN_FLIGHT_EXIT_CODE: i32 = 75;
 /// enough: the marker stays fresh for ten minutes after an install that has ended,
 /// and any install on the machine holds the mutex. Each question is asked only
 /// when the answer still depends on it.
+///
+/// #5362 — and both together are not enough either: after an update that did not
+/// go through because another program installs (1618), the marker is fresh and that
+/// install runs on. So the daemon stays where the record of that very update says
+/// that it is over (`update_failed`: `post_install::last_update_failed`). An install
+/// of ours that a person begins then is known by its stop step, which writes the
+/// marker again. Between its begin and that step a daemon can come up, as it can
+/// where no update was tried before, and the package meets it as any daemon that runs.
 pub fn leaves_for_an_install(
     supervision: crate::supervision::Supervision,
     update_attempted: impl FnOnce() -> bool,
     installer_running: impl FnOnce() -> bool,
+    update_failed: impl FnOnce() -> bool,
 ) -> bool {
     supervision == crate::supervision::Supervision::WindowsTask
         && update_attempted()
         && installer_running()
+        && !update_failed()
 }
 
 /// FR-150 P2 — `run`'s check before its lock, on this host: [`InstallInFlight`]
@@ -407,10 +417,21 @@ pub fn leave_if_an_install_runs(supervisor: Option<&str>) -> Result<(), InstallI
     #[cfg(windows)]
     {
         let supervision = crate::supervision::detect_here(supervisor, false);
+        let update_failed = || {
+            let failed = crate::post_install::last_update_failed();
+            if failed {
+                tracing::info!(
+                    "Windows Installer runs an install, and our last update is over and did \
+                     not go through: this daemon stays (#5362)"
+                );
+            }
+            failed
+        };
         if leaves_for_an_install(
             supervision,
             crate::updater::update_in_flight,
             windows_installer_running,
+            update_failed,
         ) {
             return Err(InstallInFlight);
         }
@@ -536,7 +557,7 @@ mod tests {
 
 #[cfg(test)]
 mod worker_exit_tests {
-    use super::{NoConfig, record_worker_exit};
+    use super::{InstallInFlight, NoConfig, record_worker_exit};
     use std::path::Path;
 
     /// What `f` logs, as the daemon's log file writes it.
@@ -596,6 +617,27 @@ mod worker_exit_tests {
                 format!("worker exit: {}", NoConfig::at(path)),
             ]
         );
+    }
+
+    /// #5373 — the per-user task's daemon that leaves for an install in flight is no
+    /// crash: one line says why it leaves, and no record is written, under a context
+    /// too. An error that only says the same words still has its record.
+    #[test]
+    fn a_daemon_that_leaves_for_an_install_records_no_crash() {
+        let mut written: Vec<String> = Vec::new();
+        let bare = anyhow::Error::from(InstallInFlight);
+        let under_a_context = anyhow::Error::from(InstallInFlight).context("starting the daemon");
+        for err in [bare, under_a_context] {
+            let log = logged(|| record_worker_exit(&err, |s| written.push(s.to_owned())));
+            assert!(written.is_empty(), "{written:?}");
+            assert_eq!(log.lines().count(), 1, "{log}");
+            assert!(log.contains("no crash record is written"), "{log}");
+            assert!(log.contains("an install of Roomler is running"), "{log}");
+        }
+
+        let same_words = anyhow::anyhow!("{InstallInFlight}");
+        record_worker_exit(&same_words, |s| written.push(s.to_owned()));
+        assert_eq!(written, [format!("worker exit: {InstallInFlight}")]);
     }
 }
 
@@ -742,7 +784,8 @@ mod exit_code_tests {
     /// FR-150 P2 — the per-user task's daemon that starts while an update of ours
     /// was attempted AND Windows Installer runs an install leaves with 75, which
     /// its launcher leaves on. Either sign alone, and every other `run`, starts as
-    /// before, and the other runs never ask.
+    /// before, and the other runs never ask: an install for all users has the
+    /// service and no task. #5362 — and it stays where that update is over.
     #[test]
     fn a_start_inside_an_install_stays_down() {
         use crate::supervision::Supervision;
@@ -751,23 +794,38 @@ mod exit_code_tests {
         assert!(leaves_for_an_install(
             Supervision::WindowsTask,
             || true,
-            || true
+            || true,
+            || false
         ));
         assert!(!leaves_for_an_install(
             Supervision::WindowsTask,
             || true,
-            || false
+            || true,
+            || true
         ));
-        let looked = Cell::new(false);
+        let looked = Cell::new(0);
+        let look = || {
+            looked.set(looked.get() + 1);
+            true
+        };
+        assert!(!leaves_for_an_install(
+            Supervision::WindowsTask,
+            || true,
+            || false,
+            look
+        ));
+        assert_eq!(looked.get(), 0, "no install: the record is not looked at");
         assert!(!leaves_for_an_install(
             Supervision::WindowsTask,
             || false,
-            || {
-                looked.set(true);
-                true
-            }
+            look,
+            look
         ));
-        assert!(!looked.get(), "no fresh update: the mutex is not looked at");
+        assert_eq!(
+            looked.get(),
+            0,
+            "no fresh update: neither is, nor the mutex"
+        );
 
         for supervision in [
             Supervision::WindowsScm,
@@ -781,7 +839,7 @@ mod exit_code_tests {
                 true
             };
             assert!(
-                !leaves_for_an_install(supervision, ask, ask),
+                !leaves_for_an_install(supervision, ask, ask, ask),
                 "{supervision:?}"
             );
             assert_eq!(asked.get(), 0, "{supervision:?}");

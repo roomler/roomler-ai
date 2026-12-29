@@ -406,6 +406,10 @@ impl IdleClock {
         if idle >= self.limit {
             return Verdict::End;
         }
+        #[allow(
+            clippy::unchecked_time_subtraction,
+            reason = "warn_lead is at most a fifth of limit, and idle < limit past the return above"
+        )]
         if idle >= self.limit - self.warn_lead {
             if self.warned {
                 return Verdict::Carry;

@@ -299,6 +299,10 @@ fn wait_until_let_go(
                 took,
             };
         }
+        #[allow(
+            clippy::unchecked_time_subtraction,
+            reason = "took >= bound returned above"
+        )]
         pause(LET_GO_POLL.min(bound - took));
         left = held();
     }

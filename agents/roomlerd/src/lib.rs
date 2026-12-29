@@ -3,6 +3,13 @@
 //! Library crate for `roomlerd`. The binary at `src/bin/roomlerd.rs` is one
 //! call into [`app::main`]; exposing the modules here lets integration
 //! tests drive the agent in-process against a `TestApp` server.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unchecked_time_subtraction,
+        reason = "tests take times apart and back-date on purpose (#4640)"
+    )
+)]
 
 // FR-123 P2 — the daemon's CLI and every subcommand, the former `src/main.rs`
 // (now `src/app.rs`, a pure rename). It lives in the lib so the daemon
@@ -216,6 +223,8 @@ pub mod update_push;
 )]
 pub(crate) mod media_share;
 pub mod notify;
+#[cfg(target_os = "windows")]
+pub mod old_folder;
 /// #3796 — one blocking lookup of a kind in flight at a time, its answer shared
 /// by whoever asks while it runs: seat0's, accounts', the tray's start (#3858).
 #[cfg(any(unix, target_os = "windows", test))]

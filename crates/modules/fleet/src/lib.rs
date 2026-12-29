@@ -30,6 +30,13 @@
 //! once more (`agent_row_removed`, #4674) and kicks the socket; renaming an agent
 //! propagates the MagicDNS label the same way. The host registers its transitional
 //! implementation of those hooks under the `network` id.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unchecked_time_subtraction,
+        reason = "tests take times apart and back-date on purpose (#4640)"
+    )
+)]
 
 use std::sync::Arc;
 

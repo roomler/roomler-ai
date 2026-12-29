@@ -1002,7 +1002,10 @@ fn known_beside(
 /// none or cannot be read. An error: another program has it open past `until`,
 /// so what it states is not known.
 #[cfg(target_os = "windows")]
-fn exe_version(exe: &std::path::Path, until: Deadline) -> std::io::Result<Option<String>> {
+pub(crate) fn exe_version(
+    exe: &std::path::Path,
+    until: Deadline,
+) -> std::io::Result<Option<String>> {
     // Open here across the mapping, which opens it again.
     let kept = no_wait::keep(exe, no_wait::Use::Start, until)?;
     let stated = mapped_version(exe);
@@ -2512,7 +2515,8 @@ impl TraySteps {
 /// #4054 — how long one `launchctl` of the start may take, the app's opening
 /// among them: twice what a question waits for the start ([`TRAY_START_WAIT`]).
 /// One start is in flight for everybody, so one that hangs would hold the next
-/// person's start for as long as it hung.
+/// person's start for as long as it hung. #5375 — launchd is asked again for as
+/// long as a person signs in, so the wait of a question is over first.
 #[cfg(target_os = "macos")]
 const LAUNCHCTL_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -2570,11 +2574,29 @@ fn no_such_service(out: &std::process::Output) -> bool {
             && String::from_utf8_lossy(&out.stderr).contains("Could not find service"))
 }
 
+/// What `launchctl` exits with while launchd takes no start for a person
+/// (`Domain does not support specified action`). Read on macOS 15.7.7 from the
+/// moment the screen was theirs as they signed in; launchd knew the app's job
+/// 0.4 to 1.5 s after that moment.
+#[cfg(target_os = "macos")]
+const NO_START_YET: i32 = 125;
+
+/// #5375 — whether launchd takes no start for that person yet, by
+/// [`NO_START_YET`] or by its words.
+#[cfg(target_os = "macos")]
+fn takes_no_start_yet(out: &std::process::Output) -> bool {
+    out.status.code() == Some(NO_START_YET)
+        || (!out.status.success()
+            && String::from_utf8_lossy(&out.stderr)
+                .contains("Domain does not support specified action"))
+}
+
 /// #4054 — how long after launchd knew no such service it is asked once more,
 /// before the app is opened by root. While a person signs in, the console is
 /// theirs before launchd has loaded their LaunchAgents. An app opened in that
 /// gap is started a second time by launchd, and an app that is started again
-/// shows its window, over the question.
+/// shows its window, over the question. #5375 — and between two asks while it
+/// takes no start for them yet.
 #[cfg(target_os = "macos")]
 const LAUNCHD_ASKED_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -2663,8 +2685,28 @@ fn start_persons_tray(
     step(TrayStep::Launchctl);
     let mut out = kickstart()?;
     let opens = steps.as_root && steps.one_row;
-    if opens && no_such_service(&out) {
+    // #5375 — as a person signs in, launchd takes no start for them yet, and
+    // then knows no such service for a moment. It is asked again through both,
+    // while they are at the screen and past the time a question waits for the
+    // start ([`TRAY_START_WAIT`]): to that question the app is late, not
+    // missing. An app that launchd has started by itself meanwhile is left
+    // alone, since `-k` would end it.
+    let asked = std::time::Instant::now();
+    let mut once_more = opens;
+    loop {
+        let signing_in = takes_no_start_yet(&out)
+            && asked.elapsed() < LAUNCHCTL_WITHIN
+            && matches!((steps.console)(), Ok(now) if now == uid);
+        if !signing_in && !(once_more && no_such_service(&out)) {
+            break;
+        }
+        once_more = signing_in;
         std::thread::sleep(LAUNCHD_ASKED_AGAIN_AFTER);
+        step(TrayStep::Running);
+        if (steps.running)(uid) {
+            return Ok(EnsureOutcome::AlreadyRunning);
+        }
+        step(TrayStep::Launchctl);
         out = kickstart()?;
     }
     if out.status.success() {
@@ -3041,6 +3083,8 @@ fn start_tray(
 /// after another start began (`one_in_flight`'s cost). #4054 — a Mac's start
 /// that opens the app takes half a second more ([`LAUNCHD_ASKED_AGAIN_AFTER`]);
 /// the opening itself took 0.2 s on a hosted Mac whose person had run it before.
+/// #5375 — and one that comes as a person signs in takes until launchd has their
+/// jobs, which can be longer than this.
 #[cfg(any(target_os = "windows", unix))]
 const TRAY_START_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
 
@@ -4765,6 +4809,75 @@ mod tray_start_tests {
         assert!(said.is_empty(), "{said:?}");
     }
 
+    /// #5375 with #3962 — a question that comes as a person signs in is not said
+    /// to show nowhere. launchd takes a start for them a moment later, and the
+    /// app shows it. Where launchd still takes none when the question has waited
+    /// its time, the app is late, for the next question too, and root opens none.
+    ///
+    /// Red before #5375: the viewer was told at once, and then the app came up.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_question_as_a_person_signs_in_is_not_said_to_show_nowhere() {
+        use crate::consent_relay::Worker;
+        use crate::consent_relay::stand_in::{Answers, Road};
+        use on_mac::{ANA, NO_JOB, NOT_YET, TwoPeople};
+        let rt = runtime();
+        let road = Road {
+            worker: Worker {
+                relays: true,
+                uid: Some(ANA),
+            },
+            answers: Answers::Yes,
+        };
+        for (refusals, asks) in [
+            (vec![NOT_YET, NO_JOB], [true; 2]),
+            (vec![NOT_YET; 20], [false; 2]),
+        ] {
+            let mac = TwoPeople::with_the_app_of(0);
+            mac.at_the_screen(ANA);
+            let stood = StandIn::new(mac.signing_in(&refusals)).on_one_row(road);
+            for shows in asks {
+                let (said, shown) = said_by_the_surfaces(&rt, &stood, true);
+                assert!(said.is_empty(), "shows={shows}: {said:?}");
+                assert_eq!(shown, shows);
+            }
+            assert!(mac.opened().is_empty(), "{:?}", mac.opened());
+        }
+    }
+
+    /// #5375 with #3962 — launchd answers 125 at the login window too. With
+    /// nobody signed in the viewer is told at once, as before, and launchd is
+    /// not asked. So is the viewer whose question's person leaves the screen as
+    /// launchd refuses them.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn at_the_login_window_the_viewer_is_told_at_once_whatever_launchd_answers() {
+        use on_mac::{ANA, NOT_YET, TwoPeople};
+        let rt = runtime();
+        for (uid, asks) in [(0, 0), (ANA, 1)] {
+            let mac = TwoPeople::with_the_app_of(0);
+            mac.at_the_screen(uid);
+            let mut steps = mac.signing_in(&[NOT_YET; 20]);
+            steps.launchctl = {
+                let (mac, refuses) = (mac.clone(), steps.launchctl);
+                Arc::new(move |cmd: std::process::Command| {
+                    mac.at_the_screen(0);
+                    refuses(cmd)
+                })
+            };
+            let asked = Instant::now();
+            let (said, shown) = said_by_the_surfaces(&rt, &StandIn::new(steps), true);
+            assert!(!shown, "{uid}");
+            assert_eq!(
+                said,
+                [serde_json::json!({ "t": "rc:consent.no_surface", "session_id": SID })],
+                "{uid}"
+            );
+            assert!(asked.elapsed() < TRAY_START_WAIT, "{uid}: at once");
+            assert_eq!(mac.kickstarted().len(), asks, "{uid}");
+        }
+    }
+
     /// #3888 — a question withdrawn while the tray's start is held (a
     /// `Terminate` the loop reads meanwhile, which finds nothing on the screen
     /// to take down) gets no notification once the start runs out of time: no
@@ -5402,7 +5515,7 @@ mod tray_start_tests {
         let no_agent = || TwoPeople::with_the_app_of(ANA).only_with_a_launch_agent(ANA);
 
         for (code, says) in [
-            (125, "Domain does not support specified action"),
+            (5, "Input/output error"),
             (112, "Could not find domain for user gui: 502"),
         ] {
             let mac = no_agent();
@@ -5535,7 +5648,7 @@ mod tray_start_tests {
         let mut left = mac.steps();
         left.account = hands_over(&mac, |_| ANA);
         assert_eq!(ask(&mac, left), Ok(EnsureOutcome::AlreadyRunning), "ana's");
-        assert_eq!(mac.asked_about(), [BEN, ANA]);
+        assert_eq!(mac.asked_about(), [BEN, BEN, ANA], "launchd asked again");
         assert!(mac.opened().is_empty(), "nothing for ben, who left");
 
         let mac = TwoPeople::with_the_app_of(ANA);
@@ -5579,6 +5692,59 @@ mod tray_start_tests {
         assert_eq!(started, Ok(EnsureOutcome::Started));
         assert!(mac.opened().is_empty(), "launchd has started it");
         assert_eq!(mac.kickstarted(), ["gui/501/com.roomler.desktop"]);
+    }
+
+    /// #5375 — the screen is a person's before launchd takes a start for them:
+    /// it answers 125, then for a moment that it knows no such service. A start
+    /// is asked again through both, whichever daemon asks. For a person with no
+    /// LaunchAgent of the app, a one-row Mac's root daemon then opens it.
+    ///
+    /// Red before #5375: a 125 failed the start at once.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_start_that_launchd_does_not_take_yet_is_asked_again() {
+        use on_mac::{ANA, BEN, NO_JOB, NOT_YET, TwoPeople};
+        let rt = runtime();
+        for (uid, one_row, opened) in [(ANA, true, 0), (ANA, false, 0), (BEN, true, 1)] {
+            let mac = TwoPeople::with_the_app_of(0).only_with_a_launch_agent(ANA);
+            mac.at_the_screen(uid);
+            let mut steps = mac.signing_in(&[NOT_YET, NO_JOB]);
+            steps.one_row = one_row;
+            let (started, _) = start_on_a_worker(&rt, &StandIn::new(steps), RUNS_WITHIN)
+                .expect("a start in time is answered");
+            assert_eq!(started, Ok(EnsureOutcome::Started), "{uid} {one_row}");
+            assert_eq!(mac.kickstarted().len(), 3, "{uid} {one_row}");
+            assert_eq!(mac.opened().len(), opened, "{uid} {one_row}");
+        }
+    }
+
+    /// #5375 — launchd starts the app itself once it has the person's jobs, and
+    /// `kickstart -k` ends an app that runs. So one that came up before launchd
+    /// is asked again is left alone, with the question it may show already.
+    ///
+    /// Red before #5375: after a 113 the app was ended and started again.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_that_launchd_started_meanwhile_is_left_alone() {
+        use on_mac::{ANA, NO_JOB, NOT_YET, TwoPeople};
+        let rt = runtime();
+        for refusal in [NO_JOB, NOT_YET] {
+            let mac = TwoPeople::with_the_app_of(0);
+            mac.at_the_screen(ANA);
+            let mut steps = mac.signing_in(&[refusal]);
+            steps.launchctl = {
+                let (mac, refuses) = (mac.clone(), steps.launchctl);
+                Arc::new(move |cmd: std::process::Command| {
+                    let refused = refuses(cmd);
+                    mac.the_app_comes_up_for(ANA);
+                    refused
+                })
+            };
+            let (started, _) = start_on_a_worker(&rt, &StandIn::new(steps), RUNS_WITHIN)
+                .expect("a start in time is answered");
+            assert_eq!(mac.kickstarted().len(), 1, "{refusal:?}: not again");
+            assert_eq!(started, Ok(EnsureOutcome::AlreadyRunning), "{refusal:?}");
+        }
     }
 
     /// #4054 — the app is opened only where it can show the question. On a
@@ -5710,6 +5876,22 @@ mod tray_start_tests {
         assert!(!no_such_service(&exited(0, SERVICE)));
     }
 
+    /// #5375 — and so is its answer that it takes no start for a person yet,
+    /// which is neither of the others.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launchds_no_start_yet_is_its_number_or_its_words() {
+        let (code, says) = on_mac::NOT_YET;
+        assert!(takes_no_start_yet(&exited(code, "")));
+        assert!(takes_no_start_yet(&exited(3, says)));
+        assert!(!takes_no_start_yet(&exited(0, says)));
+        assert!(!takes_no_start_yet(&exited(112, "Could not find domain\n")));
+        assert!(!takes_no_start_yet(&exited(
+            113,
+            "Could not find service\n"
+        )));
+    }
+
     /// #4054 — the daemon's own steps, which the cells above stand in, on this
     /// Mac: whose verdict a question asks for, the account database, and
     /// `launchctl`'s own answers. A hosted Mac has somebody at its screen, so
@@ -5772,6 +5954,12 @@ mod tray_start_tests {
         crate::consent_relay::register(&crate::delegate::DelegateHost::new());
         let one_row = TraySteps::real();
         assert_eq!((one_row.as_root, one_row.one_row), (true, true));
+        // #5375 — launchd's own words where it takes no start, here for root.
+        let mut cmd = std::process::Command::new("launchctl");
+        cmd.args(["kickstart", "-k", "gui/0/com.roomler.no-such-service"]);
+        let no_start = (one_row.launchctl)(cmd).expect("launchctl runs");
+        assert!(takes_no_start_yet(&no_start), "{no_start:?}");
+        assert_eq!(no_start.status.code(), Some(NO_START_YET), "{no_start:?}");
         let refused = (one_row.bundle)();
         if std::path::Path::new(MAC_BUNDLE).exists() {
             assert_eq!(refused, None, "as the package installed it");
@@ -6109,6 +6297,15 @@ mod tray_start_tests {
         /// launchd's answer about a service it does not know.
         const NOT_FOUND: &str = "Could not find service \"com.roomler.desktop\"\n";
 
+        /// #5375 — launchd's refusals as a person signs in, in their order: it
+        /// takes no start for them, then it knows no such service.
+        pub(super) const NOT_YET: (i32, &str) = (
+            125,
+            "Could not kickstart service \"com.roomler.desktop\": 125: Domain does not support \
+             specified action\n",
+        );
+        pub(super) const NO_JOB: (i32, &str) = (NO_SUCH_SERVICE, NOT_FOUND);
+
         /// Whether `cmd` opens the app ([`open_the_app`]), or asks launchd to
         /// start it.
         fn is_an_opening(cmd: &std::process::Command) -> bool {
@@ -6213,6 +6410,27 @@ mod tray_start_tests {
             /// there stays signed in behind them, their app running.
             pub(super) fn at_the_screen(&self, uid: u32) {
                 *lock(&self.screen) = uid;
+            }
+
+            /// #5375 — launchd has started the app of `uid` by itself.
+            pub(super) fn the_app_comes_up_for(&self, uid: u32) {
+                lock(&self.apps).push(uid);
+            }
+
+            /// #5375 — [`Self::steps`] while a person signs in: launchd answers
+            /// with each of `refusals` in turn, and then as ever.
+            pub(super) fn signing_in(&self, refusals: &[(i32, &'static str)]) -> TraySteps {
+                let mut steps = self.steps();
+                let (as_ever, ran) = (steps.launchctl, self.ran.clone());
+                let left = Mutex::new(refusals.to_vec().into_iter());
+                steps.launchctl = Arc::new(move |cmd: std::process::Command| {
+                    let Some((code, says)) = lock(&left).next() else {
+                        return as_ever(cmd);
+                    };
+                    ran.record(&cmd);
+                    Ok(exited(code, says))
+                });
+                steps
             }
 
             /// Whose app the process list was asked for, each time.

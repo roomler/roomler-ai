@@ -1087,3 +1087,6 @@ upgrade-guid = "1F2D7B1C-8B2F-4D2E-B1A3-6B1E2C7E4D91"
 path-guid    = "3A8C9F21-4E7D-4A8E-9F3B-8D1C2E7F5A62"
 license      = false
 eula         = false
+
+[lints]
+workspace = true

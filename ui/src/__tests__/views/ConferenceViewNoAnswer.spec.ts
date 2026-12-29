@@ -578,3 +578,26 @@ describe("#5302: the failed join's leave is not answered", () => {
     expect(sockets).toHaveLength(1)
   })
 })
+
+// The store joins the call again by itself (`stores/conferenceRejoin.spec.ts`).
+// The person sees still pictures meanwhile, so the page says what goes on.
+describe('#5410: the call page says that its media connection failed', () => {
+  const notice = () => document.body.querySelector('[data-testid="media-link-notice"]')?.textContent?.trim()
+
+  it('while it joins again, and when it has given up', async () => {
+    await openCallPage()
+    await clickJoin()
+    expectInCall()
+    expect(notice()).toBeUndefined()
+
+    conference.mediaLink = 'reconnecting'
+    await settle()
+    expect(notice()).toMatch(/Reconnecting/)
+    conference.mediaLink = 'lost'
+    await settle()
+    expect(notice()).toMatch(/Leave the call and join it again/)
+    conference.mediaLink = 'up'
+    await settle()
+    expect(notice()).toBeUndefined()
+  })
+})

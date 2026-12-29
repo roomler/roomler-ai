@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unchecked_time_subtraction,
+        reason = "tests take times apart and back-date on purpose (#4640)"
+    )
+)]
 pub mod fixtures;
 
 /// FR-163 P2 — a tunnel forward's live flows end when the forward gate would
@@ -309,6 +316,10 @@ mod held_release_tests;
 /// enroll's `install` claim as the row records it.
 #[cfg(test)]
 mod install_trace_tests;
+/// #5442 — asking for a new invitation in place of one that can let nobody in
+/// any more: who may ask, who is told, and how often.
+#[cfg(test)]
+mod invite_ask_tests;
 #[cfg(test)]
 mod invite_tests;
 #[cfg(test)]
@@ -319,6 +330,11 @@ mod key_rotation_tests;
 /// decided before the body is read, and read by any member.
 #[cfg(test)]
 mod magic_dns_permission_tests;
+/// A managed role is the row it was seeded as, whatever it is called: it keeps
+/// its name, an invite that names no role gives the seeded default, and the
+/// boot reconcile gives a row nothing for a name.
+#[cfg(test)]
+mod managed_role_identity_tests;
 /// FR-167 D23 — who may push `rc_media_canary`: an added entry is
 /// `ADMINISTRATOR`'s and needs a device that advertised `media-canary`, a
 /// take-away is `MANAGE_AGENTS`', through the real route, roles and audit.
