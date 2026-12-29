@@ -3,7 +3,8 @@
 //
 // One join at a time. A camera could stay on after leaving a call that was
 // joined twice; and a call joined right after a hang-up could take the answer
-// of the join before it, and had no sound and no picture.
+// of the join before it, and had no sound and no picture. And a hang-up on the
+// call page leaves the call without a network too (#5440).
 //
 // These run the REAL call page, its hang-up elsewhere, and the REAL conference,
 // rooms and socket stores. The server is a fake that keeps what the real one
@@ -32,6 +33,14 @@ const server = vi.hoisted(() => ({
   silent: false,
   /** The next requests of a kind, each waiting for the cell. */
   gates: { start: [], join: [], leave: [], room: [] } as Record<Request, Promise<void>[]>,
+  /** No network (#5440): a request `fails` at once, or `hangs` and arrives when the network is back. */
+  off: null as null | 'fails' | 'hangs',
+  /** What waits for the network. */
+  late: [] as (() => void)[],
+  async reached() {
+    if (server.off === 'fails') throw new TypeError('Failed to fetch')
+    if (server.off) await new Promise<void>((r) => server.late.push(r))
+  },
 }))
 const media = vi.hoisted(() => ({
   transports: [] as { id: string; closed: boolean; connectionState: string; say: (state: string) => void }[],
@@ -47,6 +56,7 @@ vi.mock('@/api/client', () => ({
   api: {
     get: async (url: string) => {
       const room = url.match(/\/room\/(\w+)$/)
+      if (room) await server.reached()
       if (room) await server.gates.room.shift()
       if (room) return { id: room[1], name: `Room ${room[1]}`, conference_status: 'in_progress', participant_count: 1 }
       return url.endsWith('/participant') ? [] : { items: [] }
@@ -56,12 +66,15 @@ vi.mock('@/api/client', () => ({
       if (!call) return {}
       const [, room, what] = call as unknown as [string, string, Request]
       await new Promise((r) => setTimeout(r, 20))
+      await server.reached()
       await server.gates[what].shift()
       const key = `${room}|${body?.connection_id}`
       if (what === 'join') server.members.add(key)
       if (what === 'leave') {
-        server.members.delete(key)
-        server.seats.delete(key)
+        // One that names no connection takes the person out on every device.
+        const of = body?.connection_id ? key : `${room}|`
+        for (const held of [server.members, server.seats])
+          for (const k of [...held.keys()]) if (k.startsWith(of)) held.delete(k)
       }
       return {}
     },
@@ -191,6 +204,7 @@ class Socket {
     sockets.push(this)
     setTimeout(() => {
       if (this.readyState !== 0) return
+      if (server.off) return this.drop()
       this.readyState = 1
       this.onopen?.()
       this.say({ type: 'connected', connection_id: this.id })
@@ -202,7 +216,10 @@ class Socket {
     }, 5)
   }
   send(raw: string) {
-    this.queue = this.queue.then(() => this.take(JSON.parse(raw)))
+    this.queue = this.queue.then(async () => {
+      if (server.off) await new Promise<void>((r) => server.late.push(r))
+      await this.take(JSON.parse(raw))
+    })
   }
   private async take({ type, data }: Frame) {
     const key = `${data?.room_id}|${this.id}`
@@ -235,11 +252,15 @@ class Socket {
       }
     }
   }
-  /** The page closes it. */
+  /** The page closes it. The server ends what it held once it hears of that. */
   close() {
     this.readyState = 3
-    for (const held of [server.members, server.seats])
-      for (const key of [...held.keys()]) if (key.endsWith(`|${this.id}`)) held.delete(key)
+    const heard = () => {
+      for (const held of [server.members, server.seats])
+        for (const key of [...held.keys()]) if (key.endsWith(`|${this.id}`)) held.delete(key)
+    }
+    if (server.off) server.late.push(heard)
+    else heard()
   }
   /** The network ends it: the page dials again. */
   drop() {
@@ -306,6 +327,7 @@ beforeEach(async () => {
   vi.stubGlobal('MediaStream', Stream)
   for (const level of ['log', 'warn', 'error'] as const) vi.spyOn(console, level).mockImplementation(() => {})
   Object.assign(server, { n: 0, joinMs: 20, silent: false, gates: { start: [], join: [], leave: [], room: [] } })
+  Object.assign(server, { off: null, late: [] })
   server.members.clear()
   server.seats.clear()
   media.transports.length = 0
@@ -426,6 +448,12 @@ async function leave() {
 /** The hang-up of the mini view, on another page than the call's. */
 async function hangUp() {
   void miniViewHangUp()
+  await go(100)
+}
+/** The network comes back, and what waited for it arrives. */
+async function networkBack() {
+  server.off = null
+  for (const arrive of server.late.splice(0)) arrive()
   await go(100)
 }
 /** The media goes with its pod, which tells nobody: the page's connections fail. */
@@ -621,12 +649,13 @@ describe('a call that is joined twice', () => {
   })
 })
 
+async function inCall() {
+  await callPage()
+  await join()
+  expectWholeCall()
+}
+
 describe('hung up while the call is joined again by itself, and joined once more', () => {
-  async function inCall() {
-    await callPage()
-    await join()
-    expectWholeCall()
-  }
   /** Out of the call from another page, and back to its Join button. */
   async function hangUpAndJoin(ms: number) {
     await home()
@@ -775,4 +804,104 @@ it('a camera that is switched off and opened again is off in the own preview at 
   expect(tracks, 'the camera was opened again').toHaveLength(4)
   expect(shown, "each picture of the page's own stream, as it starts").toEqual([false])
   expect(tracks.at(-1)!.enabled).toBe(false)
+})
+
+describe('#5440: hung up on the call page while the server cannot be reached', () => {
+  const callView = () => !!button((x) => !!x.querySelector('.mdi-phone-hangup'))
+  const people = () => [...server.members]
+  const where = () => router.currentRoute.value.name
+
+  it.each(['fails', 'hangs'] as const)('a leave that %s: the page is out of the call, and nothing of it is left', async (what) => {
+    await inCall()
+    server.off = what
+    await leave()
+    expect(callView(), 'the call view').toBe(false)
+    expect(live(), 'live tracks').toBe(0)
+    await go(9_000)
+    expect(callView()).toBe(false)
+    expect(where(), "the next page's code may not load").toBe('room-call')
+
+    await networkBack()
+    expect(people(), 'on the list, once the server hears of it').toEqual([])
+    await expectNothingLeft()
+    expect(words).toEqual([])
+
+    await join()
+    expectWholeCall()
+    await leave()
+    expect(where()).toBe('tenant-home')
+    await expectNothingLeft()
+  })
+
+  it('a leave that is refused: the same', async () => {
+    await inCall()
+    const refused = hold('leave')
+    await leave()
+    await refused(new Error('API error 502'))
+    expect(callView()).toBe(false)
+    expect(people()).toEqual([])
+    await expectNothingLeft()
+  })
+
+  it('a leave whose answer is slow: the Join button waits for it, and then the page goes on', async () => {
+    await inCall()
+    const answer = hold('leave')
+    await leave()
+    expect(callView()).toBe(false)
+    await join()
+    await answer()
+    expect(where()).toBe('tenant-home')
+    await expectNothingLeft()
+  })
+
+  it('joined again before the leave has arrived: that one does not end the new call', async () => {
+    await inCall()
+    const old = hold('leave')
+    server.off = 'hangs'
+    await leave()
+    // The button waits for the leave, 5 s at most. Then a join waits for the page's next socket.
+    await join(3_000)
+    expect(sockets).toHaveLength(1)
+    await go(1_500)
+    await join(500)
+    await networkBack()
+    await go(5_000)
+    expectWholeCall()
+    await old()
+    await go(15_000)
+    expectWholeCall()
+    await leave()
+    await expectNothingLeft()
+  })
+
+  it('the socket is gone as well: the page is out of the call, and the person\'s phone stays in it', async () => {
+    await inCall()
+    server.members.add('A|phone')
+    server.off = 'hangs'
+    sockets.at(-1)!.drop()
+    await leave()
+    expect(callView()).toBe(false)
+    expect(live()).toBe(0)
+    await networkBack()
+    await go(30_000)
+    expect(people()).toEqual(['A|phone'])
+    expect(conference.isInCall).toBe(false)
+  })
+
+  it.each(['fails', 'hangs'] as const)('a switch to another call whose leave %s: the page goes there, and the first call is left', async (what) => {
+    await inCall()
+    server.off = what
+    const there = router.push('/tenant/T/room/B/call')
+    await go(200)
+    button((x) => x.dataset.testid === 'call-switch-confirm')!.click()
+    await go(6_000)
+    expect(router.currentRoute.value.params.roomId).toBe('B')
+    await there
+    await networkBack()
+    expect(people().filter((p) => p.startsWith('A')), 'on the list, once the server hears of it').toEqual([])
+    await go(10_000)
+    expectWholeCall('B')
+    await leave()
+    await expectNothingLeft()
+  })
 })
