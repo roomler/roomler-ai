@@ -304,10 +304,12 @@ pub mod service;
 /// the overlay's own carrier under an overlay pair: DERP, an org relay),
 /// recorded once the session reaches Active. Record, never decide.
 pub mod session_carrier;
+/// #5345 — whether a session was given anything of this computer yet: until
+/// then the companion's banner leaves the screen to the desktop's own dialog.
+pub mod session_given;
 /// FR-101 P4b-2 — the idle limit, kept by the device: no input from the
 /// controller and no significant change on the screen for `idle_secs` ends
 /// the session.
-pub mod session_given;
 pub mod session_idle;
 pub mod session_notices;
 /// FR-101 P2b — the session policy for clipboard, files and audio, the

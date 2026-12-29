@@ -24,7 +24,7 @@
 //! |---|---|
 //! | the picture, on a shared pump | as its capture's first open returns, whatever it came to (`media_share::Pipeline::opened`), and as a viewer joins one that runs (`media_share::try_join`) |
 //! | the picture, on the RTP track | as the pump's first open returns (`peer::tell_the_screen`) |
-//! | input | at the first event that acts, before it is injected (`input::arbiter::inject_all_of`) |
+//! | input | at the first event that acts, or that moves the pointer on the screen, before it is injected (`input::arbiter::inject_all_of`) |
 //! | sound | at the first packet |
 //! | files | at the viewer's first message on their channel (`SessionCounters::note_transfer`) |
 //! | clipboard | at the first content that LEAVES this computer (`SessionCounters::clipboard_from_host`). Not at the viewer's own, which its page copies over by itself at every connect |
@@ -79,6 +79,21 @@ pub(crate) fn counts_from_now(session: ObjectId) {
     let _ = session_telemetry::counters(session);
 }
 
+/// [`counts_from_now`], for a session that can be `nothing_yet`. Read here, once
+/// and off the input's path: whether an X client's moves count in it ([`moves`]).
+pub(crate) fn starts_with_nothing(session: ObjectId) {
+    session_telemetry::counters(session).set_x_moves_count(an_x_client_moves_the_pointer());
+}
+
+/// [`note`], where the session may have ended meanwhile: an open can wait for
+/// minutes. The peer took the counters along as it went, and nothing is given to
+/// a viewer who is not there, so none are made again.
+pub(crate) fn note_if_there(session: ObjectId, what: &str) {
+    if session_telemetry::peek(session).is_some() {
+        note(session, what);
+    }
+}
+
 /// One event of `session`'s input is about to be injected. Asked first, so an
 /// event that comes after the session's end leaves no counters behind.
 pub(crate) fn note_input(session: Option<ObjectId>) {
@@ -106,18 +121,40 @@ pub(crate) fn acts(msg: &InputMsg) -> bool {
 }
 
 /// Whether `msg` moves the pointer and nothing more. It counts where it moves the
-/// pointer on the screen: through a portal's or mutter's route, and through
-/// uinput. Not through an X client's XTest
-/// ([`crate::input::InputInjector::is_an_x_client`]).
+/// pointer on the screen: through a portal's or mutter's route, and through what
+/// injects it here where [`an_injectors_move_counts`] says so.
+pub(crate) fn moves(msg: &InputMsg) -> bool {
+    matches!(msg, InputMsg::MouseMove { .. } | InputMsg::MouseRel { .. })
+}
+
+/// Whether a move that an injector of this process makes for `session` moves the
+/// pointer on the screen. uinput's does. An X client's XTest
+/// ([`crate::input::InputInjector::is_an_x_client`]) does not.
 ///
-/// ⚠️ This rests on Wayland: there such a move reaches Xwayland's own windows
-/// alone, and the pointer on the screen stays where it is. It holds because a
-/// session is `nothing_yet` only where the desktop's portal is planned
+/// ⚠️ That rests on Wayland: there such a move reaches Xwayland's own windows
+/// alone, or none, and the pointer on the screen stays where it is. It holds
+/// because a session is `nothing_yet` only where the desktop's portal is planned
 /// ([`the_desktop_asks_first`]), which is a Wayland desktop. Counted, a hand that
 /// rests on the mouse would bring the banner up over the dialog at nearly every
 /// connect.
-pub(crate) fn moves(msg: &InputMsg) -> bool {
-    matches!(msg, InputMsg::MouseMove { .. } | InputMsg::MouseRel { .. })
+///
+/// ⚠️ But for KWin 6.1 and later, where the person let roomlerd's X clients
+/// through for good (Legacy X11 App Support): there it moves the real pointer. So
+/// the session's start reads that setting ([`starts_with_nothing`]). Where KWin
+/// asks the person each time, that question of its own says who is there.
+pub(crate) fn an_injectors_move_counts(session: Option<ObjectId>, is_an_x_client: bool) -> bool {
+    !is_an_x_client
+        || session
+            .and_then(session_telemetry::peek)
+            .is_some_and(|counters| counters.x_moves_count())
+}
+
+fn an_x_client_moves_the_pointer() -> bool {
+    #[cfg(test)]
+    if let Some(here) = cells::X_MOVES_HERE.with(std::cell::Cell::get) {
+        return here;
+    }
+    crate::input::reach::kwin_lets_our_xtest_through()
 }
 
 /// Whether this message on the control channel asks for something of this computer

@@ -2054,7 +2054,9 @@ fn inject_all_of(
         if inj.x_generation().is_some() && by.is_some_and(super::has_no_picture) {
             continue;
         }
-        if session_given::moves(m) && !inj.is_an_x_client() {
+        if session_given::moves(m)
+            && session_given::an_injectors_move_counts(by, inj.is_an_x_client())
+        {
             session_given::note_input(by);
         }
         if let Err(e) = super::noted(m.is_input(), || inj.inject(m.clone())) {
@@ -3883,7 +3885,7 @@ mod tests {
     /// whether it is at the end.
     fn injected_by_a_new_session(x_client: bool, msgs: &[InputMsg]) -> (Vec<bool>, bool) {
         let (session, given) = (sid(), Arc::default());
-        session_given::counts_from_now(session);
+        session_given::starts_with_nothing(session);
         let mut injector: Option<Box<dyn crate::input::InputInjector + Send>> =
             Some(Box::new(Reads {
                 x_client,
@@ -3904,6 +3906,7 @@ mod tests {
     /// the screen is.
     #[test]
     fn the_first_event_that_acts_is_noted_before_it_is_injected() {
+        let _desktop = session_given::cells::x_clients_here_move_the_pointer(false);
         let to = InputMsg::MouseMove {
             x: 0.5,
             y: 0.5,
@@ -3929,6 +3932,30 @@ mod tests {
             assert_eq!(
                 injected_by_a_new_session(x_client, &[to.clone(), to.clone()]),
                 (vec![moved, moved], moved)
+            );
+        }
+    }
+
+    /// #5345 — KWin 6.1 and later, where the person let roomlerd's X clients
+    /// through: the X client's move moves the pointer on the screen there, so it
+    /// is noted ahead of it like uinput's.
+    #[test]
+    fn a_move_kwin_lets_through_is_noted_before_it_is_injected() {
+        let _desktop = session_given::cells::x_clients_here_move_the_pointer(true);
+        let to = InputMsg::MouseMove {
+            x: 0.5,
+            y: 0.5,
+            mon: 0,
+        };
+        for x_client in [true, false] {
+            assert_eq!(
+                injected_by_a_new_session(x_client, std::slice::from_ref(&to)),
+                (vec![true], true)
+            );
+            assert_eq!(
+                injected_by_a_new_session(x_client, &[key(0x04, false)]),
+                (vec![false], false),
+                "a release"
             );
         }
     }

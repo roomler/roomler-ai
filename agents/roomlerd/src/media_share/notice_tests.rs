@@ -1341,6 +1341,39 @@ async fn who_joins_a_pump_that_opens_was_given_nothing_until_it_is_open() {
     drop((follower, owner));
 }
 
+/// Both viewers leave while the dialog is up: their peers take the counters along.
+/// The open returns after that, and nothing is noted for them: they were given
+/// nothing, and no counters stay behind. Who joined and stayed has the picture,
+/// also where the open returned before their session was on the list.
+#[tokio::test]
+async fn who_left_during_the_dialog_was_given_nothing() {
+    let _s = test_serial();
+    let _desktop = the_desktop_here_asks_first(true);
+    let key = PipelineKey::FfmpegDc("TEST-5345-LEFT");
+    let device = Device::new();
+    let first = device.connects("first");
+    let owner = Pipeline::register(key, first.id);
+    let open = first.opens(&owner);
+    let second = device.connects("second");
+    let left = second.joins(key);
+    let id = ObjectId::new();
+    let stays = device.starts(id, Duration::from_secs(30), "stays");
+    let follower = stays.joins(key);
+    open(DIALOG);
+    for gone in [first.id, second.id] {
+        crate::session_telemetry::forget(gone);
+    }
+    drop(open);
+    owner.opened(Some(CaptureArm::Portal));
+    for gone in [first.id, second.id] {
+        assert!(crate::session_telemetry::peek(gone).is_none());
+        device.sessions.remove(&gone);
+    }
+    device.lists(id, "stays");
+    assert!(device.wants_banner(), "who stayed sees the screen");
+    drop((left, follower, owner));
+}
+
 /// A viewer who joins a pump that runs has its picture from then on, and that is
 /// before their session is on the list. Their row brings the banner up by itself,
 /// also when the first viewer is gone. A capture that is opened again, with the

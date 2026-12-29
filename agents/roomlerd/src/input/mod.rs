@@ -665,9 +665,9 @@ pub trait InputInjector: Send {
         false
     }
 
-    /// #5345 — this injector is a client of an X server. On a Wayland desktop
-    /// that is Xwayland, and its pointer moves reach Xwayland's windows alone:
-    /// the pointer on the screen stays where it is. Default: `false`.
+    /// #5345 — a client of an X server. On a Wayland desktop that is Xwayland:
+    /// its pointer moves leave the pointer on the screen where it is, but where
+    /// KWin lets it through (`session_given`). Default: `false`.
     fn is_an_x_client(&self) -> bool {
         false
     }

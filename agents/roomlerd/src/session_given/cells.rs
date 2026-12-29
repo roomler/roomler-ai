@@ -23,7 +23,20 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// [`ASKS_HERE`] until this drops.
+thread_local! {
+    /// Whether an X client's moves move the pointer on the screen, the same way.
+    pub(crate) static X_MOVES_HERE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// [`X_MOVES_HERE`] until this drops.
+#[must_use]
+pub(crate) fn x_clients_here_move_the_pointer(they_do: bool) -> Desktop {
+    X_MOVES_HERE.with(|here| here.set(Some(they_do)));
+    Desktop
+}
+
+/// [`ASKS_HERE`] and [`X_MOVES_HERE`] until this drops.
 pub(crate) struct Desktop;
 
 #[must_use]
@@ -35,6 +48,7 @@ pub(crate) fn the_desktop_here_asks_first(asks: bool) -> Desktop {
 impl Drop for Desktop {
     fn drop(&mut self) {
         ASKS_HERE.with(|here| here.set(None));
+        X_MOVES_HERE.with(|here| here.set(None));
     }
 }
 

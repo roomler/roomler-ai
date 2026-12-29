@@ -180,7 +180,7 @@ impl RcSessionRegistry {
         // is announced again.
         let asks_first = asks_first && !map.contains_key(&session);
         if asks_first {
-            session_given::counts_from_now(session);
+            session_given::starts_with_nothing(session);
         }
         map.insert(
             session,

@@ -98,6 +98,9 @@ pub struct SessionCounters {
     /// #5345 — something of this computer was given to the session
     /// ([`crate::session_given`]).
     given: AtomicBool,
+    /// #5345 — a pointer move of an X client's moves the pointer on the screen
+    /// here ([`crate::session_given::starts_with_nothing`]).
+    x_moves_count: AtomicBool,
     /// FR-132 P1d — what the session's video ran on, the pump's newest
     /// reading ([`Self::note_video`]). `None` before its first heartbeat, and
     /// on a pump with no input form to name.
@@ -541,6 +544,13 @@ impl SessionCounters {
     /// the first.
     pub fn note_given(&self) -> bool {
         !self.given.swap(true, Ordering::AcqRel)
+    }
+    /// #5345 — see [`Self::x_moves_count`], the field. Read as the session starts.
+    pub fn set_x_moves_count(&self, they_do: bool) {
+        self.x_moves_count.store(they_do, Ordering::Release);
+    }
+    pub fn x_moves_count(&self) -> bool {
+        self.x_moves_count.load(Ordering::Acquire)
     }
     /// #5345 — whether the session was given anything of this computer: noted, or
     /// counted here for something else already, its files and what left the

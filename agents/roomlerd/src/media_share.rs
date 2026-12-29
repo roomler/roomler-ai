@@ -546,6 +546,8 @@ impl Pipeline {
     }
 
     fn take(key: PipelineKey, owner_session: bson::oid::ObjectId) -> Self {
+        // #5345 — its viewer is there now, and may be gone as the open returns.
+        crate::session_given::counts_from_now(owner_session);
         let inner = Arc::new(Mutex::new(PipelineInner {
             owner: Some(owner_session),
             last_fan_out_ms: now_ms(),
@@ -1113,7 +1115,8 @@ impl Pipeline {
         let sessions = inner.sessions();
         drop(inner);
         for session in sessions {
-            crate::session_given::note(session, "a picture"); // #5345 — ahead of the first.
+            // #5345 — ahead of the first. Not for a viewer who left during the dialog.
+            crate::session_given::note_if_there(session, "a picture");
             session_notices::sees_a_picture_of(session, arm);
         }
         let inner = self.inner.clone();
@@ -2132,6 +2135,7 @@ pub fn try_join(
         return None;
     }
     let session_id = sink.session_id;
+    crate::session_given::counts_from_now(session_id); // #5345 — as for an owner.
     let (send_tx, send_rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(FOLLOWER_SEND_DEPTH);
     let detach = Arc::new(DetachState {
         notify: tokio::sync::Notify::new(),
