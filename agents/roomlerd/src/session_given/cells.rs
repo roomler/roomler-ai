@@ -11,7 +11,7 @@ use std::time::Duration;
 use bson::oid::ObjectId;
 use roomler_ai_remote_control::models::DesktopBrief;
 
-use super::{AT_MOST, acts, asks_first, changes_the_computer, moves, note};
+use super::{AT_MOST, acts, asks_first, moves, note, reaches_the_computer};
 use crate::input::{Button, InputMsg, TouchPhase, WheelMode};
 use crate::rc_sessions::{AskingMark, RcSessionRegistry};
 use crate::session_telemetry::{self, SessionCounters};
@@ -86,7 +86,9 @@ fn a_session_is_listed_as_given_nothing_only_where_the_desktop_asks_first() {
 fn whatever_is_given_ends_it_for_good() {
     type Gives = fn(&RcSessionRegistry, ObjectId, &SessionCounters);
     let gives: [(&str, Gives); 4] = [
-        ("a picture, a sound, input", |_, session, _| note(session)),
+        ("a picture, a sound, input", |_, session, _| {
+            note(session, "a picture");
+        }),
         ("a file", |_, _, counters| counters.note_transfer()),
         ("clipboard content that leaves", |_, _, counters| {
             counters.clipboard_from_host.add(3)
@@ -127,7 +129,7 @@ fn what_a_page_does_by_itself_gives_nothing() {
 fn what_was_given_before_the_listing_counts() {
     let _desktop = the_desktop_here_asks_first(true);
     let (reg, session) = (RcSessionRegistry::new(), ObjectId::new());
-    note(session);
+    note(session, "a picture");
     listed(&reg, session);
     assert!(!nothing_yet(&reg));
     session_telemetry::forget(session);
@@ -142,7 +144,7 @@ fn what_was_given_before_the_listing_counts() {
 fn a_session_offered_again_never_reads_as_given_nothing() {
     let (_desktop, reg, session) = one_listed();
     assert!(nothing_yet(&reg), "its first offer");
-    note(session);
+    note(session, "a picture");
     listed(&reg, session);
     session_telemetry::forget(session);
     session_telemetry::counters(session).note_input_seen();
@@ -218,7 +220,7 @@ fn no_reader_finds_nothing_given_once_the_picture_was_handed_over() {
                 std::thread::yield_now();
             }
             // As the pump does it: it says so, and then sends.
-            note(session);
+            note(session, "a picture");
             handed_over.store(true, Ordering::Release);
             readers
                 .map(|r| r.join().expect("a reader"))
@@ -314,21 +316,35 @@ fn a_press_acts_a_release_does_not_and_a_move_only_moves() {
     }
 }
 
-/// The control channel's messages that change something at the computer. A list
-/// of its apps, a setting of the picture or a report do not.
+/// The control channel's messages that ask for something of this computer or change
+/// something on it. A setting of the picture or a report do not, and neither does what
+/// the page sends by itself at every connect: the stored display match is noted
+/// where the screen's size is switched, once nothing refuses it.
 #[test]
-fn a_viewer_who_opens_an_app_or_resizes_the_screen_changes_the_computer() {
+fn a_viewer_who_opens_an_app_reaches_the_computer_and_a_page_that_connects_does_not() {
     for message in [
+        "rc:apps.list",
+        "rc:logs-fetch",
         "rc:apps.focus",
         "rc:apps.launch",
-        "rc:display-match",
         "rc:layout.set",
         "rc:keep-busy.set",
     ] {
-        assert!(changes_the_computer(message), "{message}");
+        assert!(reaches_the_computer(message), "{message}");
     }
+    let display_match = include_str!("../display_match.rs");
+    let decides = &display_match[display_match.find("fn decide_request(").expect("it")..];
+    let at = |text: &str| decides.find(text).unwrap_or_else(|| panic!("{text}"));
+    let (refused, noted, switched) = (
+        at("return Answer::Refused(r);"),
+        at("session_given::note(session, "),
+        at("match apply_for("),
+    );
+    assert!(refused < noted && noted < switched);
     for message in [
-        "rc:apps.list",
+        "rc:display-match",
+        "rc:priority",
+        "rc:viewer-hz",
         "rc:quality",
         "rc:resolution",
         "rc:keyframe",
@@ -336,7 +352,7 @@ fn a_viewer_who_opens_an_app_or_resizes_the_screen_changes_the_computer() {
         "rc:keep-busy.get",
         "rc:clock",
     ] {
-        assert!(!changes_the_computer(message), "{message}");
+        assert!(!reaches_the_computer(message), "{message}");
     }
 }
 

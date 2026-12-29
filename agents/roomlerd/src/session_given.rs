@@ -23,16 +23,18 @@
 //! | What | Noted |
 //! |---|---|
 //! | the picture, on a shared pump | as its capture's first open returns, whatever it came to (`media_share::Pipeline::opened`), and as a viewer joins one that runs (`media_share::try_join`) |
-//! | the picture, on the RTP track | as the pump's first open returns |
+//! | the picture, on the RTP track | as the pump's first open returns (`peer::tell_the_screen`) |
 //! | input | at the first event that acts, before it is injected (`input::arbiter::inject_all_of`) |
 //! | sound | at the first packet |
 //! | files | at the viewer's first message on their channel (`SessionCounters::note_transfer`) |
 //! | clipboard | at the first content that LEAVES this computer (`SessionCounters::clipboard_from_host`). Not at the viewer's own, which its page copies over by itself at every connect |
-//! | an app, the screen's size, the layout, keep busy | as the viewer asks for it ([`changes_the_computer`]) |
+//! | the list of the open apps, an app, the layout, keep busy, the daemon's log | as the viewer asks for it ([`reaches_the_computer`]) |
+//! | the screen's size | right before it is switched (`display_match::decide_request`). Not as the page asks: it does by itself at every connect where the device says it can |
 //! | a recording | as it is marked (`RcSessionRegistry::set_recording`) |
-
-// The cells come first: nothing asks this module yet.
-#![allow(dead_code)]
+//!
+//! Not noted: where the pointer is and how it looks. The cursor's channel says
+//! that by itself from the connection on, so it would end `nothing_yet` at every
+//! start, and it shows nothing of what is on the screen.
 
 use std::time::Duration;
 
@@ -53,12 +55,16 @@ use crate::session_telemetry;
 /// `the_bound_outlasts_the_way_to_the_dialogs_word`: make a step of it longer and
 /// this has to grow with it. Too short costs no more than the flash #5345 is
 /// about, and only where a connection is that slow.
-pub(crate) const AT_MOST: Duration = Duration::ZERO;
+pub(crate) const AT_MOST: Duration = Duration::from_secs(15);
 
 /// `session` is given something of this computer now, or something its viewer did
-/// reaches it. Said before it happens, so nobody reads `nothing_yet` after it.
-pub(crate) fn note(session: ObjectId) {
-    session_telemetry::counters(session).note_given();
+/// reaches it. Said before it happens, so nobody reads `nothing_yet` after it. The
+/// first of a session says in the log what it was: with it the banner may come up,
+/// so a banner that comes too early has its reason there.
+pub(crate) fn note(session: ObjectId, what: &str) {
+    if session_telemetry::counters(session).note_given() {
+        tracing::info!(%session, what, "the session was given something of this computer");
+    }
 }
 
 /// The one question: has `session` been given anything yet? A session with no
@@ -77,7 +83,7 @@ pub(crate) fn counts_from_now(session: ObjectId) {
 /// event that comes after the session's end leaves no counters behind.
 pub(crate) fn note_input(session: Option<ObjectId>) {
     if let Some(session) = session.filter(|s| !anything(s)) {
-        note(session);
+        note(session, "input");
     }
 }
 
@@ -114,17 +120,23 @@ pub(crate) fn moves(msg: &InputMsg) -> bool {
     matches!(msg, InputMsg::MouseMove { .. } | InputMsg::MouseRel { .. })
 }
 
-/// Whether this message on the control channel changes something the person at
-/// the computer meets: a window, the size of their screen, their keyboard's
-/// layout, whether it goes idle.
-pub(crate) fn changes_the_computer(message: &str) -> bool {
+/// Whether this message on the control channel asks for something of this computer
+/// or changes something the person at it meets: the titles of the open windows, a
+/// window, their keyboard's layout, whether it goes idle, the daemon's log.
+///
+/// ⚠️ Only what a person asks for. What the page sends by itself as it connects
+/// (the picture's settings, the stored `rc:display-match`) would end `nothing_yet`
+/// at every start, before the dialog is up. The screen's size is noted where it is
+/// switched.
+pub(crate) fn reaches_the_computer(message: &str) -> bool {
     matches!(
         message,
-        "rc:apps.focus"
+        "rc:apps.list"
+            | "rc:apps.focus"
             | "rc:apps.launch"
-            | "rc:display-match"
             | "rc:layout.set"
             | "rc:keep-busy.set"
+            | "rc:logs-fetch"
     )
 }
 

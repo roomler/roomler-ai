@@ -259,6 +259,10 @@ impl RcSessionRegistry {
     pub fn set_recording(&self, session: &ObjectId, recording: bool) -> bool {
         match self.inner.lock().unwrap().get_mut(session) {
             Some(e) => {
+                if recording {
+                    // #5345 — nobody records behind a banner that is not there.
+                    session_given::note(*session, "a recording");
+                }
                 e.recording = recording;
                 e.recording_read = None;
                 true

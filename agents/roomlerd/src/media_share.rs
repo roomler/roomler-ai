@@ -1113,6 +1113,7 @@ impl Pipeline {
         let sessions = inner.sessions();
         drop(inner);
         for session in sessions {
+            crate::session_given::note(session, "a picture"); // #5345 — ahead of the first.
             session_notices::sees_a_picture_of(session, arm);
         }
         let inner = self.inner.clone();
@@ -2176,6 +2177,10 @@ pub fn try_join(
     }
     // #5337 — and what is due at the screen. Not known yet: told with the owner.
     let arm = guard.opened.flatten();
+    // #5345 — a pump that runs shows this viewer the picture from the push on.
+    if guard.opened.is_some() {
+        crate::session_given::note(session_id, "a picture that runs");
+    }
     guard.followers.push(Follower {
         sink,
         send_tx,
@@ -4226,13 +4231,13 @@ mod tests {
     /// viewer changes over the control channel.
     #[test]
     fn what_no_pipeline_gives_is_noted_ahead_of_it() {
-        let note = "crate::session_given::note(session_id);";
+        let note = "crate::session_given::note(session_id, ";
         for (name, between) in [
             (
-                "async fn media_pump(",
+                "pub(crate) fn tell_the_screen(",
                 [
-                    "let mut capturer = capture::open_async(",
-                    "let mut encoder: Option<Box<dyn encode::VideoEncoder>> = None;",
+                    "rc_sessions: &crate::rc_sessions::RcSessionRegistry,",
+                    "crate::indicator::notify::viewing(",
                 ],
             ),
             (
@@ -4245,7 +4250,7 @@ mod tests {
             (
                 "fn attach_control_handler(",
                 [
-                    "if crate::session_given::changes_the_computer(t) {",
+                    "if crate::session_given::reaches_the_computer(t) {",
                     "match t {",
                 ],
             ),
@@ -4258,6 +4263,15 @@ mod tests {
             let (from, noted, to) = (at(between[0]), at(note), at(between[1]));
             assert!(from < noted && noted < to, "{name}");
         }
+        // The RTP track pump calls the first of them as its open returns.
+        let pump = peer_fn("async fn media_pump(");
+        let order = [
+            "let mut capturer = capture::open_async(",
+            "tell_the_screen(session_id, capturer.arm(), &rc_sessions);",
+            "let mut encoder: Option<Box<dyn encode::VideoEncoder>> = None;",
+        ]
+        .map(|text| pump.find(text).unwrap_or_else(|| panic!("no {text}")));
+        assert!(order.is_sorted(), "{order:?}");
     }
 
     /// #5081 — the VP9-444 pump's opening on a pipeline that has joiners

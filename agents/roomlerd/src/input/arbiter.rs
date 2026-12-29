@@ -54,7 +54,6 @@ use super::front::{self, Front};
 use super::held_back::{self, HeldBack};
 use super::{Button, Frame, InputMsg};
 use crate::lock_state::Observed;
-#[cfg(test)]
 use crate::session_given;
 
 /// HID usage codes for the 8 modifier keys (L/R Ctrl, Shift, Alt, Meta) —
@@ -2019,7 +2018,16 @@ fn inject_all_of(
         // would race startup and freeze the loser in for the process life.
         // #3918 — first, ahead of the mark check below: a marked session's
         // event that a route carries is delivered.
+        // #5345 — an event that acts is noted before all of them: whichever way
+        // it takes, the person at the computer is told that somebody is there.
+        if session_given::acts(m) {
+            session_given::note_input(by);
+        }
         if super::noted(m.is_input(), || route_takes(m)) {
+            // Right after it: only the route knows whether it takes a move.
+            if session_given::moves(m) {
+                session_given::note_input(by);
+            }
             continue;
         }
         // FR-95 P2 — the injector follows the automatic system capture: its
@@ -2045,6 +2053,9 @@ fn inject_all_of(
         // first: an injector that is no X client takes no lock here.
         if inj.x_generation().is_some() && by.is_some_and(super::has_no_picture) {
             continue;
+        }
+        if session_given::moves(m) && !inj.is_an_x_client() {
+            session_given::note_input(by);
         }
         if let Err(e) = super::noted(m.is_input(), || inj.inject(m.clone())) {
             tracing::debug!(%e, "input arbiter: inject failed");

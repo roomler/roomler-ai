@@ -537,9 +537,10 @@ impl SessionCounters {
     pub fn note_transfer(&self) {
         self.transfer_activity.fetch_add(1, Ordering::Relaxed);
     }
-    /// #5345 — see [`crate::session_given::note`], which calls it.
-    pub fn note_given(&self) {
-        self.given.store(true, Ordering::Release);
+    /// #5345 — see [`crate::session_given::note`], which calls it. Whether it was
+    /// the first.
+    pub fn note_given(&self) -> bool {
+        !self.given.swap(true, Ordering::AcqRel)
     }
     /// #5345 — whether the session was given anything of this computer: noted, or
     /// counted here for something else already, its files and what left the

@@ -1432,6 +1432,7 @@ fn decide_request(session: bson::oid::ObjectId, req_w: u32, req_h: u32) -> Answe
             "display-match: not switched");
         return Answer::Refused(r);
     }
+    crate::session_given::note(session, "the screen's size"); // #5345 — ahead of it.
     match apply_for(session, req_w, req_h) {
         Ok((w, h)) => {
             let (lock, source) = lock_words(read.get());

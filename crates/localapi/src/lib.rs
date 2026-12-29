@@ -1592,7 +1592,7 @@ pub struct RcSessionInfo {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asking: bool,
     /// #5345 — nothing of this computer was given to this session yet, no picture,
-    /// no sound, no file, and nothing its viewer did reached it. It is on the list
+    /// no sound, no file, and nothing its viewer did by hand reached it. It is listed
     /// before its first picture, and where the desktop asks the person at the
     /// screen first, its own dialog comes before that. The banner waits for it as
     /// it does for `asking`, which only an open that has waited 2 s sets. False
