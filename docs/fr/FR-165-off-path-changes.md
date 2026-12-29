@@ -47,7 +47,7 @@ The 7-day read of [FR-22](FR-22-time-to-first-frame.md)'s Part 5 (2026-12-06) sh
   ([#4755](https://github.com/gjovanov/roomler-ai/issues/4755#issuecomment-7499174968)).
 
 Every org loop of the daemon probes its control socket and starts FR-22's race on each published Major
-(`signaling.rs:3215-3271`, filter `:586`; `handover.rs:1078-1185`). Neither of the two limits binds at a 6 to 9 minute
+(`signaling.rs:3280-3337`, filter `:586`; `handover.rs:1078-1185`). Neither of the two limits binds at a 6 to 9 minute
 interval: the 120 s cooldown (`netstate.rs:97`) and the race's 60 s gap (`handover.rs:154`). So the device races once
 per Major.
 
@@ -94,7 +94,7 @@ Master asserts this demotion today: the test
 
 | # | Reader (subscribe; arm) | On a material Major today | What it needs |
 |---|---|---|---|
-| 1 | Control loop, connected (`signaling.rs:2852-2853`; `:3215-3271`) | resets the slowness treadmill, pings now with a 2×10 s verdict, starts FR-22's race; one receiver per org loop | a move of this socket's path |
+| 1 | Control loop, connected (`signaling.rs:2852-2853`; `:3280-3337`) | resets the slowness treadmill, pings now with a 2×10 s verdict, starts FR-22's race; one receiver per org loop | a move of this socket's path |
 | 2 | Reconnect ladder (`:1536-1545`; `:2059-2067`) | ends the wait, restarts the flat redial, resets the treadmill | a control-path move during this wait |
 | 3 | Overlay DNS probe (`runtime.rs:2680-2681`; `:3694-3699`) | measures now and restarts its waits | the resolver's path |
 | 4 | Overlay roam lane (`runtime.rs:3708-3751`, `lifecycle.rs:592-603`) | every material delta, not Major-keyed | out of scope here: D4 |
@@ -113,7 +113,7 @@ Three comments rest on "at most one Major per 120 s" and move with the phase tha
 
 - **The read** runs on the current deploy, before any change. Over a day it counts four kinds of line:
   - `severity=Major control_path=false` on netstate's line (`netstate.rs:913-921`);
-  - `MAJOR network change — probing the control WS now` (`signaling.rs:3228`);
+  - `MAJOR network change — probing the control WS now` (`signaling.rs:3293`);
   - the race's record (`handover.rs:70-71`);
   - on the pods, `agent WS closed before its hello: an unused hand-over probe`
     (`crates/modules/fleet/src/socket_end.rs:208`).
@@ -185,7 +185,7 @@ shipped without P2, that socket would not be probed and would wait for its keepa
 - **P3, the control loop.**
   - `next_major_netchange` (`signaling.rs:579-600`) reads `ControlPathMajor` and still absorbs a lag (`:587`).
   - The ladder takes a fresh receiver at each wait, so a change from the connected period cannot end it.
-  - The treadmill resets (`:3219`, `:2096`) follow the same rule, so container churn no longer re-arms cycling on a
+  - The treadmill resets (`:3284`, `:2096`) follow the same rule, so container churn no longer re-arms cycling on a
     throttled corporate path (`:487-501`).
 - **P4, the overlay.**
   - The DNS kick (`runtime.rs:3694`) reads `ControlPathMajor`.

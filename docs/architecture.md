@@ -242,8 +242,8 @@ flowchart TB
 | Unit | What it holds | What to know |
 |---|---|---|
 | `src/bin/roomlerd.rs` | `one_row_home::answer_if_asked()`, then `roomlerd::app::main()` | It must never poll a library future. The code of an async tree is emitted where it is polled, so a runtime here would compile the whole daemon a second time |
-| `src/app.rs` | the CLI's parse, `main` for each system (`app.rs:1593`, `:1684`), the runtime and `daemon_main` (`:1847`) | It was `src/main.rs`. `extern crate self as roomlerd;` (`lib.rs:16`) keeps its `roomlerd::` paths valid. Its tests run under `cargo test --lib`; as a binary's they ran in no lane |
-| `src/lib.rs` and its modules | everything else | It re-exports `roomler-node-core` under the old `crate::` paths (`lib.rs:28`) |
+| `src/app.rs` | the CLI's parse, `main` for each system (`app.rs:1593`, `:1684`), the runtime and `daemon_main` (`:1847`) | It was `src/main.rs`. `extern crate self as roomlerd;` (`lib.rs:23`) keeps its `roomlerd::` paths valid. Its tests run under `cargo test --lib`; as a binary's they ran in no lane |
+| `src/lib.rs` and its modules | everything else | It re-exports `roomler-node-core` under the old `crate::` paths (`lib.rs:35`) |
 | `roomler-node-core` | the parts the companion needs too | A new part that both need goes here, never into a second copy |
 
 **What it bought**, on one runner per system, before and after: the daemon's compile took 14 % less on
