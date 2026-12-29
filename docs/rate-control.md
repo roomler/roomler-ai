@@ -938,7 +938,7 @@ has, and what a person types after a scroll waits about a second. FR-10 withhold
 direct path that carries a key frame within 150 ms keeps it, and the session's own deliveries say whether
 it does (`agents/roomlerd/src/media_settle.rs`). That is not every fast path: a key frame of 1 MB takes about
 50 Mbit/s, and a window that losses keep small, or that never had a slow start, makes a fast line slow for
-one. Withholding it there costs no sharpness (below).
+one. What withholding it there costs in sharpness is little or nothing on the encoders measured (below).
 
 ```mermaid
 flowchart LR
