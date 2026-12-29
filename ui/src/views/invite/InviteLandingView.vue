@@ -181,6 +181,7 @@ const tenantRoute = computed(() => {
 async function handleAccept() {
   accepting.value = true
   acceptError.value = null
+  askError.value = null
   try {
     const result = await inviteStore.acceptInvite(code.value)
     // Spent: a later sign-in in this tab must not come back to it (#5405).
