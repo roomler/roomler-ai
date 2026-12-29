@@ -159,6 +159,10 @@ impl RTCIceTransport {
                 Arc::clone(&self.on_connection_state_change_handler);
             agent.on_connection_state_change(Box::new(move |ice_state: ConnectionState| {
                 let s = RTCIceTransportState::from(ice_state);
+                // LOOP HOOK (never merged): this task stands still before it stores.
+                if let Ok(ms) = std::env::var("T5450_STATE_LATE_MS") {
+                    std::thread::sleep(std::time::Duration::from_millis(ms.parse().unwrap()));
+                }
                 let on_connection_state_change_handler_clone =
                     Arc::clone(&on_connection_state_change_handler);
                 state.store(s as u8, Ordering::SeqCst);
@@ -230,6 +234,18 @@ impl RTCIceTransport {
                 _ => return Err(Error::ErrICERoleUnknown),
             };
 
+            // LOOP: the repair under test.
+            if std::env::var_os("T5450_REPAIR").is_some() {
+                let was = self.state.compare_exchange(
+                    RTCIceTransportState::New as u8,
+                    RTCIceTransportState::Checking as u8,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                if was.is_ok() {
+                    eprintln!("T5450 the race was met and repaired");
+                }
+            }
             let config = Config {
                 conn: Arc::clone(&conn),
                 buffer_size: self.gatherer.setting_engine.get_receive_mtu(),
