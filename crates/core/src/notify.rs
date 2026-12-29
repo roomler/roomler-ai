@@ -288,10 +288,21 @@ pub enum PushTo {
 
 /// Notify `users` in the app and over their sockets, and by web push as
 /// `push` says. No email: what needs a person NOW is not an email.
-pub async fn notify_users(state: &Core, params: &NotifyParams, users: &[ObjectId], push: PushTo) {
+///
+/// Answers how many of them have it in the app now: a write that failed is
+/// logged and not counted.
+pub async fn notify_users(
+    state: &Core,
+    params: &NotifyParams,
+    users: &[ObjectId],
+    push: PushTo,
+) -> usize {
     let mut pushed = Vec::new();
+    let mut written = 0;
     for user_id in users {
-        create_and_send_notification(state, params, *user_id).await;
+        if create_and_send_notification(state, params, *user_id).await {
+            written += 1;
+        }
         if push == PushTo::Everyone || !user_online_anywhere(state, user_id).await {
             pushed.push(*user_id);
         }
@@ -303,4 +314,5 @@ pub async fn notify_users(state: &Core, params: &NotifyParams, users: &[ObjectId
         params.body.clone(),
         params.link.clone(),
     );
+    written
 }

@@ -17,8 +17,8 @@ run page rather than silently going cold. The program's full history, wave by wa
 
 | Lane | Store | Family per job | Who saves |
 |---|---|---|---|
-| `release-agent.yml`, 8 build jobs | `seed-cache` release assets | `seed-<shared-key>-<os>-<arch>`, e.g. `seed-agent-windows-vp9-444-Windows-X64` | non-tag runs: rehearsals, post-release reseeds, the Monday 03:17 UTC cron |
-| `release-setup.yml`, 4 build jobs | `seed-cache` release assets | `seed-setup-<platform>-…` | non-tag runs |
+| `release-agent.yml`, 8 build jobs | `seed-cache` release assets | `seed-<shared-key>-<os>-<arch>`, e.g. `seed-agent-windows-vp9-444-Windows-X64` | runs of `master` and of a `bump-*` branch: rehearsals, post-release reseeds, the Monday 03:17 UTC cron; never a test build of another branch |
+| `release-setup.yml`, 4 build jobs | `seed-cache` release assets | `seed-setup-<platform>-…` | runs of `master` and of a `bump-*` branch |
 | `integration-tests.yml`'s shards, `installer-smoke.yml`, every cargo cache in `ci.yml` (its Linux lanes since wave 34) | `seed-cache` release assets (`ci-<family>-…`, through `ci-seed-restore` / `ci-seed-save`) | one per lane; the two recorder lanes share one | master only |
 | `ci.yml`'s apt and bun sets | the Actions cache | one per package set | any run |
 | `release-agent.yml`'s apt set, shared by `build-linux` and `build-linux-companion` | the Actions cache (cache-apt-pkgs-action) | `release-linux-u2204-v1`, plus a hash of the versions the index names (§5) | any run of either job |
@@ -31,7 +31,7 @@ reservations and no ref scoping.
 - Each family is two assets, `<fam>-cargo.tar.zst` and `<fam>-target.tar.zst`. A CI
   family's target archive over the 2 GiB asset cap goes up in numbered 1,900 MiB parts,
   `<fam>-target.tar.zst.part00`, `.part01`, … (`ci-seed-save/action.yml:135`), which the
-  restore concatenates (`ci-seed-restore/action.yml:139`). A publish writes one form and then
+  restore concatenates (`ci-seed-restore/action.yml:144`). A publish writes one form and then
   retires the other (`ci-seed-save/action.yml:170`). A whole asset wins over parts, and parts
   from two publishes fail zstd's checksum, so a mixed set builds cold rather than wrong.
 - `--clobber` on upload is the retention policy: keep the newest one
@@ -67,10 +67,10 @@ sequenceDiagram
     participant T as Tag run (push agent-v)
     participant S as Post-release reseed (dispatch on master)
     participant W as Setup release and its reseed
-    C->>H: open the bump PR (merge freeze), dispatch with publish_release=false
+    C->>H: push the bump branch, dispatch with publish_release=false
     H->>H: restore seed, accretion GC, compile the new version
     H->>H: stamp target with this tree and job, save the seed
-    C->>T: squash-merge the bump (the same tree), push the tag
+    C->>T: push the tag on the rehearsed commit (the same tree)
     T->>T: restore seed, no GC on a tag, same-tree reuse
     T->>T: nothing compiles, version check, sign, package, publish
     T->>S: reseed job dispatches release-agent.yml on master
@@ -86,8 +86,8 @@ sequenceDiagram
 | Weekly cron / `seed-release-caches.yml` | yes | yes | rarely | as needed | yes |
 
 Rehearsals and reseeds share the concurrency group `agent-seed-rehearsal`, with
-`cancel-in-progress`: a newer one cancels an older one. A tag run gets a group of its own
-and is never cancelled (`.github/workflows/release-agent.yml:88-96`).
+`cancel-in-progress`: a newer one cancels an older one. A tag run, and a test build of any
+other branch, gets a group of its own, and a test build saves no seed (`.github/workflows/release-agent.yml:88-96`).
 
 The wizard's own reseed (`release-setup.yml`'s `reseed` job) dispatches only when it has
 something to add. When a green rehearsal exists at the tag's commit and all of the
@@ -97,10 +97,10 @@ master rehearsal at that point rebuilt the previous version for 17–33 min, ove
 seeds the release had just made, and held the cutter's agent tag until it ended. A missing
 rehearsal, an older seed or a failed call dispatches as before.
 
-> ⚠️ **An open bump PR freezes every merge, docs included.** A merge between the rehearsal
-> and the bump's squash gives the tag a different tree from the one the rehearsal stamped,
-> so nothing reuses and the tag run compiles everything. Agent code also waits for the
-> cutter's "published".
+> **`master` stays open during a release.** The tag goes on the rehearsed commit itself, so a
+> merge after the cut does not change the tree that the rehearsal stamped. Only an open bump PR,
+> between the agent's tag and its merge, holds other merges back for a few minutes
+> ([releasing.md](releasing.md)).
 
 > ⚠️ **A change to `release-agent.yml` or the `seed-cache-*` actions dispatches a master
 > rehearsal by itself** (`.github/workflows/seed-release-caches.yml:27-38`). That run joins
@@ -226,6 +226,10 @@ crates and started 88 s apart: one took 9.2 min, the other 22.1. Warm jobs on th
 6.9–17.3 min. Read the job's log instead: `restored target is N MB (> C) — dropping it whole`
 is a cold run, and `restored <family>: target N MB, same key` or `key changed` is a warm one.
 A warm job compiled 41 crates against the cold job's 976.
+
+A version bump keeps the key: the lockfile and the manifests go into it without our own packages'
+versions (`ci-seed-restore/action.yml`). Until 2026-12-29 the lockfile went in whole, so the `master` run
+after each release published 19 families again, 49 s to 709 s each on that day's bump.
 
 The Linux lanes' caps began as estimates, about 1.5 times each lane's old Actions-cache archive
 at the 4.3× unpack ratio the integration lane measures (its 1,181 MB asset restores to

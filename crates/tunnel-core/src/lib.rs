@@ -27,6 +27,13 @@
 //! evaluating any policy (defence-in-depth — see plan §7). The
 //! cross-tenant integration test in `crates/tests/src/tunnel_tests.rs`
 //! locks this; do not relax it.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unchecked_time_subtraction,
+        reason = "tests take times apart and back-date on purpose (#4640)"
+    )
+)]
 
 pub mod auth;
 /// #3080 — child processes on Unix: a short command read until it EXITS, never

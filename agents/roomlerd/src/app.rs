@@ -109,9 +109,9 @@ enum Command {
         /// perMachine + SystemContext hosts so the LocalSystem worker
         /// can load its config pre-logon. Windows-only; requires an
         /// elevated (Administrator) terminal — a non-elevated enroll
-        /// cannot write `%PROGRAMDATA%` and will fail loudly rather
-        /// than silently falling back to a path the SC worker can't
-        /// read. The installer wizard's `permachine-system-context`
+        /// cannot write `%PROGRAMDATA%` and is refused before its token
+        /// is sent, rather than silently falling back to a path the SC
+        /// worker can't read. The installer wizard's `permachine-system-context`
         /// flavour passes this automatically.
         #[arg(long)]
         machine_global: bool,
@@ -2036,7 +2036,7 @@ async fn daemon_main() -> Result<()> {
             requested = "per-monitor-v2",
             set_succeeded = dpi_outcome.set,
             actual = dpi_outcome.actual.as_str(),
-            "DPI awareness configured at process start (rc.41 diagnostic — surfaces residual the field-test host mouse-misposition cause)"
+            "DPI awareness configured at process start (rc.41 diagnostic - surfaces residual the field-test host mouse-misposition cause)"
         );
         // rc.92 — surface the timer-resolution request so the field log
         // confirms 1 ms is in force. If `active=false` the OS refused the
@@ -3182,6 +3182,11 @@ struct EnrollOptions<'a> {
     install_scope: Option<&'a str>,
 }
 
+/// What a person does whose `enroll --machine-global` may not write there.
+const MACHINE_CONFIG_ADVICE: &str = "Writing the machine-global config requires an elevated \
+    (Administrator) terminal. Re-run this command from an elevated prompt — do not retry \
+    without --machine-global, that would write a config the SystemContext service cannot read.";
+
 async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
     let EnrollOptions {
         server,
@@ -3222,6 +3227,12 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
     } else {
         config_path.to_path_buf()
     };
+
+    // #5354 — asked before the pairing and before the token is sent.
+    #[cfg(target_os = "windows")]
+    if machine_global {
+        enroll_rights::ask(&target_path, &token)?;
+    }
 
     // FR-129 A4 — `--pair` waits, minutes if need be, for a person in a
     // browser, so the pairing runs HERE: after the refusals above (the
@@ -3402,10 +3413,10 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
     }
 
     // rc.52: a machine-global write needs admin (%PROGRAMDATA% +, on
-    // the installer path, an ACL-restricted parent dir). On a
-    // non-elevated shell `config::save` fails with ACCESS_DENIED —
-    // surface an actionable error rather than letting the operator
-    // think they enrolled. We must NOT fall back to %APPDATA%: a
+    // the installer path, an ACL-restricted parent dir). That was
+    // asked before the token was sent (`enroll_rights`); a save that is
+    // refused all the same surfaces an actionable error rather than
+    // letting the operator think they enrolled. We must NOT fall back to %APPDATA%: a
     // SystemContext worker would never find the config there and
     // would crash-loop pre-logon (rc.51 Finding 3).
     // `--overlay`: set BEFORE the save, so the first start already has it.
@@ -3475,12 +3486,7 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
         }
         .map_err(|e| {
             if machine_global {
-                anyhow::anyhow!(
-                    "{e}\n\nWriting the machine-global config requires an elevated \
-                     (Administrator) terminal. Re-run this command from an elevated \
-                     prompt — do not retry without --machine-global, that would write \
-                     a config the SystemContext service cannot read."
-                )
+                anyhow::anyhow!("{e}\n\n{MACHINE_CONFIG_ADVICE}")
             } else {
                 anyhow::anyhow!(e).context("saving config")
             }
@@ -10717,6 +10723,10 @@ mod adopt_line;
 
 /// #4157 — what a `run` does with its config before it takes the lock.
 mod config_at_start;
+
+/// #5354 — `enroll --machine-global` asks for its rights before it sends anything.
+#[cfg(target_os = "windows")]
+mod enroll_rights;
 
 /// #4370 — `org set-primary` through the command's own arm, on a config file.
 #[cfg(test)]

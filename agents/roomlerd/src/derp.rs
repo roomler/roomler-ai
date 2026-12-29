@@ -485,6 +485,7 @@ async fn run(
                             let mono_gap = skew_mono.elapsed();
                             skew_wall = std::time::SystemTime::now();
                             skew_mono = std::time::Instant::now();
+                            #[allow(clippy::unchecked_time_subtraction, reason = "wall_gap > mono_gap in this block")]
                             if wall_gap > mono_gap + std::time::Duration::from_secs(120) {
                                 warn!(
                                     %relay,

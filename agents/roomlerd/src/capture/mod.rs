@@ -2170,6 +2170,10 @@ fn open_through_wait<T>(
             return Err((wait.gave_up)(HOST_WAIT_MAX.as_secs() / 60, &err));
         }
         if !told {
+            #[allow(
+                clippy::unchecked_time_subtraction,
+                reason = "waited >= HOST_WAIT_MAX returned above"
+            )]
             tell(HOST_WAIT_MAX - waited);
             told = true;
         }

@@ -2805,6 +2805,10 @@ mod tests {
                                     read.clear();
                                 }
                                 tokio::time::sleep(Duration::from_secs(2)).await;
+                                // With no socket left the rebuild binds none of this
+                                // computer's own. A port another cell holds would make
+                                // it wait, and the paused clock counts that.
+                                plane.lock().binds = None;
                                 let _ = ack.send(()).await;
                             }
                             PlaneEvent::Ready => Self::bind(&plane, &read),

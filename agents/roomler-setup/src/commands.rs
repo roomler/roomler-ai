@@ -573,6 +573,13 @@ pub fn cmd_default_server_url() -> String {
     "https://roomler.ai".to_string()
 }
 
+/// The server's address as every step uses it ([`crate::features::origin`]),
+/// for the page to hold, show and save.
+#[tauri::command]
+pub fn cmd_server_origin(server: String) -> String {
+    crate::features::origin(&server)
+}
+
 // ─── Token introspection ─────────────────────────────────────────────────────
 
 /// Parsed view of an enrollment token. NEVER carries the raw token
@@ -840,6 +847,7 @@ pub async fn cmd_install(
     one_row: Option<bool>,
     on_event: tauri::ipc::Channel<wizard_shared::progress::ProgressEvent>,
 ) -> Result<DoneReport, crate::failure::Failure> {
+    let server = crate::features::origin(&server);
     refuse_a_role_this_run_cannot_install(role).map_err(refused_before_the_run)?;
     let store = crate::pairing::PairStore::global();
     let overlay_box = advanced.as_ref().and_then(|a| a.overlay_enabled);
@@ -1100,6 +1108,7 @@ pub async fn cmd_pair_start(
     root_half: Option<bool>,
 ) -> Result<PairStartView, String> {
     use roomlerd::pairing::{StartOutcome, StartRequest, host_arch, host_os};
+    let server = crate::features::origin(&server);
     refuse_a_role_this_run_cannot_install(role)?;
     // FR-141 P3 — no approval for a row the install would refuse to make.
     if let Some(stop) = crate::reinstall_guard::stop_for(role, &server).await {

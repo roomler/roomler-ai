@@ -544,6 +544,8 @@
           one-shots exit 8. The for-upgrade flag records an update attempt first: a
           stop during an upgrade must not unenroll an ephemeral device (#1683,
           updater::should_self_unenroll).
+          #5330: where the old version is in a folder chosen by hand, the step first
+          leaves a start of it, for an upgrade that fails after this (below).
         -->
         <CustomAction
             Id='StopOldDaemon'
@@ -565,6 +567,12 @@
           triggers registers a task that starts nothing until the next sign-in; with a
           daemon that never stopped, the second start exits 8.
           An uninstall that fails gets the same.
+          #5330: a FileKey is a path in this package's own folder. A version up to
+          0.4.261 can be in another, which Windows Installer has no record of: its
+          UnregisterAutostart did not run either, so its task is still there, and both
+          of these end with 1721, "could not be run". Its daemon comes back by the start
+          task that StopOldDaemon left (user_task::keep_a_start), which names the program
+          that the account's task runs. This package cannot name that folder in a step.
         -->
         <CustomAction
             Id='AutostartBackOnRollback'

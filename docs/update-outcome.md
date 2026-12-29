@@ -395,7 +395,7 @@ that (`never_reported`, `:712`).
 
 The reader has to look where the watcher wrote. On every platform's plain
 daemon that is the reader's own `<log_dir>`. It reads two places
-(`post_install::last_install_status`, `post_install.rs:2536`, through
+(`post_install::last_install_status`, `post_install.rs:2540`, through
 `outcome_paths`, #3302): its own `<log_dir>` first, then its account's
 profile data dir. It reports the record written last, and `path` names that
 record's file. On a Mac the machine's record speaks before both (#3808, below). Two topologies split roles:
@@ -471,11 +471,11 @@ $ roomler status
   the field (`print_status`, `agents/roomler-cli/src/localclient.rs:2575`;
   the sentence per word, `last_install_line`, `:2987`).
 - **The startup log**: one line, always prefixed `last install:`, right after
-  `agent starting` (`post_install::log_at_startup`, `post_install.rs:2614`,
+  `agent starting` (`post_install::log_at_startup`, `post_install.rs:2618`,
   called from `run_cmd`, `agents/roomlerd/src/app.rs:4899`). `journalctl -u
   roomlerd -g "last install"`, `roomler logs --grep "last install"`, or the
   dashboard's log viewer, since WARN lines ride the centralized upload. The
-  level is `startup_level`'s (`post_install.rs:2598`): the two quiet states and a watcher
+  level is `startup_level`'s (`post_install.rs:2602`): the two quiet states and a watcher
   still at work are INFO; everything else is WARN.
 - **The watcher's own line — a surface that ends at 0.4.176.** Written as
   the verdict lands: `post-install verdict: SucceededVerified (new binary at
@@ -608,17 +608,17 @@ can name a person.
   refresher is a thread of its own (`health_words::start`,
   `health_words.rs:95`, started by `run_cmd` once enrolled,
   `agents/roomlerd/src/app.rs:5859`), and the hello and the heartbeat read only
-  its cache (`Announcer::now`, `agents/roomlerd/src/signaling.rs:9330`).
+  its cache (`Announcer::now`, `agents/roomlerd/src/signaling.rs:9331`).
   `start` waits up to 2 s for the first read (`FIRST_READ_WAIT`,
   `health_words.rs:43`), before the loop connects; a hello sent before it
   landed carries neither word, and the first beat after it re-announces.
 - ⚠️ **Stamped in `stub_caps`, as P7's `update_mode` is**
-  (`signaling.rs:9532`, `:9533`). A heartbeat that re-announces replaces the
+  (`signaling.rs:9541`, `:9542`). A heartbeat that re-announces replaces the
   stored caps whole (`AgentDao::update_capabilities`,
   `crates/services/src/dao/agent.rs:662`), so a word stamped in the hello alone
   would be erased at the first re-announce. The same beat gives §3's Windows
   case its re-announce: it compares what it read with what it last announced,
-  `Announced` whole (`if now == last.0`, `signaling.rs:9491`), so the
+  `Announced` whole (`if now == last.0`, `signaling.rs:9500`), so the
   `InProgress` of the first hello after an update is replaced on the first beat
   after the verdict lands: within the refresher's 30 s, or at once, since the
   settle asks for a read (`refresh_soon`, `app.rs:6372`).

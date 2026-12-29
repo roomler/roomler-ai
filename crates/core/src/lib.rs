@@ -47,11 +47,19 @@
 //! daemon's shared building blocks are `roomler-node-core`
 //! (`crates/agent-core`), which held the name `roomler-core` from FR-21 until
 //! FR-69.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unchecked_time_subtraction,
+        reason = "tests take times apart and back-date on purpose (#4640)"
+    )
+)]
 
 pub mod agent_socket;
 pub mod attribution;
 pub mod campaign;
 pub mod capabilities;
+pub mod chosen_text;
 pub mod client_ip;
 pub mod cluster;
 pub mod composition;

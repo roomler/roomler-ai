@@ -58,3 +58,6 @@ tempfile.workspace = true
 # (`#[tokio::test(start_paused = true)]` needs `test-util`).
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
+
+[lints]
+workspace = true

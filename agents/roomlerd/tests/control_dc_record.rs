@@ -13,7 +13,10 @@
 //! No real companion is ever launched: the handler's `Companion` answer is
 //! fixed per test. One process-wide recorder and gate set, so the tests run
 //! one at a time.
-
+#![allow(
+    clippy::unchecked_time_subtraction,
+    reason = "tests take times apart and back-date on purpose (#4640)"
+)]
 #![cfg(all(
     feature = "recording",
     feature = "openh264-encoder",

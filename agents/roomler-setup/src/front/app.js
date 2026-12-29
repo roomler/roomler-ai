@@ -212,9 +212,9 @@ async function loadPersistedState() {
 }
 
 // FR-129 C3 — what this run was started with. "Restart as administrator"
-// hands the elevated copy the role the person had picked (and the server,
-// when it was not the default): it opens on Welcome with that role, which
-// wins over the detected default and still has to pass the Continue gate.
+// hands the elevated copy the role the person had picked and the server: it
+// opens on Welcome with that role, which wins over the detected default and
+// still has to pass the Continue gate.
 async function applyLaunchOptions() {
   let launch;
   try {
@@ -228,6 +228,21 @@ async function applyLaunchOptions() {
   if (ROLES.includes(launch.role)) {
     state.role = launch.role;
     state.step = "welcome";
+  }
+}
+
+// The server's address as every step uses it, from Rust (`cmd_server_origin`):
+// what this page then holds, shows, offers for pasting and saves. An answer
+// about the address as it was typed is one about this address.
+async function useServerOrigin() {
+  const typed = state.server;
+  try {
+    const origin = await invoke("cmd_server_origin", { server: typed });
+    if (state.server !== typed) return;
+    if (state.features && state.features.server === typed) state.features.server = origin;
+    state.server = origin;
+  } catch (err) {
+    console.warn("server address not read:", err);
   }
 }
 
@@ -256,6 +271,7 @@ async function probeAndRender() {
   if (!state.server) {
     state.server = await invoke("cmd_default_server_url");
   }
+  await useServerOrigin();
   if (!state.device) {
     state.device = await invoke("cmd_default_device_name");
   }
@@ -862,11 +878,13 @@ function crossFlavourWarning(agentDetect, flavour) {
 
 function wireServer() {
   document.getElementById("server-back").addEventListener("click", async () => {
+    await useServerOrigin();
     await gotoStep("welcome");
   });
   document.getElementById("server-continue").addEventListener("click", async () => {
     state.server = document.getElementById("server-url").value.trim();
     state.device = document.getElementById("device-name").value.trim();
+    await useServerOrigin();
     await persistState();
     await pageBoundary("server", "ok");
     await gotoStep("token");

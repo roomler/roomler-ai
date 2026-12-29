@@ -172,7 +172,7 @@ scrap = { path = "crates/vendored/scrap" }
 turn = { path = "crates/vendored/turn" }
 
 [workspace.package]
-version = "0.4.263"
+version = "0.4.266"
 edition = "2024"
 authors = ["Goran Jovanov <goran.jovanov@gmail.com>"]
 
@@ -415,3 +415,14 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.polyval]
 opt-level = 3
+
+# #4640 — `Instant - Duration` panics on Windows while the host has been up for
+# less than the duration, and never on Linux or macOS, so no Linux lane and no
+# Linux dev box trips on it (#1163, #4637). The lint reports `Duration - Duration`
+# too, which panics everywhere: where the values were compared just above, the
+# site carries an `#[allow]` with that reason. Every member opts in with
+# `[lints] workspace = true`. scripts/instant-lint-audit.cjs fails one that does
+# not, and reads tokio's `Instant`, which clippy does not see.
+# At the end of the file, so no line a doc anchors moved.
+[workspace.lints.clippy]
+unchecked_time_subtraction = "deny"

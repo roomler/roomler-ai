@@ -121,17 +121,17 @@ pods. It runs behind the session, in `session_opened`
 
 Both go in the app and by web push to whoever holds `MANAGE_AGENTS`, and to the device's
 owner while they are a member (`people_to_tell`,
-`crates/modules/remote/src/extauth_notice.rs:128`). Nobody is told about themselves. There
+`crates/modules/remote/src/extauth_notice.rs:39`). Nobody is told about themselves. There
 is no email. The person at the machine has the prompt, which is the first line of
 defence; a notice is for the people who were not there.
 
 ⚠️ `actor` is a stranger's text, and "Alice from IT" is the classic support scam. A
 notice quotes it on one line, bounded, and words it as a claim (`quoted`,
-`extauth_notice.rs:76`). The people list shows the account id's tail beside it, because
+`crates/core/src/chosen_text.rs:56`). The people list shows the account id's tail beside it, because
 two accounts can carry one name.
 
 **The person at the machine is told what the server knows first**, and the name after it
-(`asked_by`, `extauth_notice.rs:111`, FR-52 decision 8):
+(`asked_by`, `crates/core/src/chosen_text.rs:91`, FR-52 decision 8):
 
 | The account | The prompt reads |
 |---|---|
@@ -140,7 +140,7 @@ two accounts can carry one name.
 
 Every consent panel draws that on one line and cuts its end, so the order is the defence.
 The name comes last and bounded, in quotes it cannot close, with anything that can reorder
-or hide text taken out (`plain`, `extauth_notice.rs:61`). It can neither forge the words
+or hide text taken out (`plain`, `chosen_text.rs:41`). It can neither forge the words
 before it nor push them out of view. Proven means `proven_address`
 (`crates/services/src/dao/user.rs:33`), the security baseline's rule for `users.email`.
 
@@ -153,7 +153,7 @@ chosen.
 
 ⚠️ "Verified" says the account controls that mailbox, and nothing about who the person is.
 Anyone can prove an address at a domain they own, which is why a long address keeps the end
-of its domain (`shown_address`, `extauth_notice.rs:83`). A homoglyph domain reads as it
+of its domain (`shown_address`, `chosen_text.rs:63`). A homoglyph domain reads as it
 is written.
 
 ## 5. Stopping someone
@@ -257,9 +257,10 @@ bar them and change the password on the device. For guessing, rotate the connect
 | The gates, the login relay, the session step | `crates/modules/remote/src/extauth.rs`: `gates` `:396`, `start` `:593`, `finish` `:775`, `open_session` `:1082` |
 | What follows a session | `session_opened`, `extauth.rs:1409` |
 | The notices | `crates/modules/remote/src/extauth_notice.rs` |
+| A stranger's name and address on someone else's screen | `crates/core/src/chosen_text.rs`, shared with the request for a new invitation (#5442) |
 | Gates 1 and 2, the code, the log, the people | `crates/modules/fleet/src/external_access.rs`: `decide_revocation` `:138`, `set_enabled` `:443`, `set_policy` `:496`, `audit` `:743`, `principals` `:778`, `set_principal` `:844` |
 | Ending external sessions | `crates/modules/fleet/src/hub.rs`: a person's `:2493`, a device's `:2506`, an org's `:2512`. From another pod, `ctrl.rs`: `:122`, `:142`, `:156` |
-| The two collections | `crates/remote_control/src/models.rs:5188`, `:5263`; indexes `crates/modules/fleet/src/lib.rs:879`, `:892` |
+| The two collections | `crates/remote_control/src/models.rs:5188`, `:5263`; indexes `crates/modules/fleet/src/lib.rs:886`, `:899` |
 | The device's half | `agents/roomlerd/src/extauth.rs`, `agents/roomlerd/src/external_logins.rs` |
 | The page | `ui/src/views/remote/ConnectView.vue`, `ui/src/composables/useExternalLogin.ts` |
 | The audit page | `ui/src/components/admin/ExternalAuditSection.vue`, `ExternalPeopleCard.vue`, `ui/src/utils/externalAudit.ts` |

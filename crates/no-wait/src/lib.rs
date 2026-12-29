@@ -34,7 +34,13 @@
 //! `FILE_SUPERSEDE`) goes through [`ask`]: one that is answered "another program
 //! has it" has already cut the file to nothing (measured). A file is made
 //! (`FILE_CREATE`), or opened as it is and cut afterwards.
-
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unchecked_time_subtraction,
+        reason = "tests take times apart and back-date on purpose (#4640)"
+    )
+)]
 #![cfg(windows)]
 
 use std::fs::File;

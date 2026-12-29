@@ -338,6 +338,10 @@ pub fn decide_restart(i: &RestartInputs) -> Result<RestartPlan, String> {
     if matches!(i.supervision, Supervision::MacosSupervisor)
         && i.uptime < MACOS_SUPERVISED_MIN_UPTIME
     {
+        #[allow(
+            clippy::unchecked_time_subtraction,
+            reason = "i.uptime < MACOS_SUPERVISED_MIN_UPTIME"
+        )]
         let left = MACOS_SUPERVISED_MIN_UPTIME - i.uptime;
         return Err(format!(
             "the service started {} s ago — try again in {} s (the macOS supervisor counts an \

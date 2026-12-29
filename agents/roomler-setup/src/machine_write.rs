@@ -802,10 +802,7 @@ fn fit_issued(mut issued: Issued) -> Result<Issued, String> {
     if crate::launch::safe_server(&issued.server_url).is_none() {
         return refused("server");
     }
-    issued.server_url = roomler_ai_remote_control::server_url::secure(&issued.server_url, false)
-        .url
-        .trim_end_matches('/')
-        .to_string();
+    issued.server_url = crate::features::origin(&issued.server_url);
     for (what, value) in [
         ("device id", &issued.agent_id),
         ("organization id", &issued.tenant_id),

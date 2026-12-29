@@ -40,3 +40,6 @@ windows-sys = { version = "0.59", features = [
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 roomler-no-wait = { path = "../../crates/no-wait", features = ["test-fixtures"] }
+
+[lints]
+workspace = true
