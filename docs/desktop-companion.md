@@ -2158,8 +2158,8 @@ flowchart LR
     `kickstart -k` would end that one and start another.
   - At the login window nobody is asked for, whatever launchd answers. A person who leaves the screen
     meanwhile ends the asking, and the viewer is told at once.
-  - Tested with launchd's answers stood in; no question on a Mac has met a 125 yet. A 112 (`Could not
-    find domain`), which launchd gives for an account with no session, still fails the start at once.
+  - Tested with launchd's answers stood in, and read on a macOS guest on 2026-12-29: 3 of 3 questions that met a 125
+    came up in the app, the viewer told nothing wrong. A 112 (`Could not find domain`: no session) still fails the start.
 - **A `launchctl` of the start is stopped after 5 s (`LAUNCHCTL_WITHIN`, #4054)**, the opening among
   them. One start is in flight for everybody, so one that hung held the next person's start too.
 - Two readings of "the app is up" on a Mac to know. For up to 5 s after a switch the road to the app is
