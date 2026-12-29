@@ -37,14 +37,19 @@ One multi-stage `Dockerfile`:
 
 1. `rust:1.95-bookworm` (the toolchain `rust-toolchain.toml` pins) — builds
    `roomler-ai-api` (+ `derp-relay`) in three layers (FR-73 P1b): `chef` (toolchain +
-   `cargo-chef`), `planner` (the dependency recipe from the manifests) and `builder`
-   (`cargo chef cook` = every dependency, the mediasoup C++ worker included, as ONE
-   cached layer; then the real build over only the Rust sources — a UI-only change
-   never touches a Rust layer). Two build args select the composition (FR-69 P8):
+   `cargo-chef`), `planner` (the dependency recipe from the manifests) and `builder`, whose
+   first half is the stage `skeleton` (`cargo chef cook` = every dependency, the mediasoup
+   C++ worker included, as ONE cached layer; then the real build over only the Rust
+   sources: a UI-only change never touches a Rust layer). Two build args select the composition (FR-69 P8):
    `PROFILE` (`full` | `collab` | `remote` | `mesh` | `access`, the Cargo feature
    aggregate the api crate is built with) and `SAAS` (`1` adds the hosted service's
    billing + newsletter module). **The hosted build passes `PROFILE=full SAAS=1`** —
    also the defaults; the self-host publish workflow passes `SAAS=0` and asserts it.
+   The stage `manifests`, also on `skeleton`, is a pull request's check and no part of the
+   image: cargo resolves the manifests the dependency build reads and compiles nothing. CI's
+   job `image-manifests` builds it when a PR touches a `Cargo.toml`, `Cargo.lock`, a vendored
+   fork or the `Dockerfile`, and only reads `buildcache-hosted`. No PR lane compiles the
+   image, so read its run after the merge (#4640).
 2. `oven/bun:${BUN_VERSION}` — builds the Vue SPA. The build argument defaults to
    [`.bun-version`](../.bun-version), bun's one record, which every workflow's `setup-bun`
    step reads too, so the image builds with the bun CI tested and prints `bun --version` in
@@ -306,7 +311,7 @@ flowchart LR
 |---|---|---|
 | Fetch + verify | `scripts/fetch-geoip.sh:116` (`fetch`), `:162` (`stage`) | TLS from DB-IP's host; gzip CRC, 1–128 MiB, MaxMind metadata naming `DBIP-Country-Lite`. Writes the file 0644 and a provenance note with its SHA-256. **Every failure exits 0 with a warning**, and every wait is bounded: a host that accepts and then stalls costs 110 s (measured), not the job's timeout |
 | Both image lanes | `hosted-image.yml:128`, `publish-selfhost-image.yml:151` | Run the fetch before `docker build`, into the build context, as a step with `continue-on-error` and an 8-minute timeout, so nothing in it can fail a build. Nothing in the Dockerfile downloads, so the layer is keyed by the file's content and a failed fetch can never be cached as an empty layer |
-| Bake + default | `Dockerfile:160` (`COPY`), `Dockerfile:166` (`ENV`) | The image names its own database; the deployment sets nothing |
+| Bake + default | `Dockerfile:178` (`COPY`), `Dockerfile:184` (`ENV`) | The image names its own database; the deployment sets nothing |
 | Load | `crates/core/src/user_analytics.rs:100` | Logs `geoip database loaded` with the database's type and build date, or warns once and degrades. An **empty** value is an explicit off, with no warning |
 | Smoke | `hosted-image.yml:229`, `publish-selfhost-image.yml:264` | When the fetch staged a database: the server must log `geoip database loaded` for `DBIP-Country-Lite`, and a non-root user must be able to read the file. When it staged none: a warning, never a failure |
 | Payload | `crates/api/src/routes/stats.rs:1364` | `geoip_database`: the loaded database's own `database_type`, or `null` |
