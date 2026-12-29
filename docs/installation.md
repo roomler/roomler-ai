@@ -1354,7 +1354,7 @@ watcher runs too:
 ```mermaid
 flowchart TD
     V["the installer went through"] --> W{"up within 120 s?"}
-    F["the installer failed or timed out"] --> P{"has the program that began<br/>the update ended within 30 s?"}
+    F["the installer failed or timed out"] --> P{"has the program that began<br/>the update ended within 32 s?"}
     P -- yes --> W0{"up already?<br/>a rollback's start, or a daemon<br/>beside self-update"}
     P -- "no, and the record says so" --> P2{"ended within 4 min?"}
     P2 -- yes --> W0
@@ -1399,7 +1399,7 @@ flowchart TD
 
   | The daemon that began the update | Who starts one again | At the worst |
   |---|---|---|
-  | ends within 30 s, what its own steps may take (several viewers that do not answer can take it longer) | the watcher, through its rungs | a few seconds after that end; 30 s more for each rung that does not help |
+  | ends within 32 s, what its own steps may take (several viewers that do not answer can take it longer) | the watcher, through its rungs | a few seconds after that end; 30 s more for each rung that does not help |
   | ends within 4 min | the same; the record says `running: false` and why until then | the same |
   | hangs, and its own watchdog ends it | its launcher, as after a crash (below) | 2 s after that end |
   | still runs after 4 min | its task, which the watcher registers again: it starts the daemon 1, 3 and 10 min later | 7 min after that end; if it ends later than that last start, the next sign-in |
