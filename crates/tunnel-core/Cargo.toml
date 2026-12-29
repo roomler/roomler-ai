@@ -243,3 +243,6 @@ tokio-test = { workspace = true }
 tracing-subscriber = { workspace = true }
 # #3403 — the one way a test reads its own log lines.
 roomler-log-capture = { path = "../log-capture" }
+
+[lints]
+workspace = true

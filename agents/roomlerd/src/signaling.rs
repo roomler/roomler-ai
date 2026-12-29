@@ -3043,6 +3043,7 @@ async fn connect_once(
                 let mono_gap = skew_mono.elapsed();
                 skew_wall = std::time::SystemTime::now();
                 skew_mono = std::time::Instant::now();
+                #[allow(clippy::unchecked_time_subtraction, reason = "wall_gap > mono_gap in this block")]
                 if wall_gap > mono_gap + RESUME_SKEW_MIN {
                     warn!(
                         napped_s = (wall_gap - mono_gap).as_secs(),

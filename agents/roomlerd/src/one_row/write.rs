@@ -180,6 +180,10 @@ impl Gate {
             if waited >= bound {
                 return Err(Held);
             }
+            #[allow(
+                clippy::unchecked_time_subtraction,
+                reason = "waited >= bound returned above"
+            )]
             let pause = every.min(bound - waited);
             match shutdown.as_mut() {
                 Some(stop) => {
@@ -214,6 +218,10 @@ impl Gate {
             if waited >= bound {
                 return Err(Held);
             }
+            #[allow(
+                clippy::unchecked_time_subtraction,
+                reason = "waited >= bound returned above"
+            )]
             std::thread::sleep(every.min(bound - waited));
         }
     }

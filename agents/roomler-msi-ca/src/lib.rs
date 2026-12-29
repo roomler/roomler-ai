@@ -192,6 +192,13 @@
 //!   thing that can come. Where nothing came and no file of ours waits, it takes the note
 //!   back (`MsiSetMode`). An entry it cannot place counts as one that waits, and with no
 //!   list from before, or under `REBOOT=Force`, it leaves the note alone.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unchecked_time_subtraction,
+        reason = "tests take times apart and back-date on purpose (#4640)"
+    )
+)]
 
 pub mod carry;
 pub mod restart;

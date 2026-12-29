@@ -239,6 +239,10 @@ impl Gated {
         if let Some(last) = self.last {
             let (elapsed, period) = (last.elapsed(), legacy_period(self.fps));
             if elapsed < period {
+                #[allow(
+                    clippy::unchecked_time_subtraction,
+                    reason = "elapsed < period, one read of the clock"
+                )]
                 tokio::time::sleep(period - elapsed).await;
             }
         }

@@ -4035,3 +4035,29 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run every case
         run: node scripts/release-test.cjs
+
+  instant-lint-audit:
+    # #4640 — `Instant::now() - d` panics on Windows while the host has been up
+    # for less than `d`, and on no other system. The root Cargo.toml denies
+    # clippy's `unchecked_time_subtraction`, so every clippy step above refuses
+    # one in the code it compiles. scripts/instant-lint-audit.cjs holds what that
+    # leaves open: a workspace member without `[lints] workspace = true`, which
+    # no lane would lint; tokio's `Instant`, which panics the same way and which
+    # clippy does not report; `t -= d` on std's, which clippy does not report
+    # either; and an `#[allow]` of the lint without a reason. The job takes
+    # seconds, so it runs on every pull request, docs-only ones too, with no
+    # `needs`. The self-test runs first, so a green job means the audit caught
+    # every planted fault.
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: Every crate denies a back-dated Instant, tokio's too (#4640)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prove the audit catches what it says (planted faults)
+        run: node scripts/instant-lint-audit.cjs --selftest
+      - name: Every member has the lint, and no tokio Instant is back-dated
+        run: node scripts/instant-lint-audit.cjs

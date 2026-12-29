@@ -47,7 +47,10 @@
 //! Absolute numbers here are from an unoptimised build on a CI runner. The
 //! field numbers come from L4 in the real viewer; this file is the gate that
 //! catches a regression in the pipeline, and proves it can.
-
+#![allow(
+    clippy::unchecked_time_subtraction,
+    reason = "tests take times apart and back-date on purpose (#4640)"
+)]
 #![cfg(all(feature = "openh264-encoder", feature = "synthetic-frame-source"))]
 
 use std::collections::{BTreeMap, HashMap};

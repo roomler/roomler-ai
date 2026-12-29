@@ -169,6 +169,10 @@ struct Visits {
 
 impl Visits {
     /// `others` were there between `from` and `to`.
+    #[allow(
+        clippy::unchecked_time_subtraction,
+        reason = "m.now() only goes forward, and what is taken off it was read from it before"
+    )]
     fn saw(&mut self, others: &[&User], from: Duration, to: Duration) {
         if others.is_empty() {
             return;
@@ -205,6 +209,10 @@ impl Visits {
 
     /// Whether a run of the app's was there so shortly before that the second one behind it
     /// can still come: the service is away.
+    #[allow(
+        clippy::unchecked_time_subtraction,
+        reason = "m.now() only goes forward, and what is taken off it was read from it before"
+    )]
     fn second_due(&self, now: Duration) -> bool {
         let last = self.stays.last();
         last.is_some_and(|stay| stay.app && now - stay.last < SECOND_RUN)
@@ -214,6 +222,10 @@ impl Visits {
 /// Wait until the program that started this install is gone, and for a moment at which
 /// nobody else is at our files nor is due there. Whatever does not come to that leaves
 /// the service running.
+#[allow(
+    clippy::unchecked_time_subtraction,
+    reason = "m.now() only goes forward, and what is taken off it was read from it before"
+)]
 fn a_quiet_moment(m: &impl Machine) -> Result<Quiet, String> {
     m.stoppable()?;
     m.changeable()?;
@@ -285,6 +297,10 @@ fn a_quiet_moment(m: &impl Machine) -> Result<Quiet, String> {
     }
 }
 
+#[allow(
+    clippy::unchecked_time_subtraction,
+    reason = "m.now() only goes forward, and what is taken off it was read from it before"
+)]
 fn stop(m: &impl Machine) -> Result<String, String> {
     let Quiet {
         host,
@@ -377,6 +393,10 @@ pub fn start_again(m: &impl Machine) {
     }
 }
 
+#[allow(
+    clippy::unchecked_time_subtraction,
+    reason = "m.now() only goes forward, and what is taken off it was read from it before"
+)]
 fn start(m: &impl Machine) -> Result<String, String> {
     let began = m.now();
     let mut asked = false;

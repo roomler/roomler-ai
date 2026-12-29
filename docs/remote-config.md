@@ -175,7 +175,7 @@ and the UI must show "device too old" rather than a spinner.
 is satisfied because the daemon is SYSTEM/root.
 
 On a one-row Mac, root's daemon takes the one-row lock before this save (FR-155
-P3b, `agents/roomlerd/src/signaling.rs:4543-4661`). While a conversion or a
+P3b, `agents/roomlerd/src/signaling.rs:4544-4662`). While a conversion or a
 `--revert` holds it, a push that needs no write to the file is answered at once;
 one that needs a write writes nothing and is not answered yet: the newest such
 push is kept, then written and answered on its connection once the lock is free,
@@ -720,7 +720,7 @@ part:
   tunnel policies and SSH's gates read nothing of it.
 - **It cannot cut the device off.** The control socket is TCP and TLS, with no ICE
   in it (`agents/roomlerd/src/ws_connect.rs:294`), and DERP dials the same way.
-  Fleet RPC rides that socket (`agents/roomlerd/src/signaling.rs:7270`), and a
+  Fleet RPC rides that socket (`agents/roomlerd/src/signaling.rs:7271`), and a
   SYSTEM exec claims its command over HTTPS
   (`agents/roomlerd/src/exec_service.rs:2118`). Roomler SSH rides the overlay,
   whose WireGuard carriers gather LAN endpoints on IPv4 only

@@ -846,6 +846,7 @@ impl Engine {
         if let Some(t) = self.last_move_at {
             let since = host.now().saturating_duration_since(t);
             if since < MIN_MOVE_GAP {
+                #[allow(clippy::unchecked_time_subtraction, reason = "since < MIN_MOVE_GAP")]
                 host.wait(MIN_MOVE_GAP - since);
             }
         }

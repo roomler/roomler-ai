@@ -1343,10 +1343,10 @@ daemon still holding its event, is stopped as before.
 
 **After every update the daemon runs, or the record says why not (FR-150 P1b).** The
 post-install watcher has always settled a per-Machine service after every verdict
-(`settle_service`, `agents/roomlerd/src/post_install.rs:2002`). Its per-user arm started the
+(`settle_service`, `agents/roomlerd/src/post_install.rs:2006`). Its per-user arm started the
 task only after a failed install, because an exit 0 means the new task's one-shots do it, and
 #3507 was an exit 0 that had registered nothing. So the per-user arm is now a ladder
-(`relaunch_user_daemon`, `post_install.rs:1434`, run by `settle_user_daemon`, `:1699`). "Up"
+(`relaunch_user_daemon`, `post_install.rs:1434`, run by `settle_user_daemon`, `:1703`). "Up"
 is the daemon's stop event held for this config (`user_stop_event_held`,
 `agents/roomlerd/src/win_service/stop_event.rs:514`), in the person's session, where the
 watcher runs too:
@@ -1413,13 +1413,13 @@ flowchart TD
   back 1, 3 or 10 min after it. The last of them comes when the update's attempt is more than
   ten minutes old, so that daemon stays, whatever the other install does.
 - **The rungs run the binary the install laid down** (`--origin-exe`; `UserDaemon::resolve`,
-  `post_install.rs:1654`), never the watcher's own image. That is a copy in the staging
+  `post_install.rs:1658`), never the watcher's own image. That is a copy in the staging
   folder, and a task registered from it would name a launcher in `%TEMP%`. The launcher is
-  spawned with no handle of the watcher's (`:1678`).
+  spawned with no handle of the watcher's (`:1682`).
 - **The record says it in three places.** The field sits in `last-install.json`, in
   `NodeStatus.last_install` (`InstallDaemon`, `crates/localapi/src/lib.rs:663`, additive both
   ways), and in the next daemon's `last install:` line, a WARN when the watcher left no daemon
-  running (`post_install.rs:2673`).
+  running (`post_install.rs:2677`).
 - **The first update onto P1b runs the old release's watcher**, so P1b protects the hops after
   it. P1a's `Roomler start-<SID>` protects that one.
 - `ROOMLERD_WATCHER_RELAUNCH=0` in the daemon's environment, which the watcher inherits, keeps
@@ -2294,7 +2294,7 @@ somebody started by hand, are no obstacle: Windows Installer moves a running ima
 The desktop companion is no file of the MSI, and nothing of an MSI run ends it.
 
 The updater and its watcher read 3010 as an install that went through and say that a
-restart was asked for (`agents/roomlerd/src/post_install.rs:2236`); the wizard shows it as a
+restart was asked for (`agents/roomlerd/src/post_install.rs:2240`); the wizard shows it as a
 restart that is needed. `scripts/install.ps1` goes on after a 3010 and says at its end that Windows
 needs a restart, also where the enrollment failed. Run once more, it replaces nothing, because its
 release is the installed one by then: it compares `roomlerd.exe --version` with the MSI's and says so. Where a file waits for the restart, an install, an upgrade or an uninstall with a UI other than
@@ -3508,7 +3508,7 @@ Since FR-169 the per-Machine MSI ships the launcher the per-user MSI has run sin
 (`LauncherExe`, `agents/roomlerd/wix-perMachine/main.wxs:203`, in the feature at `:345`), and
 all seven of its EXE custom actions run it. `roomlerdw.exe` is a windows-subsystem program, so it
 gets no console; it starts its sibling `roomlerd.exe` with `CREATE_NO_WINDOW` and `NUL` for stdio
-(`agents/roomlerdw/src/main.rs:206-238`), waits for it once, and leaves with its exit code
+(`agents/roomlerdw/src/main.rs:212-244`), waits for it once, and leaves with its exit code
 (`wait_once`, `agents/roomlerdw/src/ends.rs:172-177`). The step is still `roomlerd.exe` with the
 same verb, so its role, its log, the service's image path (`current_exe`) and what it answers are
 as before.
@@ -3581,7 +3581,7 @@ the launcher beside stand-in files, its installer steps in small MSIs of their o
 |---|---|---|
 | msiexec, a deferred step of either MSI | no dialog, in any release: msiexec starts the step with them off | no dialog; the step ends with 0xC0000135 (-1073741515 in the log) |
 | Task Scheduler, the per-user task | no dialog, in any release, for the same reason | no dialog; 0xC0000135 for a missing DLL, 0xC000012F for a damaged one |
-| Explorer: the per-user Start menu entry (`service start`) | none since the launcher turns them off for the start itself (`with_no_error_dialog`, `agents/roomlerdw/src/main.rs:287`); before that a dialog, and the launcher waited for it | a dialog that names the DLL, and the launcher waits for it |
+| Explorer: the per-user Start menu entry (`service start`) | none since the launcher turns them off for the start itself (`with_no_error_dialog`, `agents/roomlerdw/src/main.rs:293`); before that a dialog, and the launcher waited for it | a dialog that names the DLL, and the launcher waits for it |
 
 The last column is Windows' loader, which reports to the daemon that has already started, in the
 daemon's own mode. The launcher turns the dialogs off for its own thread only, so it does not
@@ -4660,8 +4660,8 @@ the stricter of the person's and its own.
 Each org's row says what the worker has told the daemon from the connection's first
 message on (#3992). The hello and the heartbeat announce one snapshot: the worker's
 permissions, what it can record, its Remote Apps words and its audio, and the stricter
-`rc_*` floor ([`signaling.rs:9313`](../agents/roomlerd/src/signaling.rs#L9313)), built
-into the caps by one function ([`:9383`](../agents/roomlerd/src/signaling.rs#L9383)).
+`rc_*` floor ([`signaling.rs:9314`](../agents/roomlerd/src/signaling.rs#L9314)), built
+into the caps by one function ([`:9384`](../agents/roomlerd/src/signaling.rs#L9384)).
 So a worker that has spoken before the hello, as it had 0.1 to 0.4 s before it on both
 restarts of the daemon measured in #3992, is on the row at once, rather than the root's
 own `no-gui-session` for the 30 s until the first heartbeat. A word the worker says after
@@ -4998,7 +4998,7 @@ the grant. Each surface names the restart that exists on the Mac it speaks for (
 |---|---|
 | `install.sh` | the daemon's with `--one-row`, else the LaunchAgent's (`scripts/install.sh:1205-1212`) |
 | the package's script, in `/var/log/install.log` | the daemon's where the daemon owns the screen worker, the LaunchAgent's where this install loaded it, else none (`agents/roomlerd/packaging/macos/postinstall:607-624`) |
-| roomlerd's log, at its start and at a capture's | the daemon's in a worker of the daemon and in the daemon itself, else the LaunchAgent's (`mac_restart_command`, `agents/roomlerd/src/supervision.rs:817`) |
+| roomlerd's log, at its start and at a capture's | the daemon's in a worker of the daemon and in the daemon itself, else the LaunchAgent's (`mac_restart_command`, `agents/roomlerd/src/supervision.rs:821`) |
 
 Accessibility is read live: input works from the next remote event, with no
 restart (up to 0.4.189 the first session's failed input backend was kept until
@@ -6151,14 +6151,14 @@ what `Busy` reads at that look:
 
 | What | Where |
 |---|---|
-| the frame read into a push | the `UpdateNow` arm, `agents/roomlerd/src/signaling.rs:7115`; `Push`, `agents/roomlerd/src/updater.rs:4507`, `from_frame_at`, `:4537` |
+| the frame read into a push | the `UpdateNow` arm, `agents/roomlerd/src/signaling.rs:7116`; `Push`, `agents/roomlerd/src/updater.rs:4507`, `from_frame_at`, `:4537` |
 | the push's arm, chosen per cycle | `cycle_arm_with`, `agents/roomlerd/src/updater.rs:4411` |
 | one look, the download, the gate again, the install | `look_at_push`, `:4004`; `push_ends`, `:4144`; `keep_waiting`, `:4168` |
 | the periodic gate and its cap | `periodic_gate_with`, `:4258`; `decide_defer`, `:187` |
 | D6's backstop | `WedgeClock::due`, `:4724`; the quiet control path, `moved_within`, `:6347` |
-| the report | `report`, `:4753`; `update_wait_word`, `:4760`; on the caps, `agents/roomlerd/src/signaling.rs:9537` |
+| the report | `report`, `:4753`; `update_wait_word`, `:4760`; on the caps, `agents/roomlerd/src/signaling.rs:9538` |
 | the record behind `done` | `record_push`, `agents/roomlerd/src/updater.rs:4876`; `done_word`, `:4932` |
-| the verb | `update_wait_verb`, `:4952`; `advertises_update_wait`, `:4975`; on the caps, `agents/roomlerd/src/signaling.rs:9523` |
+| the verb | `update_wait_verb`, `:4952`; `advertises_update_wait`, `:4975`; on the caps, `agents/roomlerd/src/signaling.rs:9524` |
 | the switch | `UPDATE_DEADLINE`, `crates/tunnel-core/src/env.rs:305`; handed on with `LIVE_WORK_SWITCHES`, `:341` |
 
 - **The push.** A frame with no number reads as 900 s (Decision 12:
@@ -6808,7 +6808,7 @@ follows the same rule: its note is in
 | the companion | stderr | `agents/roomler-desktop/src/desktop_log.rs:143` | the same function |
 | the Setup wizard | stderr | `agents/roomler-setup/src/main.rs:77` | the same function, as `roomlerd::logging::colour` |
 | the CLI: `roomler`, and `roomlerd cli` behind the `roomler` shim | stdout | `agents/roomler-cli/src/cli.rs:1109` | a copy (`agents/roomler-cli/src/cli.rs:1644`) |
-| the DERP relay | stdout | `crates/derp-relay/src/main.rs:925` | a copy (`crates/derp-relay/src/main.rs:1650`) |
+| the DERP relay | stdout | `crates/derp-relay/src/main.rs:932` | a copy (`crates/derp-relay/src/main.rs:1657`) |
 | the server | stdout | `crates/api/src/main.rs:27` | `crates/api/src/logging.rs:58` |
 
 The rule has four homes, word for word, each with the same table test
@@ -6877,5 +6877,5 @@ and the codes with colour on: the daemon's compact layer on stdout and through t
 log-file branch's filtered writer, #3230 (`crates/agent-core/src/logging.rs:2777`,
 `:2782`, `:2788`), the companion (`agents/roomler-desktop/src/desktop_log.rs:333`), the
 CLI (`agents/roomler-cli/src/cli.rs:2499`) and the relay
-(`crates/derp-relay/src/main.rs:2732`). The wizard's binary has no tests (`test = false`,
+(`crates/derp-relay/src/main.rs:2739`). The wizard's binary has no tests (`test = false`,
 the UAC naming rule), so its chain is read, not run.

@@ -762,6 +762,10 @@ impl ScreenCapture for ScrapCapture {
         } else if let Some(last) = self.last_frame_at {
             let elapsed = last.elapsed();
             if elapsed < self.target_frame_period {
+                #[allow(
+                    clippy::unchecked_time_subtraction,
+                    reason = "elapsed < target_frame_period, one read of the clock"
+                )]
                 tokio::time::sleep(self.target_frame_period - elapsed).await;
             }
         }

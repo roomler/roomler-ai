@@ -1613,6 +1613,10 @@ fn relaunch_user_daemon(
             starter::ENDS_WITHIN.as_secs()
         ));
         so_far(&down(&rungs));
+        #[allow(
+            clippy::unchecked_time_subtraction,
+            reason = "two constants, 240 s and 30 s"
+        )]
         if !host.starter_ended(starter::WAITED_FOR - starter::ENDS_WITHIN) {
             rungs.push(format!(
                 "nor after {} s, so no daemon can be started yet",

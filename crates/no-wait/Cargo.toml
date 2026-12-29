@@ -38,3 +38,6 @@ windows-sys = { version = "0.59", features = [
 anyhow = { workspace = true }
 tempfile = { workspace = true }
 tracing = { workspace = true }
+
+[lints]
+workspace = true

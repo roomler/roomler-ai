@@ -341,7 +341,7 @@ above).
   nothing taken when that fails (`take_machine_folder`, `:5659`). Setup's seal makes the parent by handle, never
   through a link (`make_machine_parent`, `:5725`).
 - The service's restart record is written below the held machine folder (`write_record_in`,
-  `agents/roomlerd/src/supervision.rs:612`), and the unattended `recordings` folder is made and sealed by the walk's
+  `agents/roomlerd/src/supervision.rs:616`), and the unattended `recordings` folder is made and sealed by the walk's
   leaf policy (`prepare_unattended_in`, `agents/roomlerd/src/recording/folder.rs:102`). The recorder's own writes
   inside that folder are not P3b-1's.
 - D7: nothing renames the machine folder onto the `roomler` segment any more (below).
@@ -487,7 +487,7 @@ above).
 | the machine config's saves (`crates/agent-core/src/config.rs:4365`, `:5185`, `:5987`) | `create_fresh` and `fs::rename`, after `repair(writing = true)` sealed the folder | `write_file` below the held machine folder |
 | the repair's and the adoption's opens (`machine_tree.rs:968-980`, `:1361-1427`) | `win::open` of the whole path | `HeldPath::walk` |
 | a save's close, keeping aside what was not the machine's (`crates/agent-core/src/machine_tree.rs:5353`) | `MoveFileExW` of two paths | P3b-1: `rename_entry_where_none_is` below the machine folder held by the keep-aside's own walk, which alone holds a folder or parent another account owns |
-| the restart record (`agents/roomlerd/src/supervision.rs:612`) | `File::create` and `fs::rename` beside the config | P3b-1: `HeldPath::machine_owned` on the machine folder, then `write_file(.., Seal::Private)` |
+| the restart record (`agents/roomlerd/src/supervision.rs:616`) | `File::create` and `fs::rename` beside the config | P3b-1: `HeldPath::machine_owned` on the machine folder, then `write_file(.., Seal::Private)` |
 | the unattended `recordings` folder (`agents/roomlerd/src/recording/folder.rs:102`) | `create_dir_all`, then a DACL set by path | P3b-1: `HeldPath::machine_owned(.., Seal::Private)`, the leaf policy |
 | Setup's probe, take and seal (`crates/agent-core/src/config.rs:4281`, `:5699`, `:5725`) | `create_dir_all`, `File::create`, `remove_file` | P3b-1: `machine_owned` and `write_temp`; `open_or_make_dir` below the held parent, or below `%ProgramData%` opened as itself; before the token, a look at the machine folder that makes nothing (`:5886`) |
 | the machine folder's one-time segment move (`migrate_legacy_trees`, `crates/agent-core/src/appdirs.rs:963`) | one rename by path | retired in P3b-1 (D7) |
