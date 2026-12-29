@@ -579,8 +579,12 @@ mod in_a_unit_of_ours {
         let mut run = Command::new("sudo");
         run.args(["-n", "systemd-run", "--quiet", "--wait", "--pipe"])
             .args(["--collect", &format!("--unit={unit}")])
-            .arg(format!("--setenv={DAEMON}={}", dir.to_str().unwrap()))
-            .args(before)
+            .arg(format!("--setenv={DAEMON}={}", dir.to_str().unwrap()));
+        // A build with FFmpeg finds its libraries by it, and a unit starts with none.
+        if let Ok(libraries) = std::env::var("LD_LIBRARY_PATH") {
+            run.arg(format!("--setenv=LD_LIBRARY_PATH={libraries}"));
+        }
+        run.args(before)
             .arg(copy.get_program())
             .args(copy.get_args());
         run

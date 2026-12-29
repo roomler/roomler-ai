@@ -558,8 +558,8 @@ Mechanics worth knowing:
   | macOS | `openpty`, then both ends marked on the next line (`tunnel_core::child::set_cloexec`). macOS has no `ptsname_r`, and its `ptsname` answers in one static buffer that two sessions opening at once would share | `openpty` → the mark, covered by the sweep below |
 
   The macOS lane compiles this code on every PR that changes code
-  (`cargo check -p roomlerd --lib --features ssh-server`). Its tests do not
-  run on a Mac in CI: the Mac test build carries no `ssh-server`.
+  (`cargo check -p roomlerd --lib --features ssh-server`), and runs the
+  pty's own tests on a Mac (`pty::`, since #5457).
 - **The shell sweeps.** In the child, after the privilege drop, every
   descriptor above stderr is marked close-on-exec
   (`tunnel_core::child::inherit_only_stdio_async`,
@@ -957,7 +957,7 @@ that nobody supervises, ends with it. What it was for is done all the same:
 | `roomlerd self-update` | Linux: the package is installed before it asks for the restart. A Mac: the root helper's own job, or with `sudo` the `installer` it starts. That one and the watcher that reports the outcome lead sessions of their own (`in_its_own_session`) |
 | `sudo roomlerd one-row`, `sudo roomlerd service install --as-service` and `service uninstall --as-service` on a Mac | a copy of the command in a session of its own. The first one waits for it and leaves with its exit code |
 | `sudo apt install ./<deb>` | nobody has to: no script of the package stops the daemon (`no_script_of_the_linux_package_stops_the_daemon`) |
-| `install.sh --uninstall` | ⚠️ **nobody.** The script stops the daemon first and removes the files after it, so by the code it is cut in the middle, under systemd too (not read). Run it from a login that is not Roomler's |
+| `install.sh --uninstall` | ⚠️ **nobody.** The script stops the daemon first and removes the files after it, so it is cut in the middle, under systemd too: the service is off, and the files and the config with the device's credential stay. Read on Ubuntu 24.04 and 26.04 and macOS 15 and 26, with a stand-in for the daemon. Run it from a login that is not Roomler's |
 
 **What a group cannot promise.**
 - A process that left the session's group is out of its reach: `setsid`, a
