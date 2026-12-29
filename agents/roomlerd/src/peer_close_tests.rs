@@ -30,6 +30,8 @@ use webrtc::api::APIBuilder;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::MediaEngine;
 use webrtc::data_channel::RTCDataChannel;
+use webrtc::dtls_transport::dtls_role::DTLSRole;
+use webrtc::dtls_transport::dtls_transport_state::RTCDtlsTransportState;
 use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
@@ -123,6 +125,8 @@ async fn settle_to(baseline: usize) -> usize {
 #[derive(Default)]
 struct Wire {
     cut: AtomicBool,
+    /// Loses the DTLS packets of both ends, and nothing else: ICE stays up.
+    no_dtls: AtomicBool,
     from_agent: AtomicU64,
     /// Markers from the probe ([`PROBE_IP`]) the router has counted.
     markers: AtomicU64,
@@ -181,7 +185,9 @@ async fn wan(wire: &Arc<Wire>, lag: Duration) -> (Arc<Net>, Arc<Net>, Arc<Net>) 
             } else if from == probe {
                 tap.markers.fetch_add(1, Ordering::SeqCst);
             }
-            !tap.cut.load(Ordering::SeqCst)
+            // RFC 7983: a DTLS record starts with a byte of 20 to 63.
+            let dtls = c.user_data().first().is_some_and(|b| (20..=63).contains(b));
+            !tap.cut.load(Ordering::SeqCst) && !(dtls && tap.no_dtls.load(Ordering::SeqCst))
         }))
         .await;
     let mut nets = Vec::new();
@@ -219,10 +225,17 @@ async fn peer(net: Arc<Net>) -> Arc<RTCPeerConnection> {
 /// [`peer`], with the test's own interceptors (`registry`) ahead of the
 /// session's: the peer's close closes them first.
 async fn peer_with(net: Arc<Net>, registry: Registry) -> Arc<RTCPeerConnection> {
+    peer_in_role(net, registry, DTLSRole::Client).await
+}
+
+/// [`peer_with`], which takes `role` in the DTLS handshake when it answers. An
+/// agent answers, and takes webrtc-rs's own choice: the client's.
+async fn peer_in_role(net: Arc<Net>, registry: Registry, role: DTLSRole) -> Arc<RTCPeerConnection> {
     let mut engine = MediaEngine::default();
     engine.register_default_codecs().expect("codecs");
     let registry = register_default_interceptors(registry, &mut engine).expect("interceptors");
     let mut setting = vnet_setting_engine(); // #4500 — no mDNS socket
+    setting.set_answering_dtls_role(role).expect("a role");
     setting.set_vnet(Some(net));
     let api = APIBuilder::new()
         .with_media_engine(engine)
@@ -255,6 +268,21 @@ async fn connect(
             }));
         })
     }));
+    let viewer_end = signal(viewer_rt, viewer, agent).await;
+    let agent_end = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .expect("the channel opens")
+        .expect("channel");
+    (agent_end, viewer_end)
+}
+
+/// The offer and the answer of [`connect`], and no wait for the channel.
+/// Returns the viewer's end of it.
+async fn signal(
+    viewer_rt: &tokio::runtime::Handle,
+    viewer: &Arc<RTCPeerConnection>,
+    agent: &Arc<RTCPeerConnection>,
+) -> Arc<RTCDataChannel> {
     let viewer_offers = Arc::clone(viewer);
     let (viewer_end, offer) = on_viewer(viewer_rt, async move {
         let viewer = viewer_offers;
@@ -289,11 +317,7 @@ async fn connect(
             .expect("answer in");
     })
     .await;
-    let agent_end = tokio::time::timeout(Duration::from_secs(10), rx.recv())
-        .await
-        .expect("the channel opens")
-        .expect("channel");
-    (agent_end, viewer_end)
+    viewer_end
 }
 
 /// The video send task's shape: 16 KiB messages, back to back, until a send
@@ -826,4 +850,58 @@ fn a_close_while_a_channel_is_being_accepted_leaves_nothing() {
              which the association the task holds keeps alive (#4103)"
         );
     });
+}
+
+/// #5467 — a peer that closes while its DTLS handshake is under way. ICE is up
+/// and no DTLS packet arrives, so the handshake never ends by itself. The
+/// webrtc fork's stop then closed only a connection whose handshake was over: a
+/// server, which sends nothing before it has heard something, waited for good,
+/// and held the peer with its UDP socket. An agent answers as the client, whose
+/// next retransmission met the closed ICE; the other role is here too, since a
+/// far end may ask for it.
+#[test]
+fn a_close_during_the_dtls_handshake_leaves_nothing() {
+    for role in [DTLSRole::Server, DTLSRole::Client] {
+        let viewer_rt = runtime();
+        runtime().block_on(async {
+            let wire = Arc::new(Wire::default());
+            wire.no_dtls.store(true, Ordering::SeqCst);
+            let (agent_net, viewer_net, _) = wan(&wire, Duration::ZERO).await;
+            let baseline = alive();
+            let viewer = on_viewer(viewer_rt.handle(), peer(viewer_net)).await;
+            let agent = peer_in_role(agent_net, Registry::new(), role).await;
+            let viewer_end = signal(viewer_rt.handle(), &viewer, &agent).await;
+            let dtls = agent.dtls_transport();
+            let deadline = Instant::now() + SETTLE;
+            while dtls.state() != RTCDtlsTransportState::Connecting {
+                assert!(
+                    Instant::now() < deadline,
+                    "the agent's handshake never began, or this proves nothing"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(dtls);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            let started = Instant::now();
+            close_like_the_agent(&agent).await;
+            let took = started.elapsed();
+            assert!(
+                took < DEAD_PATH_CLOSE,
+                "the close of a peer in its handshake as the {role} took {took:?}"
+            );
+            assert_eq!(
+                agent.dtls_transport().state(),
+                RTCDtlsTransportState::Closed
+            );
+            close_viewer(viewer_rt.handle(), viewer).await;
+            drop((viewer_end, agent));
+            let left = settle_to(baseline).await;
+            assert!(
+                left <= baseline,
+                "{left} tasks alive after both closes, {baseline} before the peers: the close \
+                 came during the DTLS handshake, as the {role}, and did not end it"
+            );
+        });
+    }
 }
