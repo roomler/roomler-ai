@@ -227,6 +227,10 @@ crates and started 88 s apart: one took 9.2 min, the other 22.1. Warm jobs on th
 is a cold run, and `restored <family>: target N MB, same key` or `key changed` is a warm one.
 A warm job compiled 41 crates against the cold job's 976.
 
+A version bump keeps the key: the lockfile and the manifests go into it without our own packages'
+versions (`ci-seed-restore/action.yml`). Until 2026-12-29 the lockfile went in whole, so the `master` run
+after each release published 19 families again, 49 s to 709 s each on that day's bump.
+
 The Linux lanes' caps began as estimates, about 1.5 times each lane's old Actions-cache archive
 at the 4.3× unpack ratio the integration lane measures (its 1,181 MB asset restores to
 5,077 MB). Wave 34's first master publish (run 41107105820) put every lane at 32–65 % of its

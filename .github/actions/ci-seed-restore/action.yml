@@ -77,9 +77,14 @@ runs:
             rustc -vV 2>/dev/null | grep -E '^(release|commit-hash|host):' || true
             env | grep -E '^(CARGO_|RUSTFLAGS=|RUSTDOCFLAGS=|CC=|CXX=|CFLAGS=|CXXFLAGS=)' \
                 | grep -vE '^CARGO_(HOME|TERM_COLOR)=' | LC_ALL=C sort
-            for f in Cargo.lock rust-toolchain.toml rust-toolchain .cargo/config.toml ci-cache-salt/.cargo/config.toml; do
+            for f in rust-toolchain.toml rust-toolchain .cargo/config.toml ci-cache-salt/.cargo/config.toml; do
               [ -f "$f" ] && printf '%s %s\n' "$f" "$(git hash-object "$f")"
             done
+            # The lockfile without the versions of our own packages (those with no `source`): a release
+            # bump changes nothing else in it, and with them each one made 19 jobs publish again.
+            printf 'Cargo.lock %s\n' "$(tr -d '\r' < Cargo.lock | awk 'BEGIN { RS = ""; ORS = "\n\n" }
+              /^\[\[package\]\]/ && !/\nsource = / { sub(/\nversion = "[^"]*"/, "") }
+              { print }' | git hash-object --stdin)"
             # FR-6 wave 23: the manifests too. Their [profile] and feature settings shape the
             # dependency builds and Cargo.lock records neither, so without them a profile change
             # would restore "same key", skip the publish, and leave every later run rebuilding
