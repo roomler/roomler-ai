@@ -9425,6 +9425,19 @@ The first version's run, before cuts were taken back:
 | spread, 19 Mbit/s | 792 / 5,866 / 13,317 | 35 / 877 / 2,525 | 365 → 0 |
 | nothing lost, 19 Mbit/s | 44 / 99 / 158 | 38 / 80 / 147 | 0 → 0 |
 
+On a path that only reorders 3 % (6 Mbit/s wanted, no loss), the three arms side by side, 30 rounds of twelve sessions
+of 90 s. A watchdog notes when this host stalled for over 25 ms, since a stall there ages every arm's frames; p99 / p99.9
+/ worst, ms, the mean of the rounds and the worst of them all:
+
+| Rounds | Recovery off | On, the cut never taken back | On |
+|---|---|---|---|
+| 9 without a stall | 26 / 51 / 74 | 30 / 73 / 134 | 26 / 49 / 71 |
+| 21 with one, of up to 537 ms | 91 / 241 / 1,852 | 107 / 242 / 1,569 | 90 / 204 / 1,111 |
+
+In each of the nine the recovery is within 10 % or 3 ms of "off" at p99 and p99.9 and within 25 % at the worst frame. In
+the 21 all arms are late together, and one reads the recovery later than that: 437 for 396 ms at p99.9, 608 for 485 at
+the worst frame.
+
 ### What it does not do
 
 - **It does not lower T3-rtx's least.** That was R14's idea (`sctp_rto`,
