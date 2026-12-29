@@ -64,20 +64,29 @@ pub(super) fn write(path: &Path, original: &[u8], next: &[u8]) -> io::Result<Way
 /// Every step before the last one is on the new file alone, and one that fails
 /// takes that file away again. The content is on the disk before the rename: a power
 /// cut leaves no name with an empty file behind it.
+///
+/// ⚠️ On Windows that is done through a handle that the file was made with or renamed
+/// by, never by its name alone: it has the old file's rights, and where those let
+/// nobody delete, the rename is refused and so is a removal by name (#5353). It is
+/// done only while the file has its temporary name (`by_name::or_gone`).
 fn replace(path: &Path, original: &[u8], next: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("roomler-tmp");
     // One that a killed run left. The new one is always made, never opened.
     let _ = by_name::remove(&tmp);
     let done = create_like(path, &tmp)
-        .and_then(|new| {
-            let mut new = by_name::to_fill(new)?;
-            new.write_all(next)?;
-            new.sync_all()?;
-            Ok(new)
-        })
-        .and_then(|new| {
-            still(&read(path)?, original)?;
-            by_name::rename(new, &tmp, path)
+        .and_then(|new| by_name::to_fill(new, &tmp))
+        .and_then(|mut new| {
+            let filled = new
+                .write_all(next)
+                .and_then(|()| new.sync_all())
+                .and_then(|()| still(&read(path)?, original));
+            match filled {
+                Ok(()) => by_name::rename(new, &tmp, path),
+                Err(e) => {
+                    by_name::give_up(new, &tmp);
+                    Err(e)
+                }
+            }
         });
     if done.is_err() {
         let _ = by_name::remove(&tmp);
@@ -137,9 +146,12 @@ mod by_name {
     pub(super) type Opened = File;
     pub(super) use std::fs::{read, remove_file as remove};
 
-    pub(super) fn to_fill(new: File) -> io::Result<Opened> {
+    pub(super) fn to_fill(new: File, _tmp: &Path) -> io::Result<Opened> {
         Ok(new)
     }
+
+    /// The caller removes it by its name, which is the folder's to allow.
+    pub(super) fn give_up(_: Opened, _tmp: &Path) {}
 
     pub(super) fn rename(new: Opened, tmp: &Path, path: &Path) -> io::Result<()> {
         drop(new);
@@ -169,6 +181,10 @@ mod by_name {
 mod by_name {
     use super::*;
     use roomler_no_wait::For;
+    use std::ffi::OsString;
+    use std::os::windows::{ffi::OsStringExt as _, io::AsRawHandle as _};
+    use std::path::PathBuf;
+    use windows_sys::Win32::Storage::FileSystem::{FileNameInfo, GetFileInformationByHandleEx};
 
     pub(super) fn read(path: &Path) -> io::Result<Vec<u8>> {
         roomler_no_wait::read(path, Deadline::one_ask())
@@ -178,15 +194,70 @@ mod by_name {
         roomler_no_wait::remove_by_path(path, Deadline::one_ask())
     }
 
-    pub(super) fn to_fill(new: File) -> io::Result<Opened> {
-        Opened::of(new, For::Append, Deadline::one_ask())
+    pub(super) fn to_fill(new: File, tmp: &Path) -> io::Result<Opened> {
+        // The same open by a second handle: an error closes the first.
+        let made = or_gone(&new, tmp, new.try_clone())?;
+        let filling = Opened::of(new, For::Append, Deadline::one_ask());
+        or_gone(&made, tmp, filling)
+    }
+
+    pub(super) fn give_up(new: Opened, tmp: &Path) {
+        // Its second open would count as another program's.
+        delete(&new.into_first(), tmp);
+    }
+
+    /// What was `done` with the `new` file, made at `tmp`. Where that failed, the file
+    /// is deleted through this handle, which may do that whatever rights the file has by
+    /// now.
+    pub(super) fn or_gone<T>(new: &File, tmp: &Path, done: io::Result<T>) -> io::Result<T> {
+        if done.is_err() {
+            delete(new, tmp);
+        }
+        done
+    }
+
+    /// ⚠️ The one delete by a handle here, and only of a file that has the name `tmp`
+    /// still. A handle follows its file: after a rename that took effect and yet answered
+    /// an error, it is the hosts file's.
+    fn delete(new: &File, tmp: &Path) {
+        if name_of(new).is_some_and(|name| tmp.file_name() == Some(name.as_os_str())) {
+            let _ = roomler_no_wait::remove(new, Deadline::one_ask());
+        }
+    }
+
+    /// The name that `file` has now, without its folder.
+    fn name_of(file: &File) -> Option<OsString> {
+        /// `FILE_NAME_INFO`: the length in bytes, then the longest path there is.
+        const WORDS: usize = 1 + 0x8000 / 2;
+        let mut info = vec![0u32; WORDS];
+        // SAFETY: a live handle; `info` is as long as it says, and aligned for the
+        // struct that the class names.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileNameInfo,
+                info.as_mut_ptr().cast(),
+                std::mem::size_of_val(&info[..]) as u32,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let length = info[0] as usize / 2;
+        let units = info[1..]
+            .iter()
+            .flat_map(|&two| [two as u16, (two >> 16) as u16]);
+        let path = PathBuf::from(OsString::from_wide(&units.take(length).collect::<Vec<_>>()));
+        path.file_name().map(OsString::from)
     }
 
     /// By a handle, and not by its name: see `create_like`. It is one that cannot
     /// write, so that the file is there for a program that shares no writing.
-    pub(super) fn rename(new: Opened, _tmp: &Path, path: &Path) -> io::Result<()> {
+    pub(super) fn rename(new: Opened, tmp: &Path, path: &Path) -> io::Result<()> {
+        // An error here refuses no right, so the caller removes the file by its name.
         let new = roomler_no_wait::to_rename(new, Deadline::one_ask())?;
-        roomler_no_wait::rename(&new, path, Deadline::one_ask())
+        let renamed = roomler_no_wait::rename(&new, path, Deadline::one_ask());
+        or_gone(&new, tmp, renamed)
     }
 
     /// Made where none is, if `make`.
@@ -324,8 +395,8 @@ fn has_access_list(file: &File) -> io::Result<bool> {
 }
 
 /// A new file at `tmp`, empty, with the owner, the group, the access rights and the
-/// attributes of the file at `path`. Its handle may rename it too: the rights that it
-/// gets here need not give us that once more.
+/// attributes of the file at `path`. Its handle may rename it too, and delete it: the
+/// rights that it gets here need not give us that once more.
 ///
 /// ⚠️ Not `ReplaceFileW`, which keeps most of this by itself: it takes two steps, and
 /// after two of its errors no file has the name. The next pass would take that for an
@@ -355,7 +426,7 @@ fn create_like(path: &Path, tmp: &Path) -> io::Result<File> {
         .access_mode(GENERIC_WRITE | WRITE_DAC | WRITE_OWNER | DELETE)
         .attributes(attributes & KEPT)
         .open(tmp)?;
-    copy_rights(&old, &new)?;
+    by_name::or_gone(&new, tmp, copy_rights(&old, &new))?;
     Ok(new)
 }
 
