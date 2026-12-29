@@ -17,8 +17,8 @@
 //! count, over the path's own delay: what a letter typed right behind the
 //! frame waits. A load at least half as heavy as a key frame says something
 //! about the next one. One that took longer than [`NOTICED`] withholds the
-//! settle key frame for [`HOLD`]; one that shows a key frame fits lets it go
-//! again.
+//! settle key frame for a while, [`HOLD_FIRST`] and longer each time it proves
+//! slow again; one that shows a key frame fits lets it go again.
 //!
 //! The time from hand-off to acknowledged is one number for every kind of
 //! thin path: one whose losses keep SCTP's window small, one with a standing
@@ -46,11 +46,14 @@ use crate::media_inflight::{PumpBytes, PumpCount};
 pub const NOTICED: Duration = Duration::from_millis(150);
 
 /// How long a slow load speaks for the path when no later one says anything.
-/// Then the next settle key frame goes, and is timed itself. Without it a
-/// path that got better, on a screen that never moves enough to show it,
-/// would keep the rule for the rest of the session. A wrong guess costs one
-/// held picture in this long.
-pub const HOLD: Duration = Duration::from_secs(300);
+/// Then the next settle key frame goes, and is timed itself. The first word may
+/// be one stall's, or a session's opening on a window still small, so it is
+/// short. Each one that proves the path slow again after it speaks twice as
+/// long, up to [`HOLD_MOST`], and a load that shows a key frame fits starts
+/// over: a path that stays thin costs a few held pictures in its first minutes,
+/// then one in five.
+pub const HOLD_FIRST: Duration = Duration::from_secs(20);
+pub const HOLD_MOST: Duration = Duration::from_secs(300);
 
 /// A key frame's weight is the largest of this many, so a lock screen's small
 /// one does not pass for the desktop's.
@@ -68,12 +71,15 @@ pub struct Look {
     /// What it has not: the pump's own unsent bytes, SCTP's pending queue and
     /// the bytes in flight.
     pub out: u64,
-    /// The least acknowledgement delay lately.
-    pub delay: Option<Duration>,
+    /// The latest acknowledgement delay, and the least since the delivery
+    /// sampler's last take, as the gauges keep them.
+    pub latest: Option<Duration>,
+    pub least: Option<Duration>,
     /// What one packet carries, bytes.
     pub packet: u64,
-    /// The congestion window, bytes.
+    /// The congestion window, and where slow start ends, bytes.
     pub window: u64,
+    pub ssthresh: u64,
 }
 
 /// A frame handed to the send task, with all that was ahead of it.
@@ -85,8 +91,8 @@ struct Load {
     bytes: u64,
     /// The acknowledged count that ends it.
     until: u64,
-    /// The congestion window it began with.
-    window: u64,
+    /// The largest window the association had when it began.
+    had: u64,
 }
 
 /// The verdict turned: whether settle key frames are withheld from now on,
@@ -98,6 +104,8 @@ pub struct Turned {
     pub took: Duration,
     /// What a key frame weighs here.
     pub key_bytes: u64,
+    /// How long they are withheld if nothing says otherwise; 0 when they go.
+    pub hold: Duration,
 }
 
 /// The least acknowledgement delay over the last one to two [`LEAST_OVER`].
@@ -109,8 +117,7 @@ struct Least {
 }
 
 impl Least {
-    fn note(&mut self, now: Instant, delay: Option<Duration>) {
-        let Some(d) = delay else { return };
+    fn note(&mut self, now: Instant, d: Duration) {
         if self
             .since
             .is_none_or(|s| now.saturating_duration_since(s) >= LEAST_OVER)
@@ -136,8 +143,12 @@ pub struct SettleFit {
     /// The load being timed.
     timed: Option<Load>,
     least: Least,
-    /// The last slow load since a fast one.
-    slow_at: Option<Instant>,
+    /// The gauges' delays at the last look.
+    seen: [Option<Duration>; 2],
+    /// The largest window this association has had.
+    peak: u64,
+    /// The last slow load since a fast one, and how long it speaks.
+    slow: Option<(Instant, Duration)>,
 }
 
 impl SettleFit {
@@ -150,7 +161,7 @@ impl SettleFit {
     /// its bytes are among those out. It is timed if nothing else is and it
     /// is heavy enough to say something.
     pub fn handed(&mut self, now: Instant, len: u64, look: Look) {
-        self.least.note(now, look.delay);
+        self.note(now, &look);
         let load = Load {
             at: now,
             len,
@@ -158,7 +169,7 @@ impl SettleFit {
             // The receiver may hold the SACK of a last lone packet for 200 ms
             // (`media_delivery::DELAYED_ACK_MS`), a wait no picture has.
             until: (look.acked + look.out).saturating_sub(2 * look.packet),
-            window: look.window,
+            had: self.peak,
         };
         self.last = Some(load);
         self.time(load);
@@ -184,55 +195,91 @@ impl SettleFit {
         }
     }
 
+    /// What every look says besides the load. The gauges keep a delay until the
+    /// next one, and the least until the sampler takes it, so one seen before
+    /// says nothing new. After a change of pair it is the other pair's.
+    fn note(&mut self, now: Instant, look: &Look) {
+        self.peak = self.peak.max(look.window);
+        let delays = [look.latest, look.least];
+        for (delay, seen) in delays.into_iter().zip(self.seen) {
+            if let Some(d) = delay
+                && delay != seen
+            {
+                self.least.note(now, d);
+            }
+        }
+        self.seen = delays;
+    }
+
     /// The pump's look at each pass: how the timed load stands. `Some` when
     /// the verdict turned.
     pub fn look(&mut self, now: Instant, look: Look) -> Option<Turned> {
-        self.least.note(now, look.delay);
+        self.note(now, &look);
         let load = self.timed?;
-        // One delay is the path's own. Each doubling of the window since the
-        // load began, a whole one or not, took one more: a session's first
-        // key frame waits seven for a window that starts at four packets, on
-        // any path, and the next one does not. Before a first delay there is
-        // nothing to judge by.
+        // One delay is the path's own. Each doubling in slow start, a whole one
+        // or not, took one more, and only once: the window stays open. So a
+        // window the association had before is no growth. It comes back after
+        // each loss, by itself or as a cut taken back, and a key frame waits for
+        // it each time. Nor is what grows past slow start's end, by a packet a
+        // round trip. Before a first delay there is nothing to judge by.
         let least = self.least.get()?;
-        let grown = look.window.div_ceil(load.window.max(1));
+        let grown = look.window.min(look.ssthresh).div_ceil(load.had.max(1));
         let doubled = grown.next_power_of_two().ilog2();
         let took = now
             .saturating_duration_since(load.at)
             .saturating_sub(least * (1 + doubled));
         let weight = self.weight();
         let withheld = self.withholds(now);
-        // Nothing out is delivered too: a frame the send task dropped never
-        // reaches the count.
-        if look.acked >= load.until || look.out == 0 {
+        if look.acked >= load.until {
             self.timed = None;
             if scaled(took, weight, load.bytes) <= NOTICED {
-                self.slow_at = None;
+                self.slow = None;
             }
+        } else if look.acked + look.out < load.until {
+            // Bytes went that never arrived: the send task dropped the frame (an
+            // encoder rebuilt under it). It says nothing.
+            self.timed = None;
         } else if scaled(took, weight.min(load.bytes), load.bytes) > NOTICED {
             // Still not there: slow, whatever it comes to. A load lighter than
             // a key frame is not scaled up, so it takes the whole time itself.
             self.timed = None;
-            self.slow_at = Some(now);
+            let hold = match self.slow {
+                None => HOLD_FIRST,
+                Some((_, hold)) if withheld => hold,
+                Some((_, hold)) => HOLD_MOST.min(hold * 2),
+            };
+            self.slow = Some((now, hold));
         }
         (self.withholds(now) != withheld).then_some(Turned {
             withheld: !withheld,
             load_bytes: load.bytes,
             took,
             key_bytes: weight,
+            hold: self.slow.map_or(Duration::ZERO, |(_, hold)| hold),
         })
     }
 
     /// Whether the path does not carry a key frame unnoticed, as far as its
     /// loads have said.
     pub fn withholds(&self, now: Instant) -> bool {
-        self.slow_at
-            .is_some_and(|at| now.saturating_duration_since(at) < HOLD)
+        self.slow
+            .is_some_and(|(at, hold)| now.saturating_duration_since(at) < hold)
     }
 
-    /// Another path carries the session: what was timed on the old one says
-    /// nothing. What a key frame weighs stays.
+    /// Another pair carries the session: what was timed on the old one says
+    /// nothing. What a key frame weighs stays, and so do the association's
+    /// window and the delays seen already, which are the old pair's.
     pub fn moved(&mut self) {
+        *self = Self {
+            keys: std::mem::take(&mut self.keys),
+            seen: self.seen,
+            peak: self.peak,
+            ..Self::default()
+        };
+    }
+
+    /// Another association carries it: only the weight stays.
+    pub fn restarted(&mut self) {
         *self = Self {
             keys: std::mem::take(&mut self.keys),
             ..Self::default()
@@ -283,7 +330,7 @@ impl SettleWatch {
     ) -> Option<Turned> {
         if let Some(fresh) = clock() {
             if !self.clock.as_ref().is_some_and(|c| c.same(&fresh)) {
-                self.fit.moved();
+                self.fit.restarted();
                 self.clock = Some(fresh);
                 self.gauges = None;
             }
@@ -295,19 +342,28 @@ impl SettleWatch {
         self.fit.look(now, look)
     }
 
-    /// The acknowledged count first and the gauges last, so that bytes on
-    /// their way between them are counted twice rather than missed.
+    /// Not one snapshot. Bytes acknowledged between the first read and the last
+    /// are missed, so a load can end a SACK early. A chunk SCTP has taken and
+    /// the send task has not released yet is counted twice, and then the load
+    /// says nothing ([`SettleFit::look`]'s bytes that never arrived).
+    ///
+    /// The pump's count is below 0 while the send task has released a frame the
+    /// pump has not counted yet, as on the encode stage, so the sum wraps with
+    /// it. What is left below 0 is a frame that has arrived too: nothing out.
     fn read(&self) -> Option<Look> {
         let (clock, gauges) = (self.clock.as_ref()?, self.gauges.as_ref()?);
         let acked = clock.read().acked_bytes;
         let unsent = self.pump.now();
         let g = gauges.peek();
+        let out = unsent.wrapping_add(g.pending_bytes + g.inflight_bytes);
         Some(Look {
             acked,
-            out: unsent + g.pending_bytes + g.inflight_bytes,
-            delay: g.ack_delay_min.or(g.ack_delay),
+            out: out.cast_signed().max(0).cast_unsigned(),
+            latest: g.ack_delay,
+            least: g.ack_delay_min,
             packet: u64::from(g.max_payload),
             window: u64::from(g.cwnd),
+            ssthresh: u64::from(g.ssthresh),
         })
     }
 

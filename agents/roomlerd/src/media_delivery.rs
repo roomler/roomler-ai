@@ -854,6 +854,7 @@ impl DeliverySampler {
                 load_bytes = t.load_bytes,
                 took_ms = ms_of(t.took),
                 key_bytes = t.key_bytes,
+                hold_s = t.hold.as_secs(),
                 "whether the path carries a settle key frame unnoticed; a direct one that does \
                  not gets none (#5465)"
             );
@@ -1664,7 +1665,11 @@ impl DeliverySampler {
     /// ([`Shadow::on_pair`], D46 B1), and resets the shadow model's bracket
     /// (C11, [`RateGovernor::note_path_moved`]). A first pair is no change,
     /// and none read keeps the last ([`PairWatch`]).
-    fn on_pair(&mut self, pair: Option<RTCIceCandidatePair>, governor: &mut RateGovernor) {
+    pub(crate) fn on_pair(
+        &mut self,
+        pair: Option<RTCIceCandidatePair>,
+        governor: &mut RateGovernor,
+    ) {
         if self.pair.changed(pair.clone()) {
             governor.note_path_moved();
             if let Some(w) = self.watch.as_mut() {

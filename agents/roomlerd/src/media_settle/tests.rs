@@ -54,7 +54,10 @@ struct Session {
     acked: f64,
     /// When each hand-off's last byte was handed: (all handed by then, ms).
     marks: VecDeque<(f64, u64)>,
+    /// The gauges' latest delay, and the least since the sampler's last take,
+    /// one each two seconds.
     delay: Option<u64>,
+    least: Option<u64>,
     window: f64,
     went: u32,
     withheld: u32,
@@ -74,6 +77,7 @@ impl Session {
             acked: 0.0,
             marks: VecDeque::new(),
             delay: None,
+            least: None,
             went: 0,
             withheld: 0,
         };
@@ -90,9 +94,11 @@ impl Session {
         Look {
             acked: self.acked as u64,
             out: (self.handed - self.acked).round() as u64,
-            delay: self.delay.map(Duration::from_millis),
+            latest: self.delay.map(Duration::from_millis),
+            least: self.least.map(Duration::from_millis),
             packet: 1_160,
             window: self.window as u64,
+            ssthresh: 4_700_000,
         }
     }
 
@@ -112,23 +118,32 @@ impl Session {
                 self.window += acked - self.acked;
             }
             self.acked = acked;
+            if self.ms.is_multiple_of(2_000) {
+                self.least = None;
+            }
             while let Some(&(all, at)) = self.marks.front()
                 && all <= self.acked + 0.5
             {
                 self.marks.pop_front();
-                self.delay = Some(if self.path.standing {
+                self.heard(if self.path.standing {
                     self.ms - at
                 } else {
                     rtt
                 });
             }
             if self.delay.is_none() && self.acked > 0.0 {
-                self.delay = Some(rtt);
+                self.heard(rtt);
             }
             if self.ms.is_multiple_of(pass) {
                 self.fit.look(self.now(), self.look());
             }
         }
+    }
+
+    /// An acknowledgement took `delay` ms.
+    fn heard(&mut self, delay: u64) {
+        self.delay = Some(delay);
+        self.least = Some(self.least.map_or(delay, |l| l.min(delay)));
     }
 
     fn hand(&mut self, len: u64) {
@@ -186,13 +201,13 @@ impl Session {
     }
 }
 
-/// A path that takes a second and more for a key frame never carries a settle
-/// key frame, the first of the session included: the opening key frame showed
-/// what one costs. With losses that keep the window small, with a queue that
-/// stands, and at the rate where one is just past the bound (600 KB in
+/// A path that takes a second and more for a key frame carries a settle key
+/// frame ever more rarely, and not the session's first: the opening key frame
+/// showed what one costs. With losses that keep the window small, with a queue
+/// that stands, and at the rate where one is just past the bound (600 KB in
 /// 240 ms).
 #[test]
-fn a_thin_direct_path_carries_no_settle_key_frame_from_the_first_on() {
+fn a_thin_direct_path_carries_a_settle_key_frame_ever_more_rarely() {
     let standing = Path {
         standing: true,
         ..path(4 * M, 20)
@@ -203,9 +218,92 @@ fn a_thin_direct_path_carries_no_settle_key_frame_from_the_first_on() {
         ("20 Mbit/s", path(20 * M, 12)),
     ] {
         let mut s = Session::connect(p);
-        s.scrolls(30, 6_000);
-        assert_eq!(s.settles(), (0, 30), "{name}");
+        let mut at = Vec::new();
+        while s.ms < 1_800_000 {
+            let went = s.went;
+            s.scrolls(1, 6_000);
+            if s.went > went {
+                at.push(s.ms / 1_000);
+            }
+        }
+        println!("{name}: {:?} (went, withheld), at {at:?} s", s.settles());
+        assert_eq!(s.settles().0, 8, "{name}: {at:?}");
+        let gaps: Vec<_> = at.windows(2).map(|w| w[1] - w[0]).collect();
+        for (gap, hold) in gaps.iter().zip([40, 80, 160, 300, 300, 300, 300]) {
+            assert!((hold..hold + 9).contains(gap), "{name}: {gaps:?}");
+        }
+        assert!((20..34).contains(&at[0]), "{name}: {at:?}");
     }
+}
+
+/// One stall on a fast path, wherever under a key frame it falls, withholds
+/// for [`HOLD_FIRST`] and no more: the next settle key frame shows the path
+/// carries it.
+#[test]
+fn a_stall_under_a_key_frame_withholds_for_twenty_seconds_at_most() {
+    let mut stuck = 0;
+    for (bps, rtt) in [(50 * M, 12), (100 * M, 3), (300 * M, 2)] {
+        let lasts = KEY * 8_000 / bps + rtt;
+        for stall in [100, 200, 400, 1_000] {
+            for off in (1..lasts).step_by((lasts / 10).max(1) as usize) {
+                let at = 6_000 + off;
+                let mut p = path(bps, rtt);
+                p.bps = vec![(0, bps), (at, 0), (at + stall, bps)];
+                let mut s = Session::connect(p);
+                s.key(KEY);
+                s.rest(1_500);
+                stuck += u32::from(s.fit.withholds(s.now()));
+                while s.ms < 6_000 + stall + 20_000 {
+                    s.scrolls(1, 3_000);
+                }
+                let held = s.withheld;
+                assert!(held <= 4, "{bps} {rtt} {stall} {off}: {held}");
+                s.scrolls(10, 3_000);
+                assert_eq!(s.withheld, held, "{bps} {rtt} {stall} {off}");
+            }
+        }
+    }
+    assert!(stuck > 40, "the case is there: {stuck}");
+}
+
+/// Each load that proves the path slow again after the last one's time is up
+/// speaks twice as long, to five minutes. A slow one before it is up moves the
+/// end and no more, and a load that shows a key frame fits starts over.
+#[test]
+fn the_hold_grows_while_the_path_stays_slow_and_starts_over_at_a_fast_load() {
+    let t = Instant::now();
+    let after = |s: f64| t + Duration::from_secs_f64(s);
+    let mut fit = SettleFit::default();
+    let load = |fit: &mut SettleFit, at: f64, took: f64| {
+        let look = |acked, out| Look {
+            acked,
+            out,
+            latest: Some(Duration::ZERO),
+            packet: 1_160,
+            window: 100_000,
+            ..Look::default()
+        };
+        fit.handed(after(at), KEY, look(0, KEY));
+        fit.key();
+        fit.look(after(at + took), look(0, KEY));
+        fit.look(after(at + took), look(KEY, 0));
+    };
+    let mut at = 0.0;
+    for hold in [20.0, 40.0, 80.0, 160.0, 300.0, 300.0] {
+        load(&mut fit, at, 1.0);
+        assert!(fit.withholds(after(at + 1.0)));
+        // One more, half way: the same hold, from there on.
+        load(&mut fit, at + hold / 2.0, 1.0);
+        let end = at + hold / 2.0 + 1.0 + hold;
+        assert!(fit.withholds(after(end - 0.1)), "{hold}");
+        assert!(!fit.withholds(after(end)), "{hold}");
+        at = end;
+    }
+    load(&mut fit, at, 0.1);
+    assert!(!fit.withholds(after(at + 0.1)));
+    load(&mut fit, at + 1.0, 1.0);
+    assert!(fit.withholds(after(at + 21.9)));
+    assert!(!fit.withholds(after(at + 22.0)), "from the start again");
 }
 
 /// A path that carries a key frame inside the bound keeps every one: a LAN, a
@@ -279,43 +377,31 @@ fn a_path_that_turns_thin_withholds_the_very_next_one() {
     assert_eq!(s.settles(), (went, 5));
 }
 
-/// A path that gets better lets go: at the next heavy frame, and with none, a
-/// settle key frame goes [`HOLD`] after the last slow load. It arrives in
-/// time, so every later one goes too.
+/// A path that gets better lets go: at the next heavy frame, and with none, at
+/// the settle key frame that goes when the last slow load's time is up. It
+/// arrives in time, so every later one goes too.
 #[test]
 fn a_path_that_gets_better_lets_go() {
     let mut p = path(4 * M, 12);
-    p.bps.push((60_000, 300 * M));
+    p.bps.push((75_000, 300 * M));
     let mut s = Session::connect(p.clone());
-    while s.ms < 60_000 {
+    while s.ms < 75_000 {
         s.scrolls(1, 6_000);
     }
-    assert_eq!(s.settles().0, 0);
-    let held = s.settles().1;
+    let (went, held) = s.settles();
+    assert!(s.fit.withholds(s.now()), "{went} {held}");
     s.hand(KEY / 2);
     s.scrolls(5, 6_000);
-    assert_eq!(s.settles(), (5, held), "a heavy frame showed it");
+    assert_eq!(s.settles(), (went + 5, held), "a heavy frame showed it");
 
     let mut s = Session::connect(p);
-    while s.settles().0 == 0 {
+    while s.ms < 75_000 || s.fit.withholds(s.now()) {
         s.scrolls(1, 2_000);
-        assert!(s.ms < 330_000, "still withheld at {} s", s.ms / 1_000);
+        assert!(s.ms < 170_000, "still withheld at {} s", s.ms / 1_000);
     }
-    assert!(s.ms > 290_000, "let go at {} s", s.ms / 1_000);
-    let held = s.settles().1;
-    s.scrolls(5, 2_000);
-    assert_eq!(s.settles(), (6, held), "with nothing heavy, after the hold");
-}
-
-/// Where the path stays thin and nothing heavy ever says so, one settle key
-/// frame goes in five minutes, and says it.
-#[test]
-fn a_thin_path_that_nothing_loads_is_tried_once_in_five_minutes() {
-    let mut s = Session::connect(path(4 * M, 12));
-    while s.ms < 1_000_000 {
-        s.scrolls(1, 1_000);
-    }
-    assert_eq!(s.settles().0, 3, "{:?}", s.settles());
+    let (went, held) = s.settles();
+    s.scrolls(30, 2_000);
+    assert_eq!(s.settles(), (went + 30, held), "with nothing heavy");
 }
 
 /// While the rule holds, a key frame that is needed goes and is timed as any:
@@ -325,40 +411,160 @@ fn a_thin_path_that_nothing_loads_is_tried_once_in_five_minutes() {
 fn a_needed_key_frame_goes_and_a_small_one_lifts_nothing() {
     let mut s = Session::connect(path(4 * M, 12));
     s.scrolls(1, 6_000);
-    s.rest(200_000);
+    s.rest(100_000);
+    assert!(!s.fit.withholds(s.now()), "the opening one's time is up");
     s.key(KEY);
-    s.rest(200_000);
-    s.scrolls(1, 6_000);
-    assert_eq!(s.settles(), (0, 2), "400 s after the first, 200 s after it");
+    s.rest(22_000);
+    s.settle();
+    assert_eq!(s.settles(), (0, 2), "22 s after it, the second slow one");
     for _ in 0..3 {
         s.key(20_000);
-        s.rest(2_000);
-        s.scrolls(1, 1_000);
+        s.rest(1_200);
+        s.settle();
     }
     assert_eq!(s.settles(), (0, 5));
 }
 
-/// A VPN that reroutes makes the path longer, not thinner. For as long as the
-/// old least delay stands it reads as slow, and then no more.
+/// A VPN that reroutes makes the path longer, not thinner. It reads as slow
+/// until the old least delay is forgotten and the hold of the last word is up:
+/// under three minutes, and then no more.
 #[test]
-fn a_longer_path_is_read_as_slow_for_two_minutes_at_most() {
-    let mut p = path(300 * M, 20);
-    p.rtt.push((30_000, 220));
+fn a_longer_path_is_read_as_slow_for_three_minutes_at_most() {
+    for more in [160, 200] {
+        let mut p = path(300 * M, 20);
+        p.rtt.push((30_000, 20 + more));
+        let mut s = Session::connect(p);
+        while s.ms < 30_000 {
+            s.scrolls(1, 6_000);
+        }
+        assert_eq!(s.withheld, 0);
+        while s.ms < 30_000 + 180_000 {
+            s.scrolls(1, 6_000);
+        }
+        let (went, held) = s.settles();
+        println!("{more} ms longer: {:?} (went, withheld)", s.settles());
+        assert!(held > 0, "the case is there");
+        s.scrolls(100, 6_000);
+        assert_eq!(s.settles(), (went + 100, held), "{more} ms longer");
+    }
+}
+
+/// Another pair, 180 ms longer than the old one. The gauges still hold the old
+/// pair's delays until the next acknowledgement and the sampler's next take.
+/// They were seen on the old pair, so they are not the new one's.
+#[test]
+fn another_pair_is_not_judged_by_the_old_pairs_delay() {
+    let mut p = path(300 * M, 5);
+    p.rtt.push((31_000, 185));
     let mut s = Session::connect(p);
-    while s.ms < 30_000 {
+    while s.ms < 31_000 {
         s.scrolls(1, 6_000);
     }
-    let (went, _) = s.settles();
-    while s.ms < 30_000 + 120_000 {
-        s.hand(KEY / 2);
-        s.scrolls(1, 6_000);
+    s.delay = Some(5);
+    s.least = Some(5);
+    s.fit.look(s.now(), s.look());
+    s.fit.moved();
+    s.fit.look(s.now(), s.look());
+    let went = s.went;
+    s.scrolls(60, 6_000);
+    assert_eq!(s.settles(), (went + 60, 0));
+}
+
+/// What the window's growth is worth, on traces of (ms, acknowledged, window,
+/// slow start's end) from one key frame's hand-off on, after a look at what the
+/// window was before it. A window that opens for the first time took one delay
+/// a doubling, which no later key frame pays. One the association had before
+/// costs each key frame after a loss the same: a cut taken back (#5424), and
+/// the way back up from T3-rtx's one packet. And past slow start's end the
+/// window creeps by a packet a round trip.
+#[test]
+fn only_a_window_that_opens_for_the_first_time_is_not_the_paths_doing() {
+    const PEER: u64 = 4_700_000;
+    /// (ms, acknowledged, window, slow start's end).
+    type Step = (u64, u64, u64, u64);
+    let doubling = |rtt: u64, from: u64, to: u64, end: u64| -> Vec<Step> {
+        let mut steps = vec![(0, 0, from, end)];
+        let (mut window, mut acked) = (from, 0);
+        while acked < KEY {
+            let ms = rtt * steps.len() as u64;
+            acked = KEY.min(acked + window);
+            window = to.min(window * 2);
+            steps.push((ms, acked, window, end));
+        }
+        steps
+    };
+    let leap = |rtt: u64, ms: u64| -> Vec<Step> {
+        vec![
+            (0, 0, 12_000, 12_000),
+            (rtt, 12_000, 12_000, 12_000),
+            (rtt + 2, 24_000, 190_000, PEER),
+            (ms, KEY, 190_000, PEER),
+        ]
+    };
+    for (name, rtt, before, steps, slow) in [
+        ("opens", 14, 4_752, doubling(14, 4_752, PEER, PEER), false),
+        ("opens", 60, 4_752, doubling(60, 4_752, PEER, PEER), false),
+        ("opens", 200, 4_752, doubling(200, 4_752, PEER, PEER), false),
+        ("a cut taken back", 14, 190_000, leap(14, 230), true),
+        ("a cut taken back", 60, 190_000, leap(60, 440), true),
+        ("a cut taken back", 100, 190_000, leap(100, 640), true),
+        (
+            "after T3-rtx",
+            60,
+            190_000,
+            doubling(60, 1_188, 95_000, 95_000),
+            true,
+        ),
+        (
+            "after T3-rtx",
+            100,
+            190_000,
+            doubling(100, 1_188, 95_000, 95_000),
+            true,
+        ),
+        (
+            "creeps",
+            100,
+            100_000,
+            vec![
+                (0, 0, 100_000, 0),
+                (100, 100_000, 101_188, 0),
+                (260, KEY, 101_188, 0),
+            ],
+            true,
+        ),
+    ] {
+        let t = Instant::now();
+        let after = |ms| t + Duration::from_millis(ms + 1_000);
+        // No two delays are the same to the microsecond.
+        let look = |ms, acked, window, ssthresh| Look {
+            acked,
+            out: KEY - acked,
+            latest: Some(Duration::from_micros(rtt * 1_000 + ms)),
+            least: None,
+            packet: 1_160,
+            window,
+            ssthresh,
+        };
+        // Another pair before the key frame leaves the window as it was.
+        for moved in [false, true] {
+            let mut fit = SettleFit::default();
+            fit.look(t, look(1_000, 0, before, PEER));
+            if moved {
+                fit.moved();
+            }
+            let (_, _, window, end) = steps[0];
+            fit.handed(after(0), KEY, look(0, 0, window, end));
+            fit.key();
+            for ms in (0..=steps.last().unwrap().0).step_by(2) {
+                let step = steps.iter().rev().find(|s| s.0 <= ms).unwrap();
+                fit.look(after(ms), look(ms, step.1, step.2, step.3));
+            }
+            let took = steps.last().unwrap().0;
+            let withheld = fit.withholds(after(took));
+            assert_eq!(withheld, slow, "{name}, {rtt} ms, {moved}: {took} ms");
+        }
     }
-    let held = s.settles().1;
-    assert!(went > 0 && held > 0, "{went}, {held}");
-    let went = s.settles().0;
-    s.hand(KEY / 2);
-    s.scrolls(5, 6_000);
-    assert_eq!(s.settles(), (went + 5, held));
 }
 
 /// Another path carries the session: the slow one's verdict goes, and what a
@@ -374,29 +580,46 @@ fn another_path_starts_over_with_the_weight_it_knows() {
 }
 
 /// A key frame the send task dropped (an encoder rebuilt under it) never
-/// reaches the acknowledged count. With nothing out it is over, not slow.
+/// reaches the acknowledged count. It is no slow load, and no fast one either:
+/// it lifts nothing. Nor is a load slow for the 16 KiB chunk that was counted
+/// twice at its hand-off, with SCTP and with the send task still.
 #[test]
-fn a_dropped_frame_is_no_slow_load() {
+fn a_dropped_frame_says_nothing() {
     let t = Instant::now();
     let after = |ms| t + Duration::from_millis(ms);
-    let look = |out| Look {
-        acked: 0,
+    let look = |acked, out| Look {
+        acked,
         out,
-        delay: Some(Duration::from_millis(2)),
+        latest: Some(Duration::from_millis(2)),
         packet: 1_160,
         window: 100_000,
+        ..Look::default()
     };
     let mut fit = SettleFit::default();
-    fit.handed(t, KEY, look(KEY));
-    fit.key();
-    assert_eq!(fit.look(after(16), look(0)), None);
-    assert_eq!(fit.look(after(900), look(0)), None);
-    assert!(!fit.withholds(after(900)));
-    // The same with its bytes still out is slow.
-    fit.handed(after(1_000), KEY, look(KEY));
-    fit.key();
-    let turned = fit.look(after(1_200), look(KEY));
+    let key = |fit: &mut SettleFit, ms, counted| {
+        fit.handed(after(ms), KEY, look(0, counted));
+        fit.key();
+    };
+    for left in [0, 200] {
+        key(&mut fit, 0, KEY);
+        assert_eq!(fit.look(after(16), look(0, left)), None);
+        assert_eq!(fit.look(after(900), look(0, left)), None);
+        assert!(!fit.withholds(after(900)), "{left} left");
+    }
+    key(&mut fit, 1_000, KEY + 16_384);
+    assert_eq!(fit.look(after(1_050), look(KEY - 9_000, 9_000)), None);
+    assert_eq!(fit.look(after(1_400), look(KEY, 0)), None);
+    assert!(!fit.withholds(after(1_400)), "a chunk counted twice");
+    // The same with its bytes still out is slow, and one dropped after it,
+    // whole or behind another frame, lifts nothing.
+    key(&mut fit, 2_000, KEY);
+    let turned = fit.look(after(2_200), look(0, KEY));
     assert!(turned.is_some_and(|t| t.withheld && t.key_bytes == KEY));
+    for left in [0, 3_000] {
+        key(&mut fit, 3_000, KEY);
+        assert_eq!(fit.look(after(3_004), look(0, left)), None);
+        assert!(fit.withholds(after(3_004)), "{left} left");
+    }
 }
 
 /// A load lighter than a key frame says "slow" only by its own time and "fast"
@@ -409,9 +632,10 @@ fn half_a_key_frame_says_only_what_it_shows() {
     let look = |acked, out| Look {
         acked,
         out,
-        delay: Some(Duration::ZERO),
+        latest: Some(Duration::ZERO),
         packet: 1_160,
         window: 100_000,
+        ..Look::default()
     };
     let mut fit = SettleFit::default();
     fit.handed(t, KEY, look(0, KEY));
@@ -436,9 +660,9 @@ fn before_a_first_delay_nothing_is_slow() {
     let look = Look {
         acked: 0,
         out: KEY,
-        delay: None,
         packet: 1_160,
         window: 4_800,
+        ..Look::default()
     };
     let mut fit = SettleFit::default();
     fit.handed(t, KEY, look);
@@ -483,7 +707,7 @@ fn a_relay_keeps_its_own_switch() {
             .map(|(constrained, thrift)| s.holds_settle(constrained, thrift))
     };
     assert_eq!(ask(&s), [true, false, false, false], "nothing measured");
-    s.settle.as_mut().unwrap().fit.slow_at = Some(Instant::now());
+    s.settle.as_mut().unwrap().fit.slow = Some((Instant::now(), HOLD_FIRST));
     assert_eq!(ask(&s), [true, false, true, true], "a thin path");
 }
 
@@ -504,6 +728,50 @@ fn with_a_budget_the_pumps_bytes_are_counted_once() {
         assert_eq!(unsent(&s), 8_000);
         drop(count.unsent(8_000));
         assert_eq!(unsent(&s), 0);
+    }
+}
+
+/// Another candidate pair carries the session: the pumps' five-second re-check
+/// hands it to the sampler, and the old pair's verdict goes. A first pair, the
+/// same again and none read are no change.
+#[test]
+fn a_new_pair_lets_go() {
+    use crate::encode::governor::{GovernorFlags, RateGovernor};
+    use crate::media_delivery::DeliverySampler;
+    use webrtc::ice_transport::ice_candidate::RTCIceCandidate;
+    use webrtc::ice_transport::ice_candidate_pair::RTCIceCandidatePair;
+    let pair = |port| {
+        let end = |port| RTCIceCandidate {
+            address: "192.0.2.10".to_owned(),
+            port,
+            ..RTCIceCandidate::default()
+        };
+        Some(RTCIceCandidatePair::new(end(port), end(3_478)))
+    };
+    let mut governor = RateGovernor::new(60, 2, GovernorFlags::default(), 0, None, Instant::now());
+    let mut s = DeliverySampler::new(true).on_paths(&crate::media_paths::MediaPaths::default());
+    s.settle.as_mut().unwrap().fit.slow = Some((Instant::now(), HOLD_MOST));
+    for same in [pair(50_000), pair(50_000), None] {
+        s.on_pair(same, &mut governor);
+        assert!(s.holds_settle(false, true));
+    }
+    s.on_pair(pair(50_001), &mut governor);
+    assert!(!s.holds_settle(false, true));
+}
+
+/// Both pumps build their sampler for the session's media paths, which is what
+/// turns the watch on, and neither builds another. Proved on their text.
+#[test]
+fn both_pumps_turn_it_on() {
+    let text = include_str!("../peer.rs").replace("\r\n", "\n");
+    for pump in ["media_pump_vp9_444_dc", "media_pump_ffmpeg_dc"] {
+        let at = text.find(&format!("async fn {pump}(")).expect(pump);
+        let body = &text[at..];
+        let body = &body[..body.find("\n}\n").expect("its end")];
+        let built =
+            "let mut delivery = crate::media_delivery::DeliverySampler::for_paths(&media_paths);";
+        assert_eq!(body.matches(built).count(), 1, "{pump}");
+        assert_eq!(body.matches("DeliverySampler::").count(), 1, "{pump}");
     }
 }
 
@@ -586,12 +854,12 @@ const FIELD: &[(u8, u64, u64, u64, char)] = &[
 
 /// What the rule makes of them. A window is one load that took longer than its
 /// longest wait. That wait leaves out what SCTP had taken in, 128 KiB and the
-/// window, so a short one does not say the load was fast. A withheld key
-/// frame's window is not fed: it would not have been.
-/// 61 of the 64 settle key frames are withheld, and with them every one of the
-/// 27 waits over 300 ms that had one. Of the three that go, two are of a
-/// session that was open before the ten minutes began, and one went in the
-/// window another session opened in.
+/// window, so a short one does not say the load was fast, and here it says
+/// nothing: what goes is the most that would. A withheld key frame's window is
+/// not fed: it would not have been.
+/// 47 of the 64 settle key frames are withheld, and with them 21 of the 27
+/// waits over 300 ms that had one. The five sessions are minutes old, where the
+/// hold is still short.
 #[test]
 fn the_fields_settle_key_frames_that_held_the_picture_are_withheld() {
     let t0 = Instant::now();
@@ -617,9 +885,10 @@ fn the_fields_settle_key_frames_that_held_the_picture_are_withheld() {
         let look = |acked, out| Look {
             acked,
             out,
-            delay: Some(Duration::from_millis(12)),
+            latest: Some(Duration::from_millis(12)),
             packet: 1_160,
             window: 48_000,
+            ..Look::default()
         };
         let bytes = kb * 1024;
         let start = end - Duration::from_millis(wait + 12);
@@ -630,6 +899,6 @@ fn the_fields_settle_key_frames_that_held_the_picture_are_withheld() {
         fit.look(end, look(0, bytes));
         fit.timed = None;
     }
-    assert_eq!((went.len(), withheld), (3, 61), "{went:?}");
-    assert_eq!((long, long_withheld), (27, 27));
+    assert_eq!((went.len(), withheld), (17, 47), "{went:?}");
+    assert_eq!((long, long_withheld), (27, 21));
 }
