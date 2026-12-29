@@ -31,7 +31,7 @@ reservations and no ref scoping.
 - Each family is two assets, `<fam>-cargo.tar.zst` and `<fam>-target.tar.zst`. A CI
   family's target archive over the 2 GiB asset cap goes up in numbered 1,900 MiB parts,
   `<fam>-target.tar.zst.part00`, `.part01`, … (`ci-seed-save/action.yml:135`), which the
-  restore concatenates (`ci-seed-restore/action.yml:139`). A publish writes one form and then
+  restore concatenates (`ci-seed-restore/action.yml:144`). A publish writes one form and then
   retires the other (`ci-seed-save/action.yml:170`). A whole asset wins over parts, and parts
   from two publishes fail zstd's checksum, so a mixed set builds cold rather than wrong.
 - `--clobber` on upload is the retention policy: keep the newest one
