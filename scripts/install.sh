@@ -2122,6 +2122,129 @@ EOF
     report_other_config "$accounts"
 }
 
+# ── #5457: started inside a session of the daemon that goes ──
+#
+# Step 1 stops the daemon, and what the daemon's own sessions run ends with it: a
+# command of Roomler SSH or of `roomler exec`, a terminal, a program on the desktop
+# that the daemon itself draws. This script typed there was cut at the stop, with
+# the service off and the files and the device's credential still on the disk.
+#
+# So a copy of it does the work, outside: under systemd in a unit of its own (a
+# session of its own would still be in the daemon's cgroup), elsewhere in a session
+# of its own. It asks the same question once more, and unless the answer is "out",
+# nothing is stopped. This shell shows what the copy writes for as long as it lives.
+
+# The one file an uninstall from inside leaves: this shell cannot say how it ended.
+UNINSTALL_LOG=/var/log/roomler-uninstall.log
+
+# A process, as "parent name", from /proc or from ps: a bare image has no ps.
+parent_and_name() {
+    if [ -r "/proc/$1/stat" ]; then
+        # The name may hold anything but ends at the last ')'. The state follows, then
+        # the parent.
+        sed -n '$s/^.*) [^ ]* \([0-9]*\) .*$/\1/p' "/proc/$1/stat" | tr '\n' ' '
+        cat "/proc/$1/comm"
+    else
+        # Two questions: a name may have a space, and macOS gives a path.
+        printf '%s ' "$(ps -o ppid= -p "$1" 2>/dev/null | tr -d ' ')"
+        ps -o comm= -p "$1" 2>/dev/null | sed 's|^.*/||'
+    fi
+}
+
+# Whether the daemon's end is this shell's end: it is in a unit of the daemon's, or
+# the daemon is one of its ancestors. A daemon that is process 1 ends everything.
+inside_the_daemon() {
+    grep -Eqs '/(roomlerd|roomler)\.service(/|$)' /proc/self/cgroup && return 0
+    inside_pid=$$
+    while [ -n "$inside_pid" ] && [ "$inside_pid" -gt 0 ]; do
+        inside_is="$(parent_and_name "$inside_pid" 2>/dev/null)" || return 1
+        [ "${inside_is#* }" != roomlerd ] || return 0
+        inside_pid="${inside_is%% *}"
+    done
+    return 1
+}
+
+# stays_inside <why> [another road]
+stays_inside() {
+    [ -z "${outside_dir:-}" ] || as_root rm -rf -- "$outside_dir"
+    echo "error: this shell runs inside the Roomler daemon that --uninstall stops first, and would end with it. $1, so nothing was stopped." >&2
+    echo "       Run it in a terminal on this machine, or over its own SSH server." >&2
+    [ -z "${2:-}" ] || echo "       $2" >&2
+    exit 1
+}
+
+# Never returns where it has to go outside: the copy does the rest.
+uninstall_from_outside() {
+    if [ "${ROOMLER_UNINSTALL_OUTSIDE:-}" = 1 ]; then
+        # The shell that started this copy may still be there for a moment.
+        n=0
+        while inside_the_daemon; do
+            n=$((n + 1))
+            [ "$n" -lt 5 ] || stays_inside "The way out led nowhere"
+            sleep 1
+        done
+        return 0
+    fi
+    inside_the_daemon || return 0
+    # A copy needs the script's text. From a pipe it is gone, and a shell cannot print
+    # the function it runs (dash).
+    if [ ! -f "$0" ] || [ "$(tail -n 1 "$0")" != 'main "$@"' ]; then
+        stays_inside "The script came through a pipe, which cannot be read twice" \
+            "Or save it first, here: curl -fsSL $SERVER/api/setup/install.sh > roomler-install.sh && sh roomler-install.sh --uninstall"
+    fi
+    say "this shell runs inside the Roomler daemon, which goes first: the uninstall goes on outside of it"
+    # sudo asks here, while there is somebody to ask.
+    as_root true || stays_inside "It takes root to go on outside of it"
+    # Root's own folder: what root runs next is nobody else's to change.
+    outside_dir="$(as_root mktemp -d /var/tmp/roomler-uninstall.XXXXXX)" ||
+        { outside_dir=""; stays_inside "There is no room for a copy of the script"; }
+    as_root sh -c 'cat > "$1/install.sh"' sh "$outside_dir" < "$0" ||
+        stays_inside "There is no room for a copy of the script"
+    as_root sh -c 'umask 077; rm -f "$1"; : > "$1"' sh "$UNINSTALL_LOG"
+    set -- --uninstall
+    [ "$KEEP_CONFIG" != 1 ] || set -- "$@" --keep-config
+    who="${SUDO_USER:-}"
+    [ -n "$who" ] || [ "$(id -u)" = 0 ] || who="$(id -un)"
+    set -- "$UNINSTALL_LOG" "$outside_dir" "$who" "$@"
+    # shellcheck disable=SC2016 # the copy's shell expands these
+    outside='exec >>"$1" 2>&1 </dev/null; d=$2; SUDO_USER=$3; ROOMLER_UNINSTALL_OUTSIDE=1; export SUDO_USER ROOMLER_UNINSTALL_OUTSIDE
+        shift 3; trap "" HUP; sh "$d/install.sh" "$@"; rm -rf -- "$d"'
+    if [ "$OS" = Linux ] && [ -d /run/systemd/system ]; then
+        as_root systemd-run --quiet --collect --unit="roomler-uninstall-$$" sh -c "$outside" sh "$@" ||
+            stays_inside "systemd started no unit for it"
+    else
+        # In the background of a shell that leaves at once, so that nothing of this
+        # session is above it. setsid(1) is not on macOS, and perl is.
+        # shellcheck disable=SC2016 # root's shell expands these
+        as_root sh -c '
+            trap "" HUP
+            if command -v setsid >/dev/null 2>&1; then setsid sh -c "$@" &
+            elif command -v perl >/dev/null 2>&1; then
+                perl -MPOSIX -e "POSIX::setsid() > 0 or exit 1; exec @ARGV" sh -c "$@" &
+            else exit 1; fi' sh "$outside" sh "$@" </dev/null >/dev/null 2>&1 ||
+            stays_inside "There is no setsid and no perl here to leave the session with"
+    fi
+    say "this session ends with the daemon. How the uninstall ended: sudo cat $UNINSTALL_LOG"
+    shown=0; waited=0
+    while :; do
+        # It writes at once. One that does not has not started, and without its folder
+        # it never will.
+        waited=$((waited + 1))
+        [ "$shown" != 0 ] || [ "$waited" -le 20 ] || stays_inside "The copy of the script did not start"
+        ends=0; as_root test -d "$outside_dir" || ends=1
+        new="$(as_root tail -n "+$((shown + 1))" "$UNINSTALL_LOG")"
+        if [ -n "$new" ]; then
+            printf '%s\n' "$new"
+            shown=$((shown + $(printf '%s\n' "$new" | wc -l)))
+        fi
+        [ "$ends" = 0 ] || break
+        sleep 1
+    done
+    # Still here: the daemon was not stopped, or did not take this shell along.
+    [ "$(as_root tail -n 1 "$UNINSTALL_LOG")" = '==> done.' ] || exit 1
+    exit 0
+}
+
 uninstall_finish() {
     if [ -n "$UNINSTALL_FAILED" ]; then
         echo "error: the uninstall did not complete:$UNINSTALL_FAILED" >&2
@@ -2238,6 +2361,7 @@ printable_version() {
 
 if [ "$UNINSTALL" = 1 ]; then
     say "roomler install.sh — uninstall os=$OS"
+    uninstall_from_outside
     case "$OS" in
         Linux) uninstall_linux ;;
         Darwin) uninstall_macos ;;
