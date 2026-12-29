@@ -772,7 +772,7 @@ function sayJoinFailed(error: Error) {
   }
 }
 
-/** How long the Join button waits for the leave of a join that failed, and a switch for the other call's. */
+/** How long the Join button waits for a leave of this page, and a switch for the other call's. */
 const LEAVE_WAIT_MS = 5_000
 
 /** Whether `work` is done within `ms`. Its own failure is thrown. */
@@ -838,8 +838,13 @@ async function leaveFailedJoin(
   }
 }
 
-/** This page's call, ended: the media, the handlers and the server's membership. */
-async function leaveThisCall() {
+/**
+ * This page's call, ended: the media, the handlers and the server's membership.
+ * #5440 — it is off the page at once, whatever the server answers. Whether the
+ * server took the leave.
+ */
+async function leaveThisCall(): Promise<boolean> {
+  const [tid, rid] = [tenantId.value, roomId.value]
   // Remove beforeunload warning
   window.removeEventListener('beforeunload', warnBeforeLeave)
 
@@ -848,6 +853,9 @@ async function leaveThisCall() {
 
   // Leave via conference store (tears down mediasoup), before anything waits
   conferenceStore.leaveRoom()
+  joined.value = false
+  showChat.value = false
+  showFiles.value = false
 
   // Exit PiP if active
   if (pip.isPiPActive.value) {
@@ -860,15 +868,29 @@ async function leaveThisCall() {
   conferenceStore.clearRehomedWhenOff(handleMediaRoomClosed)
 
   roomStore.clearRoomFiles()
-  await roomStore.leaveCall(tenantId.value, roomId.value)
-  joined.value = false
-  showChat.value = false
-  showFiles.value = false
+  // As after a join that failed: the Join button waits for the leave, and one
+  // that could name no connection is not sent.
+  if (!wsStore.connectionId) return false
+  joining.value = true
+  try {
+    if (await doneWithin(roomStore.leaveCall(tid, rid), LEAVE_WAIT_MS)) return true
+    console.warn('[call] the leave was not answered: the page takes a new socket')
+  } catch (e) {
+    console.warn('[call] the leave failed: the page takes a new socket', e)
+  } finally {
+    joining.value = false
+  }
+  // The server ends the old socket's part of the call at its close, as a closed
+  // tab's, and a leave that still arrives does not name the next join's.
+  if (!pageGone && !pageSessionEnded) wsStore.forceRedial()
+  return false
 }
 
 async function handleLeave() {
-  await leaveThisCall()
-  router.push(`/tenant/${tenantId.value}`)
+  const home = `/tenant/${tenantId.value}`
+  // #5440 — with the server out of reach the person stays at "Ready to join?":
+  // the next page's code may not load, which ends at the browser's error page.
+  if ((await leaveThisCall()) && !pageGone) router.push(home)
 }
 
 // #1637 — the app bar's Active Calls menu, and the "Call started in …"
@@ -903,8 +925,7 @@ onBeforeRouteUpdate(async (to) => {
   try {
     await leaveThisCall()
   } catch (e) {
-    // The media is down already. What the server still lists is what a
-    // failed Leave leaves too, and the switch was asked for.
+    // Closing the media failed, and the switch was asked for.
     console.warn('[call] leaving before a switch failed', e)
   }
   handOffJoin(next)

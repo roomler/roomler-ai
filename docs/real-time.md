@@ -177,7 +177,7 @@ sequenceDiagram
 | One join at a time | `stores/conference.ts` `beginJoin`, `holdsRoom`; `ConferenceView.vue` `doJoin` | The newest join of the page is the only one. An earlier one that still runs has what it opened closed, stops at its next step and says nothing. Its own place in the call ends too, unless the newer join, or the call it opened, is in the same room. A camera could stay on after leaving a call that was joined twice |
 | A join right after a hang-up | `joinRoom`, `joinAsked` | The media room's answer does not name its join, and a connection gets the answers in the order of its joins. So a join first waits until the last one on the same connection has its answer or has waited its 10 s. Without that it could take that one's answer, and the call had no sound and no picture. A leave frees the place of a rejoin that still runs (`leaveRoom`), so the next call never waits for a request of it that hangs |
 | A shared screen | `stores/conference.ts:888` `startScreenShare` | Its picker and the server's answer both take their time, and what ends the share meanwhile wins (#5274): a hang-up, a rejoin (it brings another transport, which is what the share compares), or "Stop sharing" in the browser's own bar. The screen's track stops then, and nothing is said. A share that fails by itself stops the track too, and the page says why. One picker at a time |
-| Leave | `useCallControls.ts` `hangUp` (the mini view, the phone's menu), `ConferenceView.vue` `leaveThisCall` and `confirmSwitch`; `rooms.ts:288` `leaveCall`, `call.rs:236`, `finalize_call_leave_db` (`call.rs:313`), `leave_participant` (`dao/room.rs:951`) | The page stops its media first and waits for nothing before that: a page still in the call joins it again by itself when its media fails ([#5410](#a-media-connection-that-fails-5410)), and would send the camera of a person who has hung up. Then the server is asked. From the mini view and the menu a failure is only logged. Only the switch from the Join button's dialog has a limit: it joins the other call after 5 s at most. The page's own Leave, and a switch in place (the Active Calls menu), wait for the answer as long as it takes: the media is down, and the page stays on the old call until then. The request names the socket's id at leave time and closes that connection's open session. With no body (older clients) it closes every open session of the person in the room |
+| Leave | `useCallControls.ts` `hangUp` (the mini view, the phone's menu), `ConferenceView.vue` `leaveThisCall` and `confirmSwitch`; `rooms.ts:288` `leaveCall`, `call.rs:236`, `finalize_call_leave_db` (`call.rs:313`), `leave_participant` (`dao/room.rs:951`) | The page stops its media first and waits for nothing before that: a page still in the call joins it again by itself when its media fails ([#5410](#a-media-connection-that-fails-5410)), and would send the camera of a person who has hung up. Then the server is asked. From the mini view and the menu a failure is only logged. The switch from the Join button's dialog joins the other call after 5 s at most. The page's own Leave, and a switch in place (the Active Calls menu), do not need the server ([#5440](#a-hang-up-without-a-network-5440)). The request names the socket's id at leave time and closes that connection's open session. With no body (older clients) it closes every open session of the person in the room |
 | Socket close | `ws_media.rs:84` `on_closed` | The leave the page never sent. The room comes from the socket's media (`media:join`), else from Mongo by the connection id (`:137`), and the same leave runs naming the socket (`:144`) |
 | Socket back | `stores/conference.ts:1069` `onSocketBack`, `:1095` `rejoin` | The page's side of a socket close: a page in a call whose socket came back under another connection enters the call again on it, session and media ([below](#a-call-follows-its-pages-socket-5041)) |
 | A miss | `dao/room.rs:973`, the close itself `close_sessions` (`:1047`) | A leave or a socket close whose connection **never held** a session in that room closes the person's open sessions there that have no connection id: a page whose join went out before its socket had an id, or an older client's. A connection that holds its own session never touches them. Nor does one that held a session and closed it, because it is leaving twice: a repeated leave, a leave racing its socket's close, a leave after the call ended. A closed session keeps its `connection_id`, so the filter can tell (`$ne` on `sessions.connection_id`) |
@@ -234,6 +234,36 @@ already left, leaving again; a repeated leave; a socket never in the call. `ui/s
 and the refusal. `ui/e2e/conference-fast-join.spec.ts` holds back the socket's frames until after
 the click, against a real API, and reads the outcome from the server's participant list.
 
+### A hang-up without a network (#5440)
+
+The red button on the call page stops the camera and the microphone and closes the call view at
+once, before the server is asked (`leaveThisCall`, `ConferenceView.vue:846`). It used to wait for
+the answer: without a network the leave failed, nothing caught that, and the page stayed in the
+call view until a second press. The page then says "Ready to join?", and its Join button waits for
+the leave, 5 s at most.
+
+| The leave | The page | The list of the call |
+|---|---|---|
+| is taken | goes on to the dashboard | the person is off it |
+| fails, is refused, or has no answer after 5 s | stays at "Ready to join?" and takes a new socket (`forceRedial`), as after [a failed join](#a-media-worker-that-does-not-answer-5302) | the server ends the old socket's part at its close, as a closed tab's. A leave that still arrives names the old connection, so it does not end the next join |
+| is not sent, because the page's socket is gone | stays at "Ready to join?" | the same. A leave that names no connection would end the person's calls on other devices too |
+
+Without the server the page does not go on to the dashboard, because that page's code may not be
+loaded yet. The import then fails, and the reload that follows it (`utils/staleBuild.ts`) ends at
+the browser's error page.
+
+A switch to another room's call on the same page leaves the first call the same way, and goes on
+after 5 s at most.
+
+**What it does not cover.** The mini view, the phone's menu and the switch from the Join button's
+dialog stop the media at once too, but they take no new socket: the one they have may carry the next
+call or a remote-control session. If their leave fails while that socket lives on, the person stays
+on the list until it ends.
+
+**Tests.** The #5440 block in `ui/src/__tests__/views/ConferenceViewTwoJoins.spec.ts`: a leave that
+fails, hangs, is refused or is slow, one that arrives after the next join, a socket that is gone as
+well, and the switch.
+
 ### A media worker that does not answer (#5302)
 
 One connection's messages run one after another (`crates/api/src/ws/handler.rs:496`),
@@ -277,7 +307,7 @@ sequenceDiagram
 | 3 s a step | `ANSWER_WITHIN`, `media/answer.rs:37`; asked in `Question::answer` (`:131`) | A page waits 10 s for an answer (`stores/ws.ts:949` `waitForMessage`), and a join's first track waits for two steps in a row, its transport's connect and the produce. For a person who is alone in the call both and the way there and back fit. With others there, a consume and a view report can be ahead of them, which is 12 s if the worker answers none of the four: the page's own wait ends first, and it says so in its own words |
 | 120 s for a late answer | `LATE_WITHIN`, `media/answer.rs:46` | A request given up is not taken back, because the worker may still run it: its task waits on, and drops what comes, which closes it. After 120 s the task lets go, or a request that is never answered would keep a transport's ports for the life of the process; what comes even later stays in the worker until its transport or its router closes, and a router for good |
 | 5 s on the bus | `forward_media_cmd`, `media_cluster.rs:237` | A command forwarded to the pod that serves the call waits longer than that pod waits for its worker. At the bus's usual 2 s a live pod with a slow worker was taken for a dead one, and lost its claim on the call. A view report keeps the 2 s: one that is lost costs no claim, and the next one follows |
-| 5 s for the leave | `LEAVE_WAIT_MS`, `ConferenceView.vue:776` | The Join button waits for the leave of a join that failed, so that a leave that arrives late does not end the next join. Past 5 s the page takes a new socket (`stores/ws.ts:345` `forceRedial`): the server ends the old connection's part of the call at its close, the next join waits for the new connection's id, and the late leave does not name that one. Only while the person is still on that page: from another one they can be joining another call on this socket, or be in a remote-control session signalled over it |
+| 5 s for the leave | `LEAVE_WAIT_MS`, `ConferenceView.vue:776` | The Join button waits for the leave of a join that failed, and for the page's own ([#5440](#a-hang-up-without-a-network-5440)), so that a leave that arrives late does not end the next join. Past 5 s the page takes a new socket (`stores/ws.ts:345` `forceRedial`): the server ends the old connection's part of the call at its close, the next join waits for the new connection's id, and the late leave does not name that one. Only while the person is still on that page: from another one they can be joining another call on this socket, or be in a remote-control session signalled over it |
 
 The page ends its wait for the command that `request` names (`stores/conference.ts:570`
 `handleMediaError`, `stores/ws.ts:974` `failWait`): a track that failed ends the join with
