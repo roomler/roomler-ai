@@ -361,6 +361,8 @@ struct Run {
     by_time_again: u64,
     probes: u64,
     twice: u64,
+    /// Cuts of the window taken back.
+    taken_back: u64,
 }
 
 /// What a cell writes.
@@ -368,9 +370,10 @@ enum Load {
     /// Frames by the clock; with a bound, one is skipped while more than that
     /// is buffered, as the pump skips.
     Frames(Vec<Frame>, Option<usize>),
-    /// The same, with every frame but a key frame on a deadline stream, as
-    /// `video_deadline=on` sends it: unordered, never sent again (FR-148 D55).
-    Deadline(Vec<Frame>),
+    /// The same, with every frame under so many bytes on a deadline stream, as
+    /// `video_deadline=on` sends all but its key frames: unordered, never sent
+    /// again (FR-148 D55).
+    Deadline(Vec<Frame>, usize),
     /// Messages of [`PIECE`] as fast as they leave, for this long.
     Bulk(Duration),
 }
@@ -487,10 +490,14 @@ async fn write_frame(stream: &Stream, i: usize, len: usize) -> bool {
 
 /// `load` over `path`, the association recovering by time where `on`.
 async fn drive(path: Path, load: Load, on: bool) -> Run {
-    let deadline = matches!(load, Load::Deadline(_));
+    let deadline = matches!(load, Load::Deadline(..));
+    let mut key = KEY;
     let (frames, skip, bulk) = match load {
         Load::Frames(frames, skip) => (frames, skip, None),
-        Load::Deadline(frames) => (frames, None, None),
+        Load::Deadline(frames, least) => {
+            key = least;
+            (frames, None, None)
+        }
         // Room for 100 Mbit/s.
         Load::Bulk(d) => {
             let f = Frame { at: d, len: PIECE };
@@ -535,7 +542,7 @@ async fn drive(path: Path, load: Load, on: bool) -> Run {
                     continue;
                 }
                 written.lock().unwrap()[i] = true;
-                let on = if f.len < KEY { &video } else { &stream };
+                let on = if f.len < key { &video } else { &stream };
                 if !write_frame(on, i, f.len).await {
                     return;
                 }
@@ -545,7 +552,7 @@ async fn drive(path: Path, load: Load, on: bool) -> Run {
     let mut cwnd = Vec::new();
     let end = start + frames.last().map_or(Duration::ZERO, |f| f.at);
     // What a deadline stream lost never comes.
-    let give_up = end + Duration::from_secs(if deadline { 5 } else { 60 });
+    let give_up = end + Duration::from_secs(if deadline { 10 } else { 60 });
     let owed = || {
         let (came, written) = (came.lock().unwrap(), written.lock().unwrap());
         came.iter()
@@ -578,6 +585,7 @@ async fn drive(path: Path, load: Load, on: bool) -> Run {
         by_time_again: g.lost_again,
         probes: g.probes,
         twice: g.reported_twice,
+        taken_back: g.cuts_taken_back,
         ..Run::default()
     };
     let mut open: Option<(Instant, Instant)> = None;
@@ -592,7 +600,7 @@ async fn drive(path: Path, load: Load, on: bool) -> Run {
         }
         let age = at.saturating_duration_since(start + f.at);
         run.ages.push(age.as_secs_f64() * 1e3);
-        if f.len >= KEY {
+        if f.len >= key {
             run.keys.push(age.as_secs_f64() * 1e3);
         }
         if age > FROZEN {
@@ -642,7 +650,7 @@ fn report(name: &str, runs: &[Run]) -> String {
     format!(
         "{name} | runs {} x {:.1} min | age p50 {:.0} p90 {:.0} ({a:.0}-{b:.0}) p99 {:.0} ({c:.0}-{d:.0}) max {:.0} ms | \
          freezes/min {:.1}, {:.1} s/min | T3/min {:.1} ({t:.1}-{u:.1}) | sent again needed {} unneeded {} \
-         (fast {}, by time {} again {}, probes {}, twice {}) | cuts {} | lost {:.1} % of {} | {:.0} kbit/s | cwnd p5 {:.0} p50 {:.0} | SACKs/s {:.0} | missing {} | over 200 ms {}",
+         (fast {}, by time {} again {}, probes {}, twice {}) | cuts {}, taken back {} | lost {:.1} % of {} | {:.0} kbit/s | cwnd p5 {:.0} p50 {:.0} | SACKs/s {:.0} | missing {} | over 200 ms {}",
         runs.len(),
         runs[0].minutes,
         pct(&pool, 50.0),
@@ -660,6 +668,7 @@ fn report(name: &str, runs: &[Run]) -> String {
         sum(|r| r.probes),
         sum(|r| r.twice),
         sum(|r| r.cwnd.windows(2).filter(|w| w[1] < w[0]).count() as u64),
+        sum(|r| r.taken_back),
         sum(|r| r.lost) as f64 * 100.0 / sum(|r| r.packets).max(1) as f64,
         sum(|r| r.packets),
         sum(|r| r.bytes) as f64 * 8.0 / 60_000.0 / minutes,
@@ -1069,7 +1078,7 @@ async fn a_deadline_stream_loses_no_more_and_its_key_frames_come_no_later() {
     ] {
         let [off, on] = off_and_on(&format!("deadline, {name}"), 5, 60, |seed, secs| {
             let path = lossy_path(Some(weather), None, seed);
-            (path, Load::Deadline(screen(seed, secs)))
+            (path, Load::Deadline(screen(seed, secs), KEY))
         })
         .await;
         println!("    keys: off {:.0?}, on {:.0?}", off.keys, on.keys);
@@ -1084,4 +1093,181 @@ async fn a_deadline_stream_loses_no_more_and_its_key_frames_come_no_later() {
         assert!(pct(&on.keys, 100.0) <= pct(&off.keys, 100.0));
         assert!(on.t3 <= off.t3, "{} and {}", on.t3, off.t3);
     }
+}
+
+/// `sessions` runs of `cell` with the recovery off, and as many with it on,
+/// each on a thread and a paused clock of its own.
+fn sessions_of(sessions: u64, cell: impl Fn(u64) -> (Path, Load) + Sync) -> [Vec<Run>; 2] {
+    let next = AtomicU64::new(0);
+    let runs = StdMutex::new(Vec::new());
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(10));
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= 2 * sessions {
+                        return;
+                    }
+                    let run = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .start_paused(true)
+                        .build()
+                        .unwrap()
+                        .block_on(async {
+                            let (path, load) = cell(i / 2 + 1);
+                            drive(path, load, i % 2 == 1).await
+                        });
+                    runs.lock().unwrap().push((i, run));
+                }
+            });
+        }
+    });
+    let mut runs = runs.into_inner().unwrap();
+    runs.sort_by_key(|r| r.0);
+    let (off, on): (Vec<_>, Vec<_>) = runs.into_iter().partition(|r| r.0 % 2 == 0);
+    [off, on].map(|v| v.into_iter().map(|r| r.1).collect())
+}
+
+/// 90 s of a person's screen (`closed_loop::person`), whose scroll makes
+/// frames of `scroll` bytes on average.
+fn scrolled(seed: u64, scroll: usize) -> Load {
+    let frames = closed_loop::person(seed, 90 * 30, scroll);
+    let frames = (0..).zip(frames).filter_map(|(k, w)| {
+        w.map(|(len, _)| Frame {
+            at: Duration::from_nanos(1_000_000_000 / 30) * k,
+            len,
+        })
+    });
+    Load::Frames(frames.collect(), None)
+}
+
+/// The bar of #5424: a path that loses nothing and delivers a `share` of its
+/// packets a place or two late, under a person's scroll, shows its pictures as
+/// soon as with the recovery off. A window halved for a late packet as a scroll
+/// begins fails it.
+fn a_scroll_is_as_quick_as_before(sessions: u64, shares: &[f64]) {
+    let mut late = Vec::new();
+    for &reorder in shares {
+        for scroll in [25_000, 80_000] {
+            let weather = Weather {
+                reorder,
+                ..losing(0.0)
+            };
+            let [off, on] = sessions_of(sessions, |seed| {
+                let path = lossy_path(Some(weather), None, seed);
+                (path, scrolled(seed, scroll))
+            });
+            let taken_back = on.iter().map(|r| r.taken_back).sum::<u64>();
+            let [off, on] = [off, on].map(|runs| Pool::of(&runs));
+            let name = format!("reorders {reorder}, scroll {} kB", scroll / 1_000);
+            for (arm, p) in [("off", &off), ("on", &on)] {
+                println!(
+                    "#5424 {name}, {arm}: p50 {:.0} p90 {:.0} p99 {:.1} p99.9 {:.1} worst {:.1} ms",
+                    p.age(50.0),
+                    p.age(90.0),
+                    p.age(99.0),
+                    p.age(99.9),
+                    p.age(100.0)
+                );
+            }
+            println!(
+                "    late taken for lost {}, cuts taken back {taken_back}",
+                on.by_time
+            );
+            assert_eq!((on.missing, on.t3), (0, 0), "{name}");
+            assert!(on.by_time > 0, "{name}: nothing was taken for lost");
+            for q in [99.0, 99.9, 100.0] {
+                let (on, off) = (on.age(q), off.age(q));
+                let most = if q < 100.0 {
+                    (off * 1.1).max(off + 3.0)
+                } else {
+                    off * 1.25
+                };
+                if on > most {
+                    late.push(format!("{name}: p{q} {on:.1} ms for {off:.1}"));
+                }
+            }
+        }
+    }
+    assert!(
+        late.is_empty(),
+        "later than with the recovery off: {late:#?}"
+    );
+}
+
+/// The bar on a part of its sessions. At 3 %, the share the captures show, a
+/// cut that is never given back meets a scroll's start in five sets of twelve
+/// sessions of eight; at 10 % in all eight.
+#[test]
+fn a_scroll_on_a_path_that_reorders_is_as_quick_as_before() {
+    a_scroll_is_as_quick_as_before(12, &[0.03, 0.10]);
+}
+
+/// All of it.
+#[test]
+#[ignore = "25 min of one core, over ten threads"]
+fn a_scroll_on_a_path_that_reorders_over_the_whole_bar() {
+    a_scroll_is_as_quick_as_before(60, &[0.03, 0.10]);
+}
+
+/// A loss is a loss: where the path loses packets and reorders none, on the
+/// SACKs' way too, no cut is taken back.
+#[test]
+fn a_path_that_loses_packets_keeps_its_cuts() {
+    for (weather, back) in [(Weather::CLUSTERED, true), (Weather::SPREAD, false)] {
+        let weather = Weather {
+            reorder: 0.0,
+            ..weather
+        };
+        let [_, on] = sessions_of(8, |seed| {
+            let path = lossy_path(Some(weather), back.then_some(weather), seed);
+            (path, Load::Frames(screen(seed, 60), None))
+        });
+        println!("#5424 {}", report("loses, reorders none", &on));
+        let sum = |f: fn(&Run) -> u64| on.iter().map(f).sum::<u64>();
+        assert!(sum(|r| r.needed) > 1_000);
+        assert_eq!(sum(|r| r.taken_back), 0);
+    }
+}
+
+/// An outage of 1 to 3 s with a deadline stream's flight behind a reliable
+/// chunk: what the stream gave up is never acknowledged, and no FORWARD TSN
+/// passes the reliable chunk, so that chunk has to go again beside it. Every
+/// reliable message comes, and the stream goes on. Each message is a packet:
+/// one only partly out as T3-rtx expires is another matter.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_stream_outlasts_an_outage() {
+    let outages = Weather {
+        clean: 0.0,
+        bad: 1.0,
+        clean_for: ms(6_000),
+        bad_for: ms(2_000),
+        reorder: 0.0,
+    };
+    const RELIABLE: usize = 1_100;
+    let secs = 60;
+    let [off, on] = off_and_on("deadline, outages", 5, secs, |seed, secs| {
+        let frame = |i: u64| Frame {
+            at: ms(i * 33),
+            len: if i.is_multiple_of(15) {
+                RELIABLE
+            } else {
+                1_000
+            },
+        };
+        let frames = (0..secs * 30).map(frame).collect();
+        let path = lossy_path(Some(outages), None, seed);
+        (path, Load::Deadline(frames, RELIABLE))
+    })
+    .await;
+    let reliable = 5 * secs as usize * 2;
+    assert!(off.t3 > 10, "{} outages reached the timer", off.t3);
+    assert_eq!((off.keys.len(), on.keys.len()), (reliable, reliable));
+    assert!(
+        on.missing as f64 <= off.missing as f64 * 1.1,
+        "{} given up for {}",
+        on.missing,
+        off.missing
+    );
 }

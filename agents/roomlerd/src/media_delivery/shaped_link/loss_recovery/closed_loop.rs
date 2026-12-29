@@ -238,20 +238,46 @@ async fn looped(weather: Weather, seed: u64, on: bool, secs: usize, scroll: usiz
     r
 }
 
-/// On either weather, and on the same path with none, the pictures come no
-/// later with the recovery on than off, under a scroll that wants 6 Mbit/s and
-/// one that wants the link's 20.
+/// How late a thread of this host wakes from 5 ms of sleep, at worst: a host
+/// that stalls makes every picture of that instant late, on both arms.
+struct Stalls(Arc<AtomicU64>);
+
+impl Stalls {
+    fn watch() -> Self {
+        let worst = Arc::new(AtomicU64::new(0));
+        let seen = Arc::downgrade(&worst);
+        std::thread::spawn(move || {
+            while let Some(worst) = seen.upgrade() {
+                let slept = Instant::now();
+                std::thread::sleep(Duration::from_millis(5));
+                let ms = slept.elapsed().as_millis() as u64;
+                worst.fetch_max(ms.saturating_sub(5), Ordering::Relaxed);
+            }
+        });
+        Self(worst)
+    }
+
+    fn take(&self) -> u64 {
+        self.0.swap(0, Ordering::Relaxed)
+    }
+}
+
+/// On either weather, and where nothing is lost and 3 % of the packets come
+/// late, the pictures come no later with the recovery on than off, under a
+/// scroll that wants 6 Mbit/s and one that wants the link's 20. Both arms run
+/// at once, so what this host does to one it does to the other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "20 min on the real clock: run it alone"]
+#[ignore = "10 min on the real clock: run it alone"]
 async fn the_controller_in_the_loop() {
     #[cfg(target_os = "windows")]
     let _timer = crate::win_timer::TimerResolutionGuard::request_1ms();
+    let stalls = Stalls::watch();
     for scroll in [25_000, 80_000] {
         for (name, weather) in [
             ("clustered", Weather::CLUSTERED),
             ("spread", Weather::SPREAD),
             (
-                "clean",
+                "none lost",
                 Weather {
                     clean: 0.0,
                     bad: 0.0,
@@ -259,15 +285,19 @@ async fn the_controller_in_the_loop() {
                 },
             ),
         ] {
+            stalls.take();
+            let runs: Vec<_> = (1..=12)
+                .flat_map(|seed| [(seed, false), (seed, true)])
+                .map(|(seed, on)| tokio::spawn(looped(weather, seed, on, 90, scroll)))
+                .collect();
+            let mut arms = [Vec::new(), Vec::new()];
+            for (i, r) in (0..).zip(runs) {
+                arms[i % 2].push(r.await.unwrap());
+            }
+            let stall = stalls.take();
+            println!("#5424 loop | {name} | this host's longest stall {stall} ms");
             let mut seen = Vec::new();
-            for on in [false, true] {
-                let runs: Vec<_> = (1..=12)
-                    .map(|seed| tokio::spawn(looped(weather, seed, on, 90, scroll)))
-                    .collect();
-                let mut all = Vec::new();
-                for r in runs {
-                    all.push(r.await.unwrap());
-                }
+            for (on, all) in [false, true].into_iter().zip(arms) {
                 let of = |f: fn(&Looped) -> &Vec<f64>| -> Vec<f64> {
                     all.iter().flat_map(|r| f(r).iter().copied()).collect()
                 };
@@ -309,7 +339,7 @@ async fn the_controller_in_the_loop() {
                 let (off, on) = (pct(&seen[0], q), pct(&seen[1], q));
                 assert!(
                     on <= off * 1.1 + 10.0,
-                    "{name}, {scroll} B: p{q} {on:.0} ms for {off:.0}"
+                    "{name}, {scroll} B: p{q} {on:.0} ms for {off:.0}; this host's longest stall was {stall} ms"
                 );
             }
         }
