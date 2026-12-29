@@ -4374,6 +4374,9 @@ mod tests {
                     let peers = peers2.lock().unwrap();
                     peers.iter().find(|p| p.0 == sid).map(|p| p.1.clone())
                 };
+                // LOOP HOOKS #5450 (never merged).
+                let mut pools: HashMap<ObjectId, watch::Receiver<bool>> = HashMap::new();
+                let env = |k: &str| std::env::var(k).ok();
                 // The client's candidates that overtook its offer.
                 let mut early: Vec<(ObjectId, serde_json::Value)> = vec![];
                 while let Some(msg) = socket.rx.recv().await {
@@ -4436,6 +4439,8 @@ mod tests {
                             let peer = Arc::new(peer);
                             peers2.lock().unwrap().push((session_id, Arc::clone(&peer)));
                             let says = said.clone();
+                            let (pool_tx, pool_rx) = watch::channel(false);
+                            pools.insert(session_id, pool_rx);
                             tokio::spawn(async move {
                                 let open = tokio::time::timeout(
                                     Duration::from_secs(30),
@@ -4443,6 +4448,7 @@ mod tests {
                                 )
                                 .await;
                                 says.say(format!("{session_id}: the exit's pool open: {open:?}"));
+                                pool_tx.send_replace(matches!(open, Ok(Ok(()))));
                             });
                             hub.intercept(ServerMsg::TunnelSdpAnswer {
                                 session_id,
@@ -4477,6 +4483,26 @@ mod tests {
                             ..
                         } => {
                             said.say(format!("{session_id}: forward {flow_id} asked for"));
+                            if env("T5450_NO_SECOND_ACCEPT").is_some()
+                                && opens2.load(Ordering::SeqCst) == 2
+                            {
+                                continue;
+                            }
+                            if env("T5450_WAIT").is_some() {
+                                let mut open = pools[&session_id].clone();
+                                let (hub, says) = (hub.clone(), said.clone());
+                                tokio::spawn(async move {
+                                    if open.wait_for(|open| *open).await.is_ok() {
+                                        says.say(format!("{session_id}: accepts, pool open"));
+                                        hub.intercept(ServerMsg::TcpForwardAccept {
+                                            session_id,
+                                            flow_id,
+                                            dc_index: 0,
+                                        });
+                                    }
+                                });
+                                continue;
+                            }
                             hub.intercept(ServerMsg::TcpForwardAccept {
                                 session_id,
                                 flow_id,
@@ -4488,6 +4514,10 @@ mod tests {
                             let peer = held(session_id);
                             peers2.lock().unwrap().retain(|p| p.0 != session_id);
                             if let Some(peer) = peer {
+                                if let Some(s) = env("T5450_CLOSE_DELAY_S") {
+                                    tokio::time::sleep(Duration::from_secs(s.parse().unwrap()))
+                                        .await;
+                                }
                                 peer.close().await;
                                 said.say(format!("{session_id}: the exit's peer is closed"));
                             }
@@ -4615,6 +4645,10 @@ mod tests {
         let second = exit.sessions();
         assert_eq!(second.len(), 1, "the exit was told of the old one's end");
         assert_ne!(first, second);
+        if std::env::var_os("T5450_SHORT").is_some() {
+            eprintln!("T5450 echoed\n{}", exit.told(&hub, &id));
+            return;
+        }
 
         assert!(hub.kill_flow(&id));
         let end = tokio::time::timeout(Duration::from_secs(5), app.read(&mut b))

@@ -471,10 +471,22 @@ impl PeerConnectionInternal {
             data_channels.clone()
         };
 
+        // LOOP HOOK #5450 (never merged): the exit is the controlled end.
+        if let Ok(ms) = std::env::var("T5450_EXIT_OPEN_DELAY_MS") {
+            if self.ice_transport.role().await == RTCIceRole::Controlled {
+                tokio::time::sleep(std::time::Duration::from_millis(ms.parse().unwrap())).await;
+            }
+        }
+
         let mut opened_dc_count = 0;
         for d in data_channels {
             if d.ready_state() == RTCDataChannelState::Connecting {
                 if let Err(err) = d.open(Arc::clone(&self.sctp_transport)).await {
+                    eprintln!(
+                        "T5450 failed to open data channel {} as {}: {err}",
+                        d.id(),
+                        self.ice_transport.role().await
+                    );
                     log::warn!("failed to open data channel: {}", err);
                     continue;
                 }

@@ -1,0 +1,38 @@
+name: Loop 5450 (temporary, never merged)
+on:
+  push:
+    branches: [loop/5450]
+concurrency:
+  group: loop-5450
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_INCREMENTAL: 0
+jobs:
+  loop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: Restore the cargo cache (release-asset store)
+        continue-on-error: true
+        uses: ./.github/actions/ci-seed-restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          family: agent
+          max-target-mb: "7000"
+      - uses: ./.github/actions/ci-linux-system-deps
+      - name: Build the test binary
+        run: |
+          cargo test -p roomlerd --features vp9-444,vp9-444-bindgen,clipboard,ssh-server,portal-capture,drm-capture,uinput-input,enigo-input,external-access --lib --no-run --message-format=json > build.json || { grep '"level":"error"' build.json | head -20; exit 1; }
+          node -e '
+            const ls=require("fs").readFileSync("build.json","utf8").split("\n").filter(l=>l.startsWith("{")).map(l=>JSON.parse(l));
+            const e=ls.filter(m=>m.reason==="compiler-artifact"&&m.executable&&m.target.kind.includes("lib")&&m.package_id.includes("roomlerd"));
+            console.log(e[e.length-1].executable)' > bin.txt
+          cat bin.txt
+      - name: Loop
+        run: bash scripts/loop-5450.sh "$(cat bin.txt)"
