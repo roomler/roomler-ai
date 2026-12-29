@@ -23,6 +23,7 @@
 //! |---|---|
 //! | `service install` (the MSI's `RegisterAutostart`, the tray, by hand) | registers [`autostart`] with a security descriptor of the account's own (FR-150), then deletes a legacy task that is its own, never before the new one is registered ([`register`]). An elevated run registers again a task its account cannot replace; a replace refused over a task that is there leaves [`start_task`] |
 //! | `service start` (the wizard, a restart by the tray or `roomler restart`, the updater's watcher after a failed install, the Start menu entry) and the hard stop's `schtasks /End` | its own task, else a legacy one that is its own ([`own_autostart`]). With neither, and no daemon holding its stop event, the MSI's `StopOldDaemon` has nothing to stop ([`nothing_to_stop`]) |
+//! | `service stop --for-upgrade` (the MSI's `StopOldDaemon`) | ahead of the stop, where its own task runs an older version in another folder: [`start_task`], with that version's program, for an update that fails ([`keep_a_start`], #5330) |
 //! | `service status` | the same, read without acting ([`status`]) |
 //! | `service uninstall` (the MSI's `UnregisterAutostart`) | its own tasks, its start task, and the legacy ones that are its own ([`unregister`]) |
 //! | the per-user arm of `cleanup-legacy-install` | the tasks of the account signed in to the step's session, each ended and then deleted, and then that account's daemon still running (`install_cleanup.rs`, #3885) |
@@ -50,6 +51,7 @@
 
 use super::AutostartStatus;
 use anyhow::{Context, Result};
+use std::path::Path;
 
 /// The name every per-user install registered before #3801, whichever account
 /// it ran as.
@@ -81,9 +83,9 @@ pub(crate) fn launcher_check(sid: &str) -> String {
 pub(crate) const START: &str = "Roomler start";
 
 /// FR-150 P1a — the start task of the account `sid`: a task of the account's
-/// own that a refused registration leaves, whose one-shots run `service start`
-/// and which deletes itself an hour later. [`account_of`] reads no account in
-/// it.
+/// own that a refused registration leaves, or the stop of an older version in
+/// another folder ([`keep_a_start`]), whose one-shots run `service start` and
+/// which deletes itself an hour later. [`account_of`] reads no account in it.
 pub(crate) fn start_task(sid: &str) -> String {
     format!("{START}-{sid}")
 }
@@ -207,6 +209,56 @@ pub(crate) fn none_is_own(
 /// step.
 pub(crate) fn nothing_to_stop(lib: &impl Library, sid: &str, event_held: bool) -> bool {
     !event_held && own_autostart(lib, sid).is_none()
+}
+
+/// The programs a per-user task of ours runs: the launcher, and the daemon itself in a
+/// release before the launcher or where a policy blocks it. Each takes `service start`.
+const PROGRAMS: [&str; 2] = ["roomlerdw.exe", "roomlerd.exe"];
+
+/// #5330 — the program of an older version in another folder than `own`, this program's,
+/// from the programs its task `runs`. `None` for this folder, whose task the MSI's rollback
+/// brings back, and for a definition that is not one of ours: more than one program, one
+/// without a whole path, or one by another name, which need not know `service start`.
+fn older_elsewhere(runs: &[String], own: &Path) -> Option<String> {
+    let [program] = runs else { return None };
+    let program = program.trim_matches('"');
+    let path = Path::new(program);
+    let name = path.file_name()?.to_str()?;
+    let ours = PROGRAMS.iter().any(|p| p.eq_ignore_ascii_case(name));
+    (ours && path.is_absolute() && !crate::appdirs::in_folder(path, own))
+        .then(|| program.to_string())
+}
+
+/// #5330 — ahead of an update's stop: leave the account `sid` a start of the older version,
+/// where that one is in another folder than `own` ([`older_elsewhere`]). It is
+/// [`start_task`], with the program the account's own task runs at every sign-in anyway,
+/// as that account and never elevated, whoever runs the update. `Ok` with that program,
+/// or `None` where none is left.
+///
+/// The program comes from a task whose principal is `sid`, also under the account's own
+/// name: a start of this account's never runs what another account's task names. `runs`
+/// reads a task's programs, `definition` makes the start task's of one.
+///
+/// The first start comes a minute after the stop: a daemon started while the rollback still
+/// runs would leave again (`daemon_error::leaves_for_an_install`), and nothing would start
+/// it after that. A daemon that runs by then has the start dropped by its task, and one that
+/// a person had stopped comes up, as after any update. [`register`] deletes the start task
+/// when the update goes through, and [`refused`] has it start the new version.
+pub(crate) fn keep_a_start(
+    lib: &mut impl Library,
+    sid: &str,
+    own: &Path,
+    runs: impl Fn(&str) -> Result<Vec<String>>,
+    definition: impl Fn(&str) -> String,
+) -> Result<Option<String>> {
+    let Some(task) = own_autostart(lib, sid).filter(|name| is_own(lib, name, sid)) else {
+        return Ok(None);
+    };
+    let Some(program) = older_elsewhere(&runs(&task)?, own) else {
+        return Ok(None);
+    };
+    lib.create(&start_task(sid), &definition(&program))?;
+    Ok(Some(program))
 }
 
 /// `service status` for the account `sid`: its own task, else a legacy one
@@ -775,6 +827,7 @@ mod tests {
     use super::fake::Library as Fake;
     use super::*;
     use AutostartStatus::{Installed, NotInstalled};
+    use anyhow::bail;
 
     /// Two made-up accounts of one machine.
     const A: &str = "S-1-5-21-1111111111-2222222222-3333333333-1001";
@@ -1004,6 +1057,114 @@ mod tests {
             assert_eq!(lib.asked, [("create", named(A))], "{case}");
             assert_eq!(lib.owner(&start_task(A)), None, "{case}");
         }
+    }
+
+    /// #5330 — which program is an older version's in another folder.
+    #[test]
+    fn an_older_version_elsewhere_is_told_from_this_one() {
+        let own = Path::new(r"C:\Users\a\AppData\Local\Programs\Roomler");
+        let says = |runs: &[&str]| {
+            let runs: Vec<String> = runs.iter().map(|r| r.to_string()).collect();
+            older_elsewhere(&runs, own)
+        };
+        for older in [
+            r"D:\tools\Roomler\roomlerdw.exe",
+            r"C:\Моите & други\RoomlerD.EXE",
+            r"C:\Users\a\AppData\Local\Programs\Roomler 2\roomlerdw.exe",
+            r"C:\Users\b\AppData\Local\Programs\Roomler\roomlerdw.exe",
+        ] {
+            assert_eq!(says(&[older]).as_deref(), Some(older));
+            assert_eq!(says(&[&format!("\"{older}\"")]).as_deref(), Some(older));
+        }
+        for none in [
+            &[r"C:\Users\a\AppData\Local\Programs\Roomler\roomlerdw.exe"][..],
+            &[r#""c:\users\A\appdata\local\programs\ROOMLER\roomlerd.exe""#],
+            &[],
+            &[r"D:\x\roomlerdw.exe", r"D:\x\b.exe"],
+            &[r"D:\x\start-roomler.cmd"],
+            &[r"D:\x\roomlerdw.exe.cmd"],
+            &["roomlerdw.exe"],
+            &[r"%LOCALAPPDATA%\x\roomlerdw.exe"],
+            &[r"\x\roomlerdw.exe"],
+        ] {
+            assert_eq!(says(none), None, "{none:?}");
+        }
+    }
+
+    /// #5330 — the start an update leaves ahead of its stop, and what becomes of it.
+    #[test]
+    fn an_update_leaves_a_start_for_an_older_version_elsewhere() {
+        let own = Path::new(r"C:\P\Roomler");
+        let older = r"D:\tools\Roomler\roomlerdw.exe";
+        let keep = |lib: &mut Fake, runs: &'static str| {
+            keep_a_start(lib, A, own, |_| Ok(vec![runs.into()]), |_| START_XML.into())
+        };
+        // Under its own name, and under one from before #3801. Asked again by the next
+        // update that fails, and from an elevated token, it stays the account's to delete.
+        for task in [named(A), SHARED.into(), RETIRED.into()] {
+            for elevated in [false, true] {
+                let mut lib = Fake::new(A, elevated).with(&task, Some(A));
+                for _ in 0..2 {
+                    assert_eq!(keep(&mut lib, older).unwrap().as_deref(), Some(older));
+                    assert_eq!(lib.owner(&start_task(A)), Some(Some(A.to_string())));
+                    assert_eq!(lib.locked(&start_task(A)), Some(false), "{task}");
+                }
+                // The account's own task is not touched.
+                assert!(!lib.asked_for(&task), "{:?}", lib.asked);
+                // The update that goes through takes it away.
+                lib.switch(A, false);
+                register(&mut lib, A, &p1a_enrolled()).unwrap();
+                assert_eq!(lib.owner(&start_task(A)), None, "{task}: {:?}", lib.asked);
+            }
+        }
+        // None for this program's own folder, for an account with no task, and for what
+        // another account's task runs, whatever name that task has.
+        for (case, mut lib, runs) in [
+            (
+                "this folder",
+                Fake::new(A, false).with(&named(A), Some(A)),
+                r"C:\P\Roomler\roomlerdw.exe",
+            ),
+            ("no task", Fake::new(A, false), older),
+            (
+                "another account's",
+                Fake::new(A, false).with_seen_by_all(&named(A), Some(B)),
+                older,
+            ),
+            (
+                "another account's, elevated",
+                Fake::new(A, true)
+                    .with(&named(A), Some(B))
+                    .with(SHARED, Some(B)),
+                older,
+            ),
+            (
+                "nobody's to tell",
+                Fake::new(A, true).with(&named(A), None),
+                older,
+            ),
+        ] {
+            assert_eq!(keep(&mut lib, runs).unwrap(), None, "{case}");
+            assert!(lib.asked.is_empty(), "{case}: {:?}", lib.asked);
+        }
+        // A task that could not be read, or a start that was refused, is said.
+        let mut lib = Fake::new(A, false).with(&named(A), Some(A));
+        let unread = keep_a_start(&mut lib, A, own, |_| bail!("unread"), |_| START_XML.into());
+        assert!(unread.is_err() && lib.asked.is_empty(), "{:?}", lib.asked);
+        lib.refuse.push(start_task(A));
+        assert!(keep(&mut lib, older).is_err());
+        // A registration refused after it has the start task start the new version.
+        let mut lib = Fake::new(A, false).with_locked(&named(A), A);
+        keep(&mut lib, older).unwrap();
+        assert!(register(&mut lib, A, &p1a_enrolled()).is_err());
+        assert_eq!(
+            lib.asked,
+            [
+                ("create", start_task(A)),
+                ("create", named(A)),
+                ("create", start_task(A))
+            ]
+        );
     }
 
     /// FR-150 P1a — `ROOMLERD_TASK_SD=0` registers the task as before FR-150:

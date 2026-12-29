@@ -89,6 +89,9 @@ function Get-Files([string]$folder) {
 function Get-Sums([string]$folder) {
   (Get-Files $folder | ForEach-Object { "$_ $((Get-FileHash -LiteralPath (Join-Path $folder $_)).Hash)" }) -join "`n"
 }
+function Get-PackageSums([string]$folder) {
+  ($package | ForEach-Object { "$_ $((Get-FileHash -LiteralPath (Join-Path $folder $_) -ErrorAction SilentlyContinue).Hash)" }) -join "`n"
+}
 # What is in the folder and not of the package: the person's own, and the desktop app that
 # the daemon fetches beside itself.
 function Get-Others([string]$folder) { @(Get-Files $folder | Where-Object { $package -notcontains $_ }) }
@@ -167,6 +170,19 @@ function Clear-Cell {
 function Get-Daemon([string]$folder) {
   @(Get-CimInstance Win32_Process -Filter "Name='roomlerd.exe' OR Name='roomlerdw.exe'" -OperationTimeoutSec 60 | Where-Object { $_.ExecutablePath -like "$folder\*" })
 }
+# The daemon alone, without its launcher and without a step of the installer.
+function Get-Runs([string]$folder) { @(Get-Daemon $folder | Where-Object { $_.Name -eq 'roomlerd.exe' -and $_.CommandLine -match ' run( |$)' }) }
+function Stop-All {
+  Get-Process -Name 'roomler-desktop' -ErrorAction SilentlyContinue | ForEach-Object { $_.Kill($true); $null = $_.WaitForExit(10000) }
+  @(Get-Daemon '*') | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+# The config of an enrolled device, in the account that runs this. Nothing answers on this
+# port, so the daemon retries and stays up.
+$writeConfig = @'
+$c = Join-Path $env:APPDATA 'roomler\roomler\config'; New-Item -ItemType Directory -Force -Path $c | Out-Null; $none = '0' * 24
+@('server_url = "http://127.0.0.1:9"', 'agent_token = "smoke"', "agent_id = `"$none`"", "tenant_id = `"$none`"", 'machine_id = "smoke"', 'machine_name = "smoke"') |
+  Set-Content -Encoding ascii -Path (Join-Path $c 'config.toml')
+'@
 
 # --- the packages ---
 New-Item -ItemType Directory -Path $share -Force | Out-Null
@@ -336,14 +352,11 @@ if ($window -notlike "$f\roomler.exe *0.4.261*") { Add-Wrong "old-3-fails: a new
 $mine = [ordered]@{ 'notes.txt' = 'mine'; 'sub\roomler.exe' = 'mine too' }
 New-Item -ItemType Directory -Path "$f\sub" | Out-Null
 foreach ($name in $mine.Keys) { Set-Content -LiteralPath (Join-Path $f $name) -Value $mine[$name] -NoNewline }
-# The old launcher and its daemon, up and out of $f. Nothing answers on this port, so the
-# daemon retries and stays up, and it looks for no release.
+# The old launcher and its daemon, up and out of $f. It looks for no release.
 $config = Join-Path $env:APPDATA 'roomler\roomler\config'
 $env:ROOMLERD_AUTO_UPDATE = '0'
 function Start-OldDaemon([string]$label) {
-  New-Item -ItemType Directory -Force -Path $config | Out-Null
-  @('server_url = "http://127.0.0.1:9"', 'agent_token = "smoke"', 'agent_id = "000000000000000000000000"', 'tenant_id = "000000000000000000000000"',
-    'machine_id = "smoke"', 'machine_name = "smoke"') | Set-Content -Encoding ascii -Path (Join-Path $config 'config.toml')
+  & ([scriptblock]::Create($writeConfig))
   Start-Process -FilePath "$f\roomlerdw.exe" -ArgumentList 'run', '--supervisor', 'task'
   Start-Sleep -Seconds 45
   $up = @(Get-Daemon $f)
@@ -414,11 +427,95 @@ Test-Starts 'old-3-new-daemon'
 $fetched = Test-Path -LiteralPath "$own\roomler-desktop.exe"
 Write-Host "old-3-new-daemon: $(@(Get-Daemon $own).Count) processes of it; its own desktop app $(if ($fetched) { 'is there' } else { 'was not fetched' }); the old one $(Get-AppState)"
 if ($fetched -and (Get-SignInEntry) -ne "`"$own\roomler-desktop.exe`" --autostart") { Add-Wrong "old-3-new-daemon: at sign-in starts '$(Get-SignInEntry)'" }
-Get-Process -Name 'roomler-desktop' -ErrorAction SilentlyContinue | ForEach-Object { $_.Kill($true); $null = $_.WaitForExit(10000) }
-@(Get-Daemon '*') | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Stop-All
 Uninstall 'old-3-uninstall' $new
-@(Get-Daemon '*') | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Stop-All
 Remove-Item -LiteralPath $config -Recurse -Force
+
+# 3b. A failed update leaves the old version working: its daemon, which the update stopped,
+#     is back by itself. The package's own rollback steps look for the old program in the
+#     default folder. The control is the same version in that folder, where they find it.
+#     Each old task is registered without a config, so it has no start of its own left, and
+#     then runs the daemon as at a sign-in. Nothing here starts one after the update.
+#     Within 150 s of the stop, as in two-accounts.ps1: the first start comes after 60 s, and
+#     the second one, after 180 s, is for a daemon that found Windows Installer still at work.
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+function Wait-Run([int]$seconds, $but) {
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  do {
+    $run = @(Get-Runs $f | Where-Object { -not $but -or $_.CreationDate -ne $but.CreationDate })
+    if ($run) { return $run[0] }
+    Start-Sleep -Seconds 1
+  } while ($clock.Elapsed.TotalSeconds -lt $seconds)
+}
+# The account's own task after an update that failed: it runs the old version in $f. Where the
+# rollback could not register it again, it has to be as it was.
+function Test-OwnTask([string]$label, [string]$of, [string]$was) {
+  $is = Export-ScheduledTask -TaskName "Roomler-$of" -ErrorAction SilentlyContinue
+  $runs = if ($is) { ([xml]$is).Task.Actions.Exec.Command }
+  Write-Host "${label}: the account's own task $(if (-not $is) { 'is gone' } elseif ($is -eq $was) { 'is as it was' } else { 'was registered again' }), and runs '$runs'"
+  if ($runs -ne "$f\roomlerdw.exe") { Add-Wrong "${label}: the account's own task runs '$runs', want $f\roomlerdw.exe" }
+  if ($f -ne $own -and $is -ne $was) { Add-Wrong "${label}: the account's own task was changed" }
+}
+# Beside it, the start that an update leaves for the old version in $f: a second task of that
+# account's own, with no more rights than the account has at a sign-in, that asks for nothing
+# but the start of the first one. A release without it leaves none.
+function Test-StartTask([string]$label, [string]$of, [switch]$None) {
+  $task = Get-ScheduledTask -TaskName "Roomler start-$of" -ErrorAction SilentlyContinue
+  if (-not $task) {
+    Write-Host "${label}: no start task"
+    if (-not $None) { Add-Wrong "${label}: the update left no start of the old version, the task 'Roomler start-<SID>'" }
+    return
+  }
+  $is = ([xml](Export-ScheduledTask -TaskName $task.TaskName)).Task
+  $info = $task | Get-ScheduledTaskInfo
+  $as = $is.Principals.Principal; $run = $is.Actions.Exec
+  Write-Host "${label}: the start task runs $($run.Command) $($run.Arguments), $($as.RunLevel), $($as.LogonType), at $($is.Triggers.TimeTrigger.StartBoundary -join ' and '); last $($info.LastRunTime), result $($info.LastTaskResult)"
+  if ($None) { return Add-Wrong "${label}: a start task is there" }
+  if ("$($run.Command) $($run.Arguments)" -ne "$f\roomlerdw.exe service start") { Add-Wrong "${label}: the start task runs '$($run.Command) $($run.Arguments)'" }
+  if ($as.UserId -ne $of -or $as.RunLevel -notin $null, 'LeastPrivilege' -or $as.LogonType -ne 'InteractiveToken') { Add-Wrong "${label}: the start task does not run as the account does at a sign-in" }
+}
+foreach ($f in "$base\3b\Roomler", $own) {
+  $chosen = $f -ne $own
+  $label = if ($chosen) { 'old-3b-chosen' } else { 'old-3b-default' }
+  if ($chosen) { Install-Old "$label-published" $p261 $f } else { Invoke-Msi '/i' $p261 (Join-Path $logDir "$label-published.log") '' }
+  $definition = Export-ScheduledTask -TaskName "Roomler-$sid"
+  if ($definition -notlike "*$f\roomlerdw.exe*" -or $definition -like '*<TimeTrigger>*') { throw "${label}: the old task does not run $f\roomlerdw.exe, or has a start of its own left, so this cell proves nothing: $definition" }
+  & ([scriptblock]::Create($writeConfig))
+  Start-ScheduledTask -TaskName "Roomler-$sid"
+  $was = Wait-Run 60
+  if (-not $was) { throw "${label}: the old task started no daemon, so this cell proves nothing" }
+  $process = Get-Process -Id $was.ProcessId; $null = $process.Handle
+  Start-Sleep -Seconds 15
+  if ($process.HasExited -or @(Get-Runs '*').Count -ne 1) { throw "${label}: want one daemon of the old version, found $(@(Get-Runs '*').Count), so this cell proves nothing" }
+  $before = Get-PackageSums $f; $path = Get-UserPath
+  Update-Failing "$label-fails" $fails
+  if (-not $process.WaitForExit(1000)) { throw "${label}: the update never stopped the old daemon, so this cell proves nothing" }
+  $stopped = $process.ExitTime
+  Write-Host "${label}: the update stopped the old daemon and ended $([int]([DateTime]::Now - $stopped).TotalSeconds) s later"
+  $back = Wait-Run (150 - ([DateTime]::Now - $stopped).TotalSeconds) $was
+  if ($back) {
+    # One that found Windows Installer at work leaves again.
+    Start-Sleep -Seconds 20
+    $runs = @(Get-Runs '*')
+    Write-Host "${label}: a daemon of the old version is back $([int]($back.CreationDate - $stopped).TotalSeconds) s after the stop, pid $($back.ProcessId); 20 s later run: $($runs | ForEach-Object { "$($_.ExecutablePath), pid $($_.ProcessId)" })"
+    if ($runs.Count -ne 1 -or $runs[0].ProcessId -ne $back.ProcessId) { Add-Wrong "${label}: want that one daemon to run on, found $($runs.Count)" }
+  } else { Add-Wrong "${label}: 150 s after the update stopped the old version's daemon, none runs" }
+  if ((Get-PackageSums $f) -ne $before) { Add-Wrong "${label}: the old version is not whole: $(Get-Files $f)" }
+  if ((Get-UserPath) -ne $path) { Add-Wrong "${label}: PATH was changed: $(Get-OurEntries)" }
+  Test-OwnTask "$label-fails" $sid $definition
+  Test-StartTask "$label-fails" $sid -None:(-not $chosen)
+  # The next update goes through, and takes the start with it.
+  Update "$label-update" $new
+  Test-StartTask "$label-update" $sid -None
+  if ($chosen -and @(Get-Daemon $f)) { Add-Wrong "$label-update: the old version's daemon runs on" }
+  Test-New "$label-update"
+  Stop-All
+  Uninstall "$label-uninstall" $new
+  Stop-All
+  Remove-ItemProperty -LiteralPath $runKey -Name 'Roomler Desktop' -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $config -Recurse -Force
+}
 
 # 4. Something still uses the old folder: all of it stays, behind the new one, and the next
 #    update looks again. First its daemon, up and hung, so that the update cannot stop it.
@@ -636,11 +733,35 @@ try {
   Set-UserPath ((Get-UserPath) -split ';' | Where-Object { $_ -ne "$f\" })
   $null = Start-Theirs 'old-6-theirs-uninstall' '/x' $new ''
   Uninstall 'old-6-uninstall' $new
+
+  # 7. 3b for an account that is no administrator; one more, since a failed update stays
+  #    in that account's list (#5348). Windows runs such a task only while its account is
+  #    signed in, which this one is not, so what is read is the start that the failed
+  #    update leaves, and not a daemon that is back.
+  $two = New-Person 'smoke-5330-7'
+  $own2 = "$env:SystemDrive\Users\$($two.Name)\AppData\Local\Programs\Roomler"
+  $f = "$env:SystemDrive\Users\$($two.Name)\tools\Roomler"
+  $r = Start-Theirs 'old-7-published' '/i' $p261 "APPLICATIONFOLDER=$f"
+  if ($r.Exit -ne 0 -or $r.Text -notlike "*PATH $f\*") { throw 'old-7-published: the package is not in the folder it was given, so this cell proves nothing' }
+  $null = Invoke-As $two 'old-7-daemon' "$writeConfig`nStart-Process '$f\roomlerdw.exe' -ArgumentList 'run', '--supervisor', 'task' -WindowStyle Hidden`nStart-Sleep 30"
+  if (@(Get-Runs $f).Count -ne 1) { throw "old-7-daemon: want one daemon out of $f, found $(@(Get-Runs $f).Count), so this cell proves nothing" }
+  $before = Get-PackageSums $f
+  $definition = Export-ScheduledTask -TaskName "Roomler-$($two.Sid)"
+  $r = Start-Theirs 'old-7-fails' '/i' $fails ''
+  if ($r.Exit -ne 1603) { throw "CONTROL FAILED: the update that has to fail exited $($r.Exit)" }
+  if (@(Get-Runs $f)) { throw 'old-7-fails: the update never stopped the old daemon, so this cell proves nothing' }
+  if ((Get-PackageSums $f) -ne $before) { Add-Wrong "old-7-fails: the old version is not whole: $(Get-Files $f)" }
+  Test-OwnTask 'old-7-fails' $two.Sid $definition
+  Test-StartTask 'old-7-fails' $two.Sid
+  $r = Start-Theirs 'old-7-update' '/i' $next ''
+  Test-Theirs 'old-7-update' $r "$own2\" "$own2\roomler.exe $says"
+  Test-StartTask 'old-7-update' $two.Sid -None
 } finally {
+  Stop-All
   Restore-UserInstalls $policyWas
   Copy-Item "$theirLogs\*.log" $logDir -ErrorAction SilentlyContinue
 }
 Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue
 
 if ($wrong) { throw "#5330: $($wrong -join ' | ')" }
-Write-Host 'OK: an update takes the older package out of a folder chosen by hand, a failed one touches nothing, and what is somebody else''s stays'
+Write-Host 'OK: an update takes the older package out of a folder chosen by hand, a failed one leaves it whole and its daemon running, and what is somebody else''s stays'
