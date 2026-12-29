@@ -4043,10 +4043,11 @@ jobs:
     # one in the code it compiles. scripts/instant-lint-audit.cjs holds what that
     # leaves open: a workspace member without `[lints] workspace = true`, which
     # no lane would lint; tokio's `Instant`, which panics the same way and which
-    # clippy does not report; and an `#[allow]` of the lint without a reason. The
-    # job takes seconds, so it runs on every pull request, docs-only ones too,
-    # with no `needs`. The self-test runs first, so a green job means the audit
-    # caught every planted fault.
+    # clippy does not report; `t -= d` on std's, which clippy does not report
+    # either; and an `#[allow]` of the lint without a reason. The job takes
+    # seconds, so it runs on every pull request, docs-only ones too, with no
+    # `needs`. The self-test runs first, so a green job means the audit caught
+    # every planted fault.
     #
     # Appended after the last job, so no line a doc anchors moved.
     name: Every crate denies a back-dated Instant, tokio's too (#4640)

@@ -5,13 +5,15 @@
 //
 //   `Instant::now() - d` panics on Windows while the host has been up for less than `d`, and never on
 //   Linux or macOS, so no Linux lane and no Linux dev box trips on it (#1163, #4637). The root
-//   Cargo.toml denies `clippy::unchecked_time_subtraction` for the whole workspace. That leaves three
+//   Cargo.toml denies `clippy::unchecked_time_subtraction` for the whole workspace. That leaves four
 //   gaps, and each is a rule here:
 //
 //   - A crate obeys [workspace.lints] only if its own manifest says `[lints] workspace = true`. One
 //     that does not is linted by nothing, and no build says so.
 //   - The lint matches std's `Instant`. `tokio::time::Instant - Duration` runs std's subtraction and
 //     panics the same way, and clippy does not report it.
+//   - The lint reads `a - b` alone. `t -= d` panics the same way on std's `Instant` too, and clippy
+//     does not report it.
 //   - An `#[allow]` of the lint without a reason says nothing to the next reader.
 //
 // WHAT IT READS
@@ -28,14 +30,16 @@
 //   - tokio:      in shipped code, a tokio `Instant` with something taken off it that this script
 //                 cannot see to be an `Instant` too: `t - d`, `t -= d`, `t + a - b`, `t.sub(d)`.
 //                 `Instant - Instant` saturates at zero and passes.
+//   - std:        in shipped code, `t -= d` or `t.sub_assign(d)` on std's `Instant`. `t - d` on it is
+//                 clippy's.
 //
-//   A tokio `Instant` is known by its text: `Instant::now()` and `Instant::from_std(..)` under any
-//   import or rename; a variable, a parameter or a closure's parameter declared with the type; a `let`
+//   An `Instant` is known by its text: `Instant::now()` and `Instant::from_std(..)` (for std's,
+//   `.into_std()`) under any import or rename; a variable, a parameter or a closure's parameter declared with the type; a `let`
 //   or a `Some(..)` taken from one; a field or a function of that type declared in any file. Test code
 //   back-dates on purpose, so `#[cfg(test)]` items, the files behind a `#[cfg(test)] mod`, crates/tests
-//   and the tests/, benches/ and examples/ folders are not read for this rule.
+//   and the tests/, benches/ and examples/ folders are not read for these two rules.
 //
-//   What it cannot see: a tokio `Instant` whose type is written nowhere near it (one that comes out of
+//   What it cannot see: an `Instant` whose type is written nowhere near it (one that comes out of
 //   a tuple, a loop or a generic function), and one made by another crate's macro. This is a text
 //   check. Write `checked_sub`, `saturating_duration_since` or an addition on the other side, and it
 //   has nothing to miss.
@@ -56,6 +60,7 @@ const path = require('path');
 const REPO = path.resolve(__dirname, '..');
 const LINT = 'unchecked_time_subtraction';
 const TOKIO = 'tokio::time::Instant';
+const STD = 'std::time::Instant';
 
 // `src` with every comment, and the text of every string and char literal, turned to spaces.
 // Line ends stay, so an offset and a line number mean the same in both. (The lexer of
@@ -319,7 +324,7 @@ function testCode(raw, rel, tk, pair) {
   return { skip, modules, whole };
 }
 
-// The names a tokio Instant goes through and stays one, or an Option, a guard or a cell of one.
+// The names an Instant goes through and stays one, or an Option, a guard or a cell of one.
 const KEEPS = new Set(
   ('unwrap expect unwrap_or unwrap_or_else unwrap_or_default clone as_ref as_mut copied cloned max min take lock ' +
     'borrow borrow_mut read write get insert get_or_insert get_or_insert_with replace or or_else ok last first ' +
@@ -342,7 +347,13 @@ class Source {
     this.names = names;
     this.globs = globs;
     this.parent = null;
-    this.vars = []; // { name, from, to }: a tokio Instant, and where the name holds
+    this.look(TOKIO);
+  }
+
+  // Which Instant the rest of this class looks for, with nothing found yet.
+  look(clock) {
+    this.clock = clock;
+    this.vars = []; // { name, from, to }: such an Instant, and where the name holds
     this.fields = { yes: new Set(), no: new Set() };
     this.fns = { yes: new Set(), no: new Set() };
   }
@@ -419,7 +430,7 @@ class Source {
     return j;
   }
 
-  // Whether the type in [from, to) is a tokio Instant, or one behind an Option, a reference, a lock,
+  // Whether the type in [from, to) is such an Instant, or one behind an Option, a reference, a lock,
   // a list or a Result. A type of several parts (a tuple, a map) is not read.
   isInstantType(from, to) {
     for (let i = from; i < to; i++) {
@@ -427,7 +438,7 @@ class Source {
       if (isId(this.tk[i], 'fn') || isId(this.tk[i], 'dyn') || isId(this.tk[i], 'impl')) return false;
       if (!isId(this.tk[i]) || isP(this.tk[i - 1], '::')) continue;
       const { segs, end } = this.pathAt(i);
-      if (this.resolve(segs).includes(TOKIO)) return true;
+      if (this.resolve(segs).includes(this.clock)) return true;
       i = Math.max(i, end - 1);
     }
     return false;
@@ -470,7 +481,7 @@ class Source {
     return best;
   }
 
-  // The `let`s, the `Some(..)`s and the closures' parameters taken from a tokio Instant.
+  // The `let`s, the `Some(..)`s and the closures' parameters taken from such an Instant.
   bind(all) {
     const { tk, pair, code } = this;
     this.all = all;
@@ -519,12 +530,13 @@ class Source {
 
   // `name` as a field, a method or a function: this file's own declaration decides, then any file's.
   known(kind, name) {
+    if (kind === 'fns' && name === 'into_std') return this.clock === STD;
     if (this[kind].yes.has(name)) return true;
     if (this[kind].no.has(name)) return false;
     return this.all[kind].has(name);
   }
 
-  // Whether [from, to) is a sum that is a tokio Instant: its first part is one, and no later part
+  // Whether [from, to) is a sum that is such an Instant: its first part is one, and no later part
   // takes another one off it.
   sum(from, to) {
     const { tk, pair } = this;
@@ -545,7 +557,7 @@ class Source {
     return !parts.slice(1).some(([s, a, b]) => s === '-' && this.operand(a, b));
   }
 
-  // Whether [from, to) is one operand that is a tokio Instant (or an Option, a guard, a list of one).
+  // Whether [from, to) is one operand that is such an Instant (or an Option, a guard, a list of one).
   operand(from, to) {
     const { tk, pair } = this;
     let i = from;
@@ -563,7 +575,7 @@ class Source {
       if (isP(tk[end], '(')) {
         if (pair[end] < 0) return false;
         const full = this.resolve(segs);
-        if (full.includes(`${TOKIO}::now`) || full.includes(`${TOKIO}::from_std`)) is = true;
+        if (full.includes(`${this.clock}::now`) || full.includes(`${this.clock}::from_std`)) is = true;
         else if (segs.length === 1 && (last === 'Some' || last === 'Ok')) is = this.sum(end + 1, pair[end]);
         // `Instant::now()` of another type is not ours, whatever a method `now` returns.
         else is = !(segs.length > 1 && last === 'now') && this.known('fns', last);
@@ -658,21 +670,23 @@ class Source {
     }
   }
 
-  // The tokio subtractions of the shipped code: { at, form }.
+  // The subtractions of the shipped code: { at, form }. For std's Instant only the forms clippy does
+  // not read: `-=` and `sub_assign`.
   subtractions() {
     const { tk, pair, code } = this;
+    const std = this.clock === STD;
     const out = [];
     const text = (a, b) => this.text.slice(tk[a].o, b < tk.length ? tk[b].o : undefined).replace(/\s+/g, ' ').trim().slice(0, 120);
     for (let i = 1; i < tk.length; i++) {
       if (!code[i]) continue;
-      if ((isP(tk[i], '-') || isP(tk[i], '-=')) && endsOperand(tk[i - 1])) {
+      if (((isP(tk[i], '-') && !std) || isP(tk[i], '-=')) && endsOperand(tk[i - 1])) {
         const from = this.sumStart(i);
         if (!this.sum(from, i)) continue;
         const to = this.operandEnd(i + 1);
         const scaled = tk[to] && tk[to].k === 'p' && '*/%'.includes(tk[to].v);
         if (tk[i].v === '-' && !scaled && this.operand(i + 1, to)) continue;
         out.push({ at: i, form: text(from, to) });
-      } else if (isId(tk[i]) && /^sub(_assign)?$/.test(tk[i].v) && isP(tk[i + 1], '(') && pair[i + 1] > 0) {
+      } else if (isId(tk[i]) && (std ? /^sub_assign$/ : /^sub(_assign)?$/).test(tk[i].v) && isP(tk[i + 1], '(') && pair[i + 1] > 0) {
         if (isP(tk[i - 1], '.')) {
           const from = this.operandStart(i - 1);
           if (this.operand(from, i - 1) && !this.sum(i + 2, pair[i + 1])) out.push({ at: i, form: text(from, pair[i + 1] + 1) });
@@ -796,21 +810,27 @@ function audit(root) {
     testFile.has(rel) || testDir.some((d) => rel.startsWith(d)) || rel.startsWith('crates/tests/') || /\/(tests|benches|examples)\//.test(rel);
 
   const shipped = all.filter((s) => !isTest(s.rel));
-  for (const s of shipped) s.declare();
-  const known = { fields: new Set(), fns: new Set() };
-  for (const s of shipped) {
-    for (const f of s.fields.yes) known.fields.add(f);
-    for (const f of s.fns.yes) known.fns.add(f);
-  }
-  let naming = 0;
-  for (const s of shipped) {
-    s.bind(known);
-    if (s.vars.length || s.fields.yes.size || s.fns.yes.size) naming++;
-    for (const { at, form } of s.subtractions()) {
-      faults.push(
-        `${s.rel}:${s.line(at)}: tokio: \`${form}\` takes a Duration off a tokio Instant, which panics on Windows ` +
-          'soon after a boot, and clippy does not see it; use checked_sub, or compare the other way round'
-      );
+  const naming = {};
+  for (const [rule, clock, whose] of [
+    ['tokio', TOKIO, "a tokio Instant, which panics on Windows soon after a boot, and clippy does not see it"],
+    ['std', STD, "std's Instant, which panics on Windows soon after a boot, and clippy reads `a - b` alone"],
+  ]) {
+    for (const s of shipped) {
+      s.look(clock);
+      s.declare();
+    }
+    const known = { fields: new Set(), fns: new Set() };
+    for (const s of shipped) {
+      for (const f of s.fields.yes) known.fields.add(f);
+      for (const f of s.fns.yes) known.fns.add(f);
+    }
+    naming[rule] = 0;
+    for (const s of shipped) {
+      s.bind(known);
+      if (s.vars.length || s.fields.yes.size || s.fns.yes.size) naming[rule]++;
+      for (const { at, form } of s.subtractions()) {
+        faults.push(`${s.rel}:${s.line(at)}: ${rule}: \`${form}\` takes a Duration off ${whose}; use checked_sub, or compare the other way round`);
+      }
     }
   }
   for (const s of all) {
@@ -869,12 +889,23 @@ const CELLS = [
   { name: 'code of a build that is a test or not', rule: 'tokio', files: lib(`${USE}#[cfg(any(test, windows))]\nfn f(t: Instant, d: Duration) { g(t - d); }\n`) },
   { name: 'code after a test module', rule: 'tokio', files: lib(`${USE}#[cfg(test)]\nmod tests { fn g() {} }\nfn f(t: Instant, d: Duration) { g(t - d); }\n`) },
 
+  // std's Instant, the forms clippy does not read.
+  { name: "std's t -= d", rule: 'std', files: lib('use std::time::Instant;\nfn f(mut t: Instant, d: Duration) { t -= d; }\n') },
+  { name: "std's t -= d, of a let", rule: 'std', files: lib('use std::time::{Duration, Instant};\nfn f() {\n    let mut t = Instant::now();\n    t -= Duration::from_secs(120);\n}\n') },
+  { name: "std's t -= d, of a field", rule: 'std', files: lib('pub struct S { due: std::time::Instant }\nimpl S { fn f(&mut self, d: Duration) { self.due -= d; } }\n') },
+  { name: "std's t -= d, out of tokio's", rule: 'std', files: lib(`${USE}fn f(at: Instant, d: Duration) { let mut t = at.into_std(); t -= d; }\n`) },
+  { name: "std's t.sub_assign(d)", rule: 'std', files: lib('use std::time::Instant;\nfn f(mut t: Instant, d: Duration) { t.sub_assign(d); }\n') },
+
   // tokio's Instant, sound.
   { name: 'checked_sub', files: lib(`${USE}fn f(d: Duration) { let a = Instant::now().checked_sub(d); }\n`) },
   { name: 'Instant - Instant', files: lib(`${USE}fn f(due: Instant) { let now = Instant::now(); let left = due - now; g(due - Instant::now()); g(left - D); }\n`) },
   { name: 'Instant + Duration', files: lib(`${USE}fn f(d: Duration) { let a = Instant::now() + d; }\n`) },
   { name: 'a number of the same name in another function', files: lib(`${USE}fn f(at: Instant) { g(at); }\nfn h(at: u64) -> u64 { at - 1 }\n`) },
   { name: "std's Instant, which clippy reads", files: lib('use std::time::Instant;\nfn f(d: Duration) { let a = Instant::now() - d; }\n') },
+  { name: "std's t - d in a let, which clippy reads", files: lib('use std::time::Instant;\nfn f(mut t: Instant, d: Duration) { let a = t - d; t = a; }\n') },
+  { name: 'Duration -= Duration', files: lib('use std::time::{Duration, Instant};\nfn f(t: Instant, mut left: Duration) { left -= t.elapsed(); }\n') },
+  { name: "std's t += d", files: lib('use std::time::Instant;\nfn f(mut t: Instant, d: Duration) { t += d; }\n') },
+  { name: "std's t -= d in a test module", files: lib('use std::time::Instant;\n#[cfg(test)]\nmod tests { use super::*; fn f(mut t: Instant, d: Duration) { t -= d; } }\n') },
   { name: 'a comment and a string', files: lib(`${USE}// Instant::now() - d\nfn f() { g("Instant::now() - d"); }\n`) },
   { name: 'a negative number and an arrow', files: lib(`${USE}fn f(at: Instant) -> i64 { g(at, -1) }\n`) },
   { name: 'a test module', files: lib(`${USE}#[cfg(test)]\nmod tests { fn f(d: Duration) { let a = Instant::now() - d; } }\n`) },
@@ -919,7 +950,7 @@ function main(argv) {
   const { faults, seen } = audit(root);
   for (const f of faults) console.log(f);
   console.log(
-    `instant-lint-audit: ${seen.manifests} manifests, ${seen.files} shipped sources, ${seen.naming} of them holding a tokio Instant; ` +
+    `instant-lint-audit: ${seen.manifests} manifests, ${seen.files} shipped sources, ${seen.naming.tokio} of them holding a tokio Instant and ${seen.naming.std} std's; ` +
       `${faults.length} fault${faults.length === 1 ? '' : 's'}`
   );
   // Nothing read is no pass.
