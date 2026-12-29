@@ -5584,6 +5584,9 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod frame_share_cells;
+
 /// FR-130 P1 — what each FFmpeg encoder on this host writes about colour, read
 /// from its own output.
 #[cfg(test)]
