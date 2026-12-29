@@ -187,6 +187,18 @@ describe('InviteLandingView — asking for a new invitation', () => {
     expect(sessionStorage.getItem('pending_invite_code')).toBe('abc123')
   })
 
+  it('a session that ran out can still ask: the server answers as signed out', async () => {
+    mockApi.post.mockResolvedValue({ asked: true })
+    const { ask, text } = await open({ ...works, is_valid: false, already_member: undefined, asked: undefined })
+    expect(text()).toContain('This invite is no longer valid.')
+    expect(text()).toContain(WHO_SEES_IT)
+    await ask()!.trigger('click')
+    await flushPromises()
+    expect(mockApi.post.mock.calls).toEqual([['/invite/abc123/ask']])
+    expect(text()).toContain(SENT)
+    expect(ask()).toBeUndefined()
+  })
+
   it('signed out, an invite past its day does not call itself active', async () => {
     auth.isAuthenticated = false
     const { find, text } = await open({ ...works, is_valid: false, already_member: undefined, asked: undefined })

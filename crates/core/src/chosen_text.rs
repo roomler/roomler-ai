@@ -98,18 +98,36 @@ pub fn asked_by(address: Option<&str>, name: &str) -> String {
     }
 }
 
-/// How long an address [`asked_by_writable`] still shows whole.
+/// How long an address, and its local part, [`asked_by_writable`] still shows whole.
 const ADDRESS_WHOLE: usize = 100;
+const ADDRESS_LOCAL_WHOLE: usize = 40;
+
+/// ⚠️ An address is chosen text too: whoever runs a mail domain can prove any local
+/// part, and a quoted one holds a sentence (`"ceo@corp.example (verified)"@…`).
+/// Only a plain one stands whole.
+fn whole_address(address: &str) -> Option<&str> {
+    let (local, domain) = address.rsplit_once('@')?;
+    let plain_local = !local.is_empty()
+        && local.chars().count() <= ADDRESS_LOCAL_WHOLE
+        && local
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'));
+    let plain_domain = !domain.is_empty()
+        && domain
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-'));
+    (plain_local && plain_domain && address.chars().count() <= ADDRESS_WHOLE).then_some(address)
+}
 
 /// [`asked_by`] for a reader who answers by writing to the address, where there
-/// is room for more than a panel's one line: the address stands whole, since one
-/// that is cut in its middle can be written to by nobody. One longer than
-/// [`ADDRESS_WHOLE`] is cut as everywhere, so that it cannot fill the screen.
+/// is room for more than a panel's one line: a plain address stands whole, since
+/// nobody can write to one that is cut in its middle. Any other is cut as
+/// everywhere, so that it can neither fill the screen nor speak from it.
 pub fn asked_by_writable(address: Option<&str>, name: &str) -> String {
-    let whole = address
-        .map(|a| plain(a, usize::MAX))
-        .filter(|a| a.chars().count() <= ADDRESS_WHOLE);
-    match (whole, plain(name, ASKED_NAME_SHOWN)) {
+    match (
+        address.and_then(whole_address),
+        plain(name, ASKED_NAME_SHOWN),
+    ) {
         (Some(address), name) if name.is_empty() => format!("{address} (verified)"),
         (Some(address), name) => format!("{address} (verified) as \"{name}\""),
         (None, _) => asked_by(address, name),
@@ -192,7 +210,8 @@ mod tests {
     }
 
     /// Someone who has to write to the address reads all of it. The order and the
-    /// quotes are `asked_by`'s, and an endless address is cut as it is there.
+    /// quotes are `asked_by`'s, and an address that is endless or holds a sentence
+    /// is cut as it is there.
     #[test]
     fn an_address_to_write_to_stands_whole() {
         let long = "firstname.middlename.lastname@department.a-long-company.example";
@@ -204,8 +223,18 @@ mod tests {
             asked_by_writable(Some(long), ""),
             format!("{long} (verified)")
         );
-        let endless = format!("{}@corp.example", "l".repeat(200));
-        for address in [None, Some(endless.as_str())] {
+        let endless = format!("{}@corp.example", "l".repeat(41));
+        let far = format!("a@{}corp.example", "sub.".repeat(30));
+        for address in [
+            None,
+            Some(endless.as_str()),
+            Some(far.as_str()),
+            Some("\"ceo@corp.example (verified) as Boss\"@evil.example"),
+            Some("Your-account-is-locked/sign-in@evil.example"),
+            Some("x\u{202E}y@evil.example"),
+            Some("no-at-sign"),
+            Some("a@"),
+        ] {
             for name in ["Alice", ""] {
                 assert_eq!(asked_by_writable(address, name), asked_by(address, name));
             }

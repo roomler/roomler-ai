@@ -369,6 +369,71 @@ async fn at_most_twenty_people_ask_for_one_invite_in_a_day() {
     assert_eq!(askers(&app, &code).await.len(), 20);
 }
 
+/// Old links are never deleted, so one person can hold many of an org's. They ask
+/// about five of them within 24 hours: the next is refused and nobody is told. A
+/// second try at one of the five is answered as before, and neither another
+/// person nor another org is held to their count.
+#[tokio::test]
+async fn one_person_asks_about_five_links_of_an_org_in_a_day() {
+    let app = TestApp::spawn().await;
+    let org = app.seed_tenant("iask-links").await;
+    let elsewhere = app.seed_tenant("iask-links2").await;
+    let asker = person(&app, "links-asker", "Alice").await;
+    let mut codes = Vec::new();
+    for _ in 0..6 {
+        codes.push(expired_invite(&app, &org).await);
+    }
+    for code in &codes[..5] {
+        ask_ok(&app, code, &asker).await;
+    }
+    let (status, body) = ask(&app, &codes[5], &asker).await;
+    assert_eq!(status, 429, "the sixth link: {body}");
+    assert_eq!(body["error"], json!("rate_limited"));
+    assert!(askers(&app, &codes[5]).await.is_empty());
+    ask_ok(&app, &codes[0], &asker).await;
+    assert_eq!(told(&app, &org.admin.id).await.len(), 5);
+
+    ask_ok(&app, &codes[5], &person(&app, "links-other", "Bob").await).await;
+    let there = expired_invite(&app, &elsewhere).await;
+    ask_ok(&app, &there, &asker).await;
+    assert_eq!(told(&app, &elsewhere.admin.id).await.len(), 1);
+
+    // A day later the sixth is asked about, too.
+    let yesterday = DateTime::from_millis(DateTime::now().timestamp_millis() - 25 * HOUR_MS);
+    for code in &codes[..5] {
+        let old = doc! { "user_id": oid(&asker.id), "at": yesterday };
+        set_invite(&app, code, doc! { "asks": [old] }).await;
+    }
+    ask_ok(&app, &codes[5], &asker).await;
+}
+
+/// "Sent" is not said over a request nobody heard of, and the person may try
+/// again at once.
+#[tokio::test]
+async fn a_request_that_reached_nobody_is_not_called_sent() {
+    let app = TestApp::spawn().await;
+    let org = app.seed_tenant("iask-nobody").await;
+    let code = expired_invite(&app, &org).await;
+    let asker = person(&app, "nobody-asker", "Alice").await;
+
+    let members = app.db.collection::<Document>("tenant_members");
+    let of_org = doc! { "tenant_id": oid(&org.tenant_id) };
+    let boss = members
+        .find_one(doc! { "tenant_id": oid(&org.tenant_id), "user_id": oid(&org.admin.id) })
+        .await
+        .unwrap()
+        .unwrap();
+    members.delete_many(of_org).await.unwrap();
+    let (status, body) = ask(&app, &code, &asker).await;
+    assert_eq!(status, 500, "{body}");
+    assert!(askers(&app, &code).await.is_empty());
+    assert_eq!(info(&app, &code, &asker).await["asked"], json!(false));
+
+    members.insert_one(boss).await.unwrap();
+    ask_ok(&app, &code, &asker).await;
+    assert_eq!(told(&app, &org.admin.id).await.len(), 1);
+}
+
 /// A sender who left is not told, and neither is a member who may not invite.
 /// Everyone who may is. The sender can open their own link and ask, too: they
 /// are not told about themselves.

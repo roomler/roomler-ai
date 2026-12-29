@@ -419,8 +419,9 @@ pub async fn accept_invite(
 /// is told, and decides.
 ///
 /// ⚠️ Anyone with an account and the link can call it, so it is held to one
-/// notification a person and to `ASKS_MAX` people, an invite and a day. A second
-/// request answers as the first did and tells nobody.
+/// notification a person and to `ASKS_MAX` people, an invite and a day, and to
+/// `ASKS_PER_PERSON` invites of the org a person and a day. A second request
+/// answers as the first did and tells nobody.
 pub async fn ask_for_invite(
     State(state): State<Core>,
     auth: AuthUser,
@@ -455,16 +456,27 @@ pub async fn ask_for_invite(
     // A task of its own: a person who closes the page the moment they asked
     // drops this handler, and the record would stand with nobody told.
     let outcome = tokio::spawn(async move {
-        let outcome = state.invites.record_ask(invite_id, auth.user_id).await?;
+        let outcome = state
+            .invites
+            .record_ask(params.tenant_id, invite_id, auth.user_id)
+            .await?;
         if outcome == AskOutcome::Recorded {
-            notify_users(&state, &params, &people, PushTo::Offline).await;
+            let told = notify_users(&state, &params, &people, PushTo::Offline).await;
             tracing::info!(
                 invite = %invite_id,
                 people = people.len(),
+                told,
                 "invite: a new one was asked for"
             );
+            // "Sent" must not stand for a day over a request nobody heard of.
+            if told == 0 {
+                state.invites.forget_ask(invite_id, auth.user_id).await?;
+                return Err(ApiError::Internal(
+                    "the request for a new invitation reached nobody".to_string(),
+                ));
+            }
         }
-        Ok::<_, DaoError>(outcome)
+        Ok::<_, ApiError>(outcome)
     })
     .await
     .map_err(|e| ApiError::Internal(format!("the request for a new invitation: {e}")))??;
@@ -477,8 +489,7 @@ pub async fn ask_for_invite(
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({
                 "error": "rate_limited",
-                "message": "Too many people asked for a new invitation with this link today. \
-                            Try again tomorrow",
+                "message": "Too many new invitations were asked for today. Try again tomorrow",
             })),
         )
             .into_response(),

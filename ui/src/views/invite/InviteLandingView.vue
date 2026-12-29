@@ -40,7 +40,7 @@
             <!-- Only a new invitation helps: ask for one (#5442) -->
             <template v-if="needsNew">
               <v-alert v-if="!info.is_valid" type="warning" variant="tonal" class="mb-4">
-                This invite is no longer valid ({{ info.ask_again }}).
+                This invite is no longer valid{{ info.ask_again ? ` (${info.ask_again})` : '' }}.
               </v-alert>
               <v-alert v-else type="warning" variant="tonal" class="mb-4">
                 {{ acceptError ?? 'This invite can no longer be accepted.' }}
@@ -157,8 +157,16 @@ const asking = ref(false)
 const askError = ref<string | null>(null)
 
 /** The server's word, never the sentence of a refusal. An older server sends
- *  none, and the page offers what it always did. */
-const needsNew = computed(() => !!info.value?.ask_again && !info.value.already_member)
+ *  none, and the page offers what it always did.
+ *
+ *  A session that ran out is answered as signed out, without `already_member`,
+ *  which every server sends to a person it knows. Asking renews the session or
+ *  leads to the sign-in page and back, so an invite that is over offers it. */
+const needsNew = computed(() => {
+  const i = info.value
+  if (!i || i.already_member) return false
+  return !!i.ask_again || (auth.isAuthenticated && !i.is_valid && i.already_member === undefined)
+})
 
 const tenantRoute = computed(() => {
   // Route by tenant_id (the server now sends it); older servers without
