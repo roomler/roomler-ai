@@ -4061,3 +4061,29 @@ jobs:
         run: node scripts/instant-lint-audit.cjs --selftest
       - name: Every member has the lint, and no tokio Instant is back-dated
         run: node scripts/instant-lint-audit.cjs
+
+  uninstall-in-session:
+    # #5457 — `install.sh --uninstall`, started inside a session of the daemon that
+    # it stops first, goes on outside of it or refuses before it has stopped
+    # anything. The real script against a stand-in for the daemon: a systemd unit, a
+    # launchd job, and a container that has neither.
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: Uninstall from inside a session (${{ matrix.os }})
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run every case under this system's service manager
+        run: bash scripts/uninstall-in-session-check.sh
+      - name: Run them in a container with no service manager
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: docker run --rm -v "$PWD:/w:ro" debian:12 bash /w/scripts/uninstall-in-session-check.sh
