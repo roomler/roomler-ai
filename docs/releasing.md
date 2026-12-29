@@ -89,6 +89,8 @@ a release needs (`FULL_CHECK`, `MACHINE_CHECK` and `CANNOT_STOP_AN_UPDATE` in th
   repository. It prints the `evidence` line.
 - **`update-machine`** has no command there yet. It is done by hand on a per-machine guest, and its evidence
   is written by whoever did it.
+- **What a check speaks for:** the commit and its packaging, not the published bytes. The tag builds and signs the
+  same commit once more, so the published files have other sums than the rehearsal's. `verify` reads those.
 - **What a Windows guest cannot show:** the Linux and macOS packaging, the Mac's supervisor, and the wizard
   itself with the `install.sh` that it carries. The field row of the pull request stands for those, on the
   system that it changes.
