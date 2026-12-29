@@ -707,6 +707,26 @@ impl PeerConnectionInternal {
             return;
         }
 
+        eprintln!("{} {ice_role} ({dtls_role}) ice started", crate::dtls_transport::t5450_ms());
+        {
+            let ice = Arc::clone(&self.ice_transport);
+            let dtls = Arc::clone(&self.dtls_transport);
+            tokio::spawn(async move {
+                for s in [5u64, 10, 15, 30, 60] {
+                    tokio::time::sleep(std::time::Duration::from_secs(s)).await;
+                    if dtls.state().to_string() != "connecting" {
+                        return;
+                    }
+                    eprintln!(
+                        "{} {ice_role} STILL: ice {}, dtls {}, pair {:?}",
+                        crate::dtls_transport::t5450_ms(),
+                        ice.state(),
+                        dtls.state(),
+                        ice.get_selected_candidate_pair().await.map(|p| p.to_string())
+                    );
+                }
+            });
+        }
         // Start the dtls_transport transport
         let result = self
             .dtls_transport
@@ -726,6 +746,7 @@ impl PeerConnectionInternal {
             self.dtls_transport.state(),
         )
         .await;
+        eprintln!("{} {ice_role} dtls over: {result:?}", crate::dtls_transport::t5450_ms());
         if let Err(err) = result {
             log::warn!("Failed to start manager dtls: {}", err);
         }

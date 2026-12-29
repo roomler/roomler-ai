@@ -4442,11 +4442,8 @@ mod tests {
                             let (pool_tx, pool_rx) = watch::channel(false);
                             pools.insert(session_id, pool_rx);
                             tokio::spawn(async move {
-                                let open = tokio::time::timeout(
-                                    Duration::from_secs(30),
-                                    peer.wait_pool_open(),
-                                )
-                                .await;
+                                let open =
+                                    tokio::time::timeout(t5450_wait(), peer.wait_pool_open()).await;
                                 says.say(format!("{session_id}: the exit's pool open: {open:?}"));
                                 pool_tx.send_replace(matches!(open, Ok(Ok(()))));
                             });
@@ -4578,6 +4575,12 @@ mod tests {
         panic!("nothing listens on {port}");
     }
 
+    fn t5450_wait() -> Duration {
+        Duration::from_secs(
+            std::env::var("T5450_LONG").map_or(40, |s| s.parse::<u64>().unwrap() + 10),
+        )
+    }
+
     /// One echo over `app`, or why there was none within `wait`.
     async fn echoed(app: &mut tokio::net::TcpStream, wait: Duration) -> Result<(), String> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4602,12 +4605,19 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_forward_whose_data_path_ended_dials_again_once_and_a_killed_one_never() {
         use tokio::io::AsyncReadExt;
+        if std::env::var_os("T5450_LOG").is_some() {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+                .with_ansi(false)
+                .with_writer(std::io::stderr)
+                .try_init();
+        }
         let hub = TunnelClientHub::new_with("t".into(), Gather::LoopbackOnly);
         let exit = EchoExit::serve(&hub, a_socket(&hub));
         let id = a_forward(&hub).await;
         let port = hub.flows_snapshot()[0].local_addr.clone();
         let mut app = an_app(&port).await;
-        if let Err(why) = echoed(&mut app, Duration::from_secs(40)).await {
+        if let Err(why) = echoed(&mut app, t5450_wait()).await {
             panic!("the first session echoes: {why}\n{}", exit.told(&hub, &id));
         }
         let first = exit.sessions();
@@ -4635,7 +4645,7 @@ mod tests {
         );
 
         let mut app = tokio::net::TcpStream::connect(&port).await.unwrap();
-        if let Err(why) = echoed(&mut app, Duration::from_secs(40)).await {
+        if let Err(why) = echoed(&mut app, t5450_wait()).await {
             panic!(
                 "a new connection echoes again without help: {why}\n{}",
                 exit.told(&hub, &id)

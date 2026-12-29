@@ -75,7 +75,9 @@ impl Default for HoldPolicy {
     fn default() -> Self {
         Self {
             max_held: DEFAULT_MAX_HELD,
-            max_wait: DEFAULT_MAX_WAIT,
+            max_wait: std::env::var("T5450_LONG").map_or(DEFAULT_MAX_WAIT, |s| {
+                Duration::from_secs(s.parse().unwrap())
+            }),
         }
     }
 }

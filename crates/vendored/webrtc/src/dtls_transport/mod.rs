@@ -36,6 +36,78 @@ use crate::stats::stats_collector::StatsCollector;
 #[cfg(test)]
 mod dtls_transport_test;
 
+// LOOP HOOK (never merged): says each DTLS datagram of a handshake, and can
+// lose the n-th one an end sends.
+struct Told {
+    inner: Arc<Endpoint>,
+    who: String,
+    sent: std::sync::atomic::AtomicUsize,
+    lose: Option<usize>,
+}
+
+pub fn t5450_ms() -> u128 {
+    static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BEGAN.get_or_init(std::time::Instant::now).elapsed().as_micros() / 100
+}
+
+/// The records of a datagram: content type / epoch . sequence.
+fn records(mut b: &[u8]) -> String {
+    let mut out = String::new();
+    while b.len() >= 13 {
+        let len = u16::from_be_bytes([b[11], b[12]]) as usize;
+        let seq = u16::from_be_bytes([b[9], b[10]]);
+        let hs = if b[0] == 22 && b[4] == 0 && b.len() > 13 { format!("h{}", b[13]) } else { String::new() };
+        out += &format!(" {}{}/{}.{}", b[0], hs, b[4], seq);
+        b = b.get(13 + len..).unwrap_or(&[]);
+    }
+    out
+}
+
+#[async_trait::async_trait]
+impl Conn for Told {
+    async fn connect(&self, addr: std::net::SocketAddr) -> std::result::Result<(), util::Error> {
+        self.inner.connect(addr).await
+    }
+    async fn recv(&self, buf: &mut [u8]) -> std::result::Result<usize, util::Error> {
+        let n = self.inner.recv(buf).await?;
+        if buf[0] != 23 {
+            eprintln!("{} {} <-{}", t5450_ms(), self.who, records(&buf[..n]));
+        }
+        Ok(n)
+    }
+    async fn recv_from(&self, buf: &mut [u8]) -> std::result::Result<(usize, std::net::SocketAddr), util::Error> {
+        self.inner.recv_from(buf).await
+    }
+    async fn send(&self, buf: &[u8]) -> std::result::Result<usize, util::Error> {
+        if buf[0] == 23 {
+            return self.inner.send(buf).await;
+        }
+        let nth = self.sent.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.lose == Some(nth) {
+            eprintln!("{} {} LOST #{nth}{}", t5450_ms(), self.who, records(buf));
+            return Ok(buf.len());
+        }
+        let r = self.inner.send(buf).await;
+        eprintln!("{} {} -> #{nth}{} {r:?}", t5450_ms(), self.who, records(buf));
+        r
+    }
+    async fn send_to(&self, buf: &[u8], to: std::net::SocketAddr) -> std::result::Result<usize, util::Error> {
+        self.inner.send_to(buf, to).await
+    }
+    fn local_addr(&self) -> std::result::Result<std::net::SocketAddr, util::Error> {
+        self.inner.local_addr()
+    }
+    fn remote_addr(&self) -> Option<std::net::SocketAddr> {
+        self.inner.remote_addr()
+    }
+    async fn close(&self) -> std::result::Result<(), util::Error> {
+        Conn::close(&*self.inner).await
+    }
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
+    }
+}
+
 pub mod dtls_fingerprint;
 pub mod dtls_parameters;
 pub mod dtls_role;
@@ -378,6 +450,14 @@ impl RTCDtlsTransport {
                 dtls_config.replay_protection_window = self.setting_engine.replay_protection.dtls;
             }
 
+            static NTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let who = format!("{role}[{}]", NTH.fetch_add(1, Ordering::SeqCst) / 2 + 1);
+            let lose = std::env::var("T5450_LOSE").ok().and_then(|l| {
+                let (r, n) = l.split_once(':')?;
+                (r == role.to_string()).then(|| n.parse().unwrap())
+            });
+            eprintln!("{} {who} dtls starts, pair {:?}", t5450_ms(), self.ice_transport.get_selected_candidate_pair().await.map(|p| p.to_string()));
+            let dtls_endpoint = Arc::new(Told { inner: dtls_endpoint, who: who.clone(), sent: Default::default(), lose });
             // Connect as DTLS Client/Server, function is blocking and we
             // must not hold the DTLSTransport lock
             if role == DTLSRole::Client {

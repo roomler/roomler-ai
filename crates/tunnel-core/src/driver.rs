@@ -1293,7 +1293,10 @@ async fn establish_webrtc(
     });
 
     // ────────────── Wait for pool open ─────────────────────────────
-    tokio::time::timeout(PEER_READY_TIMEOUT, peer_for_dispatch.wait_pool_open())
+    let ready = std::env::var("T5450_LONG").map_or(PEER_READY_TIMEOUT, |s| {
+        Duration::from_secs(s.parse().unwrap())
+    });
+    tokio::time::timeout(ready, peer_for_dispatch.wait_pool_open())
         .await
         .context("waiting for DC pool to open")?
         .context("DC pool open failed")?;
