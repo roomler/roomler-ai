@@ -867,6 +867,15 @@ folder for two accounts. Each reads the files, the `PATH` and what `roomler` sta
 update has to leave the rest of `PATH` and the value's type as they were. The unit tests of
 `agents/roomlerd/src/old_folder.rs` hold the cases a runner cannot make.
 
+Two of the cells have an update fail at its last step over 0.4.261 while its own task runs the daemon: in a chosen
+folder, and in the default one, the control. Nothing in the cell starts a daemon after the update. One of the old
+version has to be back within 150 s of the stop and be the only one 20 s later, and the update after it takes the
+start task away. 150 s holds the first start, 60 s after the stop, and not the second one, after 180 s. The last cell
+does the same as an account that is no administrator. Windows runs a task like these only while its account is signed
+in, and on a runner that account never is: the cell reads that the account's own task is as it was, and the start task
+that the failed update leaves beside it. A daemon that is back, and no window on the screen, take a computer with that
+person signed in.
+
 Four more folders stand in `PATH` during one of these updates, and all have to stay whole: with this build's own
 `roomlerd.exe`, which has no signature, with the old one after a byte of it was changed, with another publisher's
 program by that name, and with ours of 0.4.262. One more update has the step ahead of the task's registration, and

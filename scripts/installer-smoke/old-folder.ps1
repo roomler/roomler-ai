@@ -448,14 +448,23 @@ function Wait-Run([int]$seconds, $but) {
     Start-Sleep -Seconds 1
   } while ($clock.Elapsed.TotalSeconds -lt $seconds)
 }
-# What an update leaves to start the old version in $f: a task of that account's own, with
-# no more rights than the account has at a sign-in, that asks for nothing but the start of
-# the account's own task.
+# The account's own task after an update that failed: it runs the old version in $f. Where the
+# rollback could not register it again, it has to be as it was.
+function Test-OwnTask([string]$label, [string]$of, [string]$was) {
+  $is = Export-ScheduledTask -TaskName "Roomler-$of" -ErrorAction SilentlyContinue
+  $runs = if ($is) { ([xml]$is).Task.Actions.Exec.Command }
+  Write-Host "${label}: the account's own task $(if (-not $is) { 'is gone' } elseif ($is -eq $was) { 'is as it was' } else { 'was registered again' }), and runs '$runs'"
+  if ($runs -ne "$f\roomlerdw.exe") { Add-Wrong "${label}: the account's own task runs '$runs', want $f\roomlerdw.exe" }
+  if ($f -ne $own -and $is -ne $was) { Add-Wrong "${label}: the account's own task was changed" }
+}
+# Beside it, the start that an update leaves for the old version in $f: a second task of that
+# account's own, with no more rights than the account has at a sign-in, that asks for nothing
+# but the start of the first one. A release without it leaves none.
 function Test-StartTask([string]$label, [string]$of, [switch]$None) {
   $task = Get-ScheduledTask -TaskName "Roomler start-$of" -ErrorAction SilentlyContinue
   if (-not $task) {
     Write-Host "${label}: no start task"
-    if (-not $None) { Add-Wrong "${label}: no task is there that starts the daemon of the old version" }
+    if (-not $None) { Add-Wrong "${label}: the update left no start of the old version, the task 'Roomler start-<SID>'" }
     return
   }
   $is = ([xml](Export-ScheduledTask -TaskName $task.TaskName)).Task
@@ -494,7 +503,7 @@ foreach ($f in "$base\3b\Roomler", $own) {
   } else { Add-Wrong "${label}: 150 s after the update stopped the old version's daemon, none runs" }
   if ((Get-PackageSums $f) -ne $before) { Add-Wrong "${label}: the old version is not whole: $(Get-Files $f)" }
   if ((Get-UserPath) -ne $path) { Add-Wrong "${label}: PATH was changed: $(Get-OurEntries)" }
-  if ($chosen -and (Export-ScheduledTask -TaskName "Roomler-$sid") -ne $definition) { Add-Wrong "${label}: the old version's own task was changed" }
+  Test-OwnTask "$label-fails" $sid $definition
   Test-StartTask "$label-fails" $sid -None:(-not $chosen)
   # The next update goes through, and takes the start with it.
   Update "$label-update" $new
@@ -737,10 +746,12 @@ try {
   $null = Invoke-As $two 'old-7-daemon' "$writeConfig`nStart-Process '$f\roomlerdw.exe' -ArgumentList 'run', '--supervisor', 'task' -WindowStyle Hidden`nStart-Sleep 30"
   if (@(Get-Runs $f).Count -ne 1) { throw "old-7-daemon: want one daemon out of $f, found $(@(Get-Runs $f).Count), so this cell proves nothing" }
   $before = Get-PackageSums $f
+  $definition = Export-ScheduledTask -TaskName "Roomler-$($two.Sid)"
   $r = Start-Theirs 'old-7-fails' '/i' $fails ''
   if ($r.Exit -ne 1603) { throw "CONTROL FAILED: the update that has to fail exited $($r.Exit)" }
   if (@(Get-Runs $f)) { throw 'old-7-fails: the update never stopped the old daemon, so this cell proves nothing' }
   if ((Get-PackageSums $f) -ne $before) { Add-Wrong "old-7-fails: the old version is not whole: $(Get-Files $f)" }
+  Test-OwnTask 'old-7-fails' $two.Sid $definition
   Test-StartTask 'old-7-fails' $two.Sid
   $r = Start-Theirs 'old-7-update' '/i' $next ''
   Test-Theirs 'old-7-update' $r "$own2\" "$own2\roomler.exe $says"
