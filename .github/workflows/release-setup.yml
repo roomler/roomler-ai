@@ -284,7 +284,7 @@ jobs:
       - name: Publish cargo seed (rehearsals only)
         # A tag run never publishes: it stays as fast as the seed lets it,
         # and the reseed rehearsal it dispatches publishes instead.
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         env:
@@ -292,7 +292,7 @@ jobs:
         with:
           shared-key: setup-linux
       - name: Publish apt seed (rehearsals only)
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/apt-seed-save
         env:
@@ -378,7 +378,7 @@ jobs:
             ${{ steps.tar.outputs.artifact }}.sha256
           retention-days: 30
       - name: Publish cargo seed (rehearsals only)
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         env:
@@ -386,7 +386,7 @@ jobs:
         with:
           shared-key: setup-linux-arm64
       - name: Publish apt seed (rehearsals only)
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/apt-seed-save
         env:
@@ -545,7 +545,7 @@ jobs:
             ${{ steps.tar.outputs.artifact }}.sha256
           retention-days: 30
       - name: Publish cargo seed (rehearsals only)
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         env:
@@ -682,7 +682,7 @@ jobs:
       - name: Publish cargo seed (rehearsals only)
         # After the signing step, and it builds nothing: it packs `target`
         # as it is (the signed EXE included), never relinks.
-        if: always() && github.ref_type != 'tag'
+        if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-'))
         continue-on-error: true
         uses: ./.github/actions/seed-cache-save
         env:
@@ -933,7 +933,7 @@ jobs:
   # ---------------------------------------------------------------------------
   # 7. Re-seed the cargo caches from master (FR-6 wave 26, #773)
   # ---------------------------------------------------------------------------
-  # A tag run never publishes its seeds (the build jobs' `ref_type != 'tag'`),
+  # A tag run never publishes its seeds (the build jobs' `if:`),
   # so after every published release this dispatches an artifacts-only
   # rehearsal on master that does, as release-agent.yml's `reseed` job does
   # for the agent: the next release restores today's dependencies instead of

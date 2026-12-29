@@ -17,8 +17,8 @@ run page rather than silently going cold. The program's full history, wave by wa
 
 | Lane | Store | Family per job | Who saves |
 |---|---|---|---|
-| `release-agent.yml`, 8 build jobs | `seed-cache` release assets | `seed-<shared-key>-<os>-<arch>`, e.g. `seed-agent-windows-vp9-444-Windows-X64` | non-tag runs: rehearsals, post-release reseeds, the Monday 03:17 UTC cron |
-| `release-setup.yml`, 4 build jobs | `seed-cache` release assets | `seed-setup-<platform>-…` | non-tag runs |
+| `release-agent.yml`, 8 build jobs | `seed-cache` release assets | `seed-<shared-key>-<os>-<arch>`, e.g. `seed-agent-windows-vp9-444-Windows-X64` | runs of `master` and of a `bump-*` branch: rehearsals, post-release reseeds, the Monday 03:17 UTC cron; never a test build of another branch |
+| `release-setup.yml`, 4 build jobs | `seed-cache` release assets | `seed-setup-<platform>-…` | runs of `master` and of a `bump-*` branch |
 | `integration-tests.yml`'s shards, `installer-smoke.yml`, every cargo cache in `ci.yml` (its Linux lanes since wave 34) | `seed-cache` release assets (`ci-<family>-…`, through `ci-seed-restore` / `ci-seed-save`) | one per lane; the two recorder lanes share one | master only |
 | `ci.yml`'s apt and bun sets | the Actions cache | one per package set | any run |
 | `release-agent.yml`'s apt set, shared by `build-linux` and `build-linux-companion` | the Actions cache (cache-apt-pkgs-action) | `release-linux-u2204-v1`, plus a hash of the versions the index names (§5) | any run of either job |
@@ -86,8 +86,8 @@ sequenceDiagram
 | Weekly cron / `seed-release-caches.yml` | yes | yes | rarely | as needed | yes |
 
 Rehearsals and reseeds share the concurrency group `agent-seed-rehearsal`, with
-`cancel-in-progress`: a newer one cancels an older one. A tag run gets a group of its own
-and is never cancelled (`.github/workflows/release-agent.yml:88-96`).
+`cancel-in-progress`: a newer one cancels an older one. A tag run, and a test build of any
+other branch, gets a group of its own, and a test build saves no seed (`.github/workflows/release-agent.yml:88-96`).
 
 The wizard's own reseed (`release-setup.yml`'s `reseed` job) dispatches only when it has
 something to add. When a green rehearsal exists at the tag's commit and all of the
