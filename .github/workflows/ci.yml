@@ -4019,3 +4019,19 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run every case
         run: bash scripts/signing/codesign-retry-test.sh
+
+  release-script:
+    # scripts/release.cjs cuts the agent releases. Its tests run it against a
+    # real git remote and a stand-in for GitHub: each gate holds once and
+    # refuses once. It takes seconds, so it runs on every pull request.
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: The release script holds each of its gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run every case
+        run: node scripts/release-test.cjs
