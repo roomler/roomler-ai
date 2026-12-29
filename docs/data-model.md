@@ -46,7 +46,7 @@ erDiagram
 | `call_sessions` | Call lifecycle rows (**730 d** TTL on `started_at` — the conference module's index set, not 90 d) |
 | `call_chat_messages` | In-call chat (no secondary indexes) |
 | `files` | Versioned uploads; uploader, room linkage |
-| `invites` | Shareable/email/batch invites; unique `code` |
+| `invites` | Shareable/email/batch invites; unique `code`. `asks` holds who asked for a new invitation in place of this one within the last 24 hours (`user_id`, `at`; at most 20, pruned by the write that adds one, #5442). No answer of the API carries it |
 | `custom_emojis` | Tenant emoji sets |
 | `notifications` | @mention & system notifications; `is_read`. ⚠️ A `notification_type` a build does not know reads as `other` — one new kind must not fail a user's whole list on an older pod mid-roll. Parked FR-90's stored `approval_request` rows read so too (`crates/db/src/models/notification.rs:42`) |
 | `push_subscriptions` | Web-push endpoints (VAPID) |

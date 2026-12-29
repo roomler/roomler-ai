@@ -325,6 +325,10 @@
       "methods": "POST"
     },
     {
+      "path": "/api/invite/{code}/ask",
+      "methods": "POST"
+    },
+    {
       "path": "/api/log/browser",
       "methods": "POST"
     },
