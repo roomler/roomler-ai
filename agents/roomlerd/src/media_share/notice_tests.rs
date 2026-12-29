@@ -1370,7 +1370,9 @@ async fn who_left_during_the_dialog_was_given_nothing() {
         device.sessions.remove(&gone);
     }
     device.lists(id, "stays");
-    assert!(device.wants_banner(), "who stayed sees the screen");
+    let rows = device.sessions.list();
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].nothing_yet, "who stayed was given the picture");
     drop((left, follower, owner));
 }
 
