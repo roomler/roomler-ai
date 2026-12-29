@@ -33,7 +33,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use portable_atomic::{AtomicU32, AtomicU64};
+use portable_atomic::{AtomicBool, AtomicU32, AtomicU64};
 
 /// An acknowledgement delay not taken yet, or none since the last take.
 const NONE: u64 = u64::MAX;
@@ -51,6 +51,13 @@ pub(crate) struct GaugeCounters {
     t3_expiries: AtomicU64,
     /// roomler (FR-148 P4b-1, D55).
     forward_tsns: AtomicU64,
+    /// roomler (#5424): whether loss recovery is on, stored once; then its
+    /// counts.
+    loss_recovery: AtomicBool,
+    lost_by_time: AtomicU64,
+    lost_again: AtomicU64,
+    probes: AtomicU64,
+    reported_twice: AtomicU64,
     /// Microseconds; [`NONE`] before the first.
     ack_delay_us: AtomicU64,
     /// Microseconds; [`NONE`] when none came since the reader's last take.
@@ -80,6 +87,11 @@ impl Default for GaugeCounters {
             fast_retransmits: AtomicU64::new(0),
             t3_expiries: AtomicU64::new(0),
             forward_tsns: AtomicU64::new(0),
+            loss_recovery: AtomicBool::new(false), // roomler (#5424)
+            lost_by_time: AtomicU64::new(0),
+            lost_again: AtomicU64::new(0),
+            probes: AtomicU64::new(0),
+            reported_twice: AtomicU64::new(0),
             ack_delay_us: AtomicU64::new(NONE),
             ack_delay_min_us: AtomicU64::new(NONE),
             ack_sample_min: AtomicU64::new(NONE), // roomler (FR-148 P3-3)
@@ -129,6 +141,29 @@ impl GaugeCounters {
     /// roomler (FR-148 P4b-1, D55): one FORWARD TSN packet sent.
     pub(crate) fn on_forward_tsn(&self) {
         self.forward_tsns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// roomler (#5424): this association recovers losses by time.
+    pub(crate) fn set_loss_recovery(&self, on: bool) {
+        self.loss_recovery.store(on, Ordering::Relaxed);
+    }
+
+    /// roomler (#5424): `lost` chunks found lost by time, `again` of them sent
+    /// more than once. They are fast retransmissions too.
+    pub(crate) fn on_lost_by_time(&self, lost: u64, again: u64) {
+        self.fast_retransmits.fetch_add(lost, Ordering::Relaxed);
+        self.lost_by_time.fetch_add(lost, Ordering::Relaxed);
+        self.lost_again.fetch_add(again, Ordering::Relaxed);
+    }
+
+    /// roomler (#5424): one probe.
+    pub(crate) fn on_probe(&self) {
+        self.probes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// roomler (#5424): `n` chunks the peer reports it received twice.
+    pub(crate) fn on_reported_twice(&self, n: u64) {
+        self.reported_twice.fetch_add(n, Ordering::Relaxed);
     }
 
     /// How long the newest chunk one SACK newly acknowledged, of those sent
@@ -182,6 +217,11 @@ impl GaugeCounters {
             fast_retransmits: self.fast_retransmits.load(Ordering::Relaxed),
             t3_expiries: self.t3_expiries.load(Ordering::Relaxed),
             forward_tsns: self.forward_tsns.load(Ordering::Relaxed),
+            loss_recovery: self.loss_recovery.load(Ordering::Relaxed), // roomler (#5424)
+            lost_by_time: self.lost_by_time.load(Ordering::Relaxed),
+            lost_again: self.lost_again.load(Ordering::Relaxed),
+            probes: self.probes.load(Ordering::Relaxed),
+            reported_twice: self.reported_twice.load(Ordering::Relaxed),
             ack_delay: us(self.ack_delay_us.load(Ordering::Relaxed)),
             ack_delay_min: us(min),
             ack_sample_min: unpack(sample), // roomler (FR-148 P3-3)
@@ -252,6 +292,18 @@ pub struct Gauges {
     /// roomler (FR-148 P4b-1, D55): FORWARD TSN packets sent since the
     /// association began.
     pub forward_tsns: u64,
+    /// roomler (#5424): whether the association recovers losses by time
+    /// (`Config::loss_recovery`). Off, the four counts below stay 0.
+    pub loss_recovery: bool,
+    /// roomler (#5424): chunks found lost by time since the association began;
+    /// `fast_retransmits` counts them too.
+    pub lost_by_time: u64,
+    /// roomler (#5424): those of them that had been sent more than once.
+    pub lost_again: u64,
+    /// roomler (#5424): probes sent.
+    pub probes: u64,
+    /// roomler (#5424): chunks the peer reported it received twice.
+    pub reported_twice: u64,
     /// The latest acknowledgement delay: from the send of the newest chunk a
     /// SACK newly acknowledged, among the chunks it acknowledged that were
     /// sent once (Karn), to that SACK. A browser's delayed acknowledgement is

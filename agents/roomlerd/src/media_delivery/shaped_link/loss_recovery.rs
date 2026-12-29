@@ -17,6 +17,9 @@
 //! and neither end's timers are as late as a busy host makes them.
 
 use super::*;
+use webrtc::sctp::stream::Stream;
+
+mod closed_loop;
 
 /// The path: wide beside the load, as the Wi-Fi link was.
 const BPS: u64 = 20_000_000;
@@ -29,6 +32,10 @@ const VIEWER_WINDOW: u32 = 5 * 1024 * 1024;
 /// What every association of the agent's sets (#5043).
 const PACKET: u32 = 1_188;
 const PIECE: usize = 16 * 1024;
+/// Each message's head: its frame's number and length, 8 B each.
+const HEAD: usize = 16;
+/// The load's key frame, and the least of one.
+const KEY: usize = 50_000;
 /// The gaps' lengths in the captures: 210 of one packet, 54 of two, ...
 const GAPS: [u64; 5] = [210, 54, 18, 8, 2];
 /// The longest a gap lasts: five packets at 25 a second. A gap counted in
@@ -147,12 +154,14 @@ struct Flown {
     sack: bool,
 }
 
+/// A packet that later ones overtake: its number, how many still, and it.
+type Overtaken = (u64, u8, Vec<u8>);
+
 /// An end of the link whose packets meet a [`Weather`] ahead of it.
 struct Air {
     link: Arc<ShapedConn>,
     sky: Option<StdMutex<Sky>>,
-    /// A packet that later ones overtake: its number, how many still, and it.
-    held: Arc<StdMutex<Option<(u64, u8, Vec<u8>)>>>,
+    held: Arc<StdMutex<Option<Overtaken>>>,
     log: Arc<StdMutex<Vec<Flown>>>,
 }
 
@@ -296,7 +305,7 @@ fn screen(seed: u64, secs: u64) -> Vec<Frame> {
         let u = unit(&mut s);
         let len = if at >= key {
             key += Duration::from_secs(20);
-            50_000
+            KEY
         } else if kind < 0.3 {
             between(&mut s, 60, 300)
         } else {
@@ -324,8 +333,10 @@ fn screen(seed: u64, secs: u64) -> Vec<Frame> {
 /// What one run showed.
 #[derive(Debug, Default, Clone)]
 struct Run {
-    /// Each frame's age at the viewer, ms, in the order written.
+    /// Each frame's age at the viewer, ms, in the order written, and the key
+    /// frames'.
     ages: Vec<f64>,
+    keys: Vec<f64>,
     /// Frames that never came.
     missing: usize,
     /// The spans in which the oldest frame owed was over [`FROZEN`], ms.
@@ -344,6 +355,44 @@ struct Run {
     sacks: u64,
     /// The congestion window, read every 20 ms.
     cwnd: Vec<u32>,
+    /// Chunks found lost by time, those of them sent before, probes, and the
+    /// chunks the viewer reported twice.
+    by_time: u64,
+    by_time_again: u64,
+    probes: u64,
+    twice: u64,
+}
+
+/// What a cell writes.
+enum Load {
+    /// Frames by the clock; with a bound, one is skipped while more than that
+    /// is buffered, as the pump skips.
+    Frames(Vec<Frame>, Option<usize>),
+    /// The same, with every frame but a key frame on a deadline stream, as
+    /// `video_deadline=on` sends it: unordered, never sent again (FR-148 D55).
+    Deadline(Vec<Frame>),
+    /// Messages of [`PIECE`] as fast as they leave, for this long.
+    Bulk(Duration),
+}
+
+/// Both ends of a cell's path, and what to read of them after a run.
+struct Path {
+    agent: Arc<dyn Conn + Send + Sync>,
+    viewer: Arc<dyn Conn + Send + Sync>,
+    sent: Box<dyn Fn() -> Vec<Flown> + Send>,
+    sacks: Box<dyn Fn() -> u64 + Send>,
+}
+
+impl Path {
+    fn air(a: Air, b: Air) -> Self {
+        let (up, down) = (Arc::clone(&a.log), Arc::clone(&b.log));
+        Self {
+            agent: Arc::new(a),
+            viewer: Arc::new(b),
+            sent: Box::new(move || up.lock().unwrap().clone()),
+            sacks: Box::new(move || down.lock().unwrap().iter().filter(|p| p.sack).count() as u64),
+        }
+    }
 }
 
 /// Of `log`'s chunks sent again: those whose every earlier copy was lost, and
@@ -377,27 +426,37 @@ async fn associate(
     a: Arc<dyn Conn + Send + Sync>,
     b: Arc<dyn Conn + Send + Sync>,
     came: Arc<StdMutex<Vec<Option<Instant>>>>,
+    on: bool,
 ) -> (Association, Arc<Association>) {
-    let config = |net_conn, window, name: &str| Config {
+    // The viewer's end reports a chunk that came twice, as a browser's does.
+    let whole: Arc<StdMutex<std::collections::HashMap<usize, usize>>> = Arc::default();
+    let config = |net_conn, window, loss_recovery, name: &str| Config {
         net_conn,
         max_receive_buffer_size: window,
         max_message_size: 0,
         max_packet_size: PACKET,
+        loss_recovery,
         name: name.to_owned(),
     };
-    let agent = tokio::spawn(Association::client(config(a, 0, "agent")));
-    let viewer = Association::server(config(b, VIEWER_WINDOW, "viewer")).await;
+    let agent = tokio::spawn(Association::client(config(a, 0, on, "agent")));
+    let viewer = Association::server(config(b, VIEWER_WINDOW, true, "viewer")).await;
     let (agent, viewer) = (agent.await.unwrap().unwrap(), Arc::new(viewer.unwrap()));
     let reader = Arc::clone(&viewer);
     tokio::spawn(async move {
         while let Some(stream) = reader.accept_stream().await {
-            let came = Arc::clone(&came);
+            let (came, whole) = (Arc::clone(&came), Arc::clone(&whole));
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65_536];
-                while let Ok(n @ 9..) = stream.read(&mut buf).await {
+                while let Ok(n @ HEAD..) = stream.read(&mut buf).await {
                     let i = u64::from_le_bytes(buf[..8].try_into().unwrap()) as usize;
-                    let last = buf[8] == 1;
-                    if last && n >= 9 {
+                    let len = u64::from_le_bytes(buf[8..HEAD].try_into().unwrap()) as usize;
+                    let got = {
+                        let mut whole = whole.lock().unwrap();
+                        let got = whole.entry(i).or_default();
+                        *got += n;
+                        *got
+                    };
+                    if got == len {
                         came.lock().unwrap()[i] = Some(link_now());
                     }
                 }
@@ -407,44 +466,93 @@ async fn associate(
     (agent, viewer)
 }
 
-/// `frames` over the link of `a` and `b`, the agent's end first.
-async fn drive(a: Air, b: Air, frames: &[Frame]) -> Run {
-    let (up, down) = (Arc::clone(&a.log), Arc::clone(&b.log));
+/// Writes the frame `i` of `len` bytes, in messages of [`PIECE`] at most and
+/// none shorter than its head. False when the stream is gone.
+async fn write_frame(stream: &Stream, i: usize, len: usize) -> bool {
+    let len = len.max(HEAD);
+    let mut left = len;
+    while left > 0 {
+        let n = left.min(PIECE);
+        let n = if left - n < HEAD { left } else { n };
+        left -= n;
+        let mut piece = vec![0x6b_u8; n];
+        piece[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        piece[8..HEAD].copy_from_slice(&(len as u64).to_le_bytes());
+        if stream.write(&Bytes::from(piece)).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// `load` over `path`, the association recovering by time where `on`.
+async fn drive(path: Path, load: Load, on: bool) -> Run {
+    let deadline = matches!(load, Load::Deadline(_));
+    let (frames, skip, bulk) = match load {
+        Load::Frames(frames, skip) => (frames, skip, None),
+        Load::Deadline(frames) => (frames, None, None),
+        // Room for 100 Mbit/s.
+        Load::Bulk(d) => {
+            let f = Frame { at: d, len: PIECE };
+            (vec![f; d.as_secs() as usize * 763], None, Some(d))
+        }
+    };
     let came = Arc::new(StdMutex::new(vec![None; frames.len()]));
-    let (agent, viewer) = associate(Arc::new(a), Arc::new(b), Arc::clone(&came)).await;
+    let (agent, viewer) = associate(path.agent, path.viewer, Arc::clone(&came), on).await;
     let stream = agent
         .open_stream(1, PayloadProtocolIdentifier::Binary)
         .await
         .unwrap();
+    let video = if deadline {
+        let video = agent
+            .open_stream(2, PayloadProtocolIdentifier::Binary)
+            .await
+            .unwrap();
+        video.set_reliability_params(true, ReliabilityType::Rexmit, 0);
+        assert!(agent.mark_deadline_stream(2).await);
+        video
+    } else {
+        Arc::clone(&stream)
+    };
     let gauges = agent.gauges();
     let start = link_now();
+    let written = Arc::new(StdMutex::new(vec![false; frames.len()]));
     let writer = {
-        let frames = frames.to_vec();
+        let (frames, written) = (frames.clone(), Arc::clone(&written));
         tokio::spawn(async move {
-            for (i, f) in (0_u64..).zip(frames) {
-                tokio::time::sleep_until(tokio::time::Instant::from_std(start + f.at)).await;
-                let mut left = f.len.max(16);
-                while left > 0 {
-                    let n = left.min(PIECE);
-                    // No piece shorter than its head.
-                    let n = if left - n < 16 { left } else { n };
-                    left -= n;
-                    let mut piece = vec![0x6b_u8; n];
-                    piece[..8].copy_from_slice(&i.to_le_bytes());
-                    piece[8] = u8::from(left == 0);
-                    if stream.write(&Bytes::from(piece)).await.is_err() {
+            for (i, f) in frames.into_iter().enumerate() {
+                if let Some(d) = bulk {
+                    while stream.buffered_amount() > 1024 * 1024 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    if link_now() >= start + d {
                         return;
                     }
+                } else {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(start + f.at)).await;
+                }
+                if skip.is_some_and(|s| stream.buffered_amount() > s) {
+                    continue;
+                }
+                written.lock().unwrap()[i] = true;
+                let on = if f.len < KEY { &video } else { &stream };
+                if !write_frame(on, i, f.len).await {
+                    return;
                 }
             }
         })
     };
     let mut cwnd = Vec::new();
     let end = start + frames.last().map_or(Duration::ZERO, |f| f.at);
-    let give_up = end + Duration::from_secs(60);
-    while link_now() < end
-        || (link_now() < give_up && came.lock().unwrap().iter().any(Option::is_none))
-    {
+    // What a deadline stream lost never comes.
+    let give_up = end + Duration::from_secs(if deadline { 5 } else { 60 });
+    let owed = || {
+        let (came, written) = (came.lock().unwrap(), written.lock().unwrap());
+        came.iter()
+            .zip(written.iter())
+            .any(|(c, w)| *w && c.is_none())
+    };
+    while link_now() < end || (bulk.is_none() && link_now() < give_up && owed()) {
         cwnd.push(gauges.peek().cwnd);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -453,7 +561,8 @@ async fn drive(a: Air, b: Air, frames: &[Frame]) -> Run {
     let _ = agent.close().await;
     let _ = viewer.close().await;
     let came = came.lock().unwrap().clone();
-    let up = up.lock().unwrap().clone();
+    let written = written.lock().unwrap().clone();
+    let up = (path.sent)();
     let (needed, unneeded) = again(&up);
     let mut run = Run {
         minutes: (end - start).as_secs_f64() / 60.0,
@@ -463,19 +572,29 @@ async fn drive(a: Air, b: Air, frames: &[Frame]) -> Run {
         lost: up.iter().filter(|p| p.lost && !p.data.is_empty()).count() as u64,
         needed,
         unneeded,
-        sacks: down.lock().unwrap().iter().filter(|p| p.sack).count() as u64,
+        sacks: (path.sacks)(),
         cwnd,
+        by_time: g.lost_by_time,
+        by_time_again: g.lost_again,
+        probes: g.probes,
+        twice: g.reported_twice,
         ..Run::default()
     };
     let mut open: Option<(Instant, Instant)> = None;
-    for (f, at) in frames.iter().zip(&came) {
+    for ((f, at), written) in frames.iter().zip(&came).zip(&written) {
         let Some(at) = *at else {
-            run.missing += 1;
+            run.missing += usize::from(*written && bulk.is_none());
             continue;
         };
         run.bytes += f.len as u64;
+        if bulk.is_some() {
+            continue;
+        }
         let age = at.saturating_duration_since(start + f.at);
         run.ages.push(age.as_secs_f64() * 1e3);
+        if f.len >= KEY {
+            run.keys.push(age.as_secs_f64() * 1e3);
+        }
         if age > FROZEN {
             let from = start + f.at + FROZEN;
             match open.as_mut() {
@@ -523,7 +642,7 @@ fn report(name: &str, runs: &[Run]) -> String {
     format!(
         "{name} | runs {} x {:.1} min | age p50 {:.0} p90 {:.0} ({a:.0}-{b:.0}) p99 {:.0} ({c:.0}-{d:.0}) max {:.0} ms | \
          freezes/min {:.1}, {:.1} s/min | T3/min {:.1} ({t:.1}-{u:.1}) | sent again needed {} unneeded {} \
-         (fast {}) | lost {:.1} % of {} | {:.0} kbit/s | cwnd p5 {:.0} p50 {:.0} | SACKs/s {:.0} | missing {}",
+         (fast {}, by time {} again {}, probes {}, twice {}) | cuts {} | lost {:.1} % of {} | {:.0} kbit/s | cwnd p5 {:.0} p50 {:.0} | SACKs/s {:.0} | missing {} | over 200 ms {}",
         runs.len(),
         runs[0].minutes,
         pct(&pool, 50.0),
@@ -536,6 +655,11 @@ fn report(name: &str, runs: &[Run]) -> String {
         sum(|r| r.needed),
         sum(|r| r.unneeded),
         sum(|r| r.fast),
+        sum(|r| r.by_time),
+        sum(|r| r.by_time_again),
+        sum(|r| r.probes),
+        sum(|r| r.twice),
+        sum(|r| r.cwnd.windows(2).filter(|w| w[1] < w[0]).count() as u64),
         sum(|r| r.lost) as f64 * 100.0 / sum(|r| r.packets).max(1) as f64,
         sum(|r| r.packets),
         sum(|r| r.bytes) as f64 * 8.0 / 60_000.0 / minutes,
@@ -543,22 +667,45 @@ fn report(name: &str, runs: &[Run]) -> String {
         pct(&cwnd, 50.0),
         sum(|r| r.sacks) as f64 / 60.0 / minutes,
         runs.iter().map(|r| r.missing).sum::<usize>(),
+        pool.iter().filter(|&&a| a > 200.0).count(),
     )
 }
 
 /// One run on the lossy direct path: the agent's packets under `weather`, the
 /// viewer's SACKs under `back`.
-async fn lossy_direct(weather: Weather, back: Option<Weather>, seed: u64, secs: u64) -> Run {
+async fn lossy_direct(
+    weather: Weather,
+    back: Option<Weather>,
+    seed: u64,
+    secs: u64,
+    on: bool,
+) -> Run {
+    let path = lossy_path(Some(weather), back, seed);
+    drive(path, Load::Frames(screen(seed, secs), None), on).await
+}
+
+fn lossy_path(weather: Option<Weather>, back: Option<Weather>, seed: u64) -> Path {
+    noisy_path(BPS, ONE_WAY, weather, back, seed)
+}
+
+/// A link of `bps` and `one_way` with [`JITTER`], under `weather` and `back`.
+fn noisy_path(
+    bps: u64,
+    one_way: Duration,
+    weather: Option<Weather>,
+    back: Option<Weather>,
+    seed: u64,
+) -> Path {
     let noise = Noise {
         seed,
         jitter: JITTER,
         stall: Duration::ZERO,
         stall_every: Duration::ZERO,
     };
-    let (a, b) = shaped_noisy(BPS, ONE_WAY, DEEP, noise);
-    let a = Air::new(a, Some(weather), seed);
+    let (a, b) = shaped_noisy(bps, one_way, DEEP, noise);
+    let a = Air::new(a, weather, seed);
     let b = Air::new(b, back, seed ^ 0xbacc);
-    drive(a, b, &screen(seed, secs)).await
+    Path::air(a, b)
 }
 
 /// #5424 — on a direct path of 14 ms that loses 5 to 8 % of its packets, a
@@ -566,6 +713,10 @@ async fn lossy_direct(weather: Weather, back: Option<Weather>, seed: u64, secs: 
 /// second, whether or not the acknowledgements are lost too.
 #[tokio::test(start_paused = true)]
 async fn a_loss_on_a_short_path_is_repaired_within_a_few_round_trips() {
+    repaired_in_time(true).await;
+}
+
+async fn repaired_in_time(on: bool) {
     let mut late = Vec::new();
     for (name, weather, back) in [
         ("clustered", Weather::CLUSTERED, None),
@@ -578,7 +729,7 @@ async fn a_loss_on_a_short_path_is_repaired_within_a_few_round_trips() {
     ] {
         let mut runs = Vec::new();
         for seed in 1..=5 {
-            runs.push(lossy_direct(weather, back, seed, 60).await);
+            runs.push(lossy_direct(weather, back, seed, 60, on).await);
         }
         let line = report(name, &runs);
         println!("#5424 {line}");
@@ -594,4 +745,343 @@ async fn a_loss_on_a_short_path_is_repaired_within_a_few_round_trips() {
         "a loss waited for the timer:\n{}",
         late.join("\n")
     );
+}
+
+/// The mesh relay's writer in front of its socket and a 2 Mbit/s link, as the
+/// `relay_writer` cells build it.
+fn relay_path(bound: Option<Duration>, fragments: bool) -> Path {
+    const RELAY_BPS: u64 = 2_000_000;
+    let (a, b) = shaped(RELAY_BPS, Duration::from_millis(30), DEEP);
+    let hop = 212_992 + RELAY_BPS / 8 * QUEUE_MS / 1000;
+    let writer = Arc::new(RelayWriter::new(a.with_hop(hop), bound, fragments));
+    let (packets, sacks) = (Arc::clone(&writer), Arc::clone(&writer));
+    Path {
+        agent: writer,
+        viewer: Arc::new(RelayReader::new(b)),
+        sent: Box::new(move || {
+            let packets = packets.counts().packets.lock().unwrap();
+            packets
+                .iter()
+                .map(|p| Flown {
+                    lost: p.lost(),
+                    data: p
+                        .data
+                        .iter()
+                        .map(|&(tsn, _)| DataChunk {
+                            tsn,
+                            stream: 0,
+                            ssn: 0,
+                            first: false,
+                            last: false,
+                            len: 0,
+                        })
+                        .collect(),
+                    sack: false,
+                })
+                .collect()
+        }),
+        sacks: Box::new(move || sacks.counts().sacks.load(Ordering::Relaxed)),
+    }
+}
+
+/// A path that holds every packet for `len` every `every` and loses none: a
+/// relay over TCP that waits out a retransmission of its own.
+fn holding_path(one_way: Duration, every: Duration, len: Duration) -> Path {
+    held_and_lossy(one_way, every, len, None, 0)
+}
+
+/// As [`holding_path`], and the agent's packets meet `weather` too.
+fn held_and_lossy(
+    one_way: Duration,
+    every: Duration,
+    len: Duration,
+    weather: Option<Weather>,
+    seed: u64,
+) -> Path {
+    let outages = Outages {
+        t0: link_now(),
+        every,
+        len,
+    };
+    let (a, b) = shaped_outaged(BPS, one_way, DEEP, outages);
+    Path::air(Air::new(a, weather, seed), Air::new(b, None, 0))
+}
+
+/// `cells`' runs of `secs` with the recovery off and on, pooled, printed.
+async fn off_and_on(
+    name: &str,
+    seeds: u64,
+    secs: u64,
+    cell: impl Fn(u64, u64) -> (Path, Load),
+) -> [Pool; 2] {
+    let mut pools = Vec::new();
+    for on in [false, true] {
+        let mut runs = Vec::new();
+        for seed in 1..=seeds {
+            let (path, load) = cell(seed, secs);
+            runs.push(drive(path, load, on).await);
+        }
+        println!("#5424 {}", report(&format!("{name}, on {on}"), &runs));
+        pools.push(Pool::of(&runs));
+    }
+    pools.try_into().unwrap_or_else(|_| panic!("two"))
+}
+
+/// Runs of one cell, added up.
+#[derive(Debug, Default)]
+struct Pool {
+    ages: Vec<f64>,
+    keys: Vec<f64>,
+    missing: usize,
+    t3: u64,
+    needed: u64,
+    unneeded: u64,
+    by_time: u64,
+    probes: u64,
+    /// Falls of the congestion window.
+    cuts: usize,
+    bytes: u64,
+}
+
+impl Pool {
+    fn of(runs: &[Run]) -> Self {
+        let mut p = Self::default();
+        for r in runs {
+            p.ages.extend(&r.ages);
+            p.keys.extend(&r.keys);
+            p.missing += r.missing;
+            p.t3 += r.t3;
+            p.needed += r.needed;
+            p.unneeded += r.unneeded;
+            p.by_time += r.by_time;
+            p.probes += r.probes;
+            p.cuts += r.cwnd.windows(2).filter(|w| w[1] < w[0]).count();
+            p.bytes += r.bytes;
+        }
+        p
+    }
+
+    fn age(&self, q: f64) -> f64 {
+        pct(&self.ages, q)
+    }
+}
+
+const fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+fn on_screen(path: Path, seed: u64, secs: u64) -> (Path, Load) {
+    (path, Load::Frames(screen(seed, secs), None))
+}
+
+fn in_bulk(path: Path, secs: u64) -> (Path, Load) {
+    (path, Load::Bulk(Duration::from_secs(secs)))
+}
+
+/// A share of the packets lost, one at a time for the most part, and none
+/// reordered.
+fn losing(share: f64) -> Weather {
+    Weather {
+        clean: share,
+        reorder: 0.0,
+        ..Weather::SPREAD
+    }
+}
+
+/// The kept negative control: with the recovery off, which is what
+/// `rc_media_legacy=sctp_recovery` gives, the same path freezes.
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "a loss waited for the timer")]
+async fn off_a_loss_on_a_short_path_waits_for_the_timer() {
+    repaired_in_time(false).await;
+}
+
+/// RFC 9260 §7.2.4: on a 300 ms path a copy of the first chunk out gives T3-rtx
+/// its whole wait again. Without that it expired before the copy's answer,
+/// about three times a minute, cut the window to a packet and sent again what
+/// was on its way. The load, a small frame every 100 ms, is within the four
+/// packets a round trip that such a path's window falls to.
+#[tokio::test(start_paused = true)]
+async fn a_loss_on_a_long_path_leaves_the_timer_time_for_its_copy() {
+    let [off, on] = off_and_on("300 ms, spread", 5, 60, |seed, secs| {
+        let path = noisy_path(BPS, ms(150), Some(Weather::SPREAD), None, seed);
+        let frames = (0..secs * 10).map(|i| Frame {
+            at: ms(i * 100),
+            len: 200 + (i % 5) as usize * 100,
+        });
+        (path, Load::Frames(frames.collect(), None))
+    })
+    .await;
+    assert_eq!((on.missing, off.missing), (0, 0));
+    assert!(on.t3 <= 1 && off.t3 > 10, "{} and {}", on.t3, off.t3);
+    assert!(on.unneeded <= 15, "{} needless", on.unneeded);
+    assert!(on.age(99.0) < off.age(99.0) / 1.5, "{}", on.age(99.0));
+}
+
+/// The first flight lost whole: its timeout is a second from the handshake's
+/// round trip, where one that measured nothing yet waits three.
+#[tokio::test(start_paused = true)]
+async fn a_lost_first_flight_waits_a_second_and_not_three() {
+    let first = Weather {
+        clean: 1.0,
+        bad: 0.0,
+        clean_for: ms(400),
+        bad_for: Duration::from_secs(3_600),
+        reorder: 0.0,
+    };
+    let [off, on] = off_and_on("first flight", 3, 5, |seed, _| {
+        let frame = Frame {
+            at: Duration::ZERO,
+            len: 3_000,
+        };
+        let path = lossy_path(Some(first), None, seed);
+        (path, Load::Frames(vec![frame], None))
+    })
+    .await;
+    assert!(on.ages.iter().all(|&a| a < 1_200.0), "{:?}", on.ages);
+    assert!(off.ages.iter().all(|&a| a > 2_900.0), "{:?}", off.ages);
+}
+
+/// A path that holds its packets and loses none, up to 900 ms, as a relay over
+/// TCP does while it waits out a retransmission of its own; and the mesh
+/// relay's writer. Nothing goes twice, no probe goes and no window is cut: the
+/// pictures come when they come with the recovery off.
+#[tokio::test(start_paused = true)]
+async fn a_path_that_only_holds_packets_is_left_alone() {
+    let holds = [(7, 300), (7, 600), (30, 600), (40, 752), (30, 900)];
+    for (one_way, held) in holds {
+        let name = format!("{one_way} ms, held {held}");
+        let [off, on] = off_and_on(&name, 3, 60, |seed, secs| {
+            on_screen(holding_path(ms(one_way), ms(4_000), ms(held)), seed, secs)
+        })
+        .await;
+        left_alone(&name, &off, &on);
+    }
+    let [off, on] = off_and_on("relay", 3, 60, |seed, secs| {
+        on_screen(relay_path(Some(ms(100)), false), seed, secs)
+    })
+    .await;
+    left_alone("relay", &off, &on);
+}
+
+fn left_alone(name: &str, off: &Pool, on: &Pool) {
+    let did = (on.t3, on.needed, on.unneeded, on.by_time, on.probes);
+    assert_eq!(did, (0, 0, 0, 0, 0), "{name}");
+    assert_eq!((on.cuts, on.missing), (0, 0), "{name}");
+    for q in [50.0, 90.0, 99.0] {
+        let (on, off) = (on.age(q), off.age(q));
+        assert!(
+            on <= off * 1.02 + 1.0,
+            "{name}: p{q} {on:.0} ms for {off:.0}"
+        );
+    }
+}
+
+/// A path that reorders by one or two places and loses nothing: a chunk that
+/// was only late may go twice, now and then, and no picture is later for it.
+/// 3 % is what the captures show.
+#[tokio::test(start_paused = true)]
+async fn a_path_that_reorders_costs_a_resend_now_and_then() {
+    for (share, most) in [(0.03, 3), (0.10, 15)] {
+        let weather = Weather {
+            reorder: share,
+            ..losing(0.0)
+        };
+        let [off, on] = off_and_on(&format!("reorders {share}"), 5, 60, |seed, secs| {
+            on_screen(lossy_path(Some(weather), None, seed), seed, secs)
+        })
+        .await;
+        assert_eq!((on.missing, on.t3), (0, 0));
+        assert!(on.unneeded <= most, "{} at {share}", on.unneeded);
+        assert!(on.age(99.0) <= off.age(99.0) + 5.0, "{share}");
+    }
+}
+
+/// A path that both loses packets and holds them: the freezes end. A probe
+/// into a hold resends what is only late, a cost taken with open eyes.
+#[tokio::test(start_paused = true)]
+async fn a_path_that_loses_and_holds_no_longer_freezes() {
+    let [off, on] = off_and_on("clustered, held 600", 5, 60, |seed, secs| {
+        let w = Some(Weather::CLUSTERED);
+        on_screen(
+            held_and_lossy(ms(7), ms(4_000), ms(600), w, seed),
+            seed,
+            secs,
+        )
+    })
+    .await;
+    assert_eq!(on.missing, 0);
+    assert!(on.t3 <= 2 && off.t3 > 30, "{} and {}", on.t3, off.t3);
+    assert!(on.age(99.0) < 800.0, "{}", on.age(99.0));
+    assert!(on.unneeded < 200, "{} needless", on.unneeded);
+}
+
+/// A policer drops what comes over its rate, copies too, and a queue what does
+/// not fit: the window is cut for a copy lost as for a chunk, at most once a
+/// round trip, and more gets through than with the recovery off.
+#[tokio::test(start_paused = true)]
+async fn a_path_that_drops_what_is_over_its_rate_carries_no_less() {
+    let policed = |bps, depth| {
+        let (a, b) = shaped(50_000_000, ms(10), DEEP);
+        let a = a.with_policer(bps, depth);
+        Path::air(Air::new(a, None, 0), Air::new(b, None, 0))
+    };
+    let queued = |queue| {
+        let (a, b) = shaped(8_000_000, ms(20), queue);
+        Path::air(Air::new(a, None, 0), Air::new(b, None, 0))
+    };
+    let [off, on] = off_and_on("screen, policed", 5, 60, |seed, secs| {
+        on_screen(policed(1_500_000, 15_000), seed, secs)
+    })
+    .await;
+    assert_eq!((on.missing, on.t3), (0, 0));
+    assert!(on.age(99.0) < off.age(99.0) / 2.0, "{}", on.age(99.0));
+    type Cell<'a> = (&'a str, f64, Box<dyn Fn(u64) -> Path + 'a>);
+    let cells: [Cell; 4] = [
+        ("policed", 1.2, Box::new(|_| policed(4_000_000, 30_000))),
+        ("a short queue", 1.0, Box::new(|_| queued(ms(50)))),
+        ("a deep queue", 1.2, Box::new(|_| queued(ms(400)))),
+        (
+            "1 % lost",
+            1.0,
+            Box::new(|seed| lossy_path(Some(losing(0.01)), None, seed)),
+        ),
+    ];
+    for (name, times, path) in cells {
+        let [off, on] = off_and_on(&format!("bulk, {name}"), 2, 20, |seed, secs| {
+            in_bulk(path(seed), secs)
+        })
+        .await;
+        assert_eq!(on.t3, 0, "{name}");
+        let (on, off) = (on.bytes as f64, off.bytes as f64);
+        assert!(on >= off * times, "{name}: {on:.0} B for {off:.0}");
+    }
+}
+
+/// FR-148 D55's deadline stream on this path: what it loses it does not send
+/// again, and the recovery leaves it so. Its frames come as they came, and the
+/// key frames, on the reliable stream beside it, no later.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_stream_loses_no_more_and_its_key_frames_come_no_later() {
+    for (name, weather) in [
+        ("clustered", Weather::CLUSTERED),
+        ("spread", Weather::SPREAD),
+    ] {
+        let [off, on] = off_and_on(&format!("deadline, {name}"), 5, 60, |seed, secs| {
+            let path = lossy_path(Some(weather), None, seed);
+            (path, Load::Deadline(screen(seed, secs)))
+        })
+        .await;
+        println!("    keys: off {:.0?}, on {:.0?}", off.keys, on.keys);
+        assert!(on.age(99.0) <= off.age(99.0), "{}", on.age(99.0));
+        assert!(
+            on.missing as f64 <= off.missing as f64 * 1.1,
+            "{} lost for {}",
+            on.missing,
+            off.missing
+        );
+        assert_eq!(on.keys.len(), off.keys.len());
+        assert!(pct(&on.keys, 100.0) <= pct(&off.keys, 100.0));
+        assert!(on.t3 <= off.t3, "{} and {}", on.t3, off.t3);
+    }
 }

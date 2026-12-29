@@ -73,6 +73,7 @@ fn test_create_forward_tsn_forward_one_abandoned() -> Result<()> {
         max_receive_buffer_size: 0,
         max_message_size: 0,
         max_packet_size: 0,
+        loss_recovery: false,
         name: "client".to_owned(),
     });
 
@@ -107,6 +108,7 @@ fn test_create_forward_tsn_forward_two_abandoned_with_the_same_si() -> Result<()
         max_receive_buffer_size: 0,
         max_message_size: 0,
         max_packet_size: 0,
+        loss_recovery: false,
         name: "client".to_owned(),
     });
 
@@ -179,6 +181,7 @@ async fn test_handle_forward_tsn_forward_3unreceived_chunks() -> Result<()> {
         max_receive_buffer_size: 0,
         max_message_size: 0,
         max_packet_size: 0,
+        loss_recovery: false,
         name: "client".to_owned(),
     });
     a.use_forward_tsn = true;
@@ -219,6 +222,7 @@ async fn test_handle_forward_tsn_forward_1for1_missing() -> Result<()> {
         max_receive_buffer_size: 0,
         max_message_size: 0,
         max_packet_size: 0,
+        loss_recovery: false,
         name: "client".to_owned(),
     });
     a.use_forward_tsn = true;
@@ -273,6 +277,7 @@ async fn test_handle_forward_tsn_forward_1for2_missing() -> Result<()> {
         max_receive_buffer_size: 0,
         max_message_size: 0,
         max_packet_size: 0,
+        loss_recovery: false,
         name: "client".to_owned(),
     });
     a.use_forward_tsn = true;
@@ -325,6 +330,7 @@ async fn test_handle_forward_tsn_dup_forward_tsn_chunk_should_generate_sack() ->
         max_receive_buffer_size: 0,
         max_message_size: 0,
         max_packet_size: 0,
+        loss_recovery: false,
         name: "client".to_owned(),
     });
     a.use_forward_tsn = true;
@@ -360,6 +366,7 @@ async fn test_assoc_create_new_stream() -> Result<()> {
             max_receive_buffer_size: 0,
             max_message_size: 0,
             max_packet_size: 0,
+            loss_recovery: false,
             name: "client".to_owned(),
         },
         close_loop_ch_tx,
@@ -405,6 +412,7 @@ async fn handle_init_test(name: &str, initial_state: AssociationState, expect_er
         max_receive_buffer_size: 0,
         max_message_size: 0,
         max_packet_size: 0,
+        loss_recovery: false,
         name: "client".to_owned(),
     });
     a.set_state(initial_state);
@@ -496,6 +504,7 @@ async fn test_assoc_max_message_size_default() -> Result<()> {
         max_receive_buffer_size: 0,
         max_message_size: 0,
         max_packet_size: 0,
+        loss_recovery: false,
         name: "client".to_owned(),
     });
     assert_eq!(
@@ -542,6 +551,7 @@ async fn test_assoc_max_message_size_explicit() -> Result<()> {
         max_receive_buffer_size: 0,
         max_message_size: 30000,
         max_packet_size: 0,
+        loss_recovery: false,
         name: "client".to_owned(),
     });
 
@@ -594,6 +604,7 @@ fn delivery_association(next_tsn: u32) -> AssociationInternal {
         max_receive_buffer_size: 0,
         max_message_size: 0,
         max_packet_size: 0,
+        loss_recovery: false,
         name: "client".to_owned(),
     });
     a.set_state(AssociationState::Established);
@@ -963,6 +974,7 @@ async fn twin_exchange(
         max_receive_buffer_size: 0,
         max_message_size: 0,
         max_packet_size: 0,
+        loss_recovery: false,
         name: "agent".to_owned(),
     });
     let viewer = create_association_internal(Config {
@@ -970,6 +982,7 @@ async fn twin_exchange(
         max_receive_buffer_size: 0,
         max_message_size: 0,
         max_packet_size: 0,
+        loss_recovery: false,
         name: "viewer".to_owned(),
     });
     let drawn = Drawn {
@@ -1437,6 +1450,7 @@ async fn test_a_late_ack_timeout_loses_no_sack_and_leaves_the_timer_free() -> Re
         max_receive_buffer_size: 0,
         max_message_size: 0,
         max_packet_size: 0,
+        loss_recovery: false,
         name: "receiver".to_owned(),
     });
     a.ack_timer = Some(AckTimer::new(
@@ -1513,6 +1527,7 @@ async fn test_assoc_close_ends_a_read_between_its_check_and_its_wait() -> Result
         max_receive_buffer_size: 0,
         max_message_size: 0,
         max_packet_size: 0,
+        loss_recovery: false,
         name: "client".to_owned(),
     });
     a.set_state(AssociationState::Established);
@@ -1923,6 +1938,7 @@ fn sized_association(max_packet_size: u32) -> AssociationInternal {
         max_receive_buffer_size: 0,
         max_message_size: 0,
         max_packet_size,
+        loss_recovery: false,
         name: "agent".to_owned(),
     })
 }

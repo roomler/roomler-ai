@@ -15,6 +15,10 @@ pub(crate) struct PayloadQueue {
     pub(crate) sorted: VecDeque<u32>,
     pub(crate) dup_tsn: Vec<u32>,
     pub(crate) n_bytes: usize,
+    /// roomler (#5424): the bytes marked to be sent again, and the chunks
+    /// acknowledged above a hole.
+    n_marked: usize,
+    n_acked: usize,
 }
 
 impl PayloadQueue {
@@ -81,6 +85,11 @@ impl PayloadQueue {
             if let Some(c) = self.chunk_map.remove(&tsn) {
                 self.length.fetch_sub(1, Ordering::SeqCst);
                 self.n_bytes -= c.user_data.len();
+                // roomler (#5424)
+                self.n_acked -= usize::from(c.acked);
+                if c.retransmit {
+                    self.n_marked -= c.user_data.len();
+                }
                 return Some(c);
             }
         }
@@ -143,9 +152,14 @@ impl PayloadQueue {
 
     pub(crate) fn mark_as_acked(&mut self, tsn: u32) -> usize {
         let n_bytes_acked = if let Some(c) = self.chunk_map.get_mut(&tsn) {
+            let n = c.user_data.len();
+            // roomler (#5424)
+            self.n_acked += usize::from(!c.acked);
+            if c.retransmit {
+                self.n_marked -= n;
+            }
             c.acked = true;
             c.retransmit = false;
-            let n = c.user_data.len();
             self.n_bytes -= n;
             c.user_data.clear();
             n
@@ -165,6 +179,10 @@ impl PayloadQueue {
             if c.acked || c.abandoned() {
                 continue;
             }
+            // roomler (#5424)
+            if !c.retransmit {
+                self.n_marked += c.user_data.len();
+            }
             c.retransmit = true;
         }
     }
@@ -180,8 +198,42 @@ impl PayloadQueue {
             if c.acked || c.abandoned() || keep_out(c) {
                 continue;
             }
+            // roomler (#5424)
+            if !c.retransmit {
+                self.n_marked += c.user_data.len();
+            }
             c.retransmit = true;
         }
+    }
+
+    /// roomler (#5424): marks one chunk still out to be sent again.
+    pub(crate) fn mark_to_retransmit(&mut self, tsn: u32) {
+        if let Some(c) = self.chunk_map.get_mut(&tsn) {
+            if !c.acked && !c.retransmit {
+                c.retransmit = true;
+                self.n_marked += c.user_data.len();
+            }
+        }
+    }
+
+    /// roomler (#5424): it is sent again now.
+    pub(crate) fn unmark_to_retransmit(&mut self, tsn: u32) {
+        if let Some(c) = self.chunk_map.get_mut(&tsn) {
+            if c.retransmit {
+                c.retransmit = false;
+                self.n_marked -= c.user_data.len();
+            }
+        }
+    }
+
+    /// roomler (#5424): the bytes marked and not sent again yet.
+    pub(crate) fn n_marked_bytes(&self) -> usize {
+        self.n_marked
+    }
+
+    /// roomler (#5424): the chunks acknowledged above a hole.
+    pub(crate) fn n_acked(&self) -> usize {
+        self.n_acked
     }
 
     pub(crate) fn get_num_bytes(&self) -> usize {

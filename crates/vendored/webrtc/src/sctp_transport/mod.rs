@@ -178,6 +178,8 @@ impl RTCSctpTransport {
                     // Roomler patch (#5043): the packet size from
                     // SettingEngine (0 = webrtc-sctp's fixed 1,228).
                     max_packet_size: self.setting_engine.get_sctp_max_packet_size(),
+                    // roomler (#5424)
+                    loss_recovery: self.setting_engine.get_sctp_loss_recovery(),
                     name: String::new(),
                 }) => Arc::new(association?),
             };

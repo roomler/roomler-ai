@@ -347,6 +347,33 @@
 #     gap block, each where its round trip is measured, and a message sent
 #     after it); the ones above that state a chunk's age do so on a paused
 #     clock moved on, never by an instant before now (#4640).
+#   - src/association/association_internal/recovery.rs (new),
+#     src/association/association_internal.rs, src/association/mod.rs,
+#     src/association/gauges.rs, src/queue/payload_queue.rs,
+#     src/chunk/chunk_payload_data.rs and src/timer/rtx_timer.rs (#5424):
+#     `Config::loss_recovery`, off unless the caller sets it. Upstream sends a
+#     lost chunk again once, at its third miss report; a copy lost as well,
+#     and a loss that too few packets follow, waited for T3-rtx, whose least
+#     is 1 s and whose expiry cuts the window to one packet. On a direct path
+#     that lost 5 to 8 % of its packets a remote desktop froze 15 to 19 times
+#     a minute. On, the association finds a loss by time, copies included
+#     (RFC 8985: a chunk is lost once one sent later was delivered and a
+#     quarter of the least round trip has passed), in the place of the count
+#     of misses; cuts the window for it at most once a round trip; probes, for
+#     60 s after a loss, for one that nothing sent later can show; asks for a
+#     SACK at once (RFC 7053's I bit) while its window is under ten packets
+#     and on a burst's last four; starts T3-rtx again with a copy of the first
+#     chunk out (RFC 9260 §7.2.4); drops a T3-rtx expiry that was stopped
+#     while it waited for the association's lock; takes the first timeout from
+#     the handshake's round trip; and as a receiver reports a chunk that came
+#     twice (RFC 9260 §6.2). T3-rtx's least stays 1 s. The write loop also
+#     wakes at `recovery_wake`, which is never set while nothing is out. The
+#     queue counts its marked bytes and its acknowledged chunks, and the
+#     gauges the losses found, the probes and the peer's reports of a chunk
+#     that came twice. Off, every byte and every timer is upstream's: both
+#     goldens in deadline_test.rs hold, untouched. Every example's and test's
+#     `Config` names the field (false). Its tests are recovery_test.rs beside
+#     it; the agent's `loss_recovery` cells hold what it does on a path.
 
 [package]
 edition = "2021"
