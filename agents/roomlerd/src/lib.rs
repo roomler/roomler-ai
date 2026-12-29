@@ -743,6 +743,9 @@ mod router_stop_tests;
 /// connections.
 #[cfg(test)]
 mod session_setup_cells;
+/// #5457 — a stop ends what the open SSH sessions run, in a copy of the test binary.
+#[cfg(all(test, unix))]
+mod session_stop_cells;
 /// #4500 — how this crate's tests bind: on loopback (docs/testing.md, "How
 /// tests bind"). Its switches into production code are the identity outside
 /// the lib's own tests.
