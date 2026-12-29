@@ -976,7 +976,8 @@ encoders, 2560×1600 after two seconds of scroll, one second at rest:
 QSV, VideoToolbox, VAAPI, D3D12 and Vulkan are not measured.
 
 **What it measured.** On the vendored SCTP over a link of 4 Mbit/s, the longest letter typed after a scroll
-took 1.31 s to arrive, and takes 61 ms now (`media_settle/pump_tests.rs`). Over the ten minutes of
+took 1.31 s to be acknowledged, and takes 47 to 262 ms now, over eight runs: the viewer may hold a lone
+packet's acknowledgement for 200 ms (`media_settle/pump_tests.rs`). Over the ten minutes of
 2026-12-29 that #5465 reports, the rule withholds at least 47 of 64 settle key frames, and with them 21 of
 the 27 waits over 300 ms that had one (`media_settle/tests.rs`; a replay of the send waits, not a session).
 On a link of 100 Mbit/s and 20 ms, how SCTP was opened decides:
