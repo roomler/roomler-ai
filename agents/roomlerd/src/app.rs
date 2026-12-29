@@ -2036,7 +2036,7 @@ async fn daemon_main() -> Result<()> {
             requested = "per-monitor-v2",
             set_succeeded = dpi_outcome.set,
             actual = dpi_outcome.actual.as_str(),
-            "DPI awareness configured at process start (rc.41 diagnostic — surfaces residual the field-test host mouse-misposition cause)"
+            "DPI awareness configured at process start (rc.41 diagnostic - surfaces residual the field-test host mouse-misposition cause)"
         );
         // rc.92 — surface the timer-resolution request so the field log
         // confirms 1 ms is in force. If `active=false` the OS refused the
