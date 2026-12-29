@@ -3861,13 +3861,13 @@ jobs:
   #    FIX commit touched only wix/ so nothing re-dispatched, and
   #    rc.266→277 all built cold (~23 min vs ~9). cache-on-failure above
   #    fixes the wasted-compile half; this job fixes the nobody-noticed
-  #    half. Tag-run failures stay out — those are already loud.
+  #    half. Tag runs (already loud) and a branch's test build (no seed) stay out.
   # ---------------------------------------------------------------------------
   seed-failure-alert:
     name: Alert on failed seed rehearsal
     if: >-
       always() &&
-      needs.validate-version.outputs.is_release == 'false' &&
+      needs.validate-version.outputs.is_release == 'false' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-')) &&
       (needs.build-linux.result == 'failure' ||
        needs.build-linux-companion.result == 'failure' ||
        needs.build-linux-companion-arm64.result == 'failure' ||
@@ -3931,7 +3931,7 @@ jobs:
     name: Close the seed alert on a green rehearsal
     if: >-
       always() &&
-      needs.validate-version.outputs.is_release == 'false' &&
+      needs.validate-version.outputs.is_release == 'false' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/bump-')) &&
       needs.build-linux.result == 'success' &&
       needs.build-linux-companion.result == 'success' &&
       needs.build-linux-companion-arm64.result == 'success' &&
