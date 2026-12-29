@@ -934,41 +934,61 @@ Orthogonal to the dials (the P7→P8 "sharp all the time" arc):
 ### The settle key frame goes only where the path carries it (#5465)
 
 It weighs 300 to 700 KB. On a direct path that carries a few Mbit/s, nothing else gets through until it
-has, and what a person types after a scroll waits about a second. FR-10 withholds it on every relay. On a
-direct path the session's own deliveries decide (`agents/roomlerd/src/media_settle.rs`).
+has, and what a person types after a scroll waits about a second. FR-10 withholds it on every relay. A
+direct path that carries a key frame within 150 ms keeps it, and the session's own deliveries say whether
+it does (`agents/roomlerd/src/media_settle.rs`). That is not every fast path: a key frame of 1 MB takes about
+50 Mbit/s, and a window that losses keep small, or that never had a slow start, makes a fast line slow for
+one. Withholding it there costs no sharpness (below).
 
 ```mermaid
 flowchart LR
   H["a frame is handed to the send task,<br/>with all still ahead of it at least<br/>half as heavy as a key frame"] --> T["time until the viewer acknowledged it,<br/>over the path's own delay"]
-  T -->|"over 150 ms"| S["slow: settle key frames withheld,<br/>5 min from the last slow load"]
+  T -->|"over 150 ms"| S["slow: settle key frames withheld,<br/>20 s, doubled each time it<br/>proves slow again, 5 min at most"]
   T -->|"a whole key frame would take<br/>150 ms at most"| F["fast: they go"]
   T -->|"between the two"| N["says nothing"]
 ```
 
 | Question | Answer |
 |---|---|
-| What is timed | One load at a time, by SCTP's acknowledged count (`SettleFit`, `media_settle.rs:131`). It starts with the frame's hand-off, so the send channel, SCTP's 128 KiB pending queue and the wire are all in it. The session's opening key frame is the first load, so the first settle key frame is judged already |
+| What is timed | One load at a time, by SCTP's acknowledged count (`SettleFit`, `media_settle.rs:138`). It starts with the frame's hand-off, so the send channel, SCTP's 128 KiB pending queue and the wire are all in it. The session's opening key frame is the first load, so the first settle key frame is judged already |
 | Why not the send wait | It ends when SCTP takes the last byte in. A key frame of 200 KB on a path that carries 4 Mbit/s reads 0 there |
 | Why not the bytes over the goodput | FR-79's gate rejects the windows that hold such a key frame, so in the worst ones there is no goodput to divide by |
-| What is the path's own | The least acknowledgement delay of the last one to two minutes, and one more for each doubling of the congestion window under the load: a session's first key frame waits seven round trips for the window on any path, and the next one does not |
+| What is the path's own | The least acknowledgement delay of the last one to two minutes, and one more for each doubling by which slow start opens the window beyond the largest the association has had. A window that comes back after a loss is not the path's own: each key frame after a loss waits for it. Nor is one that creeps by a packet a round trip, as after the peer's COOKIE ECHO opened the association, where slow start never runs |
+| How long a slow load speaks | 20 s: the first word may be one stall's, or an opening's on a small window. Each load that proves the path slow again once that time is up speaks twice as long, to five minutes. On a path that stays at 4 Mbit/s a settle key frame goes after 32, 77, 162, 325 and 632 s, then one in five minutes |
 | What it weighs | The largest of the last four key frames, so a lock screen's small one does not pass for the desktop's |
-| When it lets go | At a load that shows a whole key frame fits, a scroll's heavy frame or a key frame that was needed; at another candidate pair; and after five minutes with no slow load, when one settle key frame goes and is timed itself |
+| When it lets go | At a load that shows a whole key frame fits, a scroll's heavy frame or a key frame that was needed, and the next slow load speaks for 20 s again; at another candidate pair or association; and when the last slow load's time is up: one settle key frame goes then and is timed itself |
 | What it never holds | Any other key frame. The four frame loops ask it (`DeliverySampler::holds_settle`, `media_delivery.rs:829`) where a motion burst ended and nowhere else |
 | Followers | The owner's path decides for all of a shared pipeline, as FR-10's switch does. A follower on a thinner path than the owner's is not read |
 
 **The text gets sharp without it.** At rest the last frame goes again every 60 ms, and each refines it (the
 polish loop, above). On libvpx at 1.5 Mbit/s, 640×360 of scrolled text reads 33.4 dB 60 ms after the last
 movement and 42.7 dB after a second; with a settle key frame, 31.3 and 39.9 dB
-(`a_page_gets_as_sharp_after_a_scroll_without_a_key_frame`, `encode/libvpx.rs`).
+(`a_page_gets_as_sharp_after_a_scroll_without_a_key_frame`, `encode/libvpx.rs`). On one laptop's hardware
+encoders, 2560×1600 after two seconds of scroll, one second at rest:
+
+| Encoder, cap | Without it | With it |
+|---|---|---|
+| `h264_nvenc`, 4 Mbit/s | 31.3 dB | 20.8 dB |
+| `h264_nvenc`, 20 Mbit/s | 51.4 dB | 44.4 dB |
+| `h264_amf`, 4 Mbit/s | 39.7 dB, and 43.6 after two seconds | 41.8 dB, and 43.3 |
+| `h264_amf`, 20 Mbit/s | 44.8 dB, and stays there | 46.6 dB |
+
+QSV, VideoToolbox, VAAPI, D3D12 and Vulkan are not measured.
 
 **What it measured.** On the vendored SCTP over a link of 4 Mbit/s, the longest letter typed after a scroll
 took 1.31 s to arrive, and takes 61 ms now (`media_settle/pump_tests.rs`). Over the ten minutes of
-2026-12-29 that #5465 reports, the rule withholds 61 of 64 settle key frames, and with them every one of
+2026-12-29 that #5465 reports, the rule withholds at least 47 of 64 settle key frames, and with them 21 of
 the 27 waits over 300 ms that had one (`media_settle/tests.rs`; a replay of the send waits, not a session).
+On a link of 100 Mbit/s and 20 ms, how SCTP was opened decides:
+
+| Opened by | The opening key frame | The next one | Settle key frames of three that went |
+|---|---|---|---|
+| the peer's INIT ACK | 278 ms, the window's opening | 108, 94 and 93 ms | 3 |
+| the peer's COOKIE ECHO, no slow start | 1.20 s | 308 ms, once the 20 s were up | 1 |
 
 **In a log.** `whether the path carries a settle key frame unnoticed` says each turn: `carries`, the load's
-bytes, what it took over the path's own delay, and what a key frame weighs. It is said on a relay too, where
-nothing acts on it. The heartbeat counts the withheld ones in
+bytes, what it took over the path's own delay, what a key frame weighs, and for how long none goes
+(`hold_s`). It is said on a relay too, where nothing acts on it. The heartbeat counts the withheld ones in
 `settle_kf_suppressed`; with `constrained=false` they are this rule's. **The way back** is
 `rc_media_legacy=settle_fit`, from the next session on; `ROOMLERD_PATH_MODEL=off` turns it off as well.
 
