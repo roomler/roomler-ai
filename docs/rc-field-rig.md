@@ -445,11 +445,13 @@ session) and a log per session into `--log DIR`.
 A stop never kills the viewer first: a viewer killed outright can leave its browser behind and the session
 open on the device. The STOP file then stays, so the rig does not start again until someone removes it.
 
-**Overlapped sessions, for a device that locks** (anchors at master `1e3bfbc2d`, and this lane's files as
-#5018 leaves them). A Windows service install is written with `lock_on_end = auto`
-(`agents/roomlerd/src/lock_on_end.rs:5`), which locks the computer when its LAST live session ends if any
-session since the last lock started on a locked screen or one nobody had touched for 5 minutes (`wants_lock`,
-`lock_on_end.rs:56`; the decisions are OR-ed, `ended`, `:378`). On an unattended lab guest that is
+**Overlapped sessions, for a device that locks** (anchors at master `1e3bfbc2d`, those into `lock_on_end.rs`
+and `lock_on_end/grace.rs` at master `4c43a71bfd`, and this lane's files as #5018 leaves them). A Windows
+service install is written with `lock_on_end = auto` (`agents/roomlerd/src/lock_on_end.rs:5-6`), which locks
+the computer when its LAST live session ends if any session since the last lock started on a locked screen or
+one nobody had touched for 5 minutes (`wants_lock`, `lock_on_end.rs:67`; the decisions are OR-ed,
+`Tracker::ended`, `lock_on_end/grace.rs:272`). After a Disconnect it locks at once; after a drop it first
+waits up to 20 s for the same controller (`GRACE`, `lock_on_end/grace.rs:51`, #4853). On an unattended lab guest that is
 every session, so with gaps each unlock lasts one session, and a locked screen shows no motion. The rig's
 answer changes nothing on the device: `--overlap-s 60 --gap-min 0` starts each session 60 s before the one
 running is due to end (`successor`, `scripts/rc-rig.cjs:219`), so the device always has a live session until

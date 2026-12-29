@@ -45,6 +45,7 @@ mid-2026 — re-quote at signup.
    the build host — `cargo build -p derp-relay --release`):
    ```bash
    scp -r scripts/relay-pop root@<pop>:/opt/relay-pop
+   ssh root@<pop> mkdir -p /opt/relay-pop/bin
    scp target/release/derp-relay root@<pop>:/opt/relay-pop/bin/derp-relay
    ssh root@<pop> chmod +x /opt/relay-pop/bin/derp-relay
    ```
@@ -175,13 +176,37 @@ no request header (`log_format pop` in `nginx-pop.conf.tpl`). nginx's error log
 still names the whole request line when it cannot reach the relay, so a ticket
 in a URL can land there while `derp-relay` is down; a ticket lives 24 h.
 
-**Taking a new template or binary onto a PoP.** Copy the kit and the binary as in
-step 2 of the bring-up, then re-run `bash /opt/relay-pop/provision.sh`. It renders
+**Taking a new template onto a PoP.** Copy the kit's files,
+`scp scripts/relay-pop/* root@<pop>:/opt/relay-pop/` (step 2's `scp -r` onto a folder
+that is there makes a second one inside it), then re-run
+`bash /opt/relay-pop/provision.sh`. It renders
 `nginx-pop.conf` again and, when the render changed, checks it with `nginx -t` and
 reloads nginx. A reload keeps the live DERP sockets and TURN-over-TLS splices on the
-old workers until they close. A new `derp-relay` binary takes effect with
-`docker compose -f docker-compose.pop.yml restart derp-relay`, which drops the
-PoP's DERP sockets; the nodes reconnect at once.
+old workers until they close. Do it in a maintenance slot all the same: the script
+runs `apt-get install`, which can upgrade Docker and restart every container,
+`up -d` re-creates each service whose definition or environment changed, and coturn
+restarts when its rendered config changed.
+
+**Taking a new `derp-relay` binary onto a PoP in use.** Put it beside the old one,
+rename it over the old one, then restart the relay:
+
+```bash
+scp target/release/derp-relay root@<pop>:/opt/relay-pop/bin/derp-relay.new
+ssh root@<pop> 'cd /opt/relay-pop && chmod +x bin/derp-relay.new &&
+  mv bin/derp-relay.new bin/derp-relay &&
+  docker compose -f docker-compose.pop.yml restart derp-relay'
+```
+
+| Step | Why |
+|---|---|
+| never copy onto `bin/derp-relay` itself | while the relay runs, the copy is refused (text file busy) and the old binary stays. While it does not run, a copy cut short leaves half a file for its next start |
+| the rename | it is one step, so every start finds a whole binary. The running relay keeps the old one: the compose file mounts this single file, and a mount keeps the file it started with |
+| the restart | only a start takes the new file. `provision.sh` does not do it: its `up -d` leaves a service alone whose definition and environment are unchanged. The restart drops the PoP's DERP sockets, and the nodes reconnect at once |
+
+With a new kit too, the order is: the binary's copy and rename, the kit,
+`provision.sh`, then the restart. Leave the restart out only where `provision.sh`
+re-created `derp-relay` (its last output, `docker compose ps`, shows it created
+seconds ago): it runs the new binary then, and a restart would drop the sockets twice.
 
 ## Generation floors (FR-155 P1e)
 
