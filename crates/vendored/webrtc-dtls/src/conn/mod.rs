@@ -49,9 +49,10 @@ pub(crate) const INBOUND_BUFFER_SIZE: usize = 8192;
 pub(crate) const DEFAULT_REPLAY_PROTECTION_WINDOW: usize = 64;
 
 // Roomler patch (#5459), after upstream's dtls 0.17.4: how long the last flight
-// of a handshake is kept for an end that did not get it. That end repeats its
-// own flight once a `flight_interval` (1 s by default) and gives up long before
-// this; a connection that lives on does not hold the packets for good.
+// of a handshake is sent again for an end that did not get it. That end repeats
+// its own flight once a `flight_interval` (1 s by default) and gives up long
+// before this. No timer lets go of the packets, under 1 kB for a connection:
+// the first repeat after this time does, or `close`.
 pub(crate) const LAST_FLIGHT_KEPT: Duration = Duration::from_secs(60);
 // And never sent again sooner than this, however many repeats arrive.
 pub(crate) const LAST_FLIGHT_MIN_INTERVAL: Duration = Duration::from_millis(100);

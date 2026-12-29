@@ -1081,6 +1081,33 @@ Known limits:
   own builds and tests, tunnel-core's and `roomlerd`'s among them, take the fork.
 - No entry checks how many tests ran: a fork that lost its tests would still pass.
 
+### How to lose exactly one packet (#5459)
+
+**In a unit test, lose it in the link**: `crates/vendored/webrtc-dtls/src/conn/last_flight_test.rs`
+runs both ends over a link in memory and drops, holds or copies the datagram it names.
+
+**Between two machines, never drop it in the sender's own `output` chain.** That is not a lost
+packet: the kernel refuses the send, `sendto` fails with `EPERM` ("Operation not permitted"), and
+the test then shows how the program takes a send error. Let the packet leave first and drop it on
+its way: the program runs in one network namespace, a second namespace is its router, and the rule
+stands in the router's `forward` chain.
+
+```
+table inet lose {
+  chain fwd {
+    type filter hook forward priority 0; policy accept;
+    ip daddr <the other end> meta l4proto udp @th,64,8 20 counter
+    ip daddr <the other end> meta l4proto udp @th,64,8 20 limit rate 1/day burst 1 packets counter drop
+  }
+}
+```
+
+- `@th,64,8` is the first byte of a UDP payload. In DTLS 1.2 a datagram that begins with 20 (ChangeCipherSpec)
+  is the last flight, when it comes from the DTLS server.
+- `limit rate 1/day burst N packets` matches the first N only. Make the table anew for each try.
+- The first rule only counts, so it shows whether the packet went out again. If it stays at 0, the
+  traffic took another way, a relay for example, and the try proves nothing.
+
 ## The agent-e2e lane (FR-114)
 
 The remote-desktop specs that need a real agent run in the nightly against three

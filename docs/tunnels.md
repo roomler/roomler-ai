@@ -1181,7 +1181,7 @@ dtls 0.17.4:
 | the flight is kept before it goes out (`LastFlight`) | a repeat that arrives at once finds it |
 | it goes out again only as the answer to a repeat, at most once in 100 ms | nothing is sent by a timer |
 | only a repeat that decrypted counts, which upstream does not ask | the other end wrote it, and just now: a copy or a record without the keys draws nothing |
-| it is kept for 60 s, or until `close` | the other end has given up long before |
+| it is sent again for 60 s at most | the other end has given up long before. No timer lets go of it: the first repeat after the 60 s does, or `close`. It is under 1 kB for a connection |
 
 An end without the patch gets on with one that has it. A server without it leaves the lost
 packet lost, as before; a client without it passes over a last flight it gets twice.
