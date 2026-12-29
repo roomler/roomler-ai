@@ -860,7 +860,7 @@ dropped a flag this file passed (#3287).
 | `redis` | `redis:7.4.12-alpine` | digest |
 | `minio`, `minio-init` | `ghcr.io/gjovanov/minio:RELEASE.2026-09-22T19-25-18Z` | digest, on our own registry |
 | `coturn` | `coturn/coturn:4.18.0-r0` | digest |
-| `roomler` | `ghcr.io/roomler/roomler-ai:v0.4.263` | exact tag |
+| `roomler` | `ghcr.io/roomler/roomler-ai:v0.4.264` | exact tag |
 
 **The cost.** Upstream fixes, security fixes included, reach you only when this file
 moves. Nothing updates on its own: `git pull` moves the pins, and `pull` then fetches
