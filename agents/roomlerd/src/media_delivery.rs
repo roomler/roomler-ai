@@ -205,6 +205,11 @@ pub struct Sample {
     pub queue: Option<QueueReading>,
 }
 
+/// #5424 — what SCTP's loss recovery did: chunks found lost by time, those of
+/// them that were a copy already, probes sent, and chunks the viewer reported
+/// it received twice.
+pub type Recovered = (u64, u64, u64, u64);
+
 /// What SCTP's gauges said over one sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueReading {
@@ -218,6 +223,8 @@ pub struct QueueReading {
     pub gauges: Gauges,
     /// Fast retransmissions and T3-rtx expiries in the sample.
     pub loss: (u64, u64),
+    /// #5424 — what the loss recovery did in it; `None` where it is off.
+    pub recovery: Option<Recovered>,
 }
 
 impl QueueReading {
@@ -609,6 +616,9 @@ pub struct QueueLine {
     pub pending_high: u64,
     /// Fast retransmissions and T3-rtx expiries over the line's samples.
     pub loss: (u64, u64),
+    /// #5424 — what the association's loss recovery did over them
+    /// ([`Recovered`]); `None` where it is off (`rc_media_legacy=sctp_recovery`).
+    pub recovery: Option<Recovered>,
 }
 
 /// The samples of the line being built.
@@ -645,6 +655,16 @@ impl Fold {
             line.loss.0.saturating_add(q.loss.0),
             line.loss.1.saturating_add(q.loss.1),
         );
+        line.recovery = q.recovery.map(|r| {
+            let was = line.recovery.unwrap_or_default();
+            let sum = |a: u64, b: u64| a.saturating_add(b);
+            (
+                sum(was.0, r.0),
+                sum(was.1, r.1),
+                sum(was.2, r.2),
+                sum(was.3, r.3),
+            )
+        });
         if let (Some(least), Some(standing)) = (q.least_ms, q.standing_ms) {
             // The session's least as of the line's latest sample that counts:
             // it only falls, until a new association starts it over.
@@ -1344,6 +1364,14 @@ impl DeliverySampler {
                 to.fast_retransmits.saturating_sub(from.fast_retransmits),
                 to.t3_expiries.saturating_sub(from.t3_expiries),
             ),
+            recovery: to.loss_recovery.then(|| {
+                (
+                    to.lost_by_time.saturating_sub(from.lost_by_time),
+                    to.lost_again.saturating_sub(from.lost_again),
+                    to.probes.saturating_sub(from.probes),
+                    to.reported_twice.saturating_sub(from.reported_twice),
+                )
+            }),
         })
     }
 
@@ -1953,6 +1981,7 @@ pub fn emit(session_id: ObjectId, line: &LineReport) {
                 rwnd_low = $q.rwnd_low,
                 pending_high = $q.pending_high,
                 loss = ?$q.loss,
+                recovery = ?$q.recovery,
             ] $($rest)*)
         };
         ([$($fields:tt)*] budget($b:ident) $($rest:tt)*) => {
@@ -2526,6 +2555,7 @@ mod tests {
                 rwnd_low: 0,
                 pending_high: 131_072,
                 loss: (0, 1),
+                recovery: Some((5, 2, 3, 1)),
             }),
             budget: None,
             deadline: None,
@@ -2556,6 +2586,8 @@ mod tests {
             "rwnd_low=0",
             "pending_high=131072",
             "loss=(0, 1)",
+            // #5424 — the loss recovery's counts, where it is on.
+            "recovery=Some((5, 2, 3, 1))",
         ] {
             let at = rest
                 .find(want)
@@ -2734,6 +2766,7 @@ mod tests {
                 rwnd_low = q.rwnd_low,
                 pending_high = q.pending_high,
                 loss = ?q.loss,
+                recovery = ?q.recovery,
                 "{LINE}"
             ),
             (None, None) => tracing::info!(
@@ -2763,6 +2796,7 @@ mod tests {
                 rwnd_low = q.rwnd_low,
                 pending_high = q.pending_high,
                 loss = ?q.loss,
+                recovery = ?q.recovery,
                 budget_held = ?b.held,
                 budget_max = b.budget_max,
                 budget_out_max = b.out_max,
@@ -4161,6 +4195,7 @@ mod tests {
                 standing_ms,
                 gauges: Gauges::default(),
                 loss: (0, 0),
+                recovery: None,
             }),
         }
     }
@@ -4887,6 +4922,7 @@ mod tests {
                 rwnd_low: 700_000,
                 pending_high: 131_072,
                 loss: (3, 2),
+                recovery: None,
             })
         );
     }
@@ -13920,6 +13956,7 @@ mod fences {
                     rwnd_low = $q.rwnd_low,
                     pending_high = $q.pending_high,
                     loss = ?$q.loss,
+                    recovery = ?$q.recovery,
                 ] $($rest)*)
             };
             ([$($fields:tt)*] budget($b:ident) $($rest:tt)*) => {

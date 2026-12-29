@@ -536,7 +536,7 @@ impl AgentPeer {
             overlay_blocks_carried = rc_overlay.v4_nets.len(),
             srtp_replay_window = transport.replay_window,
             dtls_gcm_only = transport.gcm_only,
-            sctp_packet = transport.sctp_packet,
+            sctp_packet = transport.sctp_packet, sctp_recovery = transport.sctp_recovery,
             "rc ICE: overlay {}",
             rc_overlay.describe_hosts(&host_v6)
         );
