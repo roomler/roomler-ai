@@ -23,12 +23,6 @@
 extern crate self as roomlerd;
 pub mod app;
 
-/// #4640, planted: taken out by the next commit.
-pub fn planted_assign(mut t: std::time::Instant, d: std::time::Duration) -> std::time::Instant {
-    t -= d;
-    t
-}
-
 // P3e lever E: the daemon-free building blocks (appdirs, machine, config,
 // config_surface, enrollment, logging, logs_upload, crash_recorder, the
 // notify primitives, the forward ACL, the apps config shapes) moved to the
