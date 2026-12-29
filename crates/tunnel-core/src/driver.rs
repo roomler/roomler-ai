@@ -578,6 +578,15 @@ impl Carrier {
         self.session_id
     }
 
+    /// The peer under a `webrtc-dc-v1` carrier, `None` over QUIC. For a caller
+    /// that says where a session stands (#5450), not one that drives it.
+    pub fn peer(&self) -> Option<&TunnelPeer> {
+        match &self.plane {
+            Plane::Dc { _peer, .. } => Some(_peer),
+            Plane::Quic { .. } => None,
+        }
+    }
+
     /// Connections currently in flight on this carrier.
     pub fn active(&self) -> u64 {
         self.in_flight.load(Ordering::Relaxed)
