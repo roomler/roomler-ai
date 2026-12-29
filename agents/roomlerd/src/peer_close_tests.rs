@@ -187,7 +187,7 @@ async fn wan(wire: &Arc<Wire>, lag: Duration) -> (Arc<Net>, Arc<Net>, Arc<Net>) 
             }
             // RFC 7983: a DTLS record starts with a byte of 20 to 63.
             let dtls = c.user_data().first().is_some_and(|b| (20..=63).contains(b));
-            !tap.cut.load(Ordering::SeqCst) && !(dtls && tap.no_dtls.load(Ordering::SeqCst))
+            !(tap.cut.load(Ordering::SeqCst) || dtls && tap.no_dtls.load(Ordering::SeqCst))
         }))
         .await;
     let mut nets = Vec::new();

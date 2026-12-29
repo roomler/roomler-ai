@@ -66,6 +66,20 @@
 #     on `RTCSctpTransport` needs. Both `select!`s poll the stop first
 #     (`biased;`): a stop already set never starts a handshake, and after a
 #     stop the accept loop takes up no further stream.
+#   - src/dtls_transport/mod.rs (#5467): the DTLS transport's stop is such a
+#     value too. Upstream's `stop()` closes only a stored connection, and
+#     `start()` stores one once its handshake is over. So a stop during the
+#     handshake closed nothing, and a server that had heard nothing waited
+#     for good, with the closed peer and its ICE pair's UDP sockets.
+#     `start()` waits for the handshake and the value together, and reads it
+#     again under the lock of each slot it stores into (the connection, the
+#     SRTP and SRTCP sessions). A handshake that finishes as the stop comes
+#     is closed, not stored, and after a stop `start()` stores no state and
+#     fires no handler. Dropping the handshake ends its two tasks, whose only
+#     senders it holds. src/peer_connection/peer_connection_internal.rs and
+#     mod.rs: a start that the peer's own close ended is not logged as a
+#     failure, and a peer closed meanwhile does not go on to `start_rtp`.
+#     src/dtls_transport/dtls_transport_test.rs holds it.
 #   - src/sctp_transport/mod.rs (FR-148 P4b-1, D55):
 #     `mark_deadline_stream(stream_id)`, which marks a stream of the
 #     association deadline-limited (`Association::mark_deadline_stream`, a
