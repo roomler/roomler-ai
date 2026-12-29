@@ -2093,11 +2093,11 @@ flowchart LR
 | | the install path | `installed_desktop`: the companion beside the daemon | `the companion's install path` |
 | | the daemon's own token | `respawn_context_for_self`: is this the SYSTEM service? | `the daemon's own token (…)` |
 | | the start | `start_desktop`, #3848's, with its session choice: the SYSTEM service starts the tray in the console session as its person (`WTSQueryUserToken`, `CreateEnvironmentBlock`, `CreateProcessAsUserW`), the person's own daemon a plain `CreateProcessW` in its session; since #3887 with `--for-prompt` (§10.6) | `the start in the console session (…)`, or `the start in the daemon's own session (…)` |
-| macOS: `start_tray`, [`companion.rs:2377`](../agents/roomlerd/src/companion.rs#L2377), then `start_persons_tray`, [`:2421`](../agents/roomlerd/src/companion.rs#L2421); `TrayStep`, [`:2191`](../agents/roomlerd/src/companion.rs#L2191) | the app | `/Applications/Roomler.app` exists | `the companion's app bundle (…)` |
+| macOS: `start_tray`, [`companion.rs:2617`](../agents/roomlerd/src/companion.rs#L2617), then `start_persons_tray`, [`:2661`](../agents/roomlerd/src/companion.rs#L2661); `TrayStep`, [`:2412`](../agents/roomlerd/src/companion.rs#L2412) | the app | `/Applications/Roomler.app` exists | `the companion's app bundle (…)` |
 | | whose tray (#4054) | `person_at_the_screen`: the uid that owns `/dev/console`, one `stat` in the daemon. At the login window there is nobody, and a daemon that runs as a person counts only that person | `the console's owner (/dev/console)` |
 | | the tray check | `companion_running_for_uid`: `pgrep -x -u <uid> roomler-desktop`, that person's app and nobody else's | `the process list (pgrep)` |
 | | the account | `a_persons_account`: a system account that holds the console (Setup Assistant's) gets no app. Asked only for a start | `the account database (…)` |
-| | the start | `launchctl kickstart -k gui/<uid>/com.roomler.desktop`: launchd starts the LaunchAgent in the console user's GUI domain, with no argument (the companion asks why it came, §10.6). A one-row Mac's root daemon asks once more after 0.5 s where launchd knows no such service (#4054): at a login the screen is the person's before launchd has loaded their LaunchAgents | `launchd (launchctl kickstart)` |
+| | the start | `launchctl kickstart -k gui/<uid>/com.roomler.desktop`: launchd starts the LaunchAgent in the console user's GUI domain, with no argument (the companion asks why it came, §10.6). A one-row Mac's root daemon asks once more after 0.5 s where launchd knows no such service (#4054): at a login the screen is the person's before launchd has loaded their LaunchAgents. Where launchd takes no start for them yet, every daemon asks again (#5375, below) | `launchd (launchctl kickstart)` |
 | | the opening, only where launchd still knows no such service (`no_such_service`: exit 113, or its words) and this is a one-row Mac's root daemon (#4054) | `open_the_app`, once who is at the screen has been read again and is the same person, and the bundle is root's own and nobody else can write it (`bundle_refusal`): `launchctl asuser <uid> sudo -n -H -u '#<uid>' open -g -a /Applications/Roomler.app --args --for-prompt`, with the daemon's environment emptied | `the app's opening in the person's session (…)` |
 
 - **`Started` only when the process was created.** On Windows `started_outcome` (#3824) reads
@@ -2146,9 +2146,20 @@ flowchart LR
   knows the app's job (four logins read on macOS 15.7.7, 2026-12-27). For most of that it answers 125 (`Domain does not
   support specified action`), then 113 for 0.4 s at most, then it starts the app by itself.
   - After a 113 a one-row Mac's root daemon waits 0.5 s and asks again.
-  - After a 125 the start fails at once. The app that launchd starts shows the question then, but the
-    viewer has been told that nothing could show it (`docs/remote-control.md` §11.2). By the code; none
-    of the questions read has met a 125.
+  - After a 125 every daemon asks again each 0.5 s, for 5 s at most and only while that person is at the
+    screen (#5375, `start_persons_tray`, [`companion.rs:2661`](../agents/roomlerd/src/companion.rs#L2661)),
+    and once more after a 113 that follows. A person with no LaunchAgent of the app then gets it as
+    above.
+  - A question waits 2.5 s for that. If launchd still takes no start by then, the app is late, not
+    missing, and the viewer is not told that nothing could show the question
+    (`docs/remote-control.md` §11.2). Until #5375 a 125 failed the start at once: the viewer was told
+    so, and then the app came up with the question.
+  - Before each further ask the process list is looked at. launchd starts the app by itself, and
+    `kickstart -k` would end that one and start another.
+  - At the login window nobody is asked for, whatever launchd answers. A person who leaves the screen
+    meanwhile ends the asking, and the viewer is told at once.
+  - Tested with launchd's answers stood in, and read on a macOS guest on 2026-12-29: 3 of 3 questions that met a 125
+    came up in the app, the viewer told nothing wrong. A 112 (`Could not find domain`: no session) still fails the start.
 - **A `launchctl` of the start is stopped after 5 s (`LAUNCHCTL_WITHIN`, #4054)**, the opening among
   them. One start is in flight for everybody, so one that hung held the next person's start too.
 - Two readings of "the app is up" on a Mac to know. For up to 5 s after a switch the road to the app is
