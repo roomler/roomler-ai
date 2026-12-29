@@ -199,6 +199,25 @@ mod front_tests {
         }
     }
 
+    /// The page holds the server's address as every step uses it
+    /// (`cmd_server_origin`): from the start, and from the Server page on. So
+    /// what it saves, shows and offers for pasting is that address.
+    #[test]
+    fn the_page_holds_the_address_the_steps_use() {
+        let js = include_str!("front/app.js").replace("\r\n", "\n");
+        assert!(
+            js.contains("const origin = await invoke(\"cmd_server_origin\", { server: typed });")
+        );
+        for at in [
+            "    state.server = await invoke(\"cmd_default_server_url\");\n  }\n  await useServerOrigin();\n",
+            "  document.getElementById(\"server-back\").addEventListener(\"click\", async () => {\n    await useServerOrigin();\n",
+            "    state.device = document.getElementById(\"device-name\").value.trim();\n    await useServerOrigin();\n    await persistState();\n",
+        ] {
+            assert!(js.contains(at), "app.js lacks {at:?}");
+        }
+        assert!(include_str!("main.rs").contains("commands::cmd_server_origin,"));
+    }
+
     /// FR-141 P2 — a Mac where the one-row form is open: the card and the
     /// box say ONE device, the paste takes one token (root's, rule 3), the
     /// pairing's own answer and the form the page showed go to Rust, and

@@ -1389,9 +1389,9 @@ pub fn apply_service_install_defaults(cfg: &mut AgentConfig) {
 /// TLS there just breaks the enroll POST with a `wrong version number` SSL error.
 /// A remote host (the production case) is still upgraded.
 ///
-/// `pub(crate)`: FR-129's pairing client ([`crate::pairing`]) posts the
-/// pairing's secret the same way, and must apply the same rule.
-pub(crate) fn normalize_server_url(raw: &str) -> String {
+/// `pub`: FR-129's pairing client ([`crate::pairing`]) posts the pairing's
+/// secret the same way, and Roomler Setup reads the server's address with it.
+pub fn normalize_server_url(raw: &str) -> String {
     // FR-101 P1b — the same rule every reader of a server URL applies now
     // (`roomler_ai_remote_control::server_url`), which reads the URL as
     // reqwest will: `HTTP:roomler.ai` is plaintext too. No plaintext escape

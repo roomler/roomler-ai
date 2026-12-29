@@ -28,7 +28,7 @@ use crate::role::Role;
 
 /// The role to preselect.
 pub const ROLE_FLAG: &str = "--role";
-/// The Server page's URL, when it is not the default.
+/// The server's address, as every step uses it.
 pub const SERVER_FLAG: &str = "--server";
 /// The limited copy's local app-data folder ([`elevated_webview_folder`]).
 pub const SESSION_DATA_FLAG: &str = "--session-data";
@@ -209,9 +209,9 @@ pub fn refuse_if_no_session_folder(args: &LaunchArgs) {
 }
 
 /// The arguments the limited copy hands the elevated one: the role, the
-/// server only when it is a fit one that differs from `default_server`, the
-/// limited copy's local app-data folder when it is a fit one, and the limited
-/// copy's own pid.
+/// server as every step uses it ([`crate::features::origin`]) or
+/// `default_server` when there is no fit one, the limited copy's local
+/// app-data folder when it is a fit one, and the limited copy's own pid.
 pub fn relaunch_args(
     role: Role,
     server: Option<&str>,
@@ -220,16 +220,10 @@ pub fn relaunch_args(
     pid: u32,
 ) -> Vec<String> {
     let mut args = vec![ROLE_FLAG.to_string(), role.wire().to_string()];
-    let same = |a: &str, b: &str| {
-        a.trim_end_matches('/')
-            .eq_ignore_ascii_case(b.trim_end_matches('/'))
-    };
-    if let Some(server) = server.and_then(safe_server)
-        && !same(server, default_server)
-    {
-        args.push(SERVER_FLAG.to_string());
-        args.push(server.to_string());
-    }
+    let server = server.map(crate::features::origin);
+    let server = server.as_deref().and_then(safe_server);
+    args.push(SERVER_FLAG.to_string());
+    args.push(server.unwrap_or(default_server).to_string());
     if let Some(folder) = session_data.and_then(safe_folder) {
         args.push(SESSION_DATA_FLAG.to_string());
         args.push(folder.to_string());
@@ -539,32 +533,41 @@ mod tests {
     fn the_session_folder_is_sent_only_when_it_is_fit() {
         for folder in [None, Some(r"\\share\home\me"), Some("relative")] {
             let sent = relaunch_args(Role::DaemonMachine, None, "https://roomler.ai", folder, 7);
-            assert_eq!(
-                sent,
-                ["--role", "daemon-machine", "--after-elevation", "7"],
-                "{folder:?}"
-            );
+            assert!(!sent.iter().any(|a| a == SESSION_DATA_FLAG), "{folder:?}");
+            assert_eq!(LaunchArgs::parse(sent).after_elevation, Some(7));
         }
     }
 
-    /// The default server is not sent (the elevated copy has it anyway), in
-    /// any spelling of it; an unfit one is not sent either.
+    /// The server is always sent, as every step uses it: the default too, and
+    /// the default where there is no fit one.
     #[test]
-    fn the_server_is_sent_only_when_it_is_not_the_default() {
-        for server in [
-            Some("https://roomler.ai"),
-            Some("https://roomler.ai/"),
-            Some("HTTPS://ROOMLER.AI"),
-            None,
-            Some("not a url"),
-            Some("https://bad\"quote.example"),
-        ] {
-            let sent = relaunch_args(Role::DaemonMachine, server, "https://roomler.ai", None, 7);
+    fn the_server_is_always_sent() {
+        const DEFAULT: &str = "https://roomler.ai";
+        let same = [
+            (Some(DEFAULT), DEFAULT),
+            (Some("https://roomler.ai/"), DEFAULT),
+            (None, DEFAULT),
+            (Some("not a url"), DEFAULT),
+            (Some("https://bad\"quote.example"), DEFAULT),
+        ];
+        let typed = crate::features::TYPED_AND_USED
+            .iter()
+            .map(|(typed, used)| (Some(*typed), *used));
+        for (server, used) in same.into_iter().chain(typed) {
+            let sent = relaunch_args(Role::DaemonMachine, server, DEFAULT, None, 7);
             assert_eq!(
                 sent,
-                ["--role", "daemon-machine", "--after-elevation", "7"],
+                [
+                    "--role",
+                    "daemon-machine",
+                    "--server",
+                    used,
+                    "--after-elevation",
+                    "7"
+                ],
                 "{server:?}"
             );
+            assert_eq!(LaunchArgs::parse(sent).server.as_deref(), Some(used));
         }
     }
 
