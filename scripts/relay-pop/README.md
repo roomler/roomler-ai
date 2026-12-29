@@ -335,3 +335,20 @@ redeploy — grants fall back to the default region within the 10-min sticky
 window; agents keep their probe tables and simply re-home on the next push.
 Global off-switch: `ROOMLER__RELAY__REGIONS_ENABLED=false` restores the
 single-region behaviour byte-for-byte.
+
+## How `provision.sh` takes a new nginx config (#3656)
+
+`provision.sh` renders `nginx-pop.conf.tpl` and compares the result with
+`nginx-pop.conf` and with `nginx-pop.conf.applied`, the sha256 of the config nginx
+last took from the script. The file on disk alone does not say what nginx
+runs: a run that was cut short, or an older script, can have written it without a
+reload.
+
+| The rendered config | `provision.sh` |
+|---|---|
+| is on disk, and nginx took it | does nothing |
+| differs from either one, and passes `nginx -t` in a container of its own | writes it and reloads nginx (`nginx: reloaded with the new config`); on a fresh host `up -d` starts nginx on it |
+| does not pass | keeps the old file and the running nginx, and warns, on every run until the template is mended. On a fresh host it stops with an error and starts nothing |
+
+The first run of this script on a PoP that has no `nginx-pop.conf.applied` reloads
+nginx once, whether the config changed or not.

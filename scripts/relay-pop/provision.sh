@@ -95,18 +95,42 @@ else
 fi
 envsubst '${REGION} ${COTURN_HOST} ${DERP_HOST}' \
   < "$POP/nginx-pop.conf.tpl" > "$POP/nginx-pop.conf.new"
-# Copied over IN PLACE, never renamed: compose bind-mounts this one file, and
-# a single-file mount keeps the inode it started with, so a renamed-in copy
-# would never reach the running nginx.
-if cmp -s "$POP/nginx-pop.conf.new" "$POP/nginx-pop.conf" 2>/dev/null; then
+# Taken when it differs from the file on disk OR from the config nginx last took
+# from this script (`nginx-pop.conf.applied`, its sha256). The file alone does not
+# say what runs: an older provision.sh, or a run cut short, wrote it and never
+# reloaded. Nor does nginx: `nginx -T` prints the file, and a worker that died is
+# started again on the OLD config, however new it looks.
+NGINX_SUM=$(sha256sum < "$POP/nginx-pop.conf.new" | cut -d' ' -f1)
+if cmp -s "$POP/nginx-pop.conf.new" "$POP/nginx-pop.conf" 2>/dev/null \
+  && [ "$NGINX_SUM" = "$(cat "$POP/nginx-pop.conf.applied" 2>/dev/null)" ]; then
   rm -f "$POP/nginx-pop.conf.new"
-else
+# Checked BEFORE it is put in place, in a container of its own: a refused config
+# never reaches the disk, where nginx's next start would meet it, and since the
+# disk keeps the old one, every further run says so again. `docker run`, not
+# `compose run`: that brings the service's mounts, and on a fresh host Docker
+# would make a directory of the nginx-pop.conf that is not there yet.
+elif docker run --rm --network none --entrypoint nginx \
+  -v "$POP/nginx-pop.conf.new:/etc/nginx/nginx.conf:ro" -v "$POP/certs:/certs:ro" \
+  "$(docker compose -f "$POP/docker-compose.pop.yml" config --images nginx)" \
+  -t -q </dev/null; then
   # A first render needs no reload: `up -d` below starts nginx on it.
   if [ -f "$POP/nginx-pop.conf" ]; then
-    NGINX_CONF_CHANGED=1
+    NGINX_CONF=reload
+  else
+    NGINX_CONF=first
   fi
+  # Copied over IN PLACE, never renamed: compose bind-mounts this one file, and
+  # a single-file mount keeps the inode it started with, so a renamed-in copy
+  # would never reach the running nginx.
   cat "$POP/nginx-pop.conf.new" > "$POP/nginx-pop.conf"
   rm -f "$POP/nginx-pop.conf.new"
+elif [ -f "$POP/nginx-pop.conf" ]; then
+  rm -f "$POP/nginx-pop.conf.new"
+  NGINX_CONF=refused
+else
+  rm -f "$POP/nginx-pop.conf.new"
+  echo "ERROR: the rendered nginx-pop.conf did not pass 'nginx -t', see above; nothing started" >&2
+  exit 1
 fi
 
 # ── start / refresh the stack ────────────────────────────────────────────────
@@ -119,16 +143,20 @@ if [ -n "${COTURN_CONF_CHANGED:-}" ]; then
 fi
 # Nor nginx (#3656: a template change sat unapplied until nginx next
 # restarted). A reload, not a restart: new workers take the new config and the
-# old ones finish their live DERP sockets and TURN-over-TLS splices. A config
-# nginx refuses leaves the old one serving.
-if [ -n "${NGINX_CONF_CHANGED:-}" ]; then
-  if docker compose -f docker-compose.pop.yml exec -T nginx nginx -t \
-    && docker compose -f docker-compose.pop.yml exec -T nginx nginx -s reload; then
-    echo "nginx: reloaded with the new config"
-  else
-    echo "WARN: nginx did not take the new config; see 'nginx -t' above" >&2
-  fi
-fi
+# old ones finish their live DERP sockets and TURN-over-TLS splices.
+case "${NGINX_CONF:-}" in
+  first)
+    echo "$NGINX_SUM" > "$POP/nginx-pop.conf.applied" ;;
+  reload)
+    if docker compose -f docker-compose.pop.yml exec -T nginx nginx -s reload </dev/null; then
+      echo "$NGINX_SUM" > "$POP/nginx-pop.conf.applied"
+      echo "nginx: reloaded with the new config"
+    else
+      echo "WARN: nginx was not reloaded; run provision.sh again" >&2
+    fi ;;
+  refused)
+    echo "WARN: the new nginx config did not pass 'nginx -t', see above; the old one stays, on disk and running" >&2 ;;
+esac
 docker compose -f docker-compose.pop.yml ps
 
 echo "== done. Verify from anywhere:"
