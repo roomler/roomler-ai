@@ -16,7 +16,7 @@
 # tests bind". CI runs this on Windows under the bind audit
 # (.github/workflows/test-binds.yml). On Linux, ci.yml's vendored-tests matrix
 # runs the same tests in full, from its webrtc entry (#4503), whose `patches`
-# are the three below: change both together.
+# are the four below: change both together.
 set -eu
 cd "$(dirname "$0")/.."
 cp Cargo.lock crates/vendored/webrtc/Cargo.lock
@@ -24,4 +24,5 @@ exec cargo test --manifest-path crates/vendored/webrtc/Cargo.toml --lib \
   --config 'patch.crates-io.rtp.path="crates/vendored/rtp"' \
   --config 'patch.crates-io.webrtc-ice.path="crates/vendored/webrtc-ice"' \
   --config 'patch.crates-io.webrtc-sctp.path="crates/vendored/webrtc-sctp"' \
+  --config 'patch.crates-io.webrtc-dtls.path="crates/vendored/webrtc-dtls"' \
   "$@"

@@ -3737,7 +3737,7 @@ It scans every package of this repository that `roomlerd` links, so a crate is s
 it is linked. It takes them from the link graph with no network:
 `cargo metadata --no-deps --offline` reads the workspace members' manifests, and `Cargo.lock`
 gives the edges through the packages that are not members (`Graph::read`,
-`crates/agent-core/src/folder_gate.rs:1841`). In each package it reads the files its library
+`crates/agent-core/src/folder_gate.rs:1842`). In each package it reads the files its library
 compiles, and the daemon's binary too, through every `mod` the build keeps
 (`crates/agent-core/src/folder_gate.rs:1168`), once as a Windows, once as a Linux and once as a
 macOS non-test build (`crates/agent-core/src/folder_gate.rs:369`). A `mod` whose file is moved
@@ -3745,7 +3745,7 @@ by `#[path]`, or by a `cfg_attr` that applies one, fails the gate, which does no
 (`moves_file`, `crates/agent-core/src/folder_gate.rs:1125`, refused at
 `crates/agent-core/src/folder_gate.rs:1147-1151`). The vendored forks are linked and not
 scanned, and each is listed with the reason (`crates/agent-core/src/folder_gate.rs:1804`);
-`the_scan_is_what_roomlerd_links` (`crates/agent-core/src/folder_gate.rs:1977`) fails on a
+`the_scan_is_what_roomlerd_links` (`crates/agent-core/src/folder_gate.rs:1978`) fails on a
 linked package of this repository that is neither scanned nor listed.
 
 A function, `const`, `static` or macro outside `appdirs.rs` counts as a read when it reads the
@@ -3958,7 +3958,7 @@ neither line: its CLI names itself after an install (`installed: roomler <v>`, `
 dash, bash 5 and bash 3.2 (macOS's `/bin/sh`), both bashes in POSIX mode, against stand-ins for the
 feed, the downloads, `sudo` and the daemon. It checks every line above, that no control byte but newline
 and tab reaches the output, and that each case runs the commands `scripts/install-sh-output-check.calls`
-records for its mode. CI runs it in the "macOS post-install roads" job (`.github/workflows/ci.yml:3368-3379`).
+records for its mode. CI runs it in the "macOS post-install roads" job (`.github/workflows/ci.yml:3394-3405`).
 Since #3931 it also runs every mode with every stand-in reading its stdin on every call, under dash
 with the script padded so that one of dash's 8 KiB reads ends inside the main block (from the
 `# ─── main ─` line to the end), and with the script cut short at sampled lines above the main block,
