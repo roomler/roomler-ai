@@ -375,7 +375,8 @@ async fn at_most_twenty_people_ask_for_one_invite_in_a_day() {
 /// person nor another org is held to their count.
 #[tokio::test]
 async fn one_person_asks_about_five_links_of_an_org_in_a_day() {
-    let app = TestApp::spawn().await;
+    // More requests than the API's own burst, whose bare 429 would read as ours.
+    let app = TestApp::spawn_with_settings(|s| s.app.rate_limit_burst = 10_000).await;
     let org = app.seed_tenant("iask-links").await;
     let elsewhere = app.seed_tenant("iask-links2").await;
     let asker = person(&app, "links-asker", "Alice").await;
@@ -409,6 +410,9 @@ async fn one_person_asks_about_five_links_of_an_org_in_a_day() {
     let answers = join_all(many.iter().map(|code| ask(&app, code, &burst))).await;
     let sent = answers.iter().filter(|(status, _)| *status == 200).count();
     assert!(sent <= 5, "{sent} of 12 at once: {answers:?}");
+    for (status, body) in answers.iter().filter(|(status, _)| *status != 200) {
+        assert_eq!((*status, &body["error"]), (429, &json!("rate_limited")));
+    }
     assert_eq!(told_anyone(&app).await - before, sent as u64);
 
     // A day later the sixth is asked about, too.
