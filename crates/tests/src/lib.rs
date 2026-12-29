@@ -309,6 +309,10 @@ mod held_release_tests;
 /// enroll's `install` claim as the row records it.
 #[cfg(test)]
 mod install_trace_tests;
+/// #5442 — asking for a new invitation in place of one that can let nobody in
+/// any more: who may ask, who is told, and how often.
+#[cfg(test)]
+mod invite_ask_tests;
 #[cfg(test)]
 mod invite_tests;
 #[cfg(test)]

@@ -86,7 +86,7 @@ staged by the mode.
 |---|---|---|
 | devices | enrollment (`crates/modules/fleet/src/agent.rs:421`) | 403, before the single-use token is claimed |
 | tunnel clients | `crates/modules/network/src/routes/tunnel.rs:453` | 403, before the single-use token is claimed (#3328) |
-| members | invite and admin add (`crates/api/src/routes/invite.rs:264`) | 403 naming the counts |
+| members | invite and admin add (`crates/api/src/routes/invite.rs:381`) | 403 naming the counts |
 | storage | upload (`crates/modules/chat/src/file.rs:312`) | 403; the check is `current + incoming`, so a file that exactly fills the quota fits |
 | meeting participants | `media:join` on the owner pod (`crates/modules/conference/src/ws_media.rs:448`) | `media:error`; a rejoining participant keeps their seat |
 | meeting length | the sweep (`crates/modules/conference/src/meeting_cap.rs:100`) | `room:call_ending_soon` at 55, `room:call_ended {reason: plan_limit}` at 60 |

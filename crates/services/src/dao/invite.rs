@@ -10,6 +10,45 @@ pub struct InviteDao {
     pub base: BaseDao<Invite>,
 }
 
+/// Why nobody can redeem an invite any more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InviteEnd {
+    Expired,
+    Revoked,
+    Exhausted,
+}
+
+impl std::fmt::Display for InviteEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            InviteEnd::Expired => "Invite has expired",
+            InviteEnd::Revoked => "Invite has been revoked",
+            InviteEnd::Exhausted => "Invite has been fully used",
+        })
+    }
+}
+
+/// How long one person's request for a new invitation counts: they are not
+/// passed on again before it is over, and it takes one of [`ASKS_MAX`] places.
+const ASK_WINDOW_MS: i64 = 24 * 3600 * 1000;
+/// How many people may ask for one invite within [`ASK_WINDOW_MS`].
+pub const ASKS_MAX: usize = 20;
+/// How many invites of one org one person may ask about within [`ASK_WINDOW_MS`].
+/// Invites are never deleted, and someone who once managed them can hold many
+/// codes.
+pub const ASKS_PER_PERSON: u64 = 5;
+
+/// What became of a request for a new invitation ([`InviteDao::record_ask`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskOutcome {
+    Recorded,
+    /// This person asked within the window: nobody is told again.
+    AskedAlready,
+    /// [`ASKS_MAX`] other people asked within the window, or this person asked
+    /// about [`ASKS_PER_PERSON`] other invites of the org.
+    TooMany,
+}
+
 pub struct CreateInviteParams {
     pub target_email: Option<String>,
     pub max_uses: Option<u32>,
@@ -57,6 +96,7 @@ impl InviteDao {
             expires_at,
             assign_role_ids: params.assign_role_ids,
             status: InviteStatus::Active,
+            asks: Vec::new(),
             created_at: now,
             updated_at: now,
         };
@@ -171,39 +211,143 @@ impl InviteDao {
             .await
     }
 
+    /// Whether `user_id` asked for a new invitation within the window.
+    pub fn asked_lately(invite: &Invite, user_id: ObjectId) -> bool {
+        let since = DateTime::now().timestamp_millis() - ASK_WINDOW_MS;
+        invite
+            .asks
+            .iter()
+            .any(|a| a.user_id == user_id && a.at.timestamp_millis() > since)
+    }
+
+    /// Record that `user_id` asks for a new invitation in place of this one:
+    /// once within the window, and at most [`ASKS_MAX`] people.
+    ///
+    /// One atomic update that also drops what the window is past, so two pods
+    /// asked at once cannot both record, and the list stays bounded.
+    /// [`ASKS_PER_PERSON`] is about the person's other invites, which one update
+    /// cannot hold: it is counted before, and again after, when a burst that all
+    /// passed the first count is taken back.
+    pub async fn record_ask(
+        &self,
+        tenant_id: ObjectId,
+        invite_id: ObjectId,
+        user_id: ObjectId,
+    ) -> DaoResult<AskOutcome> {
+        let now = DateTime::now();
+        let since = DateTime::from_millis(now.timestamp_millis() - ASK_WINDOW_MS);
+        let others = doc! {
+            "tenant_id": tenant_id,
+            "_id": { "$ne": invite_id },
+            "asks": { "$elemMatch": { "user_id": user_id, "at": { "$gt": since } } },
+        };
+        let asked_enough = async || {
+            self.base
+                .collection()
+                .count_documents(others.clone())
+                .await
+                .map(|n| n >= ASKS_PER_PERSON)
+                .map_err(DaoError::Mongo)
+        };
+        if asked_enough().await? {
+            let invite = self.base.find_by_id(invite_id).await?;
+            return Ok(if Self::asked_lately(&invite, user_id) {
+                AskOutcome::AskedAlready
+            } else {
+                AskOutcome::TooMany
+            });
+        }
+        let recent = doc! { "$filter": {
+            "input": { "$ifNull": ["$asks", []] },
+            "as": "ask",
+            "cond": { "$gt": ["$$ask.at", since] },
+        } };
+        let filter = doc! {
+            "_id": invite_id,
+            "$expr": { "$let": {
+                "vars": { "recent": recent.clone() },
+                "in": { "$and": [
+                    { "$not": [{ "$in": [user_id, "$$recent.user_id"] }] },
+                    { "$lt": [{ "$size": "$$recent" }, ASKS_MAX as i32] },
+                ] },
+            } },
+        };
+        let update = vec![doc! { "$set": { "asks": { "$concatArrays": [
+            recent,
+            [{ "user_id": user_id, "at": now }],
+        ] } } }];
+        let recorded = self
+            .base
+            .collection()
+            .find_one_and_update(filter, update)
+            .await
+            .map_err(DaoError::Mongo)?;
+        if recorded.is_some() {
+            if asked_enough().await? {
+                self.forget_ask(invite_id, user_id).await?;
+                return Ok(AskOutcome::TooMany);
+            }
+            return Ok(AskOutcome::Recorded);
+        }
+        // Refused by one of the two, and the row says which. A read that lags
+        // behind the update shows neither, and then nothing is claimed.
+        let invite = self.base.find_by_id(invite_id).await?;
+        let recent = invite.asks.iter().filter(|a| a.at > since);
+        if Self::asked_lately(&invite, user_id) {
+            Ok(AskOutcome::AskedAlready)
+        } else if recent.count() >= ASKS_MAX {
+            Ok(AskOutcome::TooMany)
+        } else {
+            Err(DaoError::Conflict(
+                "Your request could not be recorded: try again".to_string(),
+            ))
+        }
+    }
+
+    /// Take back what [`Self::record_ask`] recorded, for a request nobody heard
+    /// of: the person may ask again.
+    pub async fn forget_ask(&self, invite_id: ObjectId, user_id: ObjectId) -> DaoResult<bool> {
+        self.base
+            .update_one(
+                doc! { "_id": invite_id },
+                doc! { "$pull": { "asks": { "user_id": user_id } } },
+            )
+            .await
+    }
+
     /// Validate that an invite is still usable.
     pub fn validate(&self, invite: &Invite) -> DaoResult<()> {
+        match Self::ended(invite) {
+            Some(end) => Err(DaoError::Validation(end.to_string())),
+            None => Ok(()),
+        }
+    }
+
+    /// Why nobody can redeem this invite any more; `None` while it is usable.
+    /// ⚠️ The stored status alone does not say: nothing writes `expired`, so an
+    /// invite past its day still reads `active`.
+    pub fn ended(invite: &Invite) -> Option<InviteEnd> {
         match invite.status {
             InviteStatus::Active => {}
-            InviteStatus::Revoked => {
-                return Err(DaoError::Validation("Invite has been revoked".to_string()));
-            }
-            InviteStatus::Exhausted => {
-                return Err(DaoError::Validation(
-                    "Invite has been fully used".to_string(),
-                ));
-            }
-            InviteStatus::Expired => {
-                return Err(DaoError::Validation("Invite has expired".to_string()));
-            }
+            InviteStatus::Revoked => return Some(InviteEnd::Revoked),
+            InviteStatus::Exhausted => return Some(InviteEnd::Exhausted),
+            InviteStatus::Expired => return Some(InviteEnd::Expired),
         }
 
         // Check expiry
         if let Some(expires_at) = invite.expires_at
             && DateTime::now().timestamp_millis() > expires_at.timestamp_millis()
         {
-            return Err(DaoError::Validation("Invite has expired".to_string()));
+            return Some(InviteEnd::Expired);
         }
 
         // Check use count
         if let Some(max) = invite.max_uses
             && invite.use_count >= max
         {
-            return Err(DaoError::Validation(
-                "Invite has been fully used".to_string(),
-            ));
+            return Some(InviteEnd::Exhausted);
         }
 
-        Ok(())
+        None
     }
 }

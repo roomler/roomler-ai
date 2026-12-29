@@ -224,7 +224,8 @@ pub fn build_router(state: AppState) -> Router {
     // Public invite routes (no auth required for info, auth required for accept)
     let public_invite_routes = Router::new()
         .route("/{code}", get(routes::invite::get_invite_info))
-        .route("/{code}/accept", post(routes::invite::accept_invite));
+        .route("/{code}/accept", post(routes::invite::accept_invite))
+        .route("/{code}/ask", post(routes::invite::ask_for_invite));
 
     // Role routes (under tenant)
     let role_routes = Router::new()

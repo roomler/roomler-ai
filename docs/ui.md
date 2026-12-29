@@ -651,7 +651,7 @@ stores that record their org: the devices and the org's people (`stores/agents.t
 `:1331`), rooms (`stores/rooms.ts:110`), roles (`stores/role.ts:29`), members
 (`stores/members.ts:49`), tunnel clients (`stores/tunnelClients.ts:67`), overlay nodes
 (`stores/overlayRoutes.ts:86`), the two policy lists (`stores/tunnelPolicies.ts:159`,
-`stores/overlayAcl.ts:78`), files (`stores/files.ts:49`), invites (`stores/invite.ts:95`), and
+`stores/overlayAcl.ts:78`), files (`stores/files.ts:49`), invites (`stores/invite.ts:101`), and
 the dashboard's overview and mesh (`stores/stats.ts:344-345`).
 
 **A single value a store holds for an org is that org's too (#4332).** The store records the
