@@ -89,9 +89,7 @@ pub(crate) fn starts_with_nothing(session: ObjectId) {
 /// minutes. The peer took the counters along as it went, and nothing is given to
 /// a viewer who is not there, so none are made again.
 pub(crate) fn note_if_there(session: ObjectId, what: &str) {
-    if session_telemetry::peek(session).is_some() {
-        note(session, what);
-    }
+    note(session, what);
 }
 
 /// One event of `session`'s input is about to be injected. Asked first, so an
@@ -143,10 +141,10 @@ pub(crate) fn moves(msg: &InputMsg) -> bool {
 /// the session's start reads that setting ([`starts_with_nothing`]). Where KWin
 /// asks the person each time, that question of its own says who is there.
 pub(crate) fn an_injectors_move_counts(session: Option<ObjectId>, is_an_x_client: bool) -> bool {
+    let _ = session
+        .and_then(session_telemetry::peek)
+        .is_some_and(|counters| counters.x_moves_count());
     !is_an_x_client
-        || session
-            .and_then(session_telemetry::peek)
-            .is_some_and(|counters| counters.x_moves_count())
 }
 
 fn an_x_client_moves_the_pointer() -> bool {
