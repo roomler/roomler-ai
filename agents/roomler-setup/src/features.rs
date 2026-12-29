@@ -178,11 +178,18 @@ pub fn features_url(server: &str) -> String {
     format!("{}{ROUTE}", origin(server))
 }
 
-/// `server`'s origin as [`features_url`] reads it, without the trailing slash:
-/// the key its clock reading is kept under ([`crate::server_clock`]).
+/// The server's address as every step uses it: the enrollment's own reading of
+/// it (https, loopback left alone, no trailing slash). Whatever hands the
+/// address on, shows it for pasting or compares it takes it from here, and the
+/// page through [`crate::commands::cmd_server_origin`]. It is also the key the
+/// server's clock reading is kept under ([`crate::server_clock`]).
 pub fn origin(server: &str) -> String {
-    let origin = roomler_ai_remote_control::server_url::secure(server, false).url;
-    origin.trim_end_matches('/').to_string()
+    roomlerd::enrollment::normalize_server_url(server.trim())
+}
+
+/// Whether two addresses are one server, as every step reads them.
+pub fn same_server(a: &str, b: &str) -> bool {
+    origin(a) == origin(b)
 }
 
 /// The answer as the switches: a 2xx whose body is a JSON object, with each
@@ -326,6 +333,24 @@ pub async fn fetch(server: &str) -> anyhow::Result<SetupFeatures> {
     let body = resp.bytes().await.with_context(|| format!("GET {url}"))?;
     Ok(parse(status, &body))
 }
+
+/// A server's address as typed, and as every step uses it.
+#[cfg(test)]
+pub(crate) const TYPED_AND_USED: &[(&str, &str)] = &[
+    ("http://self-hosted.example", "https://self-hosted.example"),
+    (
+        "http://self-hosted.example:8443/",
+        "https://self-hosted.example:8443",
+    ),
+    ("HTTP://self-hosted.example", "https://self-hosted.example"),
+    ("http://localhost.example", "https://localhost.example"),
+    (
+        "https://self-hosted.example/",
+        "https://self-hosted.example",
+    ),
+    ("http://localhost:5001/", "http://localhost:5001"),
+    ("http://[::1]:8080", "http://[::1]:8080"),
+];
 
 #[cfg(test)]
 mod tests {
@@ -675,6 +700,31 @@ mod tests {
             features_url("http://127.0.0.1:3000"),
             "http://127.0.0.1:3000/api/setup/features"
         );
+    }
+
+    /// The wizard and the enrollment read an address the same way, and reading
+    /// it twice changes nothing.
+    #[test]
+    fn the_origin_is_the_enrollments() {
+        for (typed, used) in TYPED_AND_USED {
+            assert_eq!(origin(typed), *used, "{typed}");
+            assert_eq!(origin(used), *used, "{used}");
+            assert_eq!(
+                roomlerd::enrollment::normalize_server_url(typed),
+                *used,
+                "{typed}"
+            );
+            assert_eq!(
+                crate::orchestrator_agent::diagnostics_server(typed),
+                *used,
+                "{typed}"
+            );
+            assert_eq!(
+                roomler_cli::config::enrollment_server_url(typed),
+                *used,
+                "{typed}"
+            );
+        }
     }
 
     /// The SPA binds camelCase.

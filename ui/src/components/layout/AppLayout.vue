@@ -448,7 +448,7 @@
               icon
               size="small"
               variant="flat"
-              color="success"
+              :color="conferenceStore.mediaLink === 'lost' ? 'error' : conferenceStore.mediaLink === 'reconnecting' ? 'warning' : 'success'"
               class="call-pulse mr-1"
               data-testid="in-call-menu"
               :aria-label="conferenceStore.isMuted ? 'In a call, muted — call controls' : 'In a call — call controls'"
@@ -458,6 +458,8 @@
           </template>
           <v-list density="compact" min-width="220">
             <v-list-subheader>{{ conferenceStore.roomName || 'Call' }}</v-list-subheader>
+            <v-list-subheader v-if="conferenceStore.mediaLink === 'reconnecting'">Reconnecting…</v-list-subheader>
+            <v-list-subheader v-else-if="conferenceStore.mediaLink === 'lost'">Connection lost. Leave and join again.</v-list-subheader>
             <v-list-item prepend-icon="mdi-arrow-expand" title="Return to call" @click="returnToCall" />
             <v-list-item
               :prepend-icon="conferenceStore.isMuted ? 'mdi-microphone-off' : 'mdi-microphone'"

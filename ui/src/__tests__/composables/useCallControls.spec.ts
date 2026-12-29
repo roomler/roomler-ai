@@ -3,12 +3,12 @@
 //
 // FR-116 P2 — the in-call actions offered OUTSIDE the call page, shared by
 // the desktop drawer's MiniConference and the phone's app-bar menu: back to
-// the call, and hang up (the server's leave, then the media teardown).
+// the call, and hang up (the media teardown, then the server's leave).
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const hoisted = vi.hoisted(() => ({
   push: vi.fn(),
-  leaveCall: vi.fn(async () => {}),
+  leaveCall: vi.fn(async (..._of: unknown[]) => {}),
   leaveRoom: vi.fn(),
   conference: { tenantId: 't1' as string | null, roomId: 'r1' as string | null },
 }))
@@ -41,18 +41,30 @@ describe('useCallControls', () => {
     expect(hoisted.push).toHaveBeenCalledWith({ name: 'room-call', params: { tenantId: 't1', roomId: 'r1' } })
   })
 
-  it('hangs up on the server first, then tears the media down', async () => {
-    const order: string[] = []
-    hoisted.leaveCall.mockImplementationOnce(async () => {
-      order.push('leaveCall')
+  // #5410 — a page still in the call joins it again by itself when its media
+  // fails, so a hang-up may not wait for the server.
+  for (const [what, answer] of [
+    ['answers', async () => {}],
+    ['refuses', () => Promise.reject(new Error('API error 502'))],
+    ['never answers', () => new Promise<void>(() => {})],
+  ] as const) {
+    it(`hangs up: the media is down before the server is asked, which then ${what}`, async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const order: string[] = []
+      hoisted.leaveCall.mockImplementationOnce((...of: unknown[]) => {
+        order.push(`leaveCall ${of.join(' ')}`)
+        return answer()
+      })
+      hoisted.leaveRoom.mockImplementationOnce(() => {
+        order.push('leaveRoom')
+        // As the store does: the call it was is gone.
+        hoisted.conference.tenantId = hoisted.conference.roomId = null
+      })
+      const done = useCallControls().hangUp()
+      if (what !== 'never answers') await done
+      expect(order).toEqual(['leaveRoom', 'leaveCall t1 r1'])
     })
-    hoisted.leaveRoom.mockImplementationOnce(() => {
-      order.push('leaveRoom')
-    })
-    await useCallControls().hangUp()
-    expect(hoisted.leaveCall).toHaveBeenCalledWith('t1', 'r1')
-    expect(order).toEqual(['leaveCall', 'leaveRoom'])
-  })
+  }
 
   it('without a call, goes nowhere and still releases any media', async () => {
     hoisted.conference.tenantId = null

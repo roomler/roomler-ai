@@ -1,8 +1,9 @@
 # Self-hosting Roomler
 
 Everything, on your own machine, with no licence key, no activation, no device
-cap and no phone-home. The self-hosted edition is the same code that runs the
-hosted service — there is no crippled community build. See
+cap, no licence check and no telemetry; devices check `roomler.ai` for updates
+([Agent updates](#agent-updates)). The self-hosted edition is the same code that
+runs the hosted service — there is no crippled community build. See
 [`LICENSING.md`](../LICENSING.md) for why that is a licence commitment rather
 than a current-version promise.
 
@@ -641,7 +642,7 @@ media arrived, and no page showed an error. Nothing recovered: 2 ports came free
 and nobody took them, and when the first participant left and freed its last one, the other
 two were as they had been 60 s later. A connection that gathered no relay never asks again,
 and the app does not restart one: both transports only log the change
-(`ui/src/stores/conference.ts:370` for sending, `:416` for receiving). Joining the call again
+(`ui/src/stores/conference.ts:406` for sending, `:452` for receiving). Joining the call again
 makes new connections, and they ask the relay again.
 
 ### What a vanished client leaves behind
@@ -859,7 +860,7 @@ dropped a flag this file passed (#3287).
 | `redis` | `redis:7.4.12-alpine` | digest |
 | `minio`, `minio-init` | `ghcr.io/gjovanov/minio:RELEASE.2026-09-22T19-25-18Z` | digest, on our own registry |
 | `coturn` | `coturn/coturn:4.18.0-r0` | digest |
-| `roomler` | `ghcr.io/roomler/roomler-ai:v0.4.247` | exact tag |
+| `roomler` | `ghcr.io/roomler/roomler-ai:v0.4.264` | exact tag |
 
 **The cost.** Upstream fixes, security fixes included, reach you only when this file
 moves. Nothing updates on its own: `git pull` moves the pins, and `pull` then fetches

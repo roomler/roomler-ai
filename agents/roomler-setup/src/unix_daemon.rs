@@ -396,7 +396,7 @@ pub fn privileged_args(spec: &PrivilegedSpec<'_>) -> Vec<OsString> {
         OsString::from("--role"),
         OsString::from("daemon"),
         OsString::from("--server"),
-        OsString::from(spec.server),
+        OsString::from(crate::features::origin(spec.server)),
         OsString::from("--name"),
         OsString::from(spec.device_name),
         OsString::from("--desktop"),
@@ -875,7 +875,7 @@ pub fn take_kept(
     let mut g = KEPT.lock().unwrap_or_else(|p| p.into_inner());
     let kept = g.take()?;
     if kept.scope == scope
-        && kept.server == server
+        && crate::features::same_server(&kept.server, server)
         && kept.device_name == device_name
         && kept.layout == layout
     {
@@ -896,8 +896,9 @@ pub fn take_kept(
 /// `install_macos_one_row_half`). A look, never a take.
 pub fn kept_one_row(server: &str) -> bool {
     let g = KEPT.lock().unwrap_or_else(|p| p.into_inner());
-    g.as_ref()
-        .is_some_and(|k| k.layout == Layout::OneRow && k.server == server)
+    g.as_ref().is_some_and(|k| {
+        k.layout == Layout::OneRow && crate::features::same_server(&k.server, server)
+    })
 }
 
 /// Drop whatever is kept: the wizard's exit, a success.
@@ -1801,6 +1802,36 @@ mod tests {
         assert_eq!(cmd.signal, StartSignal::FirstStdout);
     }
 
+    /// Roomler Setup uses https for the server's address in every step.
+    #[test]
+    fn the_privileged_half_is_handed_an_https_server() {
+        let script = Path::new("/tmp/roomler-setup-x/install.sh");
+        let from = Path::new("/tmp/roomler-setup-x/config.toml");
+        for (typed, handed) in crate::features::TYPED_AND_USED {
+            for (scope, config_from, one_row) in [
+                (Scope::PerUser, None, false),
+                (Scope::System, Some(from), false),
+                (Scope::PerUser, Some(from), true),
+            ] {
+                let args = privileged_args(&PrivilegedSpec {
+                    server: typed,
+                    one_row,
+                    ..spec(script, scope, config_from, &[])
+                });
+                assert_eq!(args[5], "--server", "{args:?}");
+                assert_eq!(args[6], *handed, "{typed}: {args:?}");
+                let pasted = terminal_command(&args);
+                assert!(
+                    pasted.contains(&format!(
+                        " --server {} --name ",
+                        sh_quote(OsStr::new(handed))
+                    )),
+                    "{typed}: {pasted}"
+                );
+            }
+        }
+    }
+
     /// The terminal command quotes every word for a POSIX shell.
     #[test]
     fn terminal_command_quotes_for_sh() {
@@ -2059,6 +2090,20 @@ mod tests {
         keep(kept(Layout::OneRow));
         let got = take_kept(Scope::System, SERVER, "lab", Layout::OneRow).unwrap();
         assert_eq!(got.layout, Layout::OneRow);
+        // The server is compared as every step uses it.
+        for (typed, used) in crate::features::TYPED_AND_USED {
+            for (first, retry) in [(typed, used), (used, typed), (typed, typed)] {
+                keep(KeptEnrollment {
+                    server: first.to_string(),
+                    ..kept(Layout::OneRow)
+                });
+                assert!(kept_one_row(retry), "{first}, then {retry}");
+                assert!(
+                    take_kept(Scope::System, retry, "lab", Layout::OneRow).is_some(),
+                    "{first}, then {retry}"
+                );
+            }
+        }
         clear_kept();
     }
 

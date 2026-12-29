@@ -135,6 +135,8 @@ async function handleAccept() {
   acceptError.value = null
   try {
     const result = await inviteStore.acceptInvite(code.value)
+    // Spent: a later sign-in in this tab must not come back to it (#5405).
+    sessionStorage.removeItem('pending_invite_code')
     router.push(`/tenant/${result.tenant_id}`)
   } catch (e) {
     acceptError.value = (e as Error).message

@@ -26,6 +26,8 @@ import * as directives from 'vuetify/directives'
 import { createMemoryHistory, createRouter, type RouteRecordRaw, type Router } from 'vue-router'
 
 const hoisted = vi.hoisted(() => ({
+  /** Whether a picture-in-picture window is open; its close never ends. */
+  pip: { value: false },
   /** The media handlers the page registers, so a test can deliver a frame (#5041). */
   handlers: new Map<string, (data: Record<string, unknown>) => unknown>(),
   ws: {
@@ -38,6 +40,7 @@ const hoisted = vi.hoisted(() => ({
     },
     waitForMessage: () => Promise.resolve(),
     // The page's socket already has its id, so a join is not held (#3416).
+    connectionId: 'conn-1',
     waitForConnectionId: () => Promise.resolve('conn-1'),
   },
   /** A child the page renders, stubbed: these specs are about the page. */
@@ -51,9 +54,9 @@ vi.mock('@/stores/ws', () => ({ useWsStore: () => hoisted.ws }))
 vi.mock('@/composables/usePictureInPicture', () => ({
   usePictureInPicture: () => ({
     isSupported: { value: false },
-    isPiPActive: { value: false },
+    isPiPActive: hoisted.pip,
     requestPiP: async () => null,
-    exitPiP: async () => {},
+    exitPiP: () => new Promise(() => {}),
   }),
 }))
 vi.mock('@/composables/useAudioPlayback', () => ({
@@ -186,6 +189,7 @@ afterEach(() => {
   wrapper = null
   document.body.innerHTML = ''
   hoisted.handlers.clear()
+  hoisted.pip.value = false
   localStorage.removeItem('roomler-call-rejoin')
   vi.restoreAllMocks()
 })
@@ -332,6 +336,73 @@ describe('#5070: a join stops when its session ends', () => {
     await flushPromises()
     expect(rooms.startCall).not.toHaveBeenCalled()
     expect(rooms.joinCall).not.toHaveBeenCalled()
+  })
+})
+
+// #5410 — a page still in a call joins it again by itself when its media fails,
+// so what ends the call stops the media before it waits for anything.
+describe('#5410: the call page stops the media first', () => {
+  for (const what of ['fails', 'never answers']) {
+    it(`a switch from the lobby whose leave ${what}: the old call's media is down, and the new call is joined`, async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+      await openCallPage('B', false)
+      conference.isInCall = true
+      conference.tenantId = 'T'
+      conference.roomId = 'A'
+      vi.mocked(rooms.leaveCall).mockImplementationOnce(() =>
+        what === 'fails' ? Promise.reject(new Error('API error 502')) : new Promise<never>(() => {}),
+      )
+      ;[...document.body.querySelectorAll('button')].find((b) => b.textContent?.includes('Join'))!.click()
+      const confirm = (await button('call-switch-confirm'))!
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        confirm.click()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(conference.leaveRoom).toHaveBeenCalledTimes(1)
+        expect(rooms.leaveCall).toHaveBeenCalledWith('T', 'A')
+        expect(order(conference.leaveRoom)).toBeLessThan(order(rooms.leaveCall))
+        await vi.advanceTimersByTimeAsync(5_000)
+        expect(conference.joinRoom).toHaveBeenCalledWith('T', 'B', 'Room B')
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+  }
+
+  it('a page that is left while a switch waits for that leave joins nothing', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    await openCallPage('B', false)
+    conference.isInCall = true
+    conference.tenantId = 'T'
+    conference.roomId = 'A'
+    vi.mocked(rooms.leaveCall).mockReturnValueOnce(new Promise<never>(() => {}))
+    const join = () => [...document.body.querySelectorAll('button')].find((b) => b.textContent?.includes('Join'))!
+    join().click()
+    const confirm = (await button('call-switch-confirm'))!
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      confirm.click()
+      await vi.advanceTimersByTimeAsync(1_000)
+      // Nor does a second click on Join start one beside the switch's own.
+      join().click()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(rooms.joinCall).not.toHaveBeenCalled()
+      const away = router.push('/tenant/T')
+      await vi.advanceTimersByTimeAsync(10_000)
+      await away
+      expect(rooms.startCall).not.toHaveBeenCalled()
+      expect(rooms.joinCall).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('Leave with a picture-in-picture window that does not close: the media is down', async () => {
+    await openCallPage('A', true)
+    hoisted.pip.value = true
+    document.body.querySelector<HTMLElement>('.mdi-phone-hangup')!.closest('button')!.click()
+    await flushPromises()
+    expect(conference.leaveRoom).toHaveBeenCalledTimes(1)
   })
 })
 

@@ -1514,7 +1514,7 @@ taken out: no close starts) and `tunnel_peers_of_an_exit_that_ran_its_arm_leave_
 The two #1754 sections free the per-session *peer* when a session ends. They do
 not free a *flow* still live at that moment — and that is the same leak again,
 one layer in. A `webrtc-dc-v1` session torn down mid-flow left the flow's
-[`run_flow`](../crates/tunnel-core/src/forward.rs) `forward.rs:661` hanging
+[`run_flow`](../crates/tunnel-core/src/forward.rs) `forward.rs:675` hanging
 **forever** on both ends: `pump_dc_to_tcp` ends only when its mailbox closes,
 and the one sender lives in the DC's `on_message` closure that the flow's own
 `dc: Arc<RTCDataChannel>` keeps alive; `pump_tcp_to_dc` ends only on a `read`
@@ -1527,7 +1527,7 @@ getting no EOF.
 
 **The rule: when a WebRTC-DC session ends, its live flows end — both halves,
 promptly.** A session-scoped cancellation —
-[`FlowCanceller`](../crates/tunnel-core/src/forward.rs) `forward.rs:530` →
+[`FlowCanceller`](../crates/tunnel-core/src/forward.rs) `forward.rs:544` →
 [`FlowCancel`] `forward.rs:559` — is handed to every `run_flow`, which `select`s
 it against its two pumps. When it fires both pumps stop: each drops its half of the
 `TcpStream`, which closes the local socket in **both** directions (no CLOSE-WAIT), and
@@ -1549,6 +1549,14 @@ comes from the flow's other end is not a reset in every case:
 `HALF_CLOSE_MAGIC` path ends only `pump_dc_to_tcp`; `pump_tcp_to_dc` stays parked
 on an idle `read`. Cancellation is what drives **both** halves — an idle app or a
 target holding a half-open connection would otherwise still pin the flow.
+
+⚠️ **A closed mailbox is not the stream's end; the marker is (#5226).** A cut closes the
+mailbox too, since `run_flow` returns and its caller unregisters the flow, and
+`pump_dc_to_tcp` can hear that before it hears the cancel: it looks for the cancel once a poll,
+and one poll writes chunk after chunk. So the demux says it when the peer's marker closes a
+mailbox (`end_at_marker` sets `FlowStats::peer_ended` before it drops the sender), and the pump
+writes an end only then. Every other way a mailbox closes is a cut and resets the socket. A
+marker with the cut right behind it is still the end, for it comes behind every byte.
 
 Where it fires:
 
@@ -1576,7 +1584,10 @@ with its exclusion control `a_kept_peer_keeps_its_live_flows`
 (`agents/roomlerd/src/tunnel/peer.rs`). The reset is held by
 `forward::tests::a_cut_flow_ends_in_an_error_not_in_an_end_of_stream` and
 `a_cut_download_of_a_half_closed_app_is_the_sessions_end`, its limit by
-`a_stream_that_had_ended_stays_whole_when_its_session_is_cancelled`.
+`a_stream_that_had_ended_stays_whole_when_its_session_is_cancelled`. A cut in the middle of one
+poll of the pump has its own pair, `a_cut_right_behind_a_chunk_is_not_taken_for_the_end` and
+`an_end_with_the_cut_right_behind_it_stays_the_end`, and a flow let go with no cancel at all has
+`a_flow_let_go_without_a_cancel_is_cut_too`.
 
 ### What the end of a flow looks like to the program (#5211, #5226)
 
@@ -1714,7 +1725,7 @@ its terminate is handled as one with the flag (FR-158 P3a,
 
 A `SessionLink` (`agents/roomlerd/src/tunnel/quic_peer.rs:89`) holds a `Weak` to the
 connection and the stop every flow runs under (`run_flow_quic_until`,
-`crates/tunnel-core/src/forward.rs:859`, for TCP; a `select` for UDP,
+`crates/tunnel-core/src/forward.rs:885`, for TCP; a `select` for UDP,
 `agents/roomlerd/src/tunnel/acceptor.rs:642`), so a kept link holds no socket. A
 forward still waiting for its stream (`take_flow`,
 `agents/roomlerd/src/tunnel/quic_peer.rs:622` and `:635`) returns when the session
@@ -2936,7 +2947,7 @@ and its session and the session's other flows go on.
 
 | The device is the flow's | What it does |
 |---|---|
-| exit, on webrtc-dc-v1 | stops the flow's pumps, closes its socket to the destination, sends the flow's in-band end marker so the other end of the flow closes too (`send_half_close`, `crates/tunnel-core/src/forward.rs:1398`), and reports the close, `rc:tunnel.tcp.closed` or `rc:tunnel.udp.closed` with `server_terminated` (`handle_forward_request`, `handle_udp_forward_request`, `agents/roomlerd/src/tunnel/acceptor.rs:164`, `:454`) |
+| exit, on webrtc-dc-v1 | stops the flow's pumps, closes its socket to the destination, sends the flow's in-band end marker so the other end of the flow closes too (`send_half_close`, `crates/tunnel-core/src/forward.rs:1476`), and reports the close, `rc:tunnel.tcp.closed` or `rc:tunnel.udp.closed` with `server_terminated` (`handle_forward_request`, `handle_udp_forward_request`, `agents/roomlerd/src/tunnel/acceptor.rs:164`, `:454`) |
 | exit, on quic-v1 | stops the flow's pumps and drops its stream, whose send half is then reset (a UDP flow's finishes) and whose receive half stops, closes its socket to the destination, and reports the close the same way (`handle_forward_request_quic`, `handle_udp_forward_request_quic`, `acceptor.rs:303`, `:576`) |
 | origin: `forward --daemon`, a declared route, a supervised SOCKS5 listener | ends the local connection or UDP flow, closes the exit's end on the data path as the exit closes the origin's, and reports the close (`crates/tunnel-core/src/driver.rs:1341`, `:2381`; UDP, `crates/tunnel-core/src/udp.rs:280`, `:368`) |
 
@@ -2953,7 +2964,7 @@ it dialed closes.
 
 - **The registry** (`crates/tunnel-core/src/live_flows.rs`). Each flow a process
   carries is held by session, flow id and protocol, with its own end (`FlowEnd`,
-  `crates/tunnel-core/src/forward.rs:597`), which joins its session's cancel
+  `crates/tunnel-core/src/forward.rs:611`), which joins its session's cancel
   (`FlowCancel::with_end`, `forward.rs:570`): the flow stops as it stops at its
   session's end. An exit holds a flow from the arm that reads its request, before the
   handler runs (`exit_flow`, `agents/roomlerd/src/signaling.rs:8520`), and a client's
@@ -3014,7 +3025,7 @@ does not depend on it.
 | `hub::access::tests::a_flow_is_told_once_per_connection` (`crates/modules/fleet/src/hub/access.rs:695`), `…::a_flow_whose_send_failed_is_told_at_the_next_pass` (`:768`) | the connection's memory of the flows it was told |
 | `dao::agent::tests::an_access_pass_reads_a_forwards_devices_on_the_primary`, `dao::tunnel_client::tests::an_access_pass_reads_a_forwards_tunnel_client_on_the_primary`, `dao::tenant::tests::an_access_pass_reads_a_membership_on_the_primary`, `dao::tunnel_policy::tests::an_access_pass_reads_an_orgs_policies_on_the_primary` | each of the pass's reads goes to the primary under a connection string that prefers otherwise |
 | `flows::tests::a_device_on_another_pod_is_asked_for_there_once_a_pass_with_all_its_flows`, `…::a_device_with_no_record_or_one_naming_this_pod_is_asked_for_nowhere`, `…::an_ask_that_fails_is_one_warn_a_pass_and_is_asked_again_at_the_next`, `…::the_asked_pod_tells_through_its_hub_and_decides_nothing` (`crates/modules/network/src/flows/tests.rs:1189`, `:1271`, `:1320`, `:1396`) | a device on another pod asked for there once a pass, with all its flows, an exit and a device origin alike, and each end counted and its line written once; a device with no record, or one naming this pod, asked for nowhere; a pod that does not answer, and records that cannot be read, one WARN a pass each and asked again at the next; the asked pod's answer, told through its hub for the org the ask names, nothing with the switch off, and a body that is not an ask refused |
-| `live_flows::tests` (`crates/tunnel-core/src/live_flows.rs:207`), `forward::tests::a_flows_own_end_resolves_its_handle_alone` (`crates/tunnel-core/src/forward.rs:2356`), `driver::tests::a_clients_flow_ended_alone_ends_at_the_exit_and_its_session_goes_on`, `…::a_clients_quic_flow_ended_alone_ends_and_its_session_goes_on` (`crates/tunnel-core/src/driver.rs:4351`, `:4414`) | the registry; a flow's own end resolves its handle alone; a client's flow ended alone closes at the exit on both data planes while its session goes on |
+| `live_flows::tests` (`crates/tunnel-core/src/live_flows.rs:207`), `forward::tests::a_flows_own_end_resolves_its_handle_alone` (`crates/tunnel-core/src/forward.rs:2527`), `driver::tests::a_clients_flow_ended_alone_ends_at_the_exit_and_its_session_goes_on`, `…::a_clients_quic_flow_ended_alone_ends_and_its_session_goes_on` (`crates/tunnel-core/src/driver.rs:4351`, `:4414`) | the registry; a flow's own end resolves its handle alone; a client's flow ended alone closes at the exit on both data planes while its session goes on |
 | `udp::tests::an_origins_dc_udp_flow_ends_at_the_servers_end`, `…::an_origins_quic_udp_flow_ends_at_the_servers_end` (`crates/tunnel-core/src/udp.rs:685`, `:728`) | an origin's UDP flow ends at the server's end, with `server_terminated`, on both data planes |
 | `tunnel::peer::tests::the_dc_handlers_end_a_flow_at_its_own_end_and_the_session_goes_on` (`agents/roomlerd/src/tunnel/peer.rs:985`), `tunnel::acceptor::tests::the_quic_handlers_end_a_flow_at_its_own_end_and_the_session_goes_on` (`agents/roomlerd/src/tunnel/acceptor.rs:915`) | the exit's four handlers end one flow at its own end, with `server_terminated`, while a TCP flow of the session carries bytes |
 | `tunnel::acceptor::tests::an_ended_flow_is_not_dialed_and_an_end_during_its_dial_drops_it`, `…::a_quic_tcp_flow_ended_before_its_accept_is_refused_and_never_dialed`, `…::a_quic_udp_flow_ended_before_its_accept_is_refused_and_never_accepted` (`agents/roomlerd/src/tunnel/acceptor.rs:1125`, `:1267`, `:1347`), `tunnel::peer::tests::a_dc_tcp_flow_ended_before_its_accept_is_refused_and_never_dialed`, `…::a_dc_udp_flow_ended_before_its_accept_is_refused_and_never_accepted` (`agents/roomlerd/src/tunnel/peer.rs:1235`, `:1330`) | a flow whose end came first is never dialed and is refused, on each of the four handlers, and an end during the dial drops it, while a flow not ended dials once |

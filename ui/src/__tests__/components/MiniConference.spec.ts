@@ -120,3 +120,20 @@ describe('MiniConference — the cameras it shows are reported on screen (FR-127
     expect(store.isTileOnScreen('c1')).toBe(false)
   })
 })
+
+describe('MiniConference: the call\'s media connection failed (#5410)', () => {
+  it('says that the call reconnects, and when it does not come back', async () => {
+    const store = useConferenceStore()
+    const w = mount(MiniConference, { global: { plugins: [vuetify] } })
+    const notice = () => w.find('[data-testid="media-link-notice"]')
+    expect(notice().exists()).toBe(false)
+
+    store.mediaLink = 'reconnecting'
+    await flushPromises()
+    expect(notice().text()).toBe('Reconnecting…')
+    store.mediaLink = 'lost'
+    await flushPromises()
+    expect(notice().text()).toBe('Connection lost. Leave and join again.')
+    w.unmount()
+  })
+})

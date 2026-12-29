@@ -15,6 +15,17 @@
       </v-btn>
     </div>
 
+    <!-- #5410 — the call's media connection failed, and the store joins again. -->
+    <div
+      v-if="conferenceStore.mediaLink !== 'up'"
+      class="text-caption mb-1"
+      :class="conferenceStore.mediaLink === 'lost' ? 'text-error' : 'text-warning'"
+      role="status"
+      data-testid="media-link-notice"
+    >
+      {{ conferenceStore.mediaLink === 'lost' ? 'Connection lost. Leave and join again.' : 'Reconnecting…' }}
+    </div>
+
     <!-- Mini video grid (max 4 tiles) — click anywhere to return to call -->
     <div class="mini-grid mb-2" @click="returnToCall" style="cursor: pointer;">
       <!-- Local stream -->

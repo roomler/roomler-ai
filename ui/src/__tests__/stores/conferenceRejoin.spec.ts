@@ -20,14 +20,18 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 
 // The page's socket as the store sees it: its connection id and status, every
-// `send` recorded, the media handlers kept, and `waitForMessage` answered at
-// once with the canned frame for its type.
+// `send` recorded with its time, the media handlers kept, and `waitForMessage`
+// answered at once with the canned frame for its type. One named in `silent`
+// waits its 10 s out, as on a socket that is dead and does not know it.
 const wire = vi.hoisted(() => ({
   connectionId: 'c1' as string | null,
   status: 'connected',
-  sent: [] as { type: string; data: Record<string, unknown>; on: string | null }[],
+  sent: [] as { type: string; data: Record<string, unknown>; on: string | null; at: number }[],
   handlers: new Map<string, (data: Record<string, unknown>) => void>(),
   answers: new Map<string, Record<string, unknown>>(),
+  silent: new Set<string>(),
+  waits: new Map<string, (why: Error) => void>(),
+  checks: 0,
 }))
 vi.mock('@/stores/ws', () => ({
   useWsStore: () => ({
@@ -38,7 +42,7 @@ vi.mock('@/stores/ws', () => ({
       return wire.connectionId
     },
     send: (type: string, data: Record<string, unknown>) => {
-      wire.sent.push({ type, data, on: wire.connectionId })
+      wire.sent.push({ type, data: { ...data }, on: wire.connectionId, at: Date.now() })
     },
     onMediaMessage: (type: string, handler: (data: Record<string, unknown>) => void) => {
       wire.handlers.set(type, handler)
@@ -47,9 +51,21 @@ vi.mock('@/stores/ws', () => ({
       wire.handlers.delete(type)
     },
     waitForMessage: (type: string) =>
-      wire.answers.has(type)
-        ? Promise.resolve(wire.answers.get(type))
-        : Promise.reject(new Error(`no canned ${type}`)),
+      wire.silent.has(type)
+        ? new Promise((_, reject) => {
+            const timer = setTimeout(() => reject(new Error('no answer in time')), 10_000)
+            wire.waits.set(type, (why) => {
+              clearTimeout(timer)
+              reject(why)
+            })
+          })
+        : wire.answers.has(type)
+          ? Promise.resolve(wire.answers.get(type))
+          : Promise.reject(new Error(`no canned ${type}`)),
+    failWait: (type: string, why: Error) => wire.waits.get(type)?.(why),
+    checkDownward: () => {
+      wire.checks += 1
+    },
   }),
 }))
 
@@ -61,6 +77,7 @@ const rest = vi.hoisted(() => ({
   gate: null as Promise<void> | null,
   startFails: null as Error | null,
   joinFails: null as Error | null,
+  leave: null as (() => Promise<void>) | null,
   onStart: null as (() => void) | null,
   onJoin: null as (() => void) | null,
 }))
@@ -83,6 +100,7 @@ vi.mock('@/stores/rooms', () => ({
     },
     leaveCall: async (_t: string, rid: string) => {
       rest.calls.push(`leave ${rid} on ${wire.connectionId}`)
+      await rest.leave?.()
     },
     fetchParticipants: async () => {},
   }),
@@ -97,23 +115,51 @@ vi.mock('@/composables/useSnackbar', () => ({
 }))
 
 // mediasoup-client, as far as the store drives it: every transport recorded
-// with whether it was closed, and every produce with the track's `enabled` at
+// with whether it was closed and what it says of its state, and every produce with the track's `enabled` at
 // that moment and whether the producer was paused afterwards.
 const media = vi.hoisted(() => ({
-  transports: [] as { id: string; closed: boolean }[],
+  transports: [] as { id: string; closed: boolean; state: string; say?: (state: string) => void }[],
   produced: [] as { id: string; kind: string; enabledAtProduce: boolean; paused: boolean; transport: string }[],
+  refuseNext: false,
+  // Whether a transport that connects gets through, 0.3 s later. Off: it says `connecting` for good.
+  connects: false,
 }))
 vi.mock('mediasoup-client', () => {
   const transport = (dir: string) => {
-    const rec = { id: `${dir}-${media.transports.length + 1}`, closed: false }
+    const rec: (typeof media.transports)[number] = {
+      id: `${dir}-${media.transports.length + 1}`,
+      closed: false,
+      state: 'new',
+    }
     media.transports.push(rec)
     return {
       id: rec.id,
-      on: () => {},
+      get connectionState() {
+        return rec.state
+      },
+      on: (event: string, handler: (state: string) => void) => {
+        if (event === 'connectionstatechange') rec.say = handler
+      },
       close: () => {
         rec.closed = true
       },
       produce: async (opts: { track: { kind: string; enabled: boolean } }) => {
+        if (media.refuseNext) {
+          media.refuseNext = false
+          throw new Error('the pod went between the join and the camera')
+        }
+        // The first track is what makes the library connect.
+        if (rec.state === 'new') {
+          rec.state = 'connecting'
+          rec.say?.('connecting')
+          if (media.connects) {
+            setTimeout(() => {
+              if (rec.closed || rec.state !== 'connecting') return
+              rec.state = 'connected'
+              rec.say?.('connected')
+            }, 300)
+          }
+        }
         const p = {
           id: `prod-${opts.track.kind}-${media.produced.length + 1}`,
           kind: opts.track.kind,
@@ -158,12 +204,14 @@ vi.mock('@/api/client', () => ({ api: { get: vi.fn(), post: vi.fn(async () => ({
 vi.mock('@/plugins/router', () => ({
   default: { push: vi.fn(), currentRoute: { value: { meta: { auth: true } } } },
 }))
+vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn() }) }))
 vi.mock('@/composables/usePush', () => ({
   subscribePush: vi.fn(async () => {}),
   unsubscribePush: vi.fn(async () => {}),
 }))
 
 import { clearSignedIn, markSignedIn } from '@/api/session'
+import { useCallControls } from '@/composables/useCallControls'
 import { useAuthStore } from '@/stores/auth'
 import { useConferenceStore } from '@/stores/conference'
 
@@ -232,6 +280,9 @@ beforeEach(() => {
   wire.sent.length = 0
   wire.handlers.clear()
   wire.answers.clear()
+  wire.silent.clear()
+  wire.waits.clear()
+  wire.checks = 0
   wire.answers.set('media:router_capabilities', { rtp_capabilities: {} })
   wire.answers.set('media:transport_created', transportCreated())
   wire.answers.set('media:produce_result', { id: 'srv-prod' })
@@ -239,6 +290,7 @@ beforeEach(() => {
   rest.gate = null
   rest.startFails = null
   rest.joinFails = null
+  rest.leave = null
   rest.onStart = null
   rest.onJoin = null
   shown.errors.length = 0
@@ -692,6 +744,495 @@ describe('#5325: the media room of a pod that stops', () => {
     await store.joinRoom('t1', 'r1', 'Room')
     await new Promise((r) => setTimeout(r, 20))
     expect(joins()).toEqual(['c1'])
+  })
+})
+
+// A pod that crashed tells nobody. A page whose socket is on another pod has
+// its media connection as the only sign, and that says the same when it is the
+// person's own network that broke.
+describe('#5410: a media connection that failed while the socket is open', () => {
+  /** A transport changes its state, as the library says it: a closed one says nothing. */
+  function turn(state: string, ...which: (typeof media.transports)[number][]) {
+    for (const t of which) {
+      if (t.closed || t.state === state) continue
+      t.state = state
+      t.say?.(state)
+    }
+  }
+  const open = () => media.transports.filter((t) => !t.closed)
+  /** In a call whose media ran for `ms`, on fake time. */
+  async function running(ms = 120_000) {
+    const store = await inCall()
+    turn('connected', ...open())
+    await vi.advanceTimersByTimeAsync(ms)
+    wire.sent.length = 0
+    t0 = Date.now()
+    return store
+  }
+  let t0 = 0
+  const joins = () => wire.sent.filter((m) => m.type === 'media:join')
+  /** The seconds after `t0` at which a join went out, each once. */
+  const joinedAt = () => [...new Set(joins().map((m) => Math.round((m.at - t0) / 1000)))]
+  const MINUTES = 60_000
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    media.connects = true
+  })
+  afterEach(() => {
+    media.connects = false
+    vi.useRealTimers()
+  })
+
+  it('joins the call again at once, on the socket it has, and asks for the media alone', async () => {
+    const store = await running()
+
+    turn('failed', ...open())
+    expect(store.mediaLink).toBe('reconnecting')
+    await vi.advanceTimersByTimeAsync(200)
+
+    expect(joinedAt()).toEqual([0])
+    expect(sentTypes().filter((t) => /^media:(join|leave)/.test(t))).toEqual(['media:leave on c1', 'media:join on c1'])
+    expect(rest.calls).toEqual([])
+    expect(media.transports.map((t) => t.closed)).toEqual([true, true, false, false])
+    expect(media.produced.slice(2).map((p) => `${p.kind} on ${p.transport}`)).toEqual(['audio on send-3', 'video on send-3'])
+    // A dead socket would be found in half a minute, not in one and a half.
+    expect(wire.checks).toBe(1)
+
+    // The word stays until the new media runs.
+    expect(store.mediaLink).toBe('reconnecting')
+    await vi.advanceTimersByTimeAsync(200)
+    expect(store.mediaLink).toBe('up')
+    await vi.advanceTimersByTimeAsync(10 * MINUTES)
+    expect(joins()).toHaveLength(1)
+    expect(shown.errors).toEqual([])
+  })
+
+  it('keeps the camera and the microphone it has, switched off as the person left them', async () => {
+    const store = await running()
+    store.toggleVideo()
+
+    turn('failed', ...open())
+    await vi.advanceTimersByTimeAsync(1_000)
+
+    // Not asked for again: a page in the background may be refused, and some browsers ask the person.
+    expect(streams).toHaveLength(1)
+    expect(streams[0].tracks.some((t) => t.stopped)).toBe(false)
+    expect(media.produced.slice(2).map((p) => [p.kind, p.enabledAtProduce, p.paused])).toEqual([
+      ['audio', true, false],
+      ['video', false, true],
+    ])
+    store.leaveRoom()
+    expect(streams[0].tracks.every((t) => t.stopped)).toBe(true)
+  })
+
+  it('keeps a muted person muted through every try', async () => {
+    const store = await running()
+    store.toggleMute()
+    wire.answers.delete('media:transport_created')
+    turn('failed', ...open())
+    await vi.advanceTimersByTimeAsync(6_000)
+    expect(store.isMuted).toBe(true)
+
+    wire.answers.set('media:transport_created', transportCreated())
+    wire.sent.length = 0
+    await vi.advanceTimersByTimeAsync(10_000)
+    const mic = media.produced[2]
+    expect([mic.kind, mic.enabledAtProduce, mic.paused]).toEqual(['audio', false, true])
+    expect(wire.sent.filter((m) => m.type === 'media:producer_pause').map((m) => m.data)).toEqual([
+      { room_id: 'r1', producer_id: mic.id, paused: true },
+    ])
+    expect(store.isMuted).toBe(true)
+  })
+
+  for (const [word, after] of [
+    ['reconnecting', 2_000],
+    ['lost', 10 * MINUTES],
+  ] as const) {
+    it(`a leave while the page says "${word}" stops the camera and the microphone`, async () => {
+      const store = await running()
+      wire.answers.delete('media:transport_created')
+      turn('failed', ...open())
+      await vi.advanceTimersByTimeAsync(after)
+      expect(store.mediaLink).toBe(word)
+      expect(streams[0].tracks.some((t) => t.stopped)).toBe(false)
+
+      store.leaveRoom()
+      expect(streams[0].tracks.every((t) => t.stopped)).toBe(true)
+      expect(store.localStream).toBeNull()
+    })
+  }
+
+  for (const [what, answer] of [
+    ['fails', () => Promise.reject(new Error('API error 502'))],
+    ['never answers', () => new Promise<void>(() => {})],
+  ] as const) {
+    it(`a hang-up in the pause whose request ${what}: nothing is sent any more, and the call stays left`, async () => {
+      const store = await running()
+      wire.answers.delete('media:transport_created')
+      turn('failed', ...open())
+      await vi.advanceTimersByTimeAsync(2_000)
+      wire.answers.set('media:transport_created', transportCreated())
+      wire.sent.length = 0
+      rest.leave = answer
+
+      useCallControls()
+        .hangUp()
+        .catch(() => {})
+      await vi.advanceTimersByTimeAsync(10 * MINUTES)
+
+      expect(joins()).toEqual([])
+      expect(media.produced).toHaveLength(2)
+      expect(streams.flatMap((s) => s.tracks).every((t) => t.stopped)).toBe(true)
+      expect(store.isInCall).toBe(false)
+      expect(rest.calls.at(-1)).toBe('leave r1 on c1')
+    })
+  }
+
+  it('opens the camera again when it ended meanwhile', async () => {
+    await running()
+    Object.assign(streams[0].tracks[1], { readyState: 'ended' })
+
+    turn('failed', ...open())
+    await vi.advanceTimersByTimeAsync(1_000)
+
+    expect(streams).toHaveLength(2)
+    expect(streams[0].tracks.every((t) => t.stopped)).toBe(true)
+    expect(media.produced).toHaveLength(4)
+  })
+
+  it('does not join for a break the connection recovers from', async () => {
+    const store = await running()
+
+    turn('disconnected', ...open())
+    expect(store.mediaLink).toBe('reconnecting')
+    await vi.advanceTimersByTimeAsync(20_000)
+    turn('connected', ...open())
+    expect(store.mediaLink).toBe('up')
+    await vi.advanceTimersByTimeAsync(10 * MINUTES)
+
+    expect(wire.sent.filter((m) => m.type !== 'media:view')).toEqual([])
+  })
+
+  it('tries again with growing pauses while no pod answers, then says so and stays in the call', async () => {
+    const store = await running()
+    wire.answers.delete('media:transport_created')
+
+    turn('failed', ...open())
+    await vi.advanceTimersByTimeAsync(130_000)
+    expect(store.mediaLink).toBe('reconnecting')
+    await vi.advanceTimersByTimeAsync(30 * MINUTES)
+
+    expect(joinedAt()).toEqual([0, 5, 15, 35, 75, 135])
+    expect(store.mediaLink).toBe('lost')
+    expect(store.isInCall).toBe(true)
+    expect(shown.errors).toEqual([])
+    // What the person sees of themselves goes on, and so does their speaker's frame.
+    expect(streams[0].tracks.some((t) => t.stopped)).toBe(false)
+  })
+
+  it('is back with the try that a pod answers, camera and speaker included', async () => {
+    const store = await running()
+    store.startActiveSpeaker()
+    wire.answers.delete('media:transport_created')
+
+    turn('failed', ...open())
+    await vi.advanceTimersByTimeAsync(4_000)
+    expect(media.produced).toHaveLength(2)
+    wire.answers.set('media:transport_created', transportCreated())
+    rest.calls.length = 0
+    const speaker = vi.spyOn(globalThis, 'setInterval')
+    await vi.advanceTimersByTimeAsync(2_000)
+
+    expect(joinedAt()).toEqual([0, 5])
+    // The session is still on this socket: this try asks for the media alone, too.
+    expect(rest.calls).toEqual([])
+    expect(media.produced.slice(2).map((p) => p.kind)).toEqual(['audio', 'video'])
+    expect(speaker.mock.calls.some(([, ms]) => ms === 200)).toBe(true)
+    turn('connected', ...open())
+    expect(store.mediaLink).toBe('up')
+  })
+
+  it('a try that broke off after the join was answered: the next one asks for the media alone, too', async () => {
+    await running()
+    media.refuseNext = true
+
+    turn('failed', ...open())
+    await vi.advanceTimersByTimeAsync(6_000)
+
+    expect(joinedAt()).toEqual([0, 5])
+    expect(rest.calls).toEqual([])
+    expect(media.produced.slice(2).map((p) => p.kind)).toEqual(['audio', 'video'])
+  })
+
+  it('goes on with the pauses when the media fails again soon, and starts them anew once it held', async () => {
+    await running()
+    for (const ranFor of [15_000, 15_000, 70_000, 15_000]) {
+      turn('failed', ...open())
+      await vi.advanceTimersByTimeAsync(20_000)
+      turn('connected', ...open())
+      await vi.advanceTimersByTimeAsync(ranFor)
+    }
+    // Each round is 35 s, the third one 90 s. The pauses: none, 5 s, 10 s, then none again.
+    expect(joinedAt()).toEqual([0, 35 + 5, 70 + 10, 160])
+  })
+
+  it('a network that lets the join through and no media: a try gets 20 s to connect, and they are used up as well', async () => {
+    const store = await running()
+    media.connects = false
+    turn('failed', ...open())
+    await vi.advanceTimersByTimeAsync(4 * MINUTES)
+    expect(store.mediaLink).toBe('reconnecting')
+    await vi.advanceTimersByTimeAsync(30 * MINUTES)
+
+    expect(joinedAt()).toEqual([0, 25, 55, 95, 155, 235])
+    expect(store.mediaLink).toBe('lost')
+    expect(store.isInCall).toBe(true)
+  })
+
+  it('asks once for a track that is announced twice, and again after the next join', async () => {
+    await running()
+    const announce = () =>
+      wire.handlers.get('media:new_producer')!({ producer_id: 'p9', user_id: 'u9', connection_id: 'c9', kind: 'audio' })
+    const asks = () => wire.sent.filter((m) => m.type === 'media:consume').map((m) => m.data.producer_id)
+
+    announce()
+    announce()
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(asks()).toEqual(['p9'])
+
+    turn('failed', ...open())
+    await vi.advanceTimersByTimeAsync(1_000)
+    announce()
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(asks()).toEqual(['p9', 'p9'])
+  })
+
+  it('makes no next try when the connection of the last one came up after all', async () => {
+    const store = await running()
+    media.connects = false
+    turn('failed', ...open())
+    await vi.advanceTimersByTimeAsync(22_000)
+    turn('connected', ...open())
+    expect(store.mediaLink).toBe('up')
+    await vi.advanceTimersByTimeAsync(10 * MINUTES)
+    expect(joinedAt()).toEqual([0])
+  })
+
+  it('leaves a call that runs alone while one of its connections takes long to come up', async () => {
+    const store = await running()
+    const [, recv] = open()
+    turn('connecting', recv)
+    await vi.advanceTimersByTimeAsync(10 * MINUTES)
+    turn('connected', recv)
+    expect(joins()).toEqual([])
+    expect(store.mediaLink).toBe('up')
+  })
+
+  it('a connection of a try that says itself that it failed is followed from then on', async () => {
+    const store = await running()
+    media.connects = false
+    turn('failed', ...open())
+    for (let s = 0; s < 1_200; s++) {
+      await vi.advanceTimersByTimeAsync(1_000)
+      const t = Date.now()
+      if (joins().some((m) => t - m.at >= 13_000 && t - m.at < 14_000)) turn('failed', ...open())
+    }
+    expect(joinedAt()).toEqual([0, 18, 41, 74, 127, 200])
+    expect(store.mediaLink).toBe('lost')
+    expect(store.isInCall).toBe(true)
+  })
+
+  it('does not join a second time beside media:room_closed, in either order', async () => {
+    await running()
+    const moved = () => wire.handlers.get('media:room_closed')!({ room_id: 'r1', reason: 'rehomed' })
+
+    // The word first: the transports it closed say nothing more.
+    const old = open()
+    moved()
+    turn('failed', ...old)
+    await vi.advanceTimersByTimeAsync(MINUTES)
+    expect(joins()).toHaveLength(1)
+
+    // The failure first, and the word in the pause before its next try.
+    turn('connected', ...open())
+    wire.answers.delete('media:transport_created')
+    turn('failed', ...open())
+    await vi.advanceTimersByTimeAsync(2_000)
+    wire.answers.set('media:transport_created', transportCreated())
+    wire.sent.length = 0
+    moved()
+    await vi.advanceTimersByTimeAsync(MINUTES)
+    expect(joins()).toHaveLength(1)
+  })
+
+  it('leaves the call to its socket when that is gone too: one join, on the next one', async () => {
+    const store = await running()
+    wire.status = 'disconnected'
+    wire.connectionId = null
+
+    turn('failed', ...open())
+    expect(store.mediaLink).toBe('reconnecting')
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(joins()).toEqual([])
+    socketBack('c2')
+    await vi.advanceTimersByTimeAsync(MINUTES)
+
+    expect(rest.calls).toEqual(['start r1 on c2', 'join r1 on c2'])
+    expect(joins().map((m) => [m.on, m.data.replaces])).toEqual([['c2', 'c1']])
+  })
+
+  it('uses no try up while the socket is gone, however long that takes', async () => {
+    const store = await running()
+    wire.answers.delete('media:transport_created')
+    turn('failed', ...open())
+    await vi.advanceTimersByTimeAsync(2_000)
+    wire.status = 'disconnected'
+    wire.connectionId = null
+    wire.sent.length = 0
+    await vi.advanceTimersByTimeAsync(30 * MINUTES)
+    expect(joins()).toEqual([])
+    // Not "it did not come back, leave the call": nothing was tried.
+    expect(store.mediaLink).toBe('reconnecting')
+    wire.answers.set('media:transport_created', transportCreated())
+    socketBack('c2')
+    await vi.advanceTimersByTimeAsync(MINUTES)
+    expect(joins().map((m) => m.on)).toEqual(['c2'])
+  })
+
+  it('a socket that proves dead under the try: asked again on the next one at once, which names the seat it replaces', async () => {
+    const store = await running()
+    wire.silent.add('media:router_capabilities').add('media:transport_created')
+
+    turn('failed', ...open())
+    await vi.advanceTimersByTimeAsync(1_000)
+    // A computer that woke: the socket's end is found a moment later, and it is back 3 s after that.
+    wire.status = 'disconnected'
+    wire.connectionId = null
+    await vi.advanceTimersByTimeAsync(3_000)
+    wire.silent.clear()
+    socketBack('c2')
+    await vi.advanceTimersByTimeAsync(MINUTES)
+
+    expect(joins().map((m) => [m.on, m.data.replaces])).toEqual([
+      ['c1', undefined],
+      ['c2', 'c1'],
+    ])
+    expect(joinedAt()).toEqual([0, 4])
+    expect(media.produced).toHaveLength(4)
+    expect(store.isInCall).toBe(true)
+  })
+
+  it('a socket that comes back and is gone twice more within one join: the call is followed to the last one', async () => {
+    const store = await running()
+    wire.silent.add('media:router_capabilities').add('media:transport_created')
+    socketBack('c2')
+    await vi.advanceTimersByTimeAsync(2_000)
+    socketBack('c3')
+    await vi.advanceTimersByTimeAsync(2_000)
+    wire.silent.clear()
+    socketBack('c4')
+    await vi.advanceTimersByTimeAsync(MINUTES)
+
+    expect(store.isInCall).toBe(true)
+    expect(shown.errors).toEqual([])
+    expect(joins().map((m) => [m.on, m.data.replaces])).toEqual([
+      ['c2', 'c1'],
+      ['c3', 'c1'],
+      ['c4', 'c1'],
+    ])
+    expect(media.produced.slice(2).map((p) => p.kind)).toEqual(['audio', 'video'])
+    // The camera of before was stopped with the socket it rode; the one that runs is one.
+    expect(streams.map((s) => s.tracks.every((t) => t.stopped))).toEqual([true, false])
+  })
+
+  it('a room that moves once more while a join for the last move gets no answer: the call is followed', async () => {
+    const store = await running()
+    const moved = () => wire.handlers.get('media:room_closed')!({ room_id: 'r1', reason: 'rehomed' })
+    wire.silent.add('media:router_capabilities').add('media:transport_created')
+    moved()
+    await vi.advanceTimersByTimeAsync(2_000)
+    moved()
+    await vi.advanceTimersByTimeAsync(9_000)
+    expect(joins()).toHaveLength(2)
+    // The second wait was begun in silence, and ends with none.
+    wire.silent.clear()
+    await vi.advanceTimersByTimeAsync(MINUTES)
+
+    expect(store.isInCall).toBe(true)
+    expect(shown.errors).toEqual([])
+    expect(joins()).toHaveLength(3)
+    expect(media.produced.slice(2).map((p) => p.kind)).toEqual(['audio', 'video'])
+  })
+
+  it('a try that failed leaves the next rejoin what it needs: the camera, and the seat to replace', async () => {
+    const store = await running()
+    wire.answers.delete('media:transport_created')
+    turn('failed', ...open())
+    await vi.advanceTimersByTimeAsync(2_000)
+
+    wire.answers.set('media:transport_created', transportCreated())
+    wire.sent.length = 0
+    socketBack('c2')
+    await vi.advanceTimersByTimeAsync(MINUTES)
+
+    expect(joins().map((m) => [m.on, m.data.replaces])).toEqual([['c2', 'c1']])
+    expect(media.produced.slice(2).map((p) => p.kind)).toEqual(['audio', 'video'])
+    expect(store.isInCall).toBe(true)
+  })
+
+  it('starts the tries again on a new socket after they were used up', async () => {
+    const store = await running()
+    wire.answers.delete('media:transport_created')
+    turn('failed', ...open())
+    await vi.advanceTimersByTimeAsync(10 * MINUTES)
+    expect(store.mediaLink).toBe('lost')
+
+    wire.answers.set('media:transport_created', transportCreated())
+    socketBack('c2')
+    expect(store.mediaLink).toBe('reconnecting')
+    await vi.advanceTimersByTimeAsync(1_000)
+    wire.sent.length = 0
+    t0 = Date.now()
+    turn('failed', ...open())
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(joinedAt()).toEqual([0])
+  })
+
+  it('leaves a call alone in which no media ever ran, as before', async () => {
+    const store = await inCall()
+    wire.sent.length = 0
+    turn('connecting', ...open())
+    turn('failed', ...open())
+    await vi.advanceTimersByTimeAsync(10 * MINUTES)
+    expect(joins()).toEqual([])
+    expect(store.mediaLink).toBe('up')
+  })
+
+  it('never takes the person back into a call they left in the pause', async () => {
+    const store = await running()
+    wire.answers.delete('media:transport_created')
+    turn('failed', ...open())
+    await vi.advanceTimersByTimeAsync(2_000)
+    wire.sent.length = 0
+
+    store.leaveRoom()
+    expect(store.mediaLink).toBe('up')
+    // Nor does the pause of the old call end in the next one, whose media is not up yet.
+    wire.answers.set('media:transport_created', transportCreated())
+    media.connects = false
+    await inCall()
+    await vi.advanceTimersByTimeAsync(10 * MINUTES)
+    expect(joins()).toEqual([])
+  })
+
+  it(`'0' in ${REJOIN_KEY}: the page notes it and does nothing, as before`, async () => {
+    localStorage.setItem(REJOIN_KEY, '0')
+    const store = await running()
+    turn('failed', ...open())
+    await vi.advanceTimersByTimeAsync(10 * MINUTES)
+    expect(joins()).toEqual([])
+    expect(store.mediaLink).toBe('up')
   })
 })
 

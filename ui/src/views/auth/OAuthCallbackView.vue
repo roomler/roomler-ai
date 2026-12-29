@@ -75,10 +75,16 @@ onMounted(async () => {
     // the app bar's user menu and `fetchMe()` read.
     await auth.adoptCookieSession()
     ws.connect()
+    // #5405: an invite opened before the sign-in comes first, as on the
+    // password login path. The invite page is where it is accepted.
+    const pendingInvite = sessionStorage.getItem('pending_invite_code')
     // S2: honor a protected deep-link stashed by the router guard
     // (parity with the password login path).
     const pendingRedirect = sessionStorage.getItem('pending_redirect')
-    if (
+    if (pendingInvite) {
+      sessionStorage.removeItem('pending_invite_code')
+      router.push({ name: 'invite', params: { code: pendingInvite } })
+    } else if (
       // Same-origin paths ONLY: `startsWith('/')` alone also admits the
       // protocol-relative `//evil.com` / `/\evil.com` open-redirect forms.
       pendingRedirect &&

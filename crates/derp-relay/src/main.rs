@@ -3792,4 +3792,131 @@ mod tests {
             "a frame from the newer socket did not reach the peer after the older one's end"
         );
     }
+
+    // ── #3656 — the checks after the signature, for a ticket in the header ─
+    //
+    // The query form's cells are `a_relay_refuses_a_ticket_below_its_floor`
+    // and `a_relay_serving_one_network_refuses_another_before_registering`.
+    // At the end of the file so no line another document names moves.
+
+    /// What the upgrade answers a dial whose ticket is in the header alone;
+    /// `None` when it is admitted.
+    async fn header_refusal(
+        addr: std::net::SocketAddr,
+        ticket: &str,
+    ) -> Option<(u16, Option<String>)> {
+        dial(addr, None, Some(&format!("Bearer {ticket}")))
+            .await
+            .err()
+    }
+
+    /// Dial with the ticket in the header alone and register `reg_pk`.
+    async fn connect_on_header(addr: std::net::SocketAddr, ticket: &str, reg_pk: DerpPubKey) -> Ws {
+        let mut ws = dial(addr, None, Some(&format!("Bearer {ticket}")))
+            .await
+            .expect("the header form upgrades");
+        ws.send(WsMsg::Binary(reg_pk.to_vec().into()))
+            .await
+            .unwrap();
+        ws
+    }
+
+    /// #3656 — a ticket in the header is held to its key's floor (FR-155 P1e)
+    /// as one in the query is: below it, or without a generation for a key
+    /// that has one, it is refused with the verdict that ends a daemon's dial,
+    /// and the registration in place keeps relaying. A ticket at the floor in
+    /// the query does not rescue it.
+    #[tokio::test]
+    async fn a_ticket_in_the_header_below_its_floor_is_refused() {
+        use roomler_ai_remote_control::upgrade_auth::CHALLENGE_REFUSED;
+        let (signer, key, enc) = test_keys();
+        let (addr, registry, _served) = serve_floors(key, None).await;
+        let (node, peer) = (pk(0x34), pk(0x35));
+        let now = now_secs();
+        assert_eq!(
+            push_floors(addr, &enc, &[("net1", node, 5, now + 3600)], now).await,
+            204,
+            "the relay takes the floor"
+        );
+        let verdict = Some((401, Some(CHALLENGE_REFUSED.to_string())));
+        let below = ticket_at(&signer, "net1", node, 4);
+        let at = ticket_at(&signer, "net1", node, 5);
+
+        let mut peer_ws =
+            connect_on_header(addr, &ticket_without(&signer, "net1", peer), peer).await;
+        let mut at_ws = connect_on_header(addr, &at, node).await;
+        assert!(
+            relays(&mut peer_ws, peer, &mut at_ws, node).await,
+            "a ticket at its key's floor is admitted"
+        );
+        let held = registry.len();
+
+        assert_eq!(
+            header_refusal(addr, &below).await,
+            verdict,
+            "a ticket below its key's floor"
+        );
+        assert_eq!(
+            header_refusal(addr, &ticket_without(&signer, "net1", node)).await,
+            verdict,
+            "a ticket without the generation, for a key with a floor"
+        );
+        assert_eq!(
+            dial(addr, Some(&at), Some(&format!("Bearer {below}")))
+                .await
+                .err(),
+            verdict,
+            "a ticket at the floor in the query does not rescue the header's"
+        );
+        assert_eq!(registry.len(), held, "a refused ticket writes nothing");
+        assert!(
+            relays(&mut peer_ws, peer, &mut at_ws, node).await,
+            "the registration in place stays and keeps relaying"
+        );
+    }
+
+    /// #3656 — a relay that serves network B answers network A's valid ticket
+    /// 403 when it comes in the header too (FR-76 P3), and registers nothing.
+    /// The 403 carries no challenge, for it is no verdict on the credential,
+    /// and a daemon does not dial again on it. Network B's own ticket in the
+    /// query does not rescue it, and one in the header is admitted.
+    #[tokio::test]
+    async fn a_ticket_in_the_header_for_a_network_not_served_is_refused() {
+        use roomler_ai_remote_control::upgrade_auth::asks_for_query_form;
+        let (signer, key) = test_signer();
+        let (addr, registry, scope) = serve_scoped(key, &[NET_B]).await;
+        let (a, b) = (pk(0x53), pk(0x54));
+        let (not_served, served) = (mint(&signer, NET_A, a), mint(&signer, NET_B, b));
+
+        assert_eq!(
+            header_refusal(addr, &not_served).await,
+            Some((403, None)),
+            "network A's valid ticket"
+        );
+        assert!(!asks_for_query_form(403, []));
+        assert_eq!(
+            dial(addr, Some(&served), Some(&format!("Bearer {not_served}")))
+                .await
+                .err(),
+            Some((403, None)),
+            "network B's ticket in the query does not rescue the header's"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            registry.is_empty(),
+            "nothing is registered for a refused ticket"
+        );
+        assert_eq!(scope.refused_total.load(Ordering::Relaxed), 2);
+
+        let _ws_b = connect_on_header(addr, &served, b).await;
+        let registered = (NET_B.to_string(), b);
+        for _ in 0..40 {
+            if registry.contains_key(&registered) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(registry.contains_key(&registered), "network B");
+        assert_eq!(registry.len(), 1);
+    }
 }

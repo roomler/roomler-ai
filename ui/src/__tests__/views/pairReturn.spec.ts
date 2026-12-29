@@ -151,6 +151,26 @@ describe('the OAuth callback', () => {
     const { router } = await land()
     await vi.waitFor(() => expect(router.currentRoute.value.name).toBe('dashboard'))
   })
+
+  // #5405 — the order of the sign-in page and the router guard: the invite,
+  // then the deep link, then the pairing.
+  it('comes back to a pending invite before a deep link and a pairing, and spends only the invite', async () => {
+    rememberPendingPair()
+    sessionStorage.setItem('pending_redirect', '/tenant/t1')
+    sessionStorage.setItem('pending_invite_code', 'abc123')
+    const { router } = await land()
+    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/invite/abc123'))
+    expect(sessionStorage.getItem('pending_invite_code')).toBeNull()
+    expect(sessionStorage.getItem('pending_redirect')).toBe('/tenant/t1')
+    expect(localStorage.getItem(PENDING_PAIR_KEY)).not.toBeNull()
+  })
+
+  it('follows a deep link when no invite is pending', async () => {
+    sessionStorage.setItem('pending_redirect', '/tenant/t1')
+    const { router } = await land()
+    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/tenant/t1'))
+    expect(sessionStorage.getItem('pending_redirect')).toBeNull()
+  })
 })
 
 describe('the sign-up page', () => {

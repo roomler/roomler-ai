@@ -287,7 +287,7 @@ impl PairStore {
                     .to_string(),
             );
         }
-        if s.server != server {
+        if !crate::features::same_server(&s.server, server) {
             return Err(
                 "the approved pairing is for a different server — start the pairing again"
                     .to_string(),
@@ -857,6 +857,23 @@ mod tests {
             one_token(&store, Role::TunnelClient, SERVER).unwrap(),
             "tok"
         );
+        // The server is compared as every step uses it.
+        for (typed, used) in crate::features::TYPED_AND_USED {
+            for (first, install) in [(typed, used), (used, typed)] {
+                let generation = store.begin(
+                    first.to_string(),
+                    Role::TunnelClient,
+                    Layout::Device,
+                    started("dc-2"),
+                );
+                store.apply_poll(generation, approved("tok-2"), POLLED);
+                assert_eq!(
+                    one_token(&store, Role::TunnelClient, install).as_deref(),
+                    Ok("tok-2"),
+                    "{first}, then {install}"
+                );
+            }
+        }
     }
 
     /// A fresh start replaces the session — the old device code and its

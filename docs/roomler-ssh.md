@@ -91,7 +91,7 @@ the DERP floor with its org over the Free allowance (a 1 Mbit/s bucket):
 
 Typing stayed fine throughout: keystroke echo p50 3–4 ms and p95 about 45 ms,
 while a bulk transfer held the bucket full. The netstack now runs **Reno** on
-every socket (`crates/tunnel-core/src/overlay/netstack.rs:626-645`,
+every socket (`crates/tunnel-core/src/overlay/netstack.rs:646-665`,
 `crates/tunnel-core/Cargo.toml:159-166`).
 
 ⚠️ Not smoltcp 0.13's Cubic. It evaluates RFC 8312's curve in bytes rather
@@ -133,7 +133,7 @@ its org over the Free allowance, each run a 1 MiB `scp` over roomler SSH:
 ⚠️ A zero-RTT test link hid this one. The old stack passed the policed test at
 0.97 Mbit/s, while over a 30 ms round trip a policed copy fell to 34 kbit/s,
 the field's number. The harness link carries a delay now
-(`netstack.rs:1451-1485`).
+(`netstack.rs:1556-1590`).
 
 ⚠️ A lower RTO floor is not the fix. On that link a 200 ms floor alone
 collapsed the same way (28 kbit/s, RTO at 60 s): the doubling, not the floor,
@@ -161,17 +161,17 @@ sequenceDiagram
 ```
 
 - **Drop closes like `close()`.** The queue drains, then a FIN
-  (`netstack.rs:902-920`). It is reset only if the close stalls, with nothing
+  (`netstack.rs:975-993`). It is reset only if the close stalls, with nothing
   acknowledged for `LINGER` (`netstack.rs:93-100`). A slow close always finishes.
-- **The FIN waits for the last ACK** (`netstack.rs:1008-1022`). smoltcp's
+- **The FIN waits for the last ACK** (`netstack.rs:1081-1095`). smoltcp's
   `close()` with data still unacknowledged wedged the socket under loss: it
   stopped retransmitting, with an open window, and the tail never came.
 - **A reset is an error.** A connection that ends without a FIN reads as
-  `ConnectionReset` (`netstack.rs:957-965`, `454-460`).
+  `ConnectionReset` (`netstack.rs:1030-1038`, `471-477`).
 
 Locked by three tests that each failed on the old stack. Two stacks are
 cross-linked through a bucket like the relay's, with a one-way delay
-(`netstack.rs:1430-1485`):
+(`netstack.rs:1535-1590`):
 
 | test | what it holds |
 |---|---|
@@ -690,6 +690,16 @@ set time runs on the device's own monotonic clock.
   On Windows as `console_user` it ends at once.
 - **A shell on Linux and macOS** ends with its own process group. It hangs its jobs
   up itself, and one started to go on without it (`nohup`) stays, as after a logout.
+- ⚠️ **On macOS `nohup` does not start its program in such a session** (#3361). It says
+  `can't detach from console: Inappropriate ioctl for device` and leaves with 127, at a
+  prompt and in a one-shot, as root and under a person's user id (given up by hand for
+  the read, not by the account mode). The cause is where the session runs: in the
+  daemon's launchd session (`launchctl managername` says `System`), not in a person's.
+  From the same session `launchctl asuser <uid> nohup cmd` does start, and so does
+  `nohup` over the Mac's own OpenSSH. Write
+  `(trap '' HUP; exec cmd) >/dev/null 2>&1 </dev/null &` there: it stayed after its
+  client was killed, after the shell had ended by itself, and after the daemon was
+  stopped, restarted or killed.
 
 Tested in `ssh::tests::session_end_tests` (Linux): a session with a command, a
 shell, a file transfer and a forward ends with all four, by each of the three ends
@@ -849,16 +859,47 @@ process group its command leads (`process_group(0)`), and the step that settles 
 finished command is the same as on Windows (`session_job::finish`,
 [`exec.rs`](../agents/roomlerd/src/exec.rs)). A group is reached only by someone
 who signals it, so the daemon's leaving ends it only as far as the service manager
-does. Read by the Linux tests in `exec.rs` (`session_group_tests`), and **unread
-on a device**:
+does. Read by the Linux tests in `exec.rs` (`session_group_tests`), and on lab
+devices (the second table):
 
 | How the session ends | `ssh node 'cmd'` | `ssh node` |
 |---|---|---|
-| the command ends by itself, its output at EOF | what it left running **stays**: nothing signals its group after that (`what_a_command_left_running_when_it_ended_stays`) | the pty's master closes: hung up |
+| the command ends by itself, its output at EOF | what it left running **stays**: nothing signals its group after that (`what_a_command_left_running_when_it_ended_stays`) | the shell and `sftp-server` end. What the person had put in the background **stays**: a plain `&` job, a `nohup` job (not on macOS, where [`nohup` does not start](#how-a-granted-session-ends)) and a `setsid` program. An interactive shell hangs up its jobs when it is hung up itself, not when it is left with `exit` |
 | the set time, or the end of its access | its process group ends | every process of its session id ends ([What the end reaches](#how-a-granted-session-ends)) |
 | the client goes while the command runs | its process group ends | its process group ends (`a_client_vanishing_ends_a_quiet_interactive_shell`) |
 | the client goes after the command has exited, while something it started holds its output | its process group ends, and the run stops waiting within 1 s (`a_client_gone_after_the_command_exited_ends_its_group`). Until #3361 the run waited for as long as that process lived | not a case: the session is the shell |
-| the daemon stops, or crashes | unread. By the code: under systemd no unit sets `KillMode=`, so the default `control-group` ends everything in the unit's cgroup; launchd and an unmanaged daemon reach no group, so a stop ends the command's direct child at most (`kill_on_drop`) and a crash ends nothing | unread. By the code: the pty's master closes as the process goes and hangs the shell up, with or without code running |
+| the daemon stops, or crashes | the next table | the next table |
+
+**Measured on lab devices**: Linux under the system unit on 0.4.257 (its killed row
+on 0.4.262), the other Linux columns on 0.4.262. macOS: read on a test build whose
+session code is the same as in the published 0.4.262; what changed in it up to 0.4.264
+concerns Windows only. A watcher outside every session looked at the process list every
+0.2 to 0.25 s, with every shape open at the same time: a one-shot held by its command, a
+one-shot whose shell had exited while a background program held it open,
+`ssh -tt node 'script'`, a busy shell, a shell at a prompt with three jobs, and sftp,
+beside what a finished one-shot had left running. On macOS the `nohup` job never started,
+so no row there names it; a job beside it that ignores the hang-up by itself,
+`(trap '' HUP; exec cmd) &`, stayed in every row.
+
+| Event | Linux, system unit | Linux, per-user unit | Linux, nothing supervises the daemon | macOS, launchd |
+|---|---|---|---|---|
+| the session ends by itself | the shell and `sftp-server` end; the three jobs stay | the same | the same | the shell and `sftp-server` end; the plain `&` job and the `setsid` program stay |
+| the client is killed | every open shape ends within 0.4 s; the `nohup` job, the `setsid` program and what a finished one-shot left stay | the same, within 0.2 s | the same, within 0.2 s | every open shape ends within 0.4 s; the `setsid` program and what a finished one-shot left stay |
+| the network path is lost | the same, about 600 s after the last packet | not read: the same timer | not read | not read |
+| the daemon stops | everything ends, what was meant to stay included | the same, within 0.4 s | `SIGTERM`: as after a kill, within 0.3 s, but the shell of a one-shot and of a `-tt` script ends too. **The program it was running stays** | `launchctl bootout` and `roomler restart`: the same as beside it, within 0.3 s. After `roomler restart` the next daemon is up in 0.5 s |
+| the daemon is killed (`SIGKILL`) | everything ends within 0.1 s, what was meant to stay included; systemd has the next daemon up 5.4 s after the kill | the same, the next daemon after 5.3 s | the shells at a terminal, the plain `&` job and `sftp-server` end within 0.1 s. **The rest runs on**: a one-shot and a `-tt` script with their shells, what a one-shot had put in the background, the `nohup` job, the `setsid` program | the same as beside it, within 0.2 s, and launchd has the next daemon up by then |
+
+**Under systemd the unit's cgroup is the container.** No unit sets `KillMode=`
+(`roomlerd.service:70-71`, `roomler.service:27-28`), so the default `control-group`
+reaches every process of every session on a stop and on a crash, also one that had left
+its process group.
+
+**Where no cgroup holds them, a one-shot's program outlives the daemon**: under launchd,
+and under a daemon started by hand. It runs on after a stop and after a crash, with
+nobody at its output. On a stop the daemon ends the command's direct child
+(`kill_on_drop`, `agents/roomlerd/src/exec.rs:2568`), which is its shell, and hangs a
+terminal's group up (`agents/roomlerd/src/pty/unix.rs:508-516`). On a crash it does
+neither. A shell at a terminal ends there too, because its terminal closes with the daemon.
 
 The shell is not collected while its group may still be signalled: an unreaped
 zombie keeps its pid, and with it the group's id, reserved, so the `killpg` cannot
@@ -883,13 +924,40 @@ teardown keeps the same rule.
   heard by the run and by its final wait there too (#4612, the kill switch in
   § [One-shot commands stream](#one-shot-commands-stream-fr-89)).
 
-The rows a device must still give, as #3303 measured Windows: each session shape
-(a one-shot held by its command, a one-shot that returned and left a process,
-`ssh -tt node 'script'`, a busy shell, a shell at a prompt, sftp) against the daemon
-stopping, the daemon killed with `SIGKILL`, the client killed, and the command
-ending by itself, on Linux under the system unit, under the per-user unit and with
-nothing supervising it, and on macOS under launchd. No lane runs the interactive
-test on macOS.
+**Not read:** a program that ignores `SIGTERM` under systemd (its own rule gives such a
+program 90 s), a Mac with the per-user LaunchAgent alone, a Mac session with a person's
+account mode, and a lost network path outside the system unit. No lane runs the
+interactive test on macOS.
+
+**Upgrading from inside a session, on Linux.** Read under the system unit, 0.4.261 to
+0.4.262:
+
+| Typed at the prompt of `ssh node` | The install | The session | The device on the new version |
+|---|---|---|---|
+| `sudo apt install ./<deb>` | finishes, exit code 0, about 3 s | lives: a command typed a minute later answered | not by itself: three minutes after the session it still ran the old program. `roomler restart` had the new one up in 6 s |
+| `roomlerd self-update` | finishes before the restart, about 4 s | ends at the restart the command asks for. It says so first: "That ends the sessions it serves" (`agents/roomlerd/src/app.rs:7485-7488`) | 5 s after that line |
+
+The package's scripts never stop or restart the daemon
+(`agents/roomlerd/packaging/linux/debian/postinst:18-22`), so an `apt install` leaves the
+old program running until someone restarts it (`roomler restart`). The per-user unit
+restarts onto a new program by itself once nothing it serves would be cut
+(`agents/roomlerd/src/replaced_binary.rs`).
+
+⚠️ **Ubuntu's `needrestart` can restart the daemon in the middle.** Where that tool is
+installed, `apt` calls it at the end, and 24.04's own setting restarts services without
+asking. What it does with `roomlerd.service` depends on its version (`apt install` typed
+in a session, Ubuntu 24.04):
+
+| `needrestart` | The install | The session | The daemon |
+|---|---|---|---|
+| 3.6-7ubuntu4.5 | finishes, exit code 0 | lives | goes on with the replaced program until someone restarts it. The tool spares the service it was called from, and says so: `Service restarts being deferred: systemctl restart roomlerd.service` |
+| 3.6-7ubuntu4, the first one of 24.04 | `apt` is ended at that step and gives 143, but the package is whole, nothing half configured | breaks | restarted in the middle, on the new version 0.3 s later. The device takes a session again |
+
+With 3.6-7ubuntu4.5 nothing of the session's shell, `sudo` or `apt` was left after the
+session; the daemon's own helper process went on. Not read: Ubuntu 22.04, Debian, a
+per-user install, and `apt` run outside a Roomler session. Where the daemon installs the
+desktop app's package with `apt` itself, it keeps the tool away (`NEEDRESTART_SUSPEND=1`,
+`agents/roomlerd/src/companion/package_sync.rs:180-183`).
 
 ### Which account a session runs as (P5a)
 
