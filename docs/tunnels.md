@@ -310,6 +310,28 @@ without a timer. All but the two companions fail on the code before the fix:
 | `a_flow_whose_bytes_reach_a_channel_its_accept_does_not_name_fails` | bytes on a channel the accept does not name fail the flow: nothing delivered, the connection ends, no channel holds it |
 | `a_request_that_ends_without_its_accept_leaves_no_registration_and_no_bytes` | a refusal, a lost reply and a timeout each leave no channel holding the flow, and the held bytes reach nobody |
 
+### ⚠️ An end lets the other send only once its own pool is open (#5450)
+
+The eight channels of a `webrtc-dc-v1` pool are negotiated in advance: each end opens its own
+once its SCTP association is up, and no message says that the other end has done so. The two
+ends finish a moment apart. A frame that arrives for a channel this end has not opened yet
+**takes the channel with it**: the vendored `webrtc-sctp` makes the stream for the frame, this
+end's own open then fails (`there already exists a stream with identifier`), and the channel stays
+`connecting` for the life of the session. The frame is lost, SCTP has acknowledged it, and
+neither end ends the session for it: the flow reads up and carries nothing. The one trace is a
+`failed to open data channel` warning at the end that lost the channel.
+
+So the exit accepts a forward only when its whole pool is open (`wait_pool_ready`, called by both
+handlers in [`acceptor.rs`](../agents/roomlerd/src/tunnel/acceptor.rs)), and the client asks for
+one only when its own is (`establish_webrtc` in
+[`driver.rs`](../crates/tunnel-core/src/driver.rs)). The keepalive is the one frame that leaves
+without a request, and its first goes 20 s after the pool opened. Taking the exit's wait out would
+look harmless, because the pool is open by then nearly every time.
+
+This was met in a test, whose stand-in for the exit accepted at once, and not in the field.
+`tunnel::peer::tests::a_dc_tcp_flow_ended_after_its_dial_is_refused_and_its_connection_closed` and
+its UDP twin hold the exit's wait: they fail when a flow is answered while the pool is shut.
+
 ### ⚠️ A WebRTC peer MUST be `close()`d — dropping it frees NOTHING
 
 Fixed 2026-08-22. An `RTCPeerConnection`'s UDP sockets — one host candidate per
@@ -3517,7 +3539,7 @@ the process: the next dial meets the upgrade's goodbye, and that ends it.
 server removed (`AGENT_DELETED_EXIT_CODE`, `agents/roomlerd/src/watchdog.rs:121`); a
 daemon cell pins the two together
 (`a_refused_tunnel_client_exits_with_the_status_of_a_removed_row`,
-`agents/roomlerd/src/tunnel/client_mgr.rs:4453`). A service unit that runs `roomler
+`agents/roomlerd/src/tunnel/client_mgr.rs:4792`). A service unit that runs `roomler
 forward` names it the way the daemon's units do, `RestartPreventExitStatus=7`, and is
 not restarted against a server that already said no. Every other failure exits 1, and
 a forward that runs never ends by itself. The last line, on stderr, names the refusal
