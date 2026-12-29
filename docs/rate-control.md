@@ -9280,6 +9280,141 @@ frames: 4 at 60 fps, 2 at 30 fps. The pass that takes a joiner's request forces 
 sheds; a drain pause before the gate (`RateGovernor::draining`, `governor.rs:761`) only moves the key frame to a
 later pass, where the gate can delay it by that same bound.
 
+## Loss recovery by time (#5424) — a direct path that loses packets
+
+On a busy Wi-Fi network a direct path of 14 ms can lose 5 to 8 % of the agent's packets. The video rides
+SCTP, ordered and reliable, so a picture waits for the packet lost before it. The vendored webrtc-sctp sends a
+lost chunk again once, at its third miss report. A copy that is lost as well, and a loss that too few packets
+follow, waited for the T3-rtx timer, whose least is 1 s and whose expiry cuts the congestion window to one
+packet. At 7 % that is one loss in fourteen: 15 to 19 freezes a minute of 1 to 4 s each.
+
+Since #5424 the agent's remote-desktop association finds a loss by **time**, a copy's as well as a first
+send's, and repairs it within a few round trips.
+
+```mermaid
+flowchart TD
+  S["a SACK"] --> A["the delivered chunk that was sent last,<br/>and its round trip"]
+  A --> Q{"a chunk still out<br/>that left before it?"}
+  Q -- "for longer than the round trip<br/>and the reordering window" --> L["lost, whether a first send or a copy:<br/>send it again, one packet past the window"]
+  Q -- "not yet" --> W["look again when it is due"]
+  W --> Q
+  L --> C{"did it leave after<br/>the last cut?"}
+  C -- yes --> CUT["halve the window"]
+  C -- no --> K["the window stays"]
+  Q -- "none, and something is out" --> P{"a loss in the<br/>last 60 s?"}
+  P -- yes --> PR["probe after two round trips,<br/>then at twice the wait each time"]
+  P -- no --> T["T3-rtx alone, as before"]
+  PR -- "its wait reaches 1 s" --> T
+```
+
+| Rule | Value | Where it comes from | Why |
+|---|---|---|---|
+| Loss by time, in the place of three miss reports | one round trip and the reordering window after the chunk's **last** send, once a chunk sent later was delivered | RFC 8985 §6.2 (RACK) | a copy that is lost is found as its first send was |
+| The reordering window (`WINDOW_PART`, `crates/vendored/webrtc-sctp/src/association/association_internal/recovery.rs:38`) | a quarter of the least round trip in 30 to 60 s; none once three chunks above the hole came and the path was never seen to reorder; one part wider for each round trip whose SACK reports a chunk that came twice, for 16 recoveries | RFC 8985 §6.2 | the captures reorder 3 % of packets, by one or two places |
+| The cut of the window | halved for a loss that left at or after the last cut, so at most once a round trip | RFC 9260 §7.2.3, RFC 5681 §4.3, RFC 9002 §7.3.1 | a copy that a policer drops is a new sign of congestion; the same losses found one by one are not |
+| The probe (`ARMED_FOR`, `PROBE_LEAST`, `crates/vendored/webrtc-sctp/src/association/association_internal/recovery.rs:47`) | the larger of two round trips and one with four times its variation, 10 ms at least, then twice that each time while under T3-rtx's 1 s; for 60 s after a loss | RFC 8985 §7.2, RFC 9002 §6.2; the arming is ours | a loss at a burst's end is shown by nothing sent later. A path that only holds its packets never loses one, so it is never probed |
+| The I bit (`SMALL_WINDOW`, `NEAR_TAIL`, `crates/vendored/webrtc-sctp/src/association/association_internal/recovery.rs:55`) | on every packet while the window is under ten, and on a burst's last four | RFC 7053; dcSCTP does the same under a small window | a SACK the viewer holds back, up to 200 ms, reads as a loss |
+| T3-rtx's wait starts again with a copy of the first chunk out | — | RFC 9260 §7.2.4 | on a 300 ms path it expired before the copy's answer, three times a minute |
+| An expiry that was stopped while it waited for the association's lock does nothing | — | ours | it cut the window to a packet for a chunk already acknowledged |
+| The first timeout | three times the handshake's round trip and 1 s at least, where one that measured nothing waits 3 s; from a packet sent once, and for a round trip up to 1 s | RFC 9260 §6.3.1, Karn's rule | the first flight has no loss to learn from |
+| As a receiver, a chunk that came twice is reported and acknowledged at once | 20 in a SACK at most | RFC 9260 §6.2 | how the far end learns that it repaired what was not lost |
+| T3-rtx's least | 1 s, unchanged | RFC 9260 §16 | [below](#what-it-does-not-do) |
+
+**Where.** `recovery.rs` in the vendored crate (`crates/vendored/webrtc-sctp/src/association/association_internal/recovery.rs:293`), behind
+`Config::loss_recovery` (`crates/vendored/webrtc-sctp/src/association/mod.rs:252`), which `SettingEngine::set_sctp_loss_recovery`
+(`crates/vendored/webrtc/src/api/setting_engine/mod.rs:160`) carries and `rc_transport::Policy::for_paths`
+(`agents/roomlerd/src/rc_transport.rs:138`) sets. It runs on the association's own SACKs and in its write loop, which wakes at the
+earlier of the pacer's and the recovery's instant; with nothing in flight there is none. A tunnel's
+association never sets it: byte for byte what it was.
+
+**The switch** is the media path `sctp_recovery` (`agents/roomlerd/src/media_paths.rs:102`), built and **on by default**.
+`rc_media_legacy=sctp_recovery` sends the next session back to webrtc-sctp's own recovery, byte for byte, with no
+restart; it can be pushed, since it only takes the new code away
+([rc-media-pipeline.md §2](rc-media-pipeline.md#2-the-switches-rc_media_legacy-and-rc_media_canary)). The session's
+`rc ICE: overlay` line says `sctp_recovery=true` or `false`.
+
+**The line.** `path delivery` carries `recovery=` beside `loss=(fast retransmissions, T3-rtx expiries)`:
+
+| `recovery=` | Reads |
+|---|---|
+| `None` | the recovery is off for this session |
+| `Some((a, b, c, d))` | over the line's samples: `a` chunks found lost by time; `b` of them that were copies already, the losses that waited for the timer before; `c` probes; `d` chunks the viewer reported it received twice, which is what was sent again without need |
+
+A session on a bad path reads `a` high with `loss=(a, 0)`. T3-rtx expiries beside `Some` mean an outage of a
+second or more, or a deadline stream's tail. `d` near `c`, with `a` at 0, is a path that holds its packets within
+a minute of a loss.
+
+### What it measured
+
+The shaped-link cells on tokio's paused clock, screen content at 0.2 to 0.7 Mbit/s, ten runs of a minute each; a
+frame's age is from its capture to its last byte at the viewer.
+
+| Path | Age p50 / p90 / p99, ms, before | after | T3-rtx a minute | Sent again without need, in all |
+|---|---|---|---|---|
+| 14 ms, 6 % lost in clusters | 10 / 1,633 / 3,128 | 9 / 38 / 123 | 14.8 → 0 | 9 → 24 |
+| 14 ms, 7 % lost, spread | 59 / 1,479 / 3,234 | 9 / 39 / 95 | 17.9 → 0 | 16 → 31 |
+| the clusters, on the SACKs too | 11 / 2,426 / 9,877 | 9 / 42 / 191 | 17.8 → 0.1 | 78 → 381 |
+| 80 ms, 1 % lost | 43 / 142 / 567 | 43 / 104 / 340 | 0.3 → 0 | 10 → 0 |
+
+| Path that loses nothing, or drops what is over its rate | Before | After |
+|---|---|---|
+| held 300 to 900 ms every 4 s, 14 to 80 ms round trip | — | the same ages; nothing sent twice, no probe, no cut |
+| held 900 ms, 60 ms round trip | 29 chunks sent again, 2 cuts in 5 min | 0 and 0 |
+| the clusters, held 600 ms every 4 s as well | p90 1,922 ms, 21 sent again without need | p90 294 ms, 118 without need in 5 min |
+| reordered 3 % and 10 %, one or two places | 0 sent again | 1 and 12 in 5 min, ages the same |
+| a policer of 1.5 Mbit/s, screen content | p99 992 ms, 1.8 T3-rtx a minute | p99 110 ms, none |
+| a policer of 4 Mbit/s, bulk | 2.84 Mbit/s | 3.90 Mbit/s |
+| 8 Mbit/s with a queue of 50 ms, and of 400 ms, bulk | 7.11 and 4.18 Mbit/s | 7.76 and 7.76 Mbit/s |
+| 20 Mbit/s, 1 % lost, bulk | 7.88 Mbit/s | 8.64 Mbit/s |
+
+**With the real rate controller in the loop** (`RateGovernor` under its pump's order of calls, a viewer that
+reports each second, twelve runs of 90 s on the real clock): typing, then a scroll of 1 to 3 s, then a still
+screen. The time is from a change's capture to the first frame at the viewer that shows it, its own or a later one.
+
+| Path, and what the scroll wants | p50 / p90 / p99, ms, before | after | T3-rtx, in all |
+|---|---|---|---|
+| clustered, 6 Mbit/s | 15 / 2,225 / 4,124 | 14 / 236 / 1,343 | 182 → 0 |
+| spread, 6 Mbit/s | 507 / 3,519 / 9,259 | 36 / 486 / 1,133 | 306 → 0 |
+| nothing lost, 6 Mbit/s | 17 / 24 / 33 | 17 / 24 / 29 | 0 → 0 |
+| clustered, 19 Mbit/s | 17 / 2,593 / 4,907 | 15 / 534 / 2,595 | 191 → 0 |
+| spread, 19 Mbit/s | 792 / 5,866 / 13,317 | 35 / 877 / 2,525 | 365 → 0 |
+| nothing lost, 19 Mbit/s | 44 / 99 / 158 | 38 / 80 / 147 | 0 → 0 |
+
+### What it does not do
+
+- **It does not lower T3-rtx's least.** That was R14's idea (`sctp_rto`,
+  [FR-135 §6.8](fr/FR-135-one-rc-media-pipeline.md), dropped by S5's read,
+  [FR-167 §8](fr/FR-167-rc-media-pipeline-finished.md)). #5424 measured it at 400 ms: on a path that holds its
+  packets for 600 ms it sent 1,037 chunks again in 5 minutes, for none before, and held the window at one packet.
+- **It does not make the path carry more than its window allows.** At 7 % loss the window falls to four packets
+  (`4 * mtu`, webrtc-sctp's least after a cut), so a 14 ms path carries about 2.7 Mbit/s and a 300 ms one 127 kbit/s;
+  a scroll that wants more still queues.
+- **It does not steer the rate.** The controller opens at the ceiling and probes back to it after a quiet spell,
+  on such a path as on any.
+- **It does not send a deadline stream's frame again** ([the deadline channel](#the-deadline-channel-fr-148-p4b-3--a-frame-that-cannot-arrive-in-time-is-not-sent)).
+  What such a stream loses is abandoned at its first miss report, which this leaves alone; a loss at its tail, which
+  nothing reports, still waits for T3-rtx, as before.
+- **On a path that both loses and holds its packets a probe can resend what is only late**, up to six times a
+  hold. That was taken knowingly: the ages there fall sixfold.
+- **It repairs what the agent sends.** What the viewer sends, input and SACKs, is the browser's own SCTP.
+
+### The cells
+
+| Cell | It proves |
+|---|---|
+| `shaped_link::loss_recovery::a_loss_on_a_short_path_is_repaired_within_a_few_round_trips` (`agents/roomlerd/src/media_delivery/shaped_link/loss_recovery.rs:715`) | the captures' weather, clustered, spread, and on the SACKs too: age p90 under 150 ms and p99 under 400, five T3-rtx at most in 5 min. Red on master at p90 1.0 to 2.8 s |
+| `…::off_a_loss_on_a_short_path_waits_for_the_timer` | the kept negative control: with the recovery off, the same path freezes |
+| `…::a_loss_on_a_long_path_leaves_the_timer_time_for_its_copy` | 300 ms: T3-rtx starts again with the copy |
+| `…::a_lost_first_flight_waits_a_second_and_not_three` | the handshake's round trip sets the first timeout |
+| `…::a_path_that_only_holds_packets_is_left_alone` | holds of 300 to 900 ms and the mesh relay's writer: nothing sent twice, no probe, no cut |
+| `…::a_path_that_reorders_costs_a_resend_now_and_then`, `…::a_path_that_loses_and_holds_no_longer_freezes` | what the reordering window and the probe cost |
+| `…::a_path_that_drops_what_is_over_its_rate_carries_no_less` | a policer and a full queue: no less gets through |
+| `…::a_deadline_stream_loses_no_more_and_its_key_frames_come_no_later` | FR-148 D55's stream beside it |
+| `…::closed_loop::the_controller_in_the_loop` (`#[ignore]`, 20 min on the real clock) | the real rate controller on this weather |
+| `rc_transport::tests::the_paths_give_the_loss_recovery_and_legacy_takes_it_away`, `…::legacy_sctp_recovery_leaves_the_association_its_own_recovery` | the switch, and a session's own association under each |
+| `recovery_test.rs` beside `recovery.rs` | each rule on an association alone: a loss and its lost copy over the TSN's wrap, one cut for one flight, the probe's waits and its end, a shut peer window, a stream reset and a shutdown with a probe armed, no wake at rest, the report of a chunk that came twice |
+| `deadline_test.rs`'s two goldens | off, every byte is as before, at both packet sizes |
+
 ## Config / env reference
 
 All keys live in the agent config (`roomler config set …`) with
