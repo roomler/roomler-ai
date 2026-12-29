@@ -36,6 +36,20 @@ const KEY: usize = 600_000;
 const SCROLLED: usize = 8_000;
 const TYPED: usize = 2_000;
 
+/// A key frame on its way, or arrived.
+#[derive(Clone, Copy, Debug)]
+struct Key {
+    at: Instant,
+    /// The acknowledged count that ends it: two packets short, as the rule's,
+    /// since the viewer may hold the last one's SACK until the next frame.
+    until: u64,
+    /// The last look that found it under way, and the one that found it there.
+    still: Duration,
+    took: Duration,
+    /// Whether the settle key frames were withheld then.
+    holds: bool,
+}
+
 struct Pump {
     delivery: DeliverySampler,
     governor: RateGovernor,
@@ -48,24 +62,26 @@ struct Pump {
     /// The settle key frames that went, and those the path held back.
     sent: u32,
     withheld: u32,
-    /// The key frame on its way: when it was handed, and the count that ends it.
-    going: Option<(Instant, u64)>,
-    /// How long each took to be acknowledged, and whether the settle key
-    /// frames were withheld then.
-    keys: Vec<(Duration, bool)>,
+    going: Option<Key>,
+    keys: Vec<Key>,
 }
 
 impl Pump {
     /// The gate's look, and whether the key frame on its way has arrived.
     fn look(&mut self) {
+        let began = Instant::now();
         self.delivery
             .gate_with(&mut self.governor, &self.clock, &self.gauges, false, false);
-        if let Some((_, all)) = self.going
-            && self.clock.read().acked_bytes >= all
-            && let Some((at, _)) = self.going.take()
-        {
-            let holds = self.delivery.holds_settle(false, true);
-            self.keys.push((at.elapsed(), holds));
+        let Some(mut key) = self.going.take() else {
+            return;
+        };
+        if self.clock.read().acked_bytes < key.until {
+            key.still = began.saturating_duration_since(key.at);
+            self.going = Some(key);
+        } else {
+            key.took = key.at.elapsed();
+            key.holds = self.delivery.holds_settle(false, true);
+            self.keys.push(key);
         }
     }
 
@@ -119,7 +135,13 @@ impl Pump {
         self.delivery.on_handed(len as u64);
         if key {
             self.delivery.note_key_frame();
-            self.going = Some((at, self.total));
+            self.going = Some(Key {
+                at,
+                until: self.total - 2 * u64::from(self.gauges.peek().max_payload),
+                still: Duration::ZERO,
+                took: Duration::ZERO,
+                holds: false,
+            });
         }
         (at, self.total)
     }
@@ -257,9 +279,8 @@ async fn typing_after_a_scroll_does_not_wait_for_a_settle_key_frame() {
 
 /// Connects on 100 Mbit/s and 20 ms, and scrolls three times: two that end
 /// inside the first hold of the opening key frame's word, and one after it.
-/// Each key frame's time and whether the settle key frames were withheld then,
-/// and the settle key frames that went and that did not.
-async fn three_scrolls(open: OpenPath) -> (Vec<(Duration, bool)>, u32, u32) {
+/// Each key frame, and the settle key frames that went and that did not.
+async fn three_scrolls(open: OpenPath) -> (Vec<Key>, u32, u32) {
     let ms = Duration::from_millis;
     let link = shaped(100_000_000, ms(10), ms(300));
     // A browser's own window.
@@ -282,10 +303,12 @@ async fn three_scrolls(open: OpenPath) -> (Vec<(Duration, bool)>, u32, u32) {
 /// Every one goes. Opened by the peer's COOKIE ECHO there is no slow start, so
 /// the window creeps: the first takes over a second, and the next, once the
 /// hold is up, about 350 ms still. A letter would wait for it, so it is
-/// withheld again. A time the runner made long is judged as it was.
+/// withheld again. The times are a runner's, so each key frame is held to what
+/// it really took.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fast_path_keeps_them_where_its_window_carries_one() {
-    const PATH: Duration = Duration::from_millis(20);
+    /// The path's delay, and what a runner's timers add to it.
+    const PATH: Duration = Duration::from_millis(50);
     let (slow_start, creeping) = tokio::join!(
         three_scrolls(OpenPath::InitAck),
         three_scrolls(OpenPath::CookieEcho)
@@ -293,19 +316,26 @@ async fn a_fast_path_keeps_them_where_its_window_carries_one() {
     println!("INIT ACK: {slow_start:?}");
     println!("COOKIE ECHO: {creeping:?}");
     let (keys, sent, withheld) = slow_start;
-    if keys[0].0 < Duration::from_millis(400) {
-        assert!(!keys[0].1, "the window's opening is not the path's doing");
+    if keys[0].took < Duration::from_millis(400) {
+        assert!(
+            !keys[0].holds,
+            "the window's opening is not the path's doing"
+        );
     }
-    if keys.iter().skip(1).all(|k| k.0 < super::NOTICED) {
+    if keys.iter().skip(1).all(|k| k.took < super::NOTICED) {
         assert_eq!((sent, withheld), (3, 0), "{keys:?}");
     }
     let (keys, sent, withheld) = creeping;
-    assert!(keys[0].0 > Duration::from_millis(600), "{keys:?}");
+    assert!(keys[0].still > Duration::from_millis(600), "{keys:?}");
     assert_eq!((sent, withheld), (1, 2), "{keys:?}");
-    for (took, holds) in &keys {
-        // Within a look or two of the bound either is right.
-        if took.abs_diff(super::NOTICED + PATH) > Duration::from_millis(60) {
-            assert_eq!(*holds, *took > super::NOTICED, "{keys:?}");
+    for key in &keys {
+        // Slow where a look found it under way past the bound, fast where it was
+        // there before it. Between the two either is right.
+        if key.still > super::NOTICED + PATH {
+            assert!(key.holds, "{keys:?}");
+        }
+        if key.took < super::NOTICED {
+            assert!(!key.holds, "{keys:?}");
         }
     }
 }

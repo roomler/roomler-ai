@@ -581,8 +581,7 @@ fn another_path_starts_over_with_the_weight_it_knows() {
 
 /// A key frame the send task dropped (an encoder rebuilt under it) never
 /// reaches the acknowledged count. It is no slow load, and no fast one either:
-/// it lifts nothing. Nor is a load slow for the 16 KiB chunk that was counted
-/// twice at its hand-off, with SCTP and with the send task still.
+/// it lifts nothing.
 #[test]
 fn a_dropped_frame_says_nothing() {
     let t = Instant::now();
@@ -606,10 +605,6 @@ fn a_dropped_frame_says_nothing() {
         assert_eq!(fit.look(after(900), look(0, left)), None);
         assert!(!fit.withholds(after(900)), "{left} left");
     }
-    key(&mut fit, 1_000, KEY + 16_384);
-    assert_eq!(fit.look(after(1_050), look(KEY - 9_000, 9_000)), None);
-    assert_eq!(fit.look(after(1_400), look(KEY, 0)), None);
-    assert!(!fit.withholds(after(1_400)), "a chunk counted twice");
     // The same with its bytes still out is slow, and one dropped after it,
     // whole or behind another frame, lifts nothing.
     key(&mut fit, 2_000, KEY);
@@ -619,6 +614,38 @@ fn a_dropped_frame_says_nothing() {
         key(&mut fit, 3_000, KEY);
         assert_eq!(fit.look(after(3_004), look(0, left)), None);
         assert!(fit.withholds(after(3_004)), "{left} left");
+    }
+}
+
+/// The send task starts on a frame as it is queued, so at the hand-off a chunk
+/// of it may be counted twice, with SCTP and with the send task still. The load
+/// ends with the bytes that are there, and says what it says without that: slow
+/// while they are under way too long, and fast once they arrived in time.
+#[test]
+fn a_chunk_counted_twice_at_the_hand_off_changes_no_verdict() {
+    let t = Instant::now();
+    let after = |ms| t + Duration::from_millis(ms);
+    let look = |acked, out| Look {
+        acked,
+        out,
+        latest: Some(Duration::from_millis(2)),
+        packet: 1_160,
+        window: 100_000,
+        ..Look::default()
+    };
+    for twice in [0, 9_000, CHUNK] {
+        let mut fit = SettleFit::default();
+        fit.handed(t, KEY, look(0, KEY + twice));
+        fit.key();
+        assert_eq!(fit.look(after(16), look(10_000, KEY - 10_000)), None);
+        let slow = fit.look(after(200), look(KEY / 2, KEY / 2));
+        assert!(slow.is_some_and(|t| t.withheld), "{twice}: {slow:?}");
+        // The next arrives in 60 ms, with a letter behind it.
+        fit.handed(after(1_000), KEY, look(KEY, KEY + twice));
+        fit.key();
+        assert_eq!(fit.look(after(1_016), look(KEY, KEY)), None);
+        let fast = fit.look(after(1_060), look(2 * KEY, 200));
+        assert!(fast.is_some_and(|t| !t.withheld), "{twice}: {fast:?}");
     }
 }
 

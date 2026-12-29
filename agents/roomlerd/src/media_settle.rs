@@ -59,6 +59,9 @@ pub const HOLD_MOST: Duration = Duration::from_secs(300);
 /// one does not pass for the desktop's.
 const KEYS: usize = 4;
 
+/// What the pumps' send tasks hand SCTP at a time (`peer.rs`), bytes.
+const CHUNK: u64 = 16 * 1024;
+
 /// The least acknowledgement delay is over the last one to two of these, so a
 /// path that got longer (a VPN that reroutes) is not read as slow for good.
 const LEAST_OVER: Duration = Duration::from_secs(60);
@@ -215,7 +218,16 @@ impl SettleFit {
     /// the verdict turned.
     pub fn look(&mut self, now: Instant, look: Look) -> Option<Turned> {
         self.note(now, &look);
-        let load = self.timed?;
+        let load = self.timed.as_mut()?;
+        // The send task starts on a frame as it is queued, so at the hand-off a
+        // chunk SCTP has taken and the send task has not let go of is counted
+        // twice. The load ends where the bytes that are there end.
+        let there = (look.acked + look.out).saturating_sub(2 * look.packet);
+        let short = load.until.saturating_sub(there);
+        if short <= CHUNK {
+            load.until -= short;
+        }
+        let load = *load;
         // One delay is the path's own. Each doubling in slow start, a whole one
         // or not, took one more, and only once: the window stays open. So a
         // window the association had before is no growth. It comes back after
@@ -235,9 +247,9 @@ impl SettleFit {
             if scaled(took, weight, load.bytes) <= NOTICED {
                 self.slow = None;
             }
-        } else if look.acked + look.out < load.until {
-            // Bytes went that never arrived: the send task dropped the frame (an
-            // encoder rebuilt under it). It says nothing.
+        } else if short > CHUNK {
+            // More bytes went than that and never arrived: the send task dropped
+            // the frame (an encoder rebuilt under it). It says nothing.
             self.timed = None;
         } else if scaled(took, weight.min(load.bytes), load.bytes) > NOTICED {
             // Still not there: slow, whatever it comes to. A load lighter than
@@ -344,8 +356,8 @@ impl SettleWatch {
 
     /// Not one snapshot. Bytes acknowledged between the first read and the last
     /// are missed, so a load can end a SACK early. A chunk SCTP has taken and
-    /// the send task has not released yet is counted twice, and then the load
-    /// says nothing ([`SettleFit::look`]'s bytes that never arrived).
+    /// the send task has not let go of yet is counted twice, which
+    /// [`SettleFit::look`] corrects at the next one.
     ///
     /// The pump's count is below 0 while the send task has released a frame the
     /// pump has not counted yet, as on the encode stage, so the sum wraps with
