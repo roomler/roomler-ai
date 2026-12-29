@@ -231,6 +231,18 @@ impl PayloadQueue {
         self.n_marked
     }
 
+    /// roomler (#5424): the bytes on their way (RFC 6675's pipe): out, and
+    /// neither acknowledged, nor waiting to be sent again, nor given up. After
+    /// an outage no SACK takes a given-up chunk out before the chunks below it
+    /// came, so counted here it could hold those back for good.
+    pub(crate) fn n_bytes_on_their_way(&self) -> usize {
+        let out = self.chunk_map.values().filter(|c| !c.retransmit);
+        // An acknowledged chunk holds no data any more.
+        out.filter(|c| !c.abandoned())
+            .map(|c| c.user_data.len())
+            .sum()
+    }
+
     /// roomler (#5424): the chunks acknowledged above a hole.
     pub(crate) fn n_acked(&self) -> usize {
         self.n_acked

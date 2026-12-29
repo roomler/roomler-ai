@@ -18,6 +18,10 @@
 //!   loss. A path that holds packets and loses none sees no probe.
 //! - **The I bit** (RFC 7053) while the window is small and on a burst's last
 //!   packets: a SACK the peer holds back up to 200 ms reads as a loss.
+//! - **A cut is taken back** where every loss behind it proves false: the peer
+//!   reports each copy as a chunk it had already (RFC 3708 §3; Linux does the
+//!   same on a D-SACK). A path that only reorders packets would otherwise lose
+//!   half its window for a packet that was late.
 //! - **T3-rtx** starts again when the first chunk out is sent again (RFC 9260
 //!   §7.2.4), an expiry that lost the race with its own stop does nothing, and
 //!   the first timeout comes from the handshake's round trip.
@@ -57,6 +61,9 @@ const SMALL_WINDOW: u32 = 10;
 const NEAR_TAIL: u32 = 4;
 /// Reports of a chunk received twice in one SACK, 4 B each.
 const MOST_DUPLICATES: usize = 20;
+/// The copies a cut may wait for, 4 B each: a recovery with more is no matter
+/// of a few late packets.
+const MOST_COPIES: usize = 64;
 /// The longest handshake round trip that sets the first timeout: at three
 /// times it, that timeout is no longer than `RTO_INITIAL`.
 const HANDSHAKE_MOST: Duration = Duration::from_millis(RTO_INITIAL / 3);
@@ -67,6 +74,21 @@ pub(crate) struct Acked {
     pub(crate) tsn: u32,
     pub(crate) sent_at: Instant,
     pub(crate) nsent: u32,
+}
+
+/// A recovery's first cut, kept while every loss since may still prove false.
+#[derive(Debug)]
+struct Undo {
+    /// The windows and the last cut, as they were before it.
+    cwnd: u32,
+    ssthresh: u32,
+    cut_at: Option<Instant>,
+    /// The chunks found lost since.
+    lost: u64,
+    /// The copies sent since, each until the peer reports it had the chunk;
+    /// and when the last of them left, or the cut was made.
+    copies: Vec<u32>,
+    at: Instant,
 }
 
 #[derive(Debug, Default)]
@@ -107,6 +129,11 @@ pub(crate) struct LossRecovery {
     /// When a chunk not yet overdue will be, and when to probe.
     look_at: Option<Instant>,
     probe_at: Option<Instant>,
+    /// The cut that may be taken back.
+    undo: Option<Undo>,
+    /// Copies sent, and chunks the peer reports it received twice.
+    copies_sent: u64,
+    twice: u64,
     /// Probes since the last chunk was acknowledged.
     probes: u32,
     /// The last chunk sent asked for its SACK.
@@ -240,6 +267,35 @@ impl LossRecovery {
         }
     }
 
+    /// A chunk goes again: a copy the cut waits for.
+    fn note_copy(&mut self, tsn: u32, now: Instant) {
+        self.copies_sent += 1;
+        if let Some(u) = &mut self.undo {
+            u.copies.push(tsn);
+            u.at = now;
+            if u.copies.len() > MOST_COPIES {
+                self.undo = None;
+            }
+        }
+    }
+
+    /// The peer had `tsn` before one of its copies came. One copy each: where
+    /// two were sent and one is reported, the other repaired a loss.
+    fn strike_copy(&mut self, tsn: u32) {
+        if let Some(u) = &mut self.undo {
+            if let Some(i) = u.copies.iter().position(|&c| c == tsn) {
+                u.copies.swap_remove(i);
+            }
+        }
+    }
+
+    /// Nothing gives the last cut back any more: T3-rtx expired, a probe
+    /// repaired a loss, a lost chunk was given up, so that no report will say
+    /// whether it came, or the windows were written from outside.
+    pub(crate) fn keep_the_cut(&mut self) {
+        self.undo = None;
+    }
+
     /// RFC 8985's RACK_update_reo_wnd: how long after its round trip an
     /// overtaken chunk may still be only late. `acked`: the chunks
     /// acknowledged above a hole.
@@ -300,22 +356,29 @@ impl AssociationInternal {
         acked.clear();
         r.acked = acked;
         r.on_duplicates(!twice.is_empty(), cumulative, self.my_next_tsn);
+        r.twice += twice.len() as u64;
+        for &tsn in twice {
+            r.strike_copy(tsn);
+        }
         self.pending_queue
             .gauges()
             .on_reported_twice(twice.len() as u64);
 
         // RFC 8985 §7.4.2: a probe's copy that no SACK reports twice repaired
-        // a loss, and that cuts the window as any other does.
+        // a loss, which counts and cuts the window as any other does.
         if let Some((copy, end)) = self.recovery.probed {
             if twice.contains(&copy) {
                 self.recovery.probed = None;
             } else if sna32gt(cumulative, end) {
                 self.recovery.probed = None;
+                self.recovery.keep_the_cut();
+                self.pending_queue.gauges().on_lost_by_time(1, 0);
                 if !self.in_fast_recovery {
                     self.cut(now);
                 }
             }
         }
+        self.take_back_the_cut();
         self.find_losses(now);
         self.arm_probe(now);
         // The write loop's wait was for the timers as they were.
@@ -323,11 +386,33 @@ impl AssociationInternal {
     }
 
     /// The window's cut for a loss (RFC 9260 §7.2.3), which never raises it.
+    /// It answers for the loss a probe is repairing too.
     fn cut(&mut self, now: Instant) {
         self.recovery.cut_at = Some(now);
+        self.recovery.probed = None;
         self.ssthresh = std::cmp::max(self.cwnd / 2, 4 * self.mtu);
         self.cwnd = std::cmp::min(self.cwnd, self.ssthresh);
         self.partial_bytes_acked = 0;
+    }
+
+    /// Every loss since a recovery's first cut was false: what the cut took is
+    /// given back, never lower than it stands, and the recovery is over. A
+    /// chunk still to be sent again is a loss nothing has judged yet. And with
+    /// more reports than copies the path itself sends packets twice, so a
+    /// report proves nothing (RFC 3708 §3, A.4).
+    fn take_back_the_cut(&mut self) {
+        let r = &mut self.recovery;
+        if self.inflight_queue.n_marked_bytes() > 0 || r.twice > r.copies_sent {
+            return;
+        }
+        let Some(u) = r.undo.take_if(|u| u.copies.is_empty()) else {
+            return;
+        };
+        r.cut_at = u.cut_at;
+        self.cwnd = self.cwnd.max(u.cwnd);
+        self.ssthresh = self.ssthresh.max(u.ssthresh);
+        self.in_fast_recovery = false;
+        self.pending_queue.gauges().on_cut_taken_back(u.lost);
     }
 
     /// RFC 8985's RACK_detect_loss: marks each chunk that a delivered one
@@ -380,6 +465,7 @@ impl AssociationInternal {
         self.recovery.one_again = true;
         if cut {
             if !self.in_fast_recovery {
+                self.keep_what_a_cut_takes(now);
                 let r = &mut self.recovery;
                 r.kept = r.kept.saturating_sub(1);
                 if r.kept == 0 {
@@ -390,6 +476,30 @@ impl AssociationInternal {
             self.fast_recover_exit_point = self.my_next_tsn.wrapping_sub(1);
             self.cut(now);
         }
+        if let Some(u) = &mut self.recovery.undo {
+            u.lost += lost;
+        }
+    }
+
+    /// Before a recovery's first cut: what it takes, to be given back if the
+    /// loss proves false. Where the reports of an earlier recovery's copies
+    /// may still come, a round trip and what reordering adds to it, both are
+    /// one, and what that one kept stands.
+    fn keep_what_a_cut_takes(&mut self, now: Instant) {
+        let r = &mut self.recovery;
+        let due = Duration::from_secs_f64(2.0 * r.srtt / 1e3);
+        if r.undo.as_ref().is_some_and(|u| now - u.at <= due) {
+            return;
+        }
+        r.undo = Some(Undo {
+            cwnd: self.cwnd,
+            ssthresh: self.ssthresh,
+            cut_at: r.cut_at,
+            lost: 0,
+            // A probe's copy still unanswered: its loss is this cut's too.
+            copies: r.probed.iter().map(|p| p.0).collect(),
+            at: now,
+        });
     }
 
     /// A deadline stream's chunk is abandoned on loss, never sent again.
@@ -509,16 +619,16 @@ impl AssociationInternal {
 
     /// The bytes that may be sent again now: what the window leaves beside the
     /// chunks still on their way (RFC 6675's pipe), and one packet past it
-    /// where a loss was just found or a probe is due.
+    /// where a loss was just found, a probe is due or T3-rtx expired. Counted
+    /// in user data, as the window is, so of small chunks it is a packet or two.
     pub(crate) fn room_to_send_again(&mut self) -> u32 {
         if !self.recovery.on {
             return std::cmp::min(self.cwnd, self.rwnd);
         }
-        let marked = self.inflight_queue.n_marked_bytes();
-        if marked == 0 {
+        if self.inflight_queue.n_marked_bytes() == 0 {
             return 0;
         }
-        let pipe = self.inflight_queue.get_num_bytes().saturating_sub(marked);
+        let pipe = self.inflight_queue.n_bytes_on_their_way();
         let mut room = self.cwnd.saturating_sub(pipe as u32);
         if std::mem::take(&mut self.recovery.one_again) {
             room = room.max(self.max_payload_size);
@@ -534,6 +644,7 @@ impl AssociationInternal {
     ) {
         c.sent_at = Instant::now();
         if recovery.on {
+            recovery.note_copy(c.tsn, c.sent_at);
             c.immediate_sack = true;
             recovery.asked = true;
             recovery.sent = true;
@@ -563,11 +674,13 @@ impl AssociationInternal {
         }
     }
 
-    /// T3-rtx expired and cut the window.
+    /// T3-rtx expired and cut the window. One packet goes whatever is out (RFC
+    /// 9260 §6.3.3, E3).
     pub(crate) fn recovery_on_t3(&mut self) {
         self.recovery.t3_sends = true;
-        self.recovery.cut_at = Some(Instant::now());
+        self.recovery.one_again = true;
         self.recovery.probed = None;
+        self.recovery.keep_the_cut();
     }
 
     /// As a receiver: a chunk that came before, for the next SACK's report,

@@ -1333,6 +1333,12 @@ impl AssociationInternal {
                         self.recovery.note_acked(&c);
                         delivered += c.user_data.len() as u64;
                     }
+                    // roomler (#5424): nor can it say whether a message given
+                    // up as a chunk of it went again was ever there whole.
+                    // Chunks go again in TSN order, so this one comes first.
+                    if c.abandoned() && c.nsent > 1 {
+                        self.recovery.keep_the_cut();
+                    }
 
                     // roomler (FR-148 P0): the cumulative point goes up in
                     // TSN order, so the last one sent once is the newest.
@@ -2906,6 +2912,7 @@ impl AssociationInternal {
         self.cwnd = to.cwnd;
         self.ssthresh = to.ssthresh;
         self.partial_bytes_acked = to.partial_bytes_acked;
+        self.recovery.keep_the_cut(); // roomler (#5424)
         self.store_gauges();
         log::trace!(
             "[{}] updated cwnd={} ssthresh={} inflight={} (RST)",
@@ -2919,6 +2926,7 @@ impl AssociationInternal {
     /// Writes the congestion window alone, and stores the gauges.
     pub(crate) fn write_cwnd(&mut self, cwnd: u32) {
         self.cwnd = cwnd;
+        self.recovery.keep_the_cut(); // roomler (#5424)
         self.store_gauges();
         log::trace!(
             "[{}] updated cwnd={} ssthresh={} inflight={} (LOW)",

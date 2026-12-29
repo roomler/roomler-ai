@@ -58,6 +58,7 @@ pub(crate) struct GaugeCounters {
     lost_again: AtomicU64,
     probes: AtomicU64,
     reported_twice: AtomicU64,
+    cuts_taken_back: AtomicU64,
     /// Microseconds; [`NONE`] before the first.
     ack_delay_us: AtomicU64,
     /// Microseconds; [`NONE`] when none came since the reader's last take.
@@ -92,6 +93,7 @@ impl Default for GaugeCounters {
             lost_again: AtomicU64::new(0),
             probes: AtomicU64::new(0),
             reported_twice: AtomicU64::new(0),
+            cuts_taken_back: AtomicU64::new(0),
             ack_delay_us: AtomicU64::new(NONE),
             ack_delay_min_us: AtomicU64::new(NONE),
             ack_sample_min: AtomicU64::new(NONE), // roomler (FR-148 P3-3)
@@ -166,6 +168,13 @@ impl GaugeCounters {
         self.reported_twice.fetch_add(n, Ordering::Relaxed);
     }
 
+    /// roomler (#5424): a cut of the window taken back, because the `lost`
+    /// chunks behind it were only late. They count as lost no longer.
+    pub(crate) fn on_cut_taken_back(&self, lost: u64) {
+        self.fast_retransmits.fetch_sub(lost, Ordering::Relaxed);
+        self.cuts_taken_back.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// How long the newest chunk one SACK newly acknowledged, of those sent
     /// once, took from its send to that SACK.
     pub(crate) fn on_ack_delay(&self, delay: Duration) {
@@ -222,6 +231,7 @@ impl GaugeCounters {
             lost_again: self.lost_again.load(Ordering::Relaxed),
             probes: self.probes.load(Ordering::Relaxed),
             reported_twice: self.reported_twice.load(Ordering::Relaxed),
+            cuts_taken_back: self.cuts_taken_back.load(Ordering::Relaxed),
             ack_delay: us(self.ack_delay_us.load(Ordering::Relaxed)),
             ack_delay_min: us(min),
             ack_sample_min: unpack(sample), // roomler (FR-148 P3-3)
@@ -293,10 +303,10 @@ pub struct Gauges {
     /// association began.
     pub forward_tsns: u64,
     /// roomler (#5424): whether the association recovers losses by time
-    /// (`Config::loss_recovery`). Off, the four counts below stay 0.
+    /// (`Config::loss_recovery`). Off, the five counts below stay 0.
     pub loss_recovery: bool,
-    /// roomler (#5424): chunks found lost by time since the association began;
-    /// `fast_retransmits` counts them too.
+    /// roomler (#5424): chunks found lost by time since the association began.
+    /// `fast_retransmits` counts them too, until the loss proves false.
     pub lost_by_time: u64,
     /// roomler (#5424): those of them that had been sent more than once.
     pub lost_again: u64,
@@ -304,6 +314,9 @@ pub struct Gauges {
     pub probes: u64,
     /// roomler (#5424): chunks the peer reported it received twice.
     pub reported_twice: u64,
+    /// roomler (#5424): cuts of the window taken back, because every chunk
+    /// behind them was only late.
+    pub cuts_taken_back: u64,
     /// The latest acknowledgement delay: from the send of the newest chunk a
     /// SACK newly acknowledged, among the chunks it acknowledged that were
     /// sent once (Karn), to that SACK. A browser's delayed acknowledgement is

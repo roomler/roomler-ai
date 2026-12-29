@@ -4851,6 +4851,7 @@ mod tests {
             lost_again: 0,
             probes: 0,
             reported_twice: 0,
+            cuts_taken_back: 0,
             ack_delay: Some(Duration::from_millis(37)),
             ack_delay_min: None,
             ack_sample_min: None,

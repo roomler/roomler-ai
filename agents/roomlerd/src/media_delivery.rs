@@ -206,9 +206,9 @@ pub struct Sample {
 }
 
 /// #5424 — what SCTP's loss recovery did: chunks found lost by time, those of
-/// them that were a copy already, probes sent, and chunks the viewer reported
-/// it received twice.
-pub type Recovered = (u64, u64, u64, u64);
+/// them that were a copy already, probes sent, chunks the viewer reported it
+/// received twice, and cuts taken back, whose losses are in no `loss` count.
+pub type Recovered = (u64, u64, u64, u64, u64);
 
 /// What SCTP's gauges said over one sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -663,6 +663,7 @@ impl Fold {
                 sum(was.1, r.1),
                 sum(was.2, r.2),
                 sum(was.3, r.3),
+                sum(was.4, r.4),
             )
         });
         if let (Some(least), Some(standing)) = (q.least_ms, q.standing_ms) {
@@ -1370,6 +1371,7 @@ impl DeliverySampler {
                     to.lost_again.saturating_sub(from.lost_again),
                     to.probes.saturating_sub(from.probes),
                     to.reported_twice.saturating_sub(from.reported_twice),
+                    to.cuts_taken_back.saturating_sub(from.cuts_taken_back),
                 )
             }),
         })
@@ -2555,7 +2557,7 @@ mod tests {
                 rwnd_low: 0,
                 pending_high: 131_072,
                 loss: (0, 1),
-                recovery: Some((5, 2, 3, 1)),
+                recovery: Some((5, 2, 3, 1, 1)),
             }),
             budget: None,
             deadline: None,
@@ -2587,7 +2589,7 @@ mod tests {
             "pending_high=131072",
             "loss=(0, 1)",
             // #5424 — the loss recovery's counts, where it is on.
-            "recovery=Some((5, 2, 3, 1))",
+            "recovery=Some((5, 2, 3, 1, 1))",
         ] {
             let at = rest
                 .find(want)
