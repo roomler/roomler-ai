@@ -4336,9 +4336,9 @@ mod tests {
 
     /// #5211 — the server and the exit of a hub's webrtc-dc-v1 sessions, in one
     /// task: it answers each open with a loopback peer that echoes every frame,
-    /// relays the handshake, accepts each forward on channel 0, and closes the
-    /// peer when it is told of a session's end, as the exit does. It says
-    /// nothing about an end of its own accord.
+    /// relays the handshake, accepts each forward on channel 0 once its own
+    /// pool is open, and closes the peer when it is told of a session's end, as
+    /// the exit does. It says nothing about an end of its own accord.
     struct EchoExit {
         /// Opens seen, which is sessions begun.
         opens: Arc<AtomicU64>,
@@ -4363,6 +4363,8 @@ mod tests {
                     let peers = peers2.lock().unwrap();
                     peers.iter().find(|p| p.0 == sid).map(|p| p.1.clone())
                 };
+                // Whether each session's pool is open at this end.
+                let mut pools: HashMap<ObjectId, watch::Receiver<bool>> = HashMap::new();
                 // The client's candidates that overtook its offer.
                 let mut early: Vec<(ObjectId, serde_json::Value)> = vec![];
                 while let Some(msg) = socket.rx.recv().await {
@@ -4425,6 +4427,8 @@ mod tests {
                             let peer = Arc::new(peer);
                             peers2.lock().unwrap().push((session_id, Arc::clone(&peer)));
                             let says = said.clone();
+                            let (opened, pool) = watch::channel(false);
+                            pools.insert(session_id, pool);
                             tokio::spawn(async move {
                                 let open = tokio::time::timeout(
                                     Duration::from_secs(30),
@@ -4432,6 +4436,7 @@ mod tests {
                                 )
                                 .await;
                                 says.say(format!("{session_id}: the exit's pool open: {open:?}"));
+                                opened.send_replace(matches!(open, Ok(Ok(()))));
                             });
                             hub.intercept(ServerMsg::TunnelSdpAnswer {
                                 session_id,
@@ -4466,10 +4471,23 @@ mod tests {
                             ..
                         } => {
                             said.say(format!("{session_id}: forward {flow_id} asked for"));
-                            hub.intercept(ServerMsg::TcpForwardAccept {
-                                session_id,
-                                flow_id,
-                                dc_index: 0,
+                            // #5450 — not before this end's pool is open, as
+                            // the daemon's exit waits (`wait_pool_ready`). The
+                            // client's pool can open first, and a frame that
+                            // reaches a channel this end has not opened yet
+                            // takes the channel with it: it never opens, and
+                            // neither end ends the session for it.
+                            let mut pool = pools[&session_id].clone();
+                            let (hub, says) = (hub.clone(), said.clone());
+                            tokio::spawn(async move {
+                                if pool.wait_for(|open| *open).await.is_ok() {
+                                    says.say(format!("{session_id}: forward {flow_id} accepted"));
+                                    hub.intercept(ServerMsg::TcpForwardAccept {
+                                        session_id,
+                                        flow_id,
+                                        dc_index: 0,
+                                    });
+                                }
                             });
                         }
                         ClientMsg::TunnelTerminate { session_id, .. } => {
