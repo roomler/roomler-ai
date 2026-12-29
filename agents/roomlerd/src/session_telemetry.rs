@@ -95,6 +95,9 @@ pub struct SessionCounters {
     /// "did it move" by the idle limit (`session_idle`), so a transfer that
     /// runs for longer than the limit is never ended as idle.
     pub transfer_activity: AtomicU64,
+    /// #5345 — something of this computer was given to the session
+    /// ([`crate::session_given`]).
+    given: AtomicBool,
     /// FR-132 P1d — what the session's video ran on, the pump's newest
     /// reading ([`Self::note_video`]). `None` before its first heartbeat, and
     /// on a pump with no input form to name.
@@ -533,6 +536,18 @@ impl SessionCounters {
     /// FR-101 P4b-2 — see [`Self::transfer_activity`].
     pub fn note_transfer(&self) {
         self.transfer_activity.fetch_add(1, Ordering::Relaxed);
+    }
+    /// #5345 — see [`crate::session_given::note`], which calls it.
+    pub fn note_given(&self) {
+        self.given.store(true, Ordering::Release);
+    }
+    /// #5345 — whether the session was given anything of this computer: noted, or
+    /// counted here for something else already, its files and what left the
+    /// clipboard. Read through [`crate::session_given::anything`].
+    pub fn given_anything(&self) -> bool {
+        self.given.load(Ordering::Acquire)
+            || self.transfer_activity.load(Ordering::Relaxed) > 0
+            || self.clipboard_from_host.read().count > 0
     }
     /// FR-101 P4b-2 — what the controller has done in this session, as one
     /// comparable value: input sent, clipboard both ways, file transfer.

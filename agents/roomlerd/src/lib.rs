@@ -307,6 +307,7 @@ pub mod session_carrier;
 /// FR-101 P4b-2 — the idle limit, kept by the device: no input from the
 /// controller and no significant change on the screen for `idle_secs` ends
 /// the session.
+pub mod session_given;
 pub mod session_idle;
 pub mod session_notices;
 /// FR-101 P2b — the session policy for clipboard, files and audio, the

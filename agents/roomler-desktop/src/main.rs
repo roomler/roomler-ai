@@ -581,6 +581,32 @@ mod tests {
         );
     }
 
+    /// #5345 — a session is on the list before its first picture. The banner
+    /// waits for one that was given nothing yet, and for one whose dialog is up,
+    /// and one of them that sees the screen is enough. An older daemon's row says
+    /// neither, and has the banner from the start.
+    #[test]
+    fn the_banner_waits_for_a_session_that_was_given_nothing_yet() {
+        let session = |asking, nothing_yet| roomler_localapi::RcSessionInfo {
+            session_id: "0".repeat(24),
+            asking,
+            nothing_yet,
+            ..Default::default()
+        };
+        for (rows, banner) in [
+            (vec![session(false, true)], false),
+            (vec![session(true, true)], false),
+            (vec![session(false, true), session(true, false)], false),
+            (vec![session(false, true), session(false, false)], true),
+            (vec![session(false, false)], true),
+        ] {
+            assert_eq!(wants_banner(&rows), banner, "{rows:?}");
+        }
+        let older: roomler_localapi::RcSessionInfo =
+            serde_json::from_value(serde_json::json!({"session_id": "0".repeat(24)})).unwrap();
+        assert!(wants_banner(&[older]));
+    }
+
     use std::io::{Error, ErrorKind};
     use std::time::{Duration, Instant};
 

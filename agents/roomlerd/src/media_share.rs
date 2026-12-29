@@ -4221,6 +4221,45 @@ mod tests {
         }
     }
 
+    /// #5345 — what is given beside a shared pump is noted AHEAD of it: the RTP
+    /// track pump's picture as its open returns, the first sound, and what a
+    /// viewer changes over the control channel.
+    #[test]
+    fn what_no_pipeline_gives_is_noted_ahead_of_it() {
+        let note = "crate::session_given::note(session_id);";
+        for (name, between) in [
+            (
+                "async fn media_pump(",
+                [
+                    "let mut capturer = capture::open_async(",
+                    "let mut encoder: Option<Box<dyn encode::VideoEncoder>> = None;",
+                ],
+            ),
+            (
+                "async fn audio_pump(",
+                [
+                    "for packet in packets {",
+                    "audio_track.write_sample(&sample)",
+                ],
+            ),
+            (
+                "fn attach_control_handler(",
+                [
+                    "if crate::session_given::changes_the_computer(t) {",
+                    "match t {",
+                ],
+            ),
+        ] {
+            let body = peer_fn(name);
+            let at = |text: &str| {
+                assert_eq!(body.matches(text).count(), 1, "{name} one {text}");
+                body.find(text).unwrap()
+            };
+            let (from, noted, to) = (at(between[0]), at(note), at(between[1]));
+            assert!(from < noted && noted < to, "{name}");
+        }
+    }
+
     /// #5081 — the VP9-444 pump's opening on a pipeline that has joiners
     /// already: its own peer is watched before the open, and why there is no
     /// picture is told to them where the pump's own viewer is told, right after

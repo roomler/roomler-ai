@@ -54,6 +54,8 @@ use super::front::{self, Front};
 use super::held_back::{self, HeldBack};
 use super::{Button, Frame, InputMsg};
 use crate::lock_state::Observed;
+#[cfg(test)]
+use crate::session_given;
 
 /// HID usage codes for the 8 modifier keys (L/R Ctrl, Shift, Alt, Meta) —
 /// the set the cross-session fence releases.
@@ -3841,6 +3843,119 @@ mod tests {
                 post: vec![key(0x06, false), key(0xe0, false)],
             }
         );
+    }
+
+    /// #5345 — an injector that reads, as an event reaches it, whether the
+    /// device's list says already that this session was given something.
+    struct Reads {
+        x_client: bool,
+        session: ObjectId,
+        given: Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    impl crate::input::InputInjector for Reads {
+        fn inject(&mut self, _: InputMsg) -> anyhow::Result<()> {
+            let given = session_given::anything(&self.session);
+            self.given.lock().unwrap().push(given);
+            Ok(())
+        }
+        fn has_permission(&self) -> bool {
+            true
+        }
+        fn is_an_x_client(&self) -> bool {
+            self.x_client
+        }
+    }
+
+    /// Injects `msgs` as a session's that was given nothing before, through an
+    /// injector that is an X client or is not. Whether each found it noted, and
+    /// whether it is at the end.
+    fn injected_by_a_new_session(x_client: bool, msgs: &[InputMsg]) -> (Vec<bool>, bool) {
+        let (session, given) = (sid(), Arc::default());
+        session_given::counts_from_now(session);
+        let mut injector: Option<Box<dyn crate::input::InputInjector + Send>> =
+            Some(Box::new(Reads {
+                x_client,
+                session,
+                given: Arc::clone(&given),
+            }));
+        inject_all_of(&mut injector, &mut Regrant::default(), msgs, Some(session));
+        let at_the_end = session_given::anything(&session);
+        crate::session_telemetry::forget(session);
+        let read = given.lock().unwrap().clone();
+        (read, at_the_end)
+    }
+
+    /// #5345 — the first event of a session that acts is noted before it is
+    /// injected, whatever injects it: nobody uses this computer while its list
+    /// says that nothing was given yet. A release and a move through an X client
+    /// (Xwayland's own windows alone) are not it; a move that moves the pointer on
+    /// the screen is.
+    #[test]
+    fn the_first_event_that_acts_is_noted_before_it_is_injected() {
+        let to = InputMsg::MouseMove {
+            x: 0.5,
+            y: 0.5,
+            mon: 0,
+        };
+        for x_client in [true, false] {
+            let press = [key(0x04, true)];
+            assert_eq!(
+                injected_by_a_new_session(x_client, &press),
+                (vec![true], true)
+            );
+            let release = [key(0x04, false)];
+            assert_eq!(
+                injected_by_a_new_session(x_client, &release),
+                (vec![false], false)
+            );
+            let moved = !x_client;
+            let then = [to.clone(), click(true), to.clone()];
+            assert_eq!(
+                injected_by_a_new_session(x_client, &then),
+                (vec![moved, true, true], true)
+            );
+            assert_eq!(
+                injected_by_a_new_session(x_client, &[to.clone(), to.clone()]),
+                (vec![moved, moved], moved)
+            );
+        }
+    }
+
+    /// #5345 — an event no injector of this process takes is noted too: a portal's
+    /// or mutter's route carries it to the whole desktop, a move as well. An event
+    /// after the session's end leaves no counters behind.
+    #[cfg(all(target_os = "linux", feature = "enigo-input"))]
+    #[test]
+    fn what_a_route_carries_is_noted_too() {
+        use crate::input::x_follow::test_seam as desk;
+        desk::route(true);
+        let to = InputMsg::MouseMove {
+            x: 0.5,
+            y: 0.5,
+            mon: 0,
+        };
+        for (msg, given) in [
+            (to.clone(), true),
+            (key(0x04, true), true),
+            (key(0x04, false), false),
+        ] {
+            let msgs = [msg];
+            assert_eq!(
+                injected_by_a_new_session(true, &msgs),
+                (vec![], given),
+                "{msgs:?}"
+            );
+        }
+        desk::route(false);
+        let ended = sid();
+        inject_all_of(
+            &mut Some(Box::new(FailsOnLetters::default())),
+            &mut Regrant::default(),
+            &[key(0x04, true)],
+            Some(ended),
+        );
+        assert!(crate::session_telemetry::peek(ended).is_none());
     }
 
     #[derive(Clone, Default)]
