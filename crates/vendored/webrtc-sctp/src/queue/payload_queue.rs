@@ -243,6 +243,18 @@ impl PayloadQueue {
             .sum()
     }
 
+    /// roomler (#5424): the copies sent of the chunks still here, each by its
+    /// TSN, and `most` of them at most. It walks the whole queue, about 30 us
+    /// for 5 MB, once at a recovery's first cut; `n_bytes_on_their_way` does
+    /// that at every send while something is marked.
+    pub(crate) fn copies(&self, most: usize) -> Vec<u32> {
+        let again = |c: &ChunkPayloadData| {
+            std::iter::repeat_n(c.tsn, c.nsent.saturating_sub(1) as usize)
+        };
+        let copies = self.chunk_map.values().flat_map(again);
+        copies.take(most).collect()
+    }
+
     /// roomler (#5424): the chunks acknowledged above a hole.
     pub(crate) fn n_acked(&self) -> usize {
         self.n_acked

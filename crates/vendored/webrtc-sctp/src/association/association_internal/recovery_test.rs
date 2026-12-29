@@ -625,6 +625,15 @@ async fn test_undo_ends_with_t3_a_probe_s_loss_and_a_write_from_outside() -> Res
     a.write_cwnd(20_000);
     sack(&mut a, 15, &[], &[10, 14]).await?;
     assert_eq!(windows(&a), (20_000, 50_000, 0));
+
+    let mut a = after_a_cut(10).await?;
+    a.write_windows(&super::super::super::windows::Windows {
+        cwnd: 20_000,
+        ssthresh: 30_000,
+        partial_bytes_acked: 0,
+    });
+    sack(&mut a, 15, &[], &[10, 14]).await?;
+    assert_eq!(windows(&a), (20_000, 30_000, 0));
     Ok(())
 }
 
@@ -662,7 +671,8 @@ async fn test_undo_over_a_second_cut_takes_both_or_neither() -> Result<()> {
 /// belongs to it; a later one stands alone, whatever the first one lost.
 #[tokio::test(start_paused = true)]
 async fn test_undo_a_recovery_close_behind_another_is_one_with_it() -> Result<()> {
-    for (gap, cwnd) in [(MS, 100_000), (200 * MS, 50_000)] {
+    // 50 and 109 ms after the last copy left, at a round trip of 41.
+    for (gap, cwnd) in [(MS, 100_000), (60 * MS, 50_000)] {
         let mut a = after_a_cut(10).await?;
         pass(MS).await;
         sack(&mut a, 15, &[], &[]).await?;
@@ -720,6 +730,21 @@ async fn test_undo_waits_for_so_many_copies_and_no_more() -> Result<()> {
         let twice: Vec<u32> = (10..10 + lost).collect();
         sack(&mut a, 12 + lost, &[], &twice).await?;
         assert_eq!(windows(&a).2, u64::from(kept.is_some()));
+    }
+    // Those from before the cut are among them.
+    for before in [MOST_COPIES as u32, MOST_COPIES as u32 + 1] {
+        let mut a = association(10, true);
+        (a.cwnd, a.ssthresh) = (400_000, 400_000);
+        send(&mut a, before as usize + 4, 1_000).await;
+        for tsn in 11..11 + before {
+            a.inflight_queue.get_mut(tsn).expect("out").nsent = 2;
+        }
+        pass(40 * MS).await;
+        let above = (before + 2) as u16;
+        sack(&mut a, 9, &[(2, above + 2)], &[]).await?;
+        assert_eq!(windows(&a).0, 200_000);
+        let kept = a.recovery.undo.as_ref().map(|u| u.copies.len());
+        assert_eq!(kept, (before as usize == MOST_COPIES).then_some(MOST_COPIES));
     }
     Ok(())
 }
@@ -1105,5 +1130,248 @@ async fn test_undo_not_where_a_lost_chunk_was_given_up() -> Result<()> {
         sack(&mut a, 18, &[], if copied { &[11] } else { &[] }).await?;
         assert_eq!(windows(&a), (4_752, 4_752, 0), "{copied}");
     }
+    Ok(())
+}
+
+/// A chunk that went again before the cut, while nothing was kept, and is lost
+/// once more has two copies: one report leaves the other a real loss.
+#[tokio::test(start_paused = true)]
+async fn test_undo_counts_a_copy_from_before_its_cut() -> Result<()> {
+    for dropped in [true, false] {
+        // A probe repairs 14: that cut stands, and nothing of it is kept.
+        let mut a = after_a_loss().await?;
+        pass(500 * MS).await;
+        send(&mut a, 1, 1_000).await;
+        to_the_wake(&a).await;
+        assert_eq!(tsns(&gather(&mut a).await), [14]);
+        pass(5 * MS).await;
+        send(&mut a, 4, 1_000).await; // 15 to 18
+        pass(20 * MS).await;
+        sack(&mut a, 15, &[(2, 3)], &[]).await?;
+        assert_eq!(windows(&a), (25_000, 25_000, 0));
+        // 16 left before that cut, so it goes again without one of its own.
+        to_the_wake(&a).await;
+        assert_eq!(tsns(&gather(&mut a).await), [16]);
+        assert!(a.recovery.undo.is_none());
+        // Its copy is found lost: a cut, and a third send.
+        pass(MS).await;
+        send(&mut a, 4, 1_000).await; // 19 to 22
+        pass(20 * MS).await;
+        sack(&mut a, 15, &[(2, 7)], &[]).await?;
+        assert_eq!(tsns(&gather(&mut a).await), [16]);
+        assert_eq!(windows(&a), (12_500, 12_500, 0));
+        pass(20 * MS).await;
+        let reports: &[u32] = if dropped { &[16] } else { &[16, 16] };
+        sack(&mut a, 22, &[], reports).await?;
+        let whole = (25_000, 25_000, 1);
+        assert_eq!(
+            windows(&a),
+            if dropped { (12_500, 12_500, 0) } else { whole }
+        );
+    }
+    Ok(())
+}
+
+/// `after_a_cut`'s losses prove false, so no cut stands and none is kept, and
+/// the probe is armed: chunks 10 to 15 went.
+async fn after_a_false_loss() -> Result<AssociationInternal> {
+    let mut a = after_a_cut(10).await?;
+    pass(40 * MS).await;
+    sack(&mut a, 15, &[], &[10, 14]).await?;
+    assert_eq!(windows(&a), (100_000, 100_000, 1));
+    assert!(a.recovery.undo.is_none());
+    Ok(a)
+}
+
+/// A probe's packet of two small chunks: a cut while it is unanswered is for
+/// both, and one of them reported leaves the other a real loss.
+#[tokio::test(start_paused = true)]
+async fn test_undo_waits_for_every_chunk_of_a_probe() -> Result<()> {
+    for lost in [true, false] {
+        let mut a = after_a_false_loss().await?;
+        send(&mut a, 1, 1_000).await; // 16
+        send(&mut a, 2, 100).await;
+        to_the_wake(&a).await;
+        assert_eq!(tsns(&gather(&mut a).await), [17, 18], "the probe");
+        pass(40 * MS).await;
+        sack(&mut a, 15, &[(2, 3)], &[]).await?;
+        to_the_wake(&a).await;
+        assert_eq!(tsns(&gather(&mut a).await), [16]);
+        assert_eq!(windows(&a), (50_000, 50_000, 1));
+        pass(40 * MS).await;
+        let reports: &[u32] = if lost { &[16, 18] } else { &[16, 17, 18] };
+        sack(&mut a, 18, &[], reports).await?;
+        let whole = (100_000, 100_000, 2);
+        assert_eq!(windows(&a), if lost { (50_000, 50_000, 1) } else { whole });
+    }
+    Ok(())
+}
+
+/// The cumulative point passed a probe's chunks before anything newer showed
+/// what the probe was for, and a cut in between is for its loss too. The queue
+/// holds them no more.
+#[tokio::test(start_paused = true)]
+async fn test_undo_not_beside_a_probe_whose_chunks_left_the_queue() -> Result<()> {
+    for probe in [&[1_000][..], &[100, 100]] {
+        let mut a = after_a_false_loss().await?;
+        let last = 15 + probe.len() as u32;
+        send_on(&mut a, 0, probe).await; // All lost.
+        to_the_wake(&a).await;
+        assert_eq!(gather(&mut a).await.len(), probe.len(), "the probe");
+        send(&mut a, 4, 1_000).await;
+        pass(40 * MS).await;
+        sack(&mut a, last, &[(2, 4)], &[]).await?;
+        assert_eq!(tsns(&gather(&mut a).await), [last + 1]);
+        assert_eq!(windows(&a), (50_000, 50_000, 1));
+        pass(40 * MS).await;
+        // The chunk behind the probe was only late, and of two in the probe
+        // the last.
+        let reports = [last + 1, last];
+        let reports = if probe.len() == 1 {
+            &reports[..1]
+        } else {
+            &reports
+        };
+        sack(&mut a, last + 4, &[], reports).await?;
+        assert_eq!(windows(&a), (50_000, 50_000, 1), "{probe:?}");
+    }
+    Ok(())
+}
+
+/// The chunk that went again was acknowledged above a hole before the
+/// cumulative point passed it. Its message was given up all the same, and the
+/// chunk FORWARD TSN passed may never have come.
+#[tokio::test(start_paused = true)]
+async fn test_undo_not_where_a_chunk_given_up_came_above_a_hole() -> Result<()> {
+    let mut a = association(10, true);
+    a.use_forward_tsn = true;
+    a.create_stream(0, false);
+    let bounded = a.create_stream(2, false).expect("a stream");
+    bounded.set_reliability_params(true, ReliabilityType::Rexmit, 2);
+    a.cwnd = 10_600;
+    send(&mut a, 1, 1_000).await; // 10
+    let whole = ChunkPayloadData {
+        stream_identifier: 2,
+        unordered: true,
+        beginning_fragment: true,
+        user_data: Bytes::from(vec![0; 100]),
+        ..Default::default()
+    };
+    let mut rest = whole.clone();
+    (rest.beginning_fragment, rest.ending_fragment) = (false, true);
+    rest.user_data = Bytes::from(vec![0; 1_160]);
+    a.pending_queue.push(whole).await; // 11
+    a.pending_queue.push(rest).await; // 12, which never comes
+    send(&mut a, 7, 1_000).await;
+    assert_eq!(tsns(&send(&mut a, 1, 200).await), [20]);
+    pass(40 * MS).await;
+    sack(&mut a, 9, &[(4, 6)], &[]).await?;
+    assert_eq!(tsns(&gather(&mut a).await), [10, 11], "no room for 12");
+    pass(2 * MS).await;
+    sack(&mut a, 9, &[(2, 2), (4, 6)], &[]).await?; // 11 was late,
+    assert_eq!(gather(&mut a).await, []);
+    pass(2 * MS).await;
+    sack(&mut a, 11, &[(2, 4)], &[]).await?; // and so was 10.
+    assert_eq!(gather(&mut a).await, []);
+    assert_eq!(a.advanced_peer_tsn_ack_point, 12);
+    pass(36 * MS).await;
+    sack(&mut a, 20, &[], &[10, 11]).await?;
+    assert_eq!(windows(&a), (5_300, 5_300, 0));
+    Ok(())
+}
+
+/// A stream that sends nothing twice gives each message up as it leaves. That
+/// one of them is passed says nothing of a loss, acknowledged above a hole
+/// first or not: the cut beside it is taken back.
+#[tokio::test(start_paused = true)]
+async fn test_undo_outlasts_a_message_that_never_goes_again() -> Result<()> {
+    let mut a = association(10, true);
+    a.use_forward_tsn = true;
+    a.create_stream(0, false);
+    let once = a.create_stream(2, false).expect("a stream");
+    once.set_reliability_params(true, ReliabilityType::Rexmit, 0);
+    send(&mut a, 1, 1_000).await; // 10
+    send_on(&mut a, 2, &[1_000]).await; // 11
+    send(&mut a, 2, 1_000).await; // 12 and 13
+    assert_eq!(tsns(&send_on(&mut a, 2, &[1_000]).await), [14]);
+    assert!(a.inflight_queue.get(14).is_some_and(|c| c.abandoned()));
+    pass(40 * MS).await;
+    sack(&mut a, 9, &[(2, 4)], &[]).await?;
+    assert_eq!(tsns(&gather(&mut a).await), [10]);
+    assert_eq!(windows(&a), (50_000, 50_000, 0));
+    pass(MS).await;
+    sack(&mut a, 14, &[], &[]).await?;
+    pass(39 * MS).await;
+    sack(&mut a, 14, &[], &[10]).await?;
+    assert_eq!(windows(&a), (100_000, 100_000, 1));
+    Ok(())
+}
+
+/// A chunk found lost behind the cut that left before it cuts nothing, and is
+/// one of that cut's: proven false, its loss leaves the count too.
+#[tokio::test(start_paused = true)]
+async fn test_undo_takes_a_loss_without_a_cut_out_of_the_count() -> Result<()> {
+    let mut a = association(10, true);
+    send(&mut a, 6, 1_000).await;
+    pass(40 * MS).await;
+    sack(&mut a, 9, &[(2, 4)], &[]).await?;
+    assert_eq!(tsns(&gather(&mut a).await), [10]);
+    pass(MS).await;
+    sack(&mut a, 9, &[(2, 4), (6, 6)], &[]).await?;
+    assert_eq!(tsns(&gather(&mut a).await), [14]);
+    assert_eq!((windows(&a), losses(&a)), ((50_000, 50_000, 0), (2, 0, 2)));
+    pass(40 * MS).await;
+    sack(&mut a, 15, &[], &[10, 14]).await?;
+    assert_eq!((windows(&a), losses(&a)), ((100_000, 100_000, 1), (0, 0, 2)));
+    Ok(())
+}
+
+/// The round trips in which a next recovery is one with this one count from
+/// the last copy, whose report is the last to come, and not from the cut.
+#[tokio::test(start_paused = true)]
+async fn test_undo_waits_from_its_last_copy() -> Result<()> {
+    let mut a = association(10, true);
+    send(&mut a, 6, 1_000).await;
+    pass(40 * MS).await;
+    sack(&mut a, 9, &[(2, 4)], &[]).await?;
+    assert_eq!(tsns(&gather(&mut a).await), [10]);
+    pass(60 * MS).await;
+    sack(&mut a, 9, &[(2, 4), (6, 6)], &[]).await?;
+    assert_eq!(tsns(&gather(&mut a).await), [14], "60 ms after the cut");
+    pass(MS).await;
+    sack(&mut a, 15, &[], &[]).await?;
+    assert!(!a.in_fast_recovery);
+    send(&mut a, 4, 1_000).await; // 16 to 19
+    pass(50 * MS).await;
+    sack(&mut a, 15, &[(2, 4)], &[]).await?;
+    assert_eq!(tsns(&gather(&mut a).await), [16], "111 ms after the cut");
+    assert_eq!(windows(&a), (25_000, 25_000, 0));
+    assert!(2.0 * a.recovery.srtt < 111.0);
+    pass(40 * MS).await;
+    sack(&mut a, 19, &[], &[10, 14, 16]).await?;
+    assert_eq!(windows(&a), (100_000, 100_000, 1));
+    Ok(())
+}
+
+/// One SACK clears the last copy of a cut and shows a new loss. The false
+/// recovery's cuts go first, both of them, and the new loss has a cut of its
+/// own from the whole window, which stands.
+#[tokio::test(start_paused = true)]
+async fn test_undo_comes_before_the_loss_the_same_sack_shows() -> Result<()> {
+    let mut a = after_a_cut(10).await?;
+    send(&mut a, 3, 1_000).await; // 16 to 18
+    pass(45 * MS).await;
+    sack(&mut a, 15, &[(2, 3)], &[14]).await?;
+    to_the_wake(&a).await;
+    assert_eq!(tsns(&gather(&mut a).await), [16]);
+    assert_eq!(windows(&a), (25_000, 25_000, 0));
+    send(&mut a, 4, 1_000).await; // 19 to 22
+    pass(40 * MS).await;
+    sack(&mut a, 18, &[(2, 4)], &[10, 16]).await?;
+    assert_eq!(windows(&a), (50_000, 50_000, 1));
+    assert_eq!(tsns(&gather(&mut a).await), [19]);
+    pass(40 * MS).await;
+    sack(&mut a, 22, &[], &[]).await?;
+    assert_eq!(windows(&a), (50_000, 50_000, 1));
     Ok(())
 }

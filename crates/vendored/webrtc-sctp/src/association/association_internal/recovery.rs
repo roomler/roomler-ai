@@ -85,8 +85,9 @@ struct Undo {
     cut_at: Option<Instant>,
     /// The chunks found lost since.
     lost: u64,
-    /// The copies sent since, each until the peer reports it had the chunk;
-    /// and when the last of them left, or the cut was made.
+    /// The copies sent since, and those of the chunks out before it, each until
+    /// the peer reports it had the chunk; and when the last of them left, or
+    /// the cut was made.
     copies: Vec<u32>,
     at: Instant,
 }
@@ -399,7 +400,9 @@ impl AssociationInternal {
     /// given back, never lower than it stands, and the recovery is over. A
     /// chunk still to be sent again is a loss nothing has judged yet. And with
     /// more reports than copies the path itself sends packets twice, so a
-    /// report proves nothing (RFC 3708 §3, A.4).
+    /// report proves nothing (RFC 3708 §3, A.4). Asked at a SACK, since nothing
+    /// else clears a copy, and before the losses that SACK shows: they are no
+    /// part of a cut it takes back, and have one of their own.
     fn take_back_the_cut(&mut self) {
         let r = &mut self.recovery;
         if self.inflight_queue.n_marked_bytes() > 0 || r.twice > r.copies_sent {
@@ -485,19 +488,27 @@ impl AssociationInternal {
     /// loss proves false. Where the reports of an earlier recovery's copies
     /// may still come, a round trip and what reordering adds to it, both are
     /// one, and what that one kept stands.
+    ///
+    /// A chunk still out may have gone again before the cut, and be lost once
+    /// more after it: each such copy waits for its report too. One whose report
+    /// came before the cut waits in vain, and the cut stands.
     fn keep_what_a_cut_takes(&mut self, now: Instant) {
         let r = &mut self.recovery;
         let due = Duration::from_secs_f64(2.0 * r.srtt / 1e3);
         if r.undo.as_ref().is_some_and(|u| now - u.at <= due) {
             return;
         }
-        r.undo = Some(Undo {
+        // The cut is for the loss a probe repairs too. Of a probe not judged yet
+        // whose chunk the cumulative point passed, the queue holds no copy.
+        let queue = &self.inflight_queue;
+        let passed = r.probed.is_some_and(|p| queue.get(p.0).is_none());
+        let copies = queue.copies(MOST_COPIES + 1);
+        r.undo = (!passed && copies.len() <= MOST_COPIES).then_some(Undo {
             cwnd: self.cwnd,
             ssthresh: self.ssthresh,
             cut_at: r.cut_at,
             lost: 0,
-            // A probe's copy still unanswered: its loss is this cut's too.
-            copies: r.probed.iter().map(|p| p.0).collect(),
+            copies,
             at: now,
         });
     }

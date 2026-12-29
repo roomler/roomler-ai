@@ -1333,12 +1333,6 @@ impl AssociationInternal {
                         self.recovery.note_acked(&c);
                         delivered += c.user_data.len() as u64;
                     }
-                    // roomler (#5424): nor can it say whether a message given
-                    // up as a chunk of it went again was ever there whole.
-                    // Chunks go again in TSN order, so this one comes first.
-                    if c.abandoned() && c.nsent > 1 {
-                        self.recovery.keep_the_cut();
-                    }
 
                     // roomler (FR-148 P0): the cumulative point goes up in
                     // TSN order, so the last one sent once is the newest.
@@ -1376,6 +1370,12 @@ impl AssociationInternal {
                             );
                         }
                     }
+                }
+                // roomler (#5424): no acknowledgement, a gap block's included,
+                // says that a message given up as a chunk of it went again was
+                // ever there whole. Chunks go again in TSN order: this is first.
+                if c.abandoned() && c.nsent > 1 {
+                    self.recovery.keep_the_cut();
                 }
 
                 if self.in_fast_recovery && c.tsn == self.fast_recover_exit_point {

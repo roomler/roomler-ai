@@ -367,8 +367,9 @@
 #     while it waited for the association's lock; takes the first timeout from
 #     the handshake's round trip; and as a receiver reports a chunk that came
 #     twice (RFC 9260 §6.2). A cut of the window is taken back where the peer
-#     reports every copy sent since as received twice, so nothing behind it was
-#     lost (RFC 3708 §3). What goes again fits the window beside the packets on
+#     reports as received twice every copy sent since, and every earlier one of
+#     a chunk still out at the cut, so nothing behind it was lost (RFC 3708
+#     §3). What goes again fits the window beside the packets on
 #     their way (RFC 6675), one packet past it at a loss, a probe and a T3-rtx
 #     expiry; upstream sends a window of marked chunks at every wake. T3-rtx's
 #     least stays 1 s. The write loop also wakes at `recovery_wake`, which is
