@@ -178,6 +178,22 @@ describe('InviteLandingView — asking for a new invitation', () => {
     expect(ask()).toBeUndefined()
   })
 
+  it('an accept ends what an earlier request was told', async () => {
+    mockApi.post.mockRejectedValueOnce(new Error('This invitation still works: accept it'))
+    const { ask, accept, text } = await open(roleGone)
+    mockApi.get.mockResolvedValueOnce(works)
+    await ask()!.trigger('click')
+    await flushPromises()
+
+    mockApi.post.mockRejectedValueOnce(new Error('The role is gone'))
+    mockApi.get.mockResolvedValueOnce(roleGone)
+    await accept()!.trigger('click')
+    await flushPromises()
+    expect(text()).toContain('The role is gone')
+    expect(ask()).toBeDefined()
+    expect(text()).not.toContain('This invitation still works')
+  })
+
   it('signed out, an invite that is no longer valid offers to sign in and come back', async () => {
     auth.isAuthenticated = false
     const { ask, find } = await open({ ...works, is_valid: false, status: 'revoked', already_member: undefined, asked: undefined })

@@ -414,6 +414,11 @@ async fn one_person_asks_about_five_links_of_an_org_in_a_day() {
         assert_eq!((*status, &body["error"]), (429, &json!("rate_limited")));
     }
     assert_eq!(told_anyone(&app).await - before, sent as u64);
+    let mut stand = 0;
+    for code in &many {
+        stand += askers(&app, code).await.len();
+    }
+    assert_eq!(stand, sent, "a refused request is taken back: {answers:?}");
 
     // A day later the sixth is asked about, too.
     let yesterday = DateTime::from_millis(DateTime::now().timestamp_millis() - 25 * HOUR_MS);

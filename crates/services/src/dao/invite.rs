@@ -283,8 +283,11 @@ impl InviteDao {
             .await
             .map_err(DaoError::Mongo)?;
         if recorded.is_some() {
-            if asked_enough().await? {
-                self.forget_ask(invite_id, user_id).await?;
+            // An error here must not leave the function: the record stands, and
+            // with nobody told it would read as sent for a day. One request past
+            // the limit is the smaller harm.
+            let over = asked_enough().await.unwrap_or(false);
+            if over && self.forget_ask(invite_id, user_id).await.is_ok() {
                 return Ok(AskOutcome::TooMany);
             }
             return Ok(AskOutcome::Recorded);

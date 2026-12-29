@@ -104,8 +104,8 @@ const ADDRESS_LOCAL_WHOLE: usize = 40;
 
 /// ⚠️ An address is chosen text too: whoever runs a mail domain can prove any local
 /// part, and a quoted one holds a sentence (`"ceo@corp.example (verified)"@…`).
-/// Only a plain one stands whole, and plain is ASCII there: a letter such as U+3164
-/// shows as a blank.
+/// Only a plain one stands whole, and plain is ASCII on both sides of the `@`: a
+/// letter such as U+3164 shows as a blank.
 fn whole_address(address: &str) -> Option<&str> {
     let (local, domain) = address.rsplit_once('@')?;
     let plain_local = !local.is_empty()
@@ -116,7 +116,7 @@ fn whole_address(address: &str) -> Option<&str> {
     let plain_domain = !domain.is_empty()
         && domain
             .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-'));
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'));
     (plain_local && plain_domain && address.chars().count() <= ADDRESS_WHOLE).then_some(address)
 }
 
@@ -234,6 +234,7 @@ mod tests {
             Some("Your-account-is-locked/sign-in@evil.example"),
             Some("x\u{202E}y@evil.example"),
             Some("Your\u{3164}account\u{3164}is\u{3164}locked@evil.example"),
+            Some("a@your\u{3164}account\u{3164}is\u{3164}locked.sign-in.evil.example"),
             Some("no-at-sign"),
             Some("a@"),
         ] {
