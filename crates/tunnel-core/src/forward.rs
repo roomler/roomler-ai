@@ -158,6 +158,10 @@ pub struct FlowStats {
     /// pumps beside their adds ([`FlowStats::moved`]), and listed in
     /// [`flows`] for the runner's life. Heard when the flow is made.
     pub moved_at: Arc<crate::liveness::Stamp>,
+    /// #5226 — the peer's end marker closed this flow's mailbox
+    /// ([`end_at_marker`]). A mailbox that closes without it is a flow that was
+    /// cut, or let go for any other reason, and its stream has no end.
+    pub(crate) peer_ended: AtomicBool,
 }
 
 /// FR-156 P1 — the flows that run in this process: the exit side's handlers,
@@ -342,6 +346,16 @@ const _: () = assert!(CHUNK_BYTES > mux::FLOW_ID_HEADER_BYTES);
 /// one set of atomics.
 type FlowMap = Arc<Mutex<HashMap<u32, (mpsc::Sender<Bytes>, Arc<FlowStats>)>>>;
 
+/// The peer's end marker for `flow_id` arrived: close its mailbox, and say
+/// that this is the stream's end. Said before the sender goes, so whoever reads
+/// the mailbox to its end finds it said. No other way a mailbox closes says it.
+async fn end_at_marker(flows: &FlowMap, flow_id: u32) {
+    if let Some((mailbox, stats)) = flows.lock().await.remove(&flow_id) {
+        stats.peer_ended.store(true, Ordering::SeqCst);
+        drop(mailbox);
+    }
+}
+
 /// Owns one `RTCDataChannel` and routes inbound messages to per-flow
 /// `mpsc::Receiver<Bytes>`. Install once per DC right after the pool
 /// is open; `register` before sending the first `TcpForwardAccept`
@@ -393,7 +407,7 @@ impl FlowDemux {
                 // closes the mailbox.
                 if payload == HALF_CLOSE_MAGIC {
                     trace!(flow_id, "tunnel flow half-close marker received");
-                    flows.lock().await.remove(&flow_id);
+                    end_at_marker(&flows, flow_id).await;
                     return;
                 }
                 let entry = {
@@ -645,13 +659,13 @@ async fn latched(flag: &AtomicBool, notify: &Notify) {
 /// `bufferedAmountLow`-driven backpressure) and one for DC→TCP.
 /// **Both halves are awaited** so half-close semantics survive an
 /// echo-style flow that writes 1 MiB then needs to read 1 MiB back
-/// from the peer. Outbound EOF triggers `on_local_eof(flow_id)` —
-/// the caller relays a wire-level `TcpHalfClose` so the peer's
-/// dispatch unregisters the flow on its [`FlowDemux`], which causes
-/// THIS side's `pump_dc_to_tcp` to see None on `recv()` and shut
-/// down its local TCP write half. (Previously this used an in-band
-/// `HALF_CLOSE_MAGIC = [0xFF]` sentinel multiplexed through the DC;
-/// T2.10 lifts that into the wire-level message.)
+/// from the peer. A local EOF sends the in-band [`HALF_CLOSE_MAGIC`]
+/// marker behind the last chunk: the peer's [`FlowDemux`] closes the
+/// flow's mailbox at it ([`end_at_marker`]), and the peer's
+/// `pump_dc_to_tcp`, once it has written every chunk before it, shuts
+/// its local write half. `on_local_eof(flow_id)` is for the audit alone:
+/// the `TcpHalfClose` the caller relays closes no mailbox at the peer,
+/// and neither does a `TcpClosed`.
 ///
 /// `cancel` is the session's [`FlowCancel`] (#2129): when the session ends
 /// with this flow still live, it resolves and both halves are stopped at
@@ -742,8 +756,13 @@ pub async fn run_flow(
     // flow's DC reference.
     let (r1, r2) = tokio::select! {
         pair = async {
-            let r1 = (&mut tcp_to_dc).await.unwrap_or(CloseReason::IoError);
             let r2 = (&mut dc_to_tcp).await.unwrap_or(CloseReason::IoError);
+            if matches!(r2, CloseReason::ServerTerminated) {
+                // Cut, whether or not the cancel says so: the socket closes only
+                // when both halves are gone, and an idle app would wait for ever.
+                return (r2, r2);
+            }
+            let r1 = (&mut tcp_to_dc).await.unwrap_or(CloseReason::IoError);
             (r1, r2)
         } => pair,
         _ = cancel.cancelled() => (CloseReason::ServerTerminated, CloseReason::ServerTerminated),
@@ -1409,6 +1428,15 @@ async fn pump_dc_to_tcp(
     loop {
         let chunk = match from_dc.recv().await {
             Some(c) => c,
+            // #5226 — closed, but not by the peer's marker: the flow was let go
+            // before its end. A cut does that: [`run_flow`] returns, and its
+            // caller unregisters the flow. This can hear it before the cancel,
+            // because the `select!` around it looks for one only when it is
+            // polled, and one poll writes chunk after chunk.
+            None if !stats.peer_ended.load(Ordering::SeqCst) => {
+                debug!(flow_id, "tunnel pump: the flow was let go before its end");
+                return CloseReason::ServerTerminated;
+            }
             None => {
                 // Mailbox closed (FlowDemux saw the peer's
                 // half-close marker). Shutdown the local TCP write
@@ -2765,6 +2793,118 @@ pub(crate) mod tests {
         }
         offerer.close().await;
         answerer.close().await;
+    }
+
+    /// A chunk that runs its closure when it is dropped: right behind its write,
+    /// in the same poll of the pump.
+    struct ThenChunk<F: Fn()>(F);
+
+    impl<F: Fn()> AsRef<[u8]> for ThenChunk<F> {
+        fn as_ref(&self) -> &[u8] {
+            b"part"
+        }
+    }
+
+    impl<F: Fn()> Drop for ThenChunk<F> {
+        fn drop(&mut self) {
+            (self.0)()
+        }
+    }
+
+    /// Run a flow's pump over one chunk, with `then` between the chunk's write
+    /// and the pump's next look at the mailbox: whatever `then` does falls into
+    /// one poll, which looked for the cancel at its start. `then` gets the
+    /// demux's flows, the flow's id and its session. What the app reads until
+    /// its stream ends.
+    async fn app_reads_when_a_chunk_is_followed_by(
+        then: fn(&FlowMap, u32, &FlowCanceller),
+    ) -> std::io::Result<Vec<u8>> {
+        let peer = TunnelPeer::new(vec![]).await.unwrap();
+        let demux = FlowDemux::install(peer.dc(0).unwrap(), None).await;
+        let (mut app, far) = tcp_pair().await;
+        let (read_half, write_half) = far.into_split();
+        let (mut from_dc, stats) = demux.register(1).await;
+        let session = FlowCanceller::new();
+        let cut = session.handle();
+        let flows = Arc::clone(&demux.flows);
+        let chunk = Bytes::from_owner(ThenChunk(move || then(&flows, 1, &session)));
+        let mailbox = demux.flows.lock().await[&1].0.clone();
+        mailbox.send(chunk).await.unwrap();
+        drop(mailbox);
+
+        let local = UntilEnd::new(write_half, 1);
+        pump_dc_to_tcp_until_cut(local, &mut from_dc, 1, stats, cut).await;
+        drop(read_half);
+        let mut got = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(2), app.read_to_end(&mut got))
+            .await
+            .expect("the app hears the end within 2 s");
+        peer.close().await;
+        end.map(|_| got)
+    }
+
+    /// The demux's step for the peer's end marker, whole, as its handler runs it.
+    fn the_marker_arrives(flows: &FlowMap, flow_id: u32) {
+        use futures::FutureExt;
+        end_at_marker(flows, flow_id)
+            .now_or_never()
+            .expect("nobody else holds the flows");
+    }
+
+    /// A cut as the session's end makes it: the cancel, and then [`run_flow`]'s
+    /// caller unregisters the flow.
+    fn the_session_is_cut(flows: &FlowMap, flow_id: u32, session: &FlowCanceller) {
+        session.cancel();
+        flows.try_lock().unwrap().remove(&flow_id);
+    }
+
+    /// #5226 — a session cut while the pump is at work, between two chunks of one
+    /// poll: the closed mailbox is all the pump hears of it, and it must not take
+    /// that for the stream's end.
+    #[tokio::test]
+    async fn a_cut_right_behind_a_chunk_is_not_taken_for_the_end() {
+        let read = app_reads_when_a_chunk_is_followed_by(the_session_is_cut).await;
+        assert!(
+            read.is_err(),
+            "the app takes a cut stream for whole: {read:?}"
+        );
+    }
+
+    /// #5226 — the other side of the cell above: the peer's end marker came, and
+    /// the session is cut right behind it, in the same poll. Every byte and the
+    /// end were there, so the stream is whole.
+    #[tokio::test]
+    async fn an_end_with_the_cut_right_behind_it_stays_the_end() {
+        let read = app_reads_when_a_chunk_is_followed_by(|flows, flow_id, session| {
+            the_marker_arrives(flows, flow_id);
+            the_session_is_cut(flows, flow_id, session);
+        })
+        .await;
+        assert_eq!(read.expect("the stream had ended"), b"part");
+    }
+
+    /// #5226 — a flow whose mailbox goes without the peer's marker and without a
+    /// cancel (here its id is registered again) is cut as well, and does not
+    /// leave its idle app waiting.
+    #[tokio::test]
+    async fn a_flow_let_go_without_a_cancel_is_cut_too() {
+        let peer = TunnelPeer::new(vec![]).await.unwrap();
+        let dc = peer.dc(0).unwrap();
+        let demux = FlowDemux::install(Arc::clone(&dc), None).await;
+        let (mut app, far) = tcp_pair().await;
+        let (from_dc, stats) = demux.register(1).await;
+        let session = FlowCanceller::new();
+        let noop: HalfCloseSink = Arc::new(|_fid: u32| {});
+        let flow = tokio::spawn(run_flow(far, dc, 1, from_dc, noop, stats, session.handle()));
+        let _next = demux.register(1).await;
+
+        let mut got = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(2), app.read_to_end(&mut got))
+            .await
+            .expect("the app hears the end within 2 s");
+        assert!(end.is_err(), "cut, not ended: {end:?}");
+        assert!(matches!(flow.await.unwrap(), CloseReason::ServerTerminated));
+        peer.close().await;
     }
 
     /// #5211 — an app that had closed its own half (its request is out, it only
