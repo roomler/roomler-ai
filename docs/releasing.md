@@ -86,10 +86,10 @@ a release needs (`FULL_CHECK`, `MACHINE_CHECK` and `CANNOT_STOP_AN_UPDATE` in th
 | Any other file of a package, a new one too: the shared crates, vendored code, `Cargo.lock`, the toolchain | `update-short` | The published version takes the new one by its own updater, and one daemon of the new version runs for five minutes |
 | Only other programs, tests, or what a session does that neither runs before the first connection nor counts as live work | none | The installer smoke in CI, which installs and upgrades the real packages |
 
-- **`update-full` and `update-short`** are one command of the lab, `vmtest/update-check.sh` in the deploy
-  repository. It prints the `evidence` line.
-- **`update-machine`** has no command there yet. It is done by hand on a per-machine guest, and its evidence
-  is written by whoever did it.
+- **All three** are commands of the lab's `vmtest/update-check.sh` in the deploy repository: `full`, `short` and
+  `machine`. Each prints its `evidence` line, and its result is GREEN, RED, or NOT RUN when the check itself failed.
+- **Each package has a guest of its own**, made by `make --from <published>`. Make both right after a publication:
+  a check whose `--from` is no longer the published version is NOT RUN. The two run one after the other.
 - **What a check speaks for:** the commit and its packaging, not the published bytes. The tag builds and signs the
   same commit once more, so the published files have other sums than the rehearsal's. `verify` reads those.
 - **What a Windows guest cannot show:** the Linux and macOS packaging, the Mac's supervisor, and the wizard
