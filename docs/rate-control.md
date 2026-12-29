@@ -928,7 +928,49 @@ Orthogonal to the dials (the P7→P8 "sharp all the time" arc):
   text converges to full quality within ~1 s of motion ending.
 - **Settle IDR** (`SettleKeyframeGate`) — one resync keyframe after a real
   motion burst (≥10 frames), burst-gated so caret blinks never metronome
-  IDRs.
+  IDRs. Withheld where the path does not carry it: on a relay by FR-10's
+  switch, on a direct path by what the path has shown (below).
+
+### The settle key frame goes only where the path carries it (#5465)
+
+It weighs 300 to 700 KB. On a direct path that carries a few Mbit/s, nothing else gets through until it
+has, and what a person types after a scroll waits about a second. FR-10 withholds it on every relay. On a
+direct path the session's own deliveries decide (`agents/roomlerd/src/media_settle.rs`).
+
+```mermaid
+flowchart LR
+  H["a frame is handed to the send task,<br/>with all still ahead of it at least<br/>half as heavy as a key frame"] --> T["time until the viewer acknowledged it,<br/>over the path's own delay"]
+  T -->|"over 150 ms"| S["slow: settle key frames withheld,<br/>5 min from the last slow load"]
+  T -->|"a whole key frame would take<br/>150 ms at most"| F["fast: they go"]
+  T -->|"between the two"| N["says nothing"]
+```
+
+| Question | Answer |
+|---|---|
+| What is timed | One load at a time, by SCTP's acknowledged count (`SettleFit`, `media_settle.rs:131`). It starts with the frame's hand-off, so the send channel, SCTP's 128 KiB pending queue and the wire are all in it. The session's opening key frame is the first load, so the first settle key frame is judged already |
+| Why not the send wait | It ends when SCTP takes the last byte in. A key frame of 200 KB on a path that carries 4 Mbit/s reads 0 there |
+| Why not the bytes over the goodput | FR-79's gate rejects the windows that hold such a key frame, so in the worst ones there is no goodput to divide by |
+| What is the path's own | The least acknowledgement delay of the last one to two minutes, and one more for each doubling of the congestion window under the load: a session's first key frame waits seven round trips for the window on any path, and the next one does not |
+| What it weighs | The largest of the last four key frames, so a lock screen's small one does not pass for the desktop's |
+| When it lets go | At a load that shows a whole key frame fits, a scroll's heavy frame or a key frame that was needed; at another candidate pair; and after five minutes with no slow load, when one settle key frame goes and is timed itself |
+| What it never holds | Any other key frame. The four frame loops ask it (`DeliverySampler::holds_settle`, `media_delivery.rs:829`) where a motion burst ended and nowhere else |
+| Followers | The owner's path decides for all of a shared pipeline, as FR-10's switch does. A follower on a thinner path than the owner's is not read |
+
+**The text gets sharp without it.** At rest the last frame goes again every 60 ms, and each refines it (the
+polish loop, above). On libvpx at 1.5 Mbit/s, 640×360 of scrolled text reads 33.4 dB 60 ms after the last
+movement and 42.7 dB after a second; with a settle key frame, 31.3 and 39.9 dB
+(`a_page_gets_as_sharp_after_a_scroll_without_a_key_frame`, `encode/libvpx.rs`).
+
+**What it measured.** On the vendored SCTP over a link of 4 Mbit/s, the longest letter typed after a scroll
+took 1.31 s to arrive, and takes 61 ms now (`media_settle/pump_tests.rs`). Over the ten minutes of
+2026-12-29 that #5465 reports, the rule withholds 61 of 64 settle key frames, and with them every one of
+the 27 waits over 300 ms that had one (`media_settle/tests.rs`; a replay of the send waits, not a session).
+
+**In a log.** `whether the path carries a settle key frame unnoticed` says each turn: `carries`, the load's
+bytes, what it took over the path's own delay, and what a key frame weighs. It is said on a relay too, where
+nothing acts on it. The heartbeat counts the withheld ones in
+`settle_kf_suppressed`; with `constrained=false` they are this rule's. **The way back** is
+`rc_media_legacy=settle_fit`, from the next session on; `ROOMLERD_PATH_MODEL=off` turns it off as well.
 
 ## Software encoders at 60 fps (FR-112)
 
@@ -9358,7 +9400,7 @@ still waiting for its evidence.
 | `ENCODER_NVENC_ASSUME_IDR` (env only) | `:385` | FR-62 A2 | off | sends NVENC back onto the IDR-rationing pump path | a release of constrained NVENC heartbeats with `idr_count` flat across `rate_moves` (FR-62 AC3's read) | FR-62 | — |
 | `BG_REBUILD` | `:523` | FR-1 P3 | on | a rebuild-bound rate apply opens the new encoder off-thread and swaps between frames | ⚠️ not while QSV rebuilds: inline, a QSV rebuild is the 0.34–2.0 s pump freeze (#1254) | FR-62 A4 row 2, FR-63 B3 | — |
 | `BG_REBUILD_CONSTRAINED` | `:544` | FR-62 (#1254) | on | the same on constrained sessions | never, while any rebuild backend exists | — | — |
-| `RELAY_IDR_THRIFT` | `:688` | FR-10 | on | a constrained session suppresses the idle-settle keyframe and spaces its deferred rate applies | narrows to settle-keyframe suppression on a backend whose rate move costs no IDR. The plan's precondition, "A0 pass on QSV", failed | FR-62 A4 row 1, FR-63 B3 | — |
+| `RELAY_IDR_THRIFT` | `:722` | FR-10 | on | a constrained session suppresses the idle-settle keyframe and spaces its deferred rate applies. A direct session's settle keyframe is not its: the path decides ([#5465](#the-settle-key-frame-goes-only-where-the-path-carries-it-5465)) | narrows to settle-keyframe suppression on a backend whose rate move costs no IDR. The plan's precondition, "A0 pass on QSV", failed | FR-62 A4 row 1, FR-63 B3 | — |
 | `MEASURED_CEILING` | `:333` | measured-rate stage 1 | on | the ceiling is clamped to 85 % of the measured drain rate | one release after B2's `live` | FR-63 B3a | — |
 | `SLOW_LINK_FLOOR` | `:347` | FR-59 P1 | on | the floor descends toward a measured pipe | one release after `live` | FR-63 B3a | — |
 | `SEED_CONTRADICTION` | `:441` | FR-59 P6 | on | a held goodput far below the learned ceiling abandons it | one release after `live` | FR-63 B3a | — |

@@ -1360,6 +1360,7 @@ Phase ids are stable names, because the ledger's `phase` column uses them. Their
 | `high_refresh` | today's ladder and gate | R12 | FR-119's default-on criteria hold, then the delete gate |
 | `cross_adapter` | today's path on the AMD panel + NVIDIA class under SYSTEM: GPU frames on the panel's adapter, which NVENC refuses (`adapter_mismatch`), and the CPU path | R17 | the delete gate, on forced sessions on neo16 if the class's moving hours stay short of 20; the delete takes the class's GPU frames on the panel's adapter with it |
 | `copy_readback` | D3D11's `CopyResource` and `Map` on the SYSTEM-context DXGI arm | R17 | one clean fleet week per panel-adapter vendor; `Map` stays as the fallback for a refused proof, an FP16 desktop and the scaled readback |
+| `settle_fit` | a settle key frame after every motion burst on a direct path, whatever the path carries | #5465 (FR-148); on by default at once, since it repairs a fault and leaves a path that carries the key frame as it was | the delete gate |
 
 **Entries depend on each other.** R8's loop needs a capture stage and a `PacketSink`, so not every combination has a path. An old-path entry forces the others that need it.
 
