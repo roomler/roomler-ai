@@ -31,7 +31,7 @@ reservations and no ref scoping.
 - Each family is two assets, `<fam>-cargo.tar.zst` and `<fam>-target.tar.zst`. A CI
   family's target archive over the 2 GiB asset cap goes up in numbered 1,900 MiB parts,
   `<fam>-target.tar.zst.part00`, `.part01`, … (`ci-seed-save/action.yml:135`), which the
-  restore concatenates (`ci-seed-restore/action.yml:139`). A publish writes one form and then
+  restore concatenates (`ci-seed-restore/action.yml:144`). A publish writes one form and then
   retires the other (`ci-seed-save/action.yml:170`). A whole asset wins over parts, and parts
   from two publishes fail zstd's checksum, so a mixed set builds cold rather than wrong.
 - `--clobber` on upload is the retention policy: keep the newest one
@@ -226,6 +226,10 @@ crates and started 88 s apart: one took 9.2 min, the other 22.1. Warm jobs on th
 6.9–17.3 min. Read the job's log instead: `restored target is N MB (> C) — dropping it whole`
 is a cold run, and `restored <family>: target N MB, same key` or `key changed` is a warm one.
 A warm job compiled 41 crates against the cold job's 976.
+
+A version bump keeps the key: the lockfile and the manifests go into it without our own packages'
+versions (`ci-seed-restore/action.yml`). Until 2026-12-29 the lockfile went in whole, so the `master` run
+after each release published 19 families again, 49 s to 709 s each on that day's bump.
 
 The Linux lanes' caps began as estimates, about 1.5 times each lane's old Actions-cache archive
 at the 4.3× unpack ratio the integration lane measures (its 1,181 MB asset restores to
