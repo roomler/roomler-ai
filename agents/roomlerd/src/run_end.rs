@@ -212,8 +212,15 @@ pub fn finish_clean_stop(runtime_ended: bool) {
 /// End the process with `code`, for a reason of its own: mark the run clean
 /// ([`mark_deliberate_end`]), write the log's last lines, then exit. Nothing
 /// that a failed mark can do keeps the process from exiting.
+///
+/// #5457 — a deliberate end is a stop to what the open SSH sessions run: it ends beside
+/// the mark (`session_stop`).
 pub fn exit_deliberately(code: i32, why: &str) -> ! {
+    #[cfg(unix)]
+    crate::session_stop::begin();
     mark_deliberate_end(why);
+    #[cfg(unix)]
+    crate::session_stop::finish();
     // `exit` drops nothing, and the file layer writes from its own thread.
     crate::logging::finish();
     std::process::exit(code)
@@ -242,9 +249,13 @@ pub fn exit_duel_lost() -> ! {
 /// macOS asked the app to quit, and the delegate lets AppKit exit 0: a
 /// log-out's quit from `loginwindow`, or a quit with no supervisor to start
 /// the daemon again (`macos_quit`'s table). AppKit exits as soon as the
-/// delegate answers, so this only marks.
+/// delegate answers, so this only marks, and ends what the open SSH sessions run (#5457).
 pub fn mark_quit_by_macos() {
+    #[cfg(unix)]
+    crate::session_stop::begin();
     mark_deliberate_end("macOS asked roomlerd to quit, and AppKit exits 0");
+    #[cfg(unix)]
+    crate::session_stop::finish();
 }
 
 /// Mark the run clean in the config at `path`, holding `lock` when one is

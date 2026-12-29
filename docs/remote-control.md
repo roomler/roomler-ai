@@ -11894,7 +11894,7 @@ Each one now marks its run clean before it ends, through
   ([`app.rs:5461`](../agents/roomlerd/src/app.rs#L5461)), and the mark's
   thread tries the lock every 100 ms for 1.8 s at most, so it answers inside
   the budget
-  ([`run_end.rs:252-282`](../agents/roomlerd/src/run_end.rs#L252-L282)). The
+  ([`run_end.rs:263-293`](../agents/roomlerd/src/run_end.rs#L263-L293)). The
   stop's own mark takes it the same way
   ([`app.rs:6525-6539`](../agents/roomlerd/src/app.rs#L6525-L6539)). A mark
   that cannot have it in time is not written: the next start reads the run as

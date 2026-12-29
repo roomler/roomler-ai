@@ -452,7 +452,7 @@ one since P4. The channel owns the lifetime:
 | the grant's `session_secs` deadline, or the end of its access | the same `SessionEnd` ([How a granted session ends](#how-a-granted-session-ends)) |
 | the session itself vanishes under the pump | `handle.data` fails → the pump cancels the abort |
 | any of the above after the command has exited, while something it started holds its output | the same abort, heard in the run's final wait (`session_job::finish`, every OS): the session's job on Windows, its process group on Linux and macOS; the run then stops waiting within 0.5 s, whoever holds the pipes (#3361) |
-| the daemon leaves, by any route | on Windows the kernel ends the session's job as the process goes (§ [What outlives a session](#what-outlives-a-session-3303)) |
+| the daemon leaves, by any route | on Windows the kernel ends the session's job as the process goes (§ [What outlives a session](#what-outlives-a-session-3303)). On Linux and macOS a stop ends its process group (#5457), and a crash leaves that to a systemd unit where there is one |
 | a key-list (break-glass) session | unbounded, as its pty is; the 600 s inactivity timeout still reaps a dead carrier, 600 s after the last pass that was not a keepalive's (an idle session whose client answers the keepalives stays open, below) |
 
 **Keepalives, and when a connection counts as live (FR-156 P1).** Both
@@ -550,7 +550,7 @@ Mechanics worth knowing:
 - **A session's descriptors stay with the session.** Both ends of the pty are
   close-on-exec, so no other program the daemon starts holds either end, and
   the shell keeps its terminal on 0-2 and nothing else
-  (`agents/roomlerd/src/pty/unix.rs:53`, `:95`):
+  (`agents/roomlerd/src/pty/unix.rs:57`, `:99`):
 
   | Platform | How the ends are opened | Window in which a fork on another thread gets a copy |
   |---|---|---|
@@ -564,7 +564,7 @@ Mechanics worth knowing:
   descriptor above stderr is marked close-on-exec
   (`tunnel_core::child::inherit_only_stdio_async`,
   `crates/tunnel-core/src/child.rs:465`; registered at
-  `agents/roomlerd/src/pty/unix.rs:277`). It marks and never closes, so it
+  `agents/roomlerd/src/pty/unix.rs:281`). It marks and never closes, so it
   cannot undo the drop. A one-shot command and a Fleet RPC command
   (`agents/roomlerd/src/exec.rs:2525`) and `sftp-server`
   (`agents/roomlerd/src/ssh.rs:1762`) sweep the same way. The overlay's TUN
@@ -699,7 +699,7 @@ set time runs on the device's own monotonic clock.
   `nohup` over the Mac's own OpenSSH. Write
   `(trap '' HUP; exec cmd) >/dev/null 2>&1 </dev/null &` there: it stayed after its
   client was killed, after the shell had ended by itself, and after the daemon was
-  stopped, restarted or killed.
+  killed. While its shell is open, a stop of the daemon ends it (#5457).
 
 Tested in `ssh::tests::session_end_tests` (Linux): a session with a command, a
 shell, a file transfer and a forward ends with all four, by each of the three ends
@@ -868,7 +868,8 @@ devices (the second table):
 | the set time, or the end of its access | its process group ends | every process of its session id ends ([What the end reaches](#how-a-granted-session-ends)) |
 | the client goes while the command runs | its process group ends | its process group ends (`a_client_vanishing_ends_a_quiet_interactive_shell`) |
 | the client goes after the command has exited, while something it started holds its output | its process group ends, and the run stops waiting within 1 s (`a_client_gone_after_the_command_exited_ends_its_group`). Until #3361 the run waited for as long as that process lived | not a case: the session is the shell |
-| the daemon stops, or crashes | the next table | the next table |
+| the daemon stops, restarts or updates | every program of its process group ends, politely first ([below](#a-stop-ends-what-the-open-sessions-run-5457)). Under systemd the unit ends it | the same for every program of its session id, a `nohup` job too |
+| the daemon crashes or is killed | the next table | the next table |
 
 **Measured on lab devices**: Linux under the system unit on 0.4.257 (its killed row
 on 0.4.262), the other Linux columns on 0.4.262. macOS: read on a test build whose
@@ -879,7 +880,9 @@ one-shot whose shell had exited while a background program held it open,
 `ssh -tt node 'script'`, a busy shell, a shell at a prompt with three jobs, and sftp,
 beside what a finished one-shot had left running. On macOS the `nohup` job never started,
 so no row there names it; a job beside it that ignores the hang-up by itself,
-`(trap '' HUP; exec cmd) &`, stayed in every row.
+`(trap '' HUP; exec cmd) &`, stayed in every row. **The row of a stop is from before
+#5457**, which changed it in the two columns on the right; what it changed is read by
+the tests, and not yet on a device.
 
 | Event | Linux, system unit | Linux, per-user unit | Linux, nothing supervises the daemon | macOS, launchd |
 |---|---|---|---|---|
@@ -892,19 +895,69 @@ so no row there names it; a job beside it that ignores the hang-up by itself,
 **Under systemd the unit's cgroup is the container.** No unit sets `KillMode=`
 (`roomlerd.service:70-71`, `roomler.service:27-28`), so the default `control-group`
 reaches every process of every session on a stop and on a crash, also one that had left
-its process group.
+its process group. The unit asks with `SIGTERM` and gives them 90 s, but the reader of their
+output is the daemon, which has gone by then: a program that still writes to it ends by
+that (`SIGPIPE`), a shell script too that says `Terminated` about its own child.
 
-**Where no cgroup holds them, a one-shot's program outlives the daemon**: under launchd,
-and under a daemon started by hand. It runs on after a stop and after a crash, with
-nobody at its output. On a stop the daemon ends the command's direct child
-(`kill_on_drop`, `agents/roomlerd/src/exec.rs:2568`), which is its shell, and hangs a
-terminal's group up (`agents/roomlerd/src/pty/unix.rs:508-516`). On a crash it does
-neither. A shell at a terminal ends there too, because its terminal closes with the daemon.
+**Where no cgroup holds them, a stop and a crash differ**: under launchd, in a container,
+and under a daemon started by hand. On a stop the daemon ends them itself (the next
+section). On a crash nobody does: a one-shot's program runs on, with nobody at its output.
+A shell at a terminal ends there too, because its terminal closes with the daemon.
 
 The shell is not collected while its group may still be signalled: an unreaped
 zombie keeps its pid, and with it the group's id, reserved, so the `killpg` cannot
 land on a group the kernel has handed to someone else since. `virtual_desktop.rs`'s
 teardown keeps the same rule.
+
+#### A stop ends what the open sessions run (#5457)
+
+A stop is a deliberate act, and means the same on every system: what the open sessions
+run ends with the daemon. Windows has the job for it, and our systemd units have the
+cgroup. Everywhere else the daemon does it, in one place
+([`session_stop.rs`](../agents/roomlerd/src/session_stop.rs)):
+
+```mermaid
+flowchart TD
+  O["a session opens"] --> R["the register: a one-shot's process group,<br/>a terminal's session id"]
+  R -->|"it ends by itself"| L["it leaves the register, then its leader is collected:<br/>what it left running stays"]
+  S["a deliberate end of the daemon"] --> Q{"the main process of<br/>one of our systemd units?"}
+  Q -->|"yes"| D["nothing here: the unit ends its cgroup,<br/>in the unit's own time (90 s)"]
+  Q -->|"no, or not certain"| A["SIGTERM to every group and session at once,<br/>SIGHUP too to a terminal"]
+  R --> A
+  A -->|"1 s after the stop began"| K["SIGKILL to what is left"]
+  K --> E["the runtime goes (3 s at most), the process leaves"]
+```
+
+| | |
+|---|---|
+| **Every deliberate end passes it** | `SIGTERM` (`kill`, `launchctl bootout`, `kickstart -k` and with it every package update on a Mac, a shutdown), Ctrl-C, `roomler restart`, the daemon's own update and rollback, an error that ends the run loop: `note_stopping` begins it and `runtime_exit::shut_down` waits for it. A removed device, a lost duel and a Mac's log-out have no stop, and call the same pair (`run_end.rs`) |
+| **A crash does not** | the watchdog's exits, a panic, a `SIGKILL`: the table above |
+| **The time** | 1 s from the start of the stop, for all sessions together and beside the rest of it. With no session open it takes none. The kill, the runtime's 3 s and that second fit in the 5 s after which launchd kills a job (`the_budget_and_the_sessions_time_fit_inside_launchds`) |
+| **A session that starts during the stop** | ends with the others |
+| **A client that goes during the stop** | takes nothing of that second away. On any other day it ends the group at once |
+| **How the daemon knows its unit** | by its own cgroup, and by the pid that systemd started (`SYSTEMD_EXEC_PID`; before systemd 248, by its parent at the start). A daemon somebody started from a shell of the unit has the unit's cgroup and environment too, and the unit does not end with it, so it ends its sessions itself (`supervision::systemd_ends_the_rest`) |
+
+What it cannot reach is in the list below. The `ssh` client is not told why, as before: a
+stopping daemon sends no disconnect.
+
+**Fleet RPC is not in it, on purpose.** Such a command often is what stops, updates or
+repairs this daemon, on a device where nobody is: ended with it, it would leave the device
+half way, with no road back in. The price is that a program it started can run on after a
+stop, where no cgroup holds it. Windows made the same choice
+([above](#what-outlives-a-session-3303)), and `a_stop_leaves_what_no_open_session_holds`
+locks it.
+
+**A command that stops its own daemon**, typed in a session on a Mac or under a daemon
+that nobody supervises, ends with it. What it was for is done all the same:
+
+| Typed in the session | Who does the work after the stop |
+|---|---|
+| `roomler restart` | the daemon and its supervisor; the command only waits and says so |
+| `sudo installer -pkg … -target /` | the system's own `installd`, as Windows Installer does. Read on macOS 15.8 and 26.7: with `installer` ended by `SIGTERM`, `SIGKILL` and `SIGHUP` in the middle of the package's script, the script ran to its end and the receipt was written |
+| `roomlerd self-update` | Linux: the package is installed before it asks for the restart. A Mac: the root helper's own job, or with `sudo` the `installer` it starts. That one and the watcher that reports the outcome lead sessions of their own (`in_its_own_session`) |
+| `sudo roomlerd one-row`, `sudo roomlerd service install --as-service` and `service uninstall --as-service` on a Mac | a copy of the command in a session of its own. The first one waits for it and leaves with its exit code |
+| `sudo apt install ./<deb>` | nobody has to: no script of the package stops the daemon (`no_script_of_the_linux_package_stops_the_daemon`) |
+| `install.sh --uninstall` | ⚠️ **nobody.** The script stops the daemon first and removes the files after it, so by the code it is cut in the middle, under systemd too (not read). Run it from a login that is not Roomler's |
 
 **What a group cannot promise.**
 - A process that left the session's group is out of its reach: `setsid`, a
@@ -918,16 +971,20 @@ teardown keeps the same rule.
 - A command found outside a group of its own runs without the guarantee, and the
   daemon's log says `ssh: the session's command does not lead its own process group
   — descendants may outlive it`.
-- Fleet RPC has no group, and its final wait is as it always was:
+- A terminal is reached by its session id where its access ends and on a stop, so a job
+  with a group of its own ends there; what called `setsid` does not.
+- A daemon that is not root cannot signal what became root by `sudo`; neither can a user's
+  systemd.
+- Fleet RPC has no container, and its final wait is as it always was:
   `a_fleet_rpc_commands_final_wait_is_as_it_was` locks it.
 - `ssh_exec_streaming = false` changes none of this: a client that leaves is
   heard by the run and by its final wait there too (#4612, the kill switch in
   § [One-shot commands stream](#one-shot-commands-stream-fr-89)).
 
-**Not read:** a program that ignores `SIGTERM` under systemd (its own rule gives such a
-program 90 s), a Mac with the per-user LaunchAgent alone, a Mac session with a person's
-account mode, and a lost network path outside the system unit. No lane runs the
-interactive test on macOS.
+**Not read on a device:** a program that ignores `SIGTERM` under systemd (its own rule
+gives such a program 90 s; one that needs 2 s has them in
+`a_program_keeps_the_time_systemd_gives_it`), a Mac with the per-user LaunchAgent alone, a Mac session with a person's
+account mode, and a lost network path outside the system unit.
 
 **Upgrading from inside a session, on Linux.** Read under the system unit, 0.4.261 to
 0.4.262:

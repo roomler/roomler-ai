@@ -46,8 +46,10 @@ const DEAF: &str = r#"trap '' TERM HUP INT
 echo $$ > "$1.tmp" && mv "$1.tmp" "$1"
 while :; do sleep 0.1; done
 "#;
-/// The same, and it needs `$2` seconds to put its work away once it is asked to end.
-const TIDY: &str = r#"trap 'trap "" TERM HUP; sleep "$2"; echo bye > "$1.bye"; exit 0' TERM
+/// The same, and it needs `$2` seconds to put its work away once it is asked to end. It
+/// says nothing: its output's reader may have gone by then, and a write would end it.
+const TIDY: &str = r#"exec >/dev/null 2>&1
+trap 'trap "" TERM HUP; sleep "$2"; echo bye > "$1.bye"; exit 0' TERM
 echo $$ > "$1.tmp" && mv "$1.tmp" "$1"
 while :; do sleep 0.05; done
 "#;
@@ -645,6 +647,62 @@ mod in_a_unit_of_ours {
             cell.said()
         );
         assert!(runs.gone_within(GONE_WITHIN), "it runs on after a stop");
+    }
+}
+
+/// The one place, and the ends that pass it: each arm of the run loop, with the exit
+/// behind it, and the ends that have no stop. A new one joins them here.
+#[test]
+fn every_deliberate_end_passes_the_one_place() {
+    let count = |src: &str, needle: &str| {
+        let code = src.split("\nmod tests {").next().unwrap();
+        code.split_whitespace()
+            .collect::<String>()
+            .matches(needle)
+            .count()
+    };
+    let (app, run_end) = (include_str!("app.rs"), include_str!("run_end.rs"));
+    assert_eq!(count(app, "=>{roomlerd::note_stopping();"), 3, "the arms");
+    assert_eq!(count(app, "shut_down_runtime(rt);"), 2, "both mains");
+    let stop = "runtime_exit::begin();#[cfg(unix)]session_stop::begin();";
+    assert_eq!(count(include_str!("lib.rs"), stop), 1);
+    let exit = "crate::session_stop::finish();";
+    assert_eq!(count(include_str!("runtime_exit.rs"), exit), 1);
+    for (function, before) in [
+        ("exit_deliberately(", "->!{"),
+        ("mark_quit_by_macos()", "{"),
+    ] {
+        let (_, body) = run_end.split_once(&format!("pub fn {function}")).unwrap();
+        let body = body.split("\n}").next().unwrap();
+        let begins = format!("{before}#[cfg(unix)]crate::session_stop::begin();");
+        assert_eq!(count(body, &begins), 1, "{function}");
+        assert_eq!(count(body, exit), 1, "{function}");
+    }
+}
+
+/// What stops the daemon and has work left after it may have been typed in one of the
+/// daemon's sessions, so it goes on outside of it: the updater's two programs, a Mac's
+/// conversion to one row, and its two service commands.
+#[test]
+fn what_outlives_the_stop_it_causes_has_its_own_session() {
+    for (src, call, times) in [
+        (
+            include_str!("updater.rs"),
+            "crate::session_stop::in_its_own_session(",
+            2,
+        ),
+        (
+            include_str!("one_row.rs"),
+            "                    libc::setsid();",
+            1,
+        ),
+        (
+            include_str!("service.rs"),
+            "        goes_on_outside_the_session()?;",
+            2,
+        ),
+    ] {
+        assert_eq!(src.matches(call).count(), times, "{call}");
     }
 }
 

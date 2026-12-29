@@ -133,6 +133,11 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
   - A Fleet RPC command may stop that daemon (`roomler exec … self-update`) and has to outlive it, so a job there would kill its own updater.
   - A one-shot that ends by itself has its job let go, or `ssh node 'Start-Process msiexec …'` would kill the installer's client a moment after it started, and a client gone that early rolls the install back (1603).
   - Neither is a simplification to make: `docs/roomler-ssh.md` § What outlives a session.
+- ⚠️ **On Linux and macOS a deliberate stop ends what the open sessions run, in ONE place** (`session_stop.rs`, #5457): `note_stopping` begins it, `runtime_exit::shut_down` waits for it, and `run_end` says both for the ends with no stop.
+  - A new way out of the daemon goes through one of those, and a new thing that a session runs enters the register.
+  - An entry leaves the register BEFORE its leader is collected: after that the number may be another process's.
+  - Under a systemd unit of ours it does nothing. The unit gives a program 90 s, and a kill after 1 s would take them away.
+  - A Fleet RPC command never enters it, and a command that stops the daemon and has work left goes on in a session of its own (`in_its_own_session`).
 - ⚠️ **An interactive pump can't hear its client go**: a shell at a prompt writes nothing that could fail.
   - So `channel_close` and `Handler::drop` fire an abort for a shell as they do for a command, and on it the pump returns without `wait`, which drops the pty. Awaiting `wait` there keeps the shell alive for as long as the daemon lives (#3303).
 - ⚠️ **Session CONTENT is never recorded**: recording a terminal means shipping whatever the operator typed (passwords into `sudo`, `mysql -p`) off the host, which is the exact property this pillar exists to provide.

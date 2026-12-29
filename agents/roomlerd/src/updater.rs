@@ -3488,9 +3488,9 @@ fn spawn_installer_for_flavour_inner(installer_path: &std::path::Path) -> Result
         // path and the install path finally agree.
         let mut cmd = std::process::Command::new("installer");
         cmd.args(["-pkg", &path_str, "-target", "/"]);
-        // The installer outlives this daemon: it keeps its stdio and nothing
-        // else of ours.
-        tunnel_core::child::inherit_only_stdio(&mut cmd);
+        // The installer outlives this daemon, and a session of its that asked for the
+        // update (#5457): it keeps its stdio and nothing else of ours.
+        crate::session_stop::in_its_own_session(tunnel_core::child::inherit_only_stdio(&mut cmd));
         let child = cmd.spawn().context("spawning installer(8)")?;
         Ok(child.id())
     }
@@ -3925,9 +3925,9 @@ fn spawn_watcher(
     if staged {
         crate::post_install::starter::hand_over(&mut cmd);
     }
-    // ...and it keeps nothing else of ours either.
+    // ...and it keeps nothing else of ours either, nor a place in the session it began in (#5457).
     #[cfg(unix)]
-    tunnel_core::child::inherit_only_stdio(&mut cmd);
+    crate::session_stop::in_its_own_session(tunnel_core::child::inherit_only_stdio(&mut cmd));
     // #4302 — nor our console: it gets one of its own ([`watcher_creation_flags`]).
     #[cfg(target_os = "windows")]
     {
