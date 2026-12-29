@@ -337,38 +337,49 @@ async fn a_new_association_lets_go() {
     .await;
 }
 
-/// The encode stage's order: its send task has given a frame to SCTP, and the
-/// viewer has it, before the pump hears of the frame. The pump's count is below
-/// 0 then. The pump looks, counts the frame, and nothing is out: no load of
-/// 2^64 bytes, and in a debug build no overflow.
+/// The encode stage's order: its send task has given a frame to SCTP before the
+/// pump hears of it, so the pump's count is short by that frame, below 0 here.
+/// The sum with SCTP's own bytes wraps back to what is ahead of it. Where the
+/// frame has arrived already, the sum is below 0 too, and nothing is out: a
+/// load of the frame's own bytes, not of 2^64.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_frame_released_before_the_pump_counts_it_is_no_load() {
+async fn a_frame_sent_before_the_pump_counts_it_is_no_load_yet() {
+    const AHEAD: usize = 60_000;
+    const FRAME: usize = 20_000;
+    let short = 0_u64.wrapping_sub(FRAME as u64);
     let link = shaped(
-        100_000_000,
-        Duration::from_millis(1),
+        4_000_000,
+        Duration::from_millis(10),
         Duration::from_millis(300),
     );
     on_link(link, 0, OpenPath::InitAck, async |pump| {
-        let count = pump.delivery.pump_count();
-        let now = |pump: &mut Pump| {
-            let settle = pump.delivery.settle.as_mut().unwrap();
-            settle.read().unwrap()
-        };
+        fn watch(pump: &Pump) -> &super::SettleWatch {
+            pump.delivery.settle.as_ref().unwrap()
+        }
         pump.look();
-        drop(count.unsent(8_000));
-        assert_eq!(now(pump).out, 0, "counted after its release");
+        pump.tx.try_send(Bytes::from(vec![0; AHEAD])).unwrap();
+        pump.delivery.on_handed(AHEAD as u64);
+        pump.tx.try_send(Bytes::from(vec![0; FRAME])).unwrap();
+        while watch(pump).pump.now() != short {
+            tokio::task::yield_now().await;
+        }
+        let out = watch(pump).read().unwrap().out;
+        assert!((1..=AHEAD as u64).contains(&out), "{out}");
         pump.look();
-        // Two such: the pump counts the first, and the second is below 0 still.
-        drop(count.unsent(5_000));
-        pump.delivery.on_handed(8_000);
-        assert_eq!(now(pump).out, 0);
-        let last = pump.delivery.settle.as_ref().unwrap().fit.last.unwrap();
-        assert_eq!(last.bytes, 8_000, "its own bytes and nothing ahead of them");
-        pump.delivery.on_handed(5_000);
-        assert_eq!(now(pump).out, 0);
-        // And one out as it is counted is out.
-        pump.delivery.on_handed(3_000);
-        assert_eq!(now(pump).out, 3_000);
+        pump.delivery.on_handed(FRAME as u64);
+        let load = watch(pump).fit.last.unwrap();
+        assert!((FRAME..=AHEAD + FRAME).contains(&(load.bytes as usize)));
+
+        pump.tx.try_send(Bytes::from(vec![0; FRAME])).unwrap();
+        while pump.clock.read().acked_bytes < (AHEAD + 2 * FRAME) as u64 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(watch(pump).pump.now(), short);
+        assert_eq!(watch(pump).read().unwrap().out, 0);
+        pump.look();
+        pump.delivery.on_handed(FRAME as u64);
+        let load = watch(pump).fit.last.unwrap();
+        assert_eq!(load.bytes, FRAME as u64);
     })
     .await;
 }
