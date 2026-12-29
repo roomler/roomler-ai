@@ -2,6 +2,10 @@
 // Copyright (C) 2026 G ROX EOOD
 //! #5484 — a frame's share of the target ([`crate::encode::frame_share`]) on the
 //! encoders of this host: moving text on a slow path.
+
+//! The time is the cell's own, not the clock's: a frame's capture time and the
+//! moment it is encoded are handed in, and the path is reckoned. So a busy host
+//! changes none of the numbers, and each cell takes seconds.
 //!
 //! `cargo test -p roomlerd --lib --features ffmpeg-encoder,vp9-444 --
 //! frame_share_cells --ignored --nocapture --test-threads=1`
@@ -116,6 +120,200 @@ fn open(name: &str, target: u32) -> Option<FfmpegEncoder> {
     Some(e)
 }
 
+/// One frame of a scenario: when, and how far the pane scrolled since the last.
+/// None: the last picture, fed again.
+#[derive(Clone, Copy)]
+struct Shot {
+    ms: f64,
+    scroll: usize,
+    key: bool,
+}
+
+/// `secs` at `fps` from the end of `shots`, `rows` further at each frame.
+fn run_at(shots: &mut Vec<Shot>, secs: f64, fps: f64, rows: usize) {
+    let from = shots.last().map_or(0.0, |s| s.ms + 1000.0 / fps);
+    for i in 0..(secs * fps).round() as usize {
+        shots.push(Shot {
+            ms: from + i as f64 * 1000.0 / fps,
+            scroll: rows,
+            key: false,
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Sent {
+    ms: f64,
+    bytes: usize,
+    qp: f64,
+    /// A picture of its own, not the last one fed again.
+    new: bool,
+    /// The rate it was given, in the encoder's own.
+    lift: f64,
+    /// From its capture until its first packet leaves, and until it is over.
+    queued: f64,
+    done: f64,
+}
+
+/// Every shot through the encoder, told of its time or not.
+fn play(name: &str, target: u32, page: &Page, shots: &[Shot], told: bool) -> Option<Vec<Sent>> {
+    let mut e = open(name, target)?;
+    let t0 = std::time::Instant::now();
+    let (mut y, mut taken) = (0, 0.0);
+    let sent = shots.iter().map(|s| {
+        y += s.scroll;
+        if s.scroll > 0 || s.key {
+            taken = s.ms;
+        }
+        if s.key {
+            VideoEncoder::request_keyframe(&mut e);
+        }
+        let f = page.at(y, 1_000 + (taken * 1000.0) as u64);
+        let gate = told.then_some(Gate {
+            gated: Duration::ZERO,
+            interval: Duration::from_micros(16_667),
+        });
+        let at = t0 + Duration::from_micros((s.ms * 1000.0) as u64);
+        let p = e.encode_charged(&f, gate, at).expect("encodes");
+        Sent {
+            ms: s.ms,
+            bytes: p.iter().map(|p| p.data.len()).sum(),
+            qp: p.first().and_then(|p| p.qp).map_or(-1.0, f64::from),
+            new: s.scroll > 0,
+            lift: e.given.bps as f64 / e.maxrate_bps as f64,
+            queued: 0.0,
+            done: 0.0,
+        }
+    });
+    Some(sent.collect())
+}
+
+/// What one packet of the path carries.
+const PACKET: usize = 1_150;
+
+/// The frames over a path of `bps` that loses `loss` of its packets, each sent
+/// again one round trip after it was lost, and handed over in order.
+fn carry(sent: &mut [Sent], bps: f64, loss: f64, rtt_ms: f64, seed: u64) {
+    use std::collections::VecDeque;
+    let mut fresh: VecDeque<(f64, usize, usize)> = VecDeque::new();
+    for (i, s) in sent.iter().enumerate() {
+        let mut left = s.bytes;
+        while left > 0 {
+            fresh.push_back((s.ms, i, left.min(PACKET)));
+            left -= left.min(PACKET);
+        }
+    }
+    let (mut again, mut t, mut rng) = (VecDeque::<(f64, usize, usize)>::new(), 0.0f64, seed | 1);
+    let (mut first, mut over) = (vec![None; sent.len()], vec![0.0f64; sent.len()]);
+    while !(fresh.is_empty() && again.is_empty()) {
+        let at = |q: &VecDeque<(f64, usize, usize)>| q.front().map_or(f64::MAX, |p| p.0);
+        let (a, f) = (at(&again), at(&fresh));
+        t = t.max(a.min(f));
+        let (_, i, bytes) = if a <= t {
+            again.pop_front()
+        } else {
+            fresh.pop_front()
+        }
+        .unwrap();
+        first[i].get_or_insert(t);
+        t += bytes as f64 * 8.0 / bps * 1000.0;
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        if (rng >> 11) as f64 / (1u64 << 53) as f64 <= loss {
+            again.push_back((t + rtt_ms, i, bytes));
+        } else {
+            over[i] = t;
+        }
+    }
+    let mut held = 0.0f64;
+    for (i, s) in sent.iter_mut().enumerate() {
+        held = held.max(over[i]).max(s.ms);
+        s.queued = first[i].unwrap_or(s.ms) - s.ms;
+        s.done = held - s.ms;
+    }
+}
+
+/// What a stretch of a run reads as.
+#[derive(Debug)]
+struct Read {
+    spent: f64,
+    qp_new: f64,
+    qp_again: f64,
+    /// Bytes of the largest frame, and of the largest that was given more.
+    largest: usize,
+    largest_lifted: usize,
+    /// ms: the longest queue at a frame, a frame's wait (mean, longest), the
+    /// longest time between two frames' arrivals.
+    queue: f64,
+    wait: f64,
+    longest: f64,
+    gap: f64,
+}
+
+fn read(r: &[Sent], from: f64, to: f64) -> Read {
+    let x: Vec<&Sent> = r.iter().filter(|s| s.ms >= from && s.ms < to).collect();
+    let mean = |v: Vec<f64>| v.iter().sum::<f64>() / v.len().max(1) as f64;
+    let most = |f: fn(&Sent) -> f64| x.iter().map(|s| f(s)).fold(0.0, f64::max);
+    let qp = |new| mean(x.iter().filter(|s| s.new == new).map(|s| s.qp).collect());
+    let lifted = x.iter().filter(|s| s.lift > 1.0);
+    let bits = x.iter().map(|s| s.bytes).sum::<usize>() as f64 * 8.0;
+    Read {
+        spent: bits / (to - from) * 1000.0 / f64::from(TARGET) * 100.0,
+        qp_new: qp(true),
+        qp_again: qp(false),
+        largest: x.iter().map(|s| s.bytes).max().unwrap_or(0),
+        largest_lifted: lifted.map(|s| s.bytes).max().unwrap_or(0),
+        queue: most(|s| s.queued),
+        wait: mean(x.iter().map(|s| s.done).collect()),
+        longest: most(|s| s.done),
+        gap: x
+            .windows(2)
+            .map(|w| (w[1].ms + w[1].done) - (w[0].ms + w[0].done))
+            .fold(0.0, f64::max),
+    }
+}
+
+/// A stretch over a path that carries 1.15 of the target, and over one that
+/// carries as much and loses 15 % of its packets (60 ms there and back; the
+/// mean of 40 such paths).
+fn over_the_path(what: &str, sent: &[Sent], from: f64, to: f64) -> (Read, Read) {
+    let path = f64::from(TARGET) * 1.15;
+    let mut clean = sent.to_vec();
+    carry(&mut clean, path, 0.0, 0.0, 1);
+    let clean = read(&clean, from, to);
+    let mut lossy = read(sent, from, to);
+    (lossy.queue, lossy.wait, lossy.longest, lossy.gap) = (0.0, 0.0, 0.0, 0.0);
+    for seed in 1..=40u64 {
+        let mut one = sent.to_vec();
+        let seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        carry(&mut one, path / 0.85, 0.15, 60.0, seed);
+        let one = read(&one, from, to);
+        lossy.queue += one.queue / 40.0;
+        lossy.wait += one.wait / 40.0;
+        lossy.longest += one.longest / 40.0;
+        lossy.gap += one.gap / 40.0;
+    }
+    println!(
+        "5484 {what:<34} spent {:>3.0} % | qp new {:>3.0} again {:>3.0} | largest {:>4.1} KB, lifted {:>4.1} KB = {:>2} packets, {:>3.0} ms | queue {:>3.0} wait {:>3.0} longest {:>3.0} gap {:>3.0} ms | 15 % lost: wait {:>3.0} longest {:>3.0} gap {:>3.0} ms",
+        clean.spent,
+        clean.qp_new,
+        clean.qp_again,
+        clean.largest as f64 / 1000.0,
+        clean.largest_lifted as f64 / 1000.0,
+        clean.largest_lifted.div_ceil(PACKET),
+        clean.largest_lifted as f64 * 8000.0 / f64::from(TARGET),
+        clean.queue,
+        clean.wait,
+        clean.longest,
+        clean.gap,
+        lossy.wait,
+        lossy.longest,
+        lossy.gap,
+    );
+    (clean, lossy)
+}
+
 /// #5484 — text that moves at 20 frames a second, at 2.5 Mbit/s: an encoder
 /// that is told how long each frame has is not left a third of the rate.
 #[test]
@@ -161,4 +359,157 @@ fn moving_text_at_twenty_frames_a_second_is_given_the_target() {
         failed.is_empty(),
         "moving text is as blurred as before: {failed:?}"
     );
+}
+
+/// The jump: 20 frames a second, 60, and 20 again, of the same movement. The
+/// frames at 60 are at 60's share from the first one, so no queue is built that
+/// the encoder's own share would not build, and no frame waits longer.
+#[test]
+#[ignore = "needs a hardware encoder"]
+fn a_jump_from_twenty_to_sixty_and_back_runs_over_no_path() {
+    let page = Page::new(1920, 1200, (1400, 800));
+    let mut shots = Vec::new();
+    run_at(&mut shots, 1.0, 16.7, 0);
+    run_at(&mut shots, 2.0, 20.0, 40);
+    run_at(&mut shots, 2.0, 60.0, 13);
+    run_at(&mut shots, 2.0, 20.0, 40);
+    for name in NVENC {
+        let (Some(own), Some(share)) = (
+            play(name, TARGET, &page, &shots, false),
+            play(name, TARGET, &page, &shots, true),
+        ) else {
+            continue;
+        };
+        for (what, from, to) in [
+            ("20", 1500.0, 3000.0),
+            ("the jump to 60", 3000.0, 3500.0),
+            ("60", 3500.0, 5000.0),
+            ("back at 20", 5000.0, 7000.0),
+        ] {
+            let (before, _) = over_the_path(&format!("{name} {what}, own"), &own, from, to);
+            let (now, _) = over_the_path(&format!("{name} {what}, share"), &share, from, to);
+            assert!(
+                now.queue <= before.queue + 20.0 && now.longest <= before.longest.max(50.0) + 20.0,
+                "{name}, {what}: {now:?}, {before:?} before"
+            );
+        }
+        let lifted = share
+            .iter()
+            .filter(|s| s.ms > 3050.0 && s.ms < 4950.0 && s.lift > 1.0)
+            .count();
+        assert_eq!(lifted, 0, "{name}: at 60 the encoder keeps its own share");
+    }
+}
+
+/// The field's own rhythm: 8.4 new pictures a second, and the last one again
+/// each 60 ms between them. The new pictures are what a person sees move, so
+/// they must gain, not only the ones fed again.
+#[test]
+#[ignore = "needs a hardware encoder"]
+fn the_fields_rhythm_gains_in_its_new_pictures() {
+    let mut shots = Vec::new();
+    run_at(&mut shots, 2.0, 16.7, 0);
+    let mut gaps = [50.0, 90.0, 130.0, 170.0, 110.0, 160.0].iter().cycle();
+    let mut ms = 2000.0;
+    while ms < 8000.0 {
+        let gap = gaps.next().unwrap();
+        let mut at = 0.0;
+        while at < *gap {
+            shots.push(Shot {
+                ms: ms + at,
+                scroll: 0,
+                key: false,
+            });
+            at += 60.0;
+        }
+        let new = shots.len() - (gap / 60.0_f64).ceil() as usize;
+        shots[new].scroll = 1;
+        ms += gap;
+    }
+    for (pane, rows) in [((600, 400), 80), ((1400, 800), 40)] {
+        let page = Page::new(1920, 1200, pane);
+        let shots: Vec<Shot> = shots
+            .iter()
+            .map(|s| Shot {
+                scroll: s.scroll * rows,
+                ..*s
+            })
+            .collect();
+        for name in NVENC {
+            let (Some(own), Some(share)) = (
+                play(name, TARGET, &page, &shots, false),
+                play(name, TARGET, &page, &shots, true),
+            ) else {
+                continue;
+            };
+            let what = format!("{name} {}x{}", pane.0, pane.1);
+            let (before, _) = over_the_path(&format!("{what}, own"), &own, 2500.0, 8000.0);
+            let (now, _) = over_the_path(&format!("{what}, share"), &share, 2500.0, 8000.0);
+            assert!(
+                now.qp_new <= before.qp_new,
+                "{what}: {now:?}, {before:?} before"
+            );
+            if pane.0 == 600 {
+                assert!(
+                    now.qp_new < before.qp_new * 0.93,
+                    "{what}: {now:?}, {before:?}"
+                );
+            }
+            assert!(
+                now.longest <= before.longest.max(50.0) + 20.0,
+                "{what}: no frame waits longer than one did: {now:?}, {before:?} before"
+            );
+        }
+    }
+}
+
+/// Where the encoder is not short, or is at its own frame rate, not a byte
+/// changes: a fast path at 20 frames a second, and a slow one at 60.
+#[test]
+#[ignore = "needs a hardware encoder"]
+fn a_fast_session_and_sixty_frames_are_byte_for_byte_as_before() {
+    let page = Page::new(1920, 1200, (1400, 800));
+    for name in NVENC {
+        for (target, fps, rows) in [
+            (16_000_000, 20.0, 40),
+            (12_000_000, 30.0, 40),
+            (TARGET, 60.0, 13),
+        ] {
+            let mut shots = Vec::new();
+            run_at(&mut shots, 1.5, fps, 0);
+            run_at(&mut shots, 1.5, fps, rows);
+            let (Some(own), Some(share)) = (
+                play(name, target, &page, &shots, false),
+                play(name, target, &page, &shots, true),
+            ) else {
+                continue;
+            };
+            let sizes = |r: &[Sent]| r.iter().map(|s| (s.bytes, s.qp as i32)).collect::<Vec<_>>();
+            assert_eq!(sizes(&own), sizes(&share), "{name}, {target} at {fps}");
+            println!(
+                "5484 {name} {target} at {fps}: {} frames, the same",
+                own.len()
+            );
+        }
+    }
+}
+
+/// An encoder that moves its rate by opening again keeps its own share: a
+/// frame's share would cost a key frame each. What it leaves unspent is the
+/// issue's, still open for it, and printed here.
+#[test]
+#[ignore = "needs a hardware encoder"]
+fn an_encoder_that_reopens_for_a_rate_keeps_its_own_share() {
+    let page = Page::new(1920, 1200, (900, 600));
+    let mut shots = Vec::new();
+    run_at(&mut shots, 2.0, 20.0, 0);
+    run_at(&mut shots, 4.0, 20.0, 40);
+    for name in ["hevc_amf", "h264_amf", "hevc_qsv", "h264_qsv"] {
+        let Some(sent) = play(name, TARGET, &page, &shots, true) else {
+            println!("5484 {name}: not on this host");
+            continue;
+        };
+        over_the_path(&format!("{name} 20, own"), &sent, 2500.0, 6000.0);
+        assert!(sent.iter().all(|s| s.lift == 1.0), "{name}");
+    }
 }

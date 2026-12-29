@@ -107,8 +107,9 @@ pub trait EncoderOps: Send + 'static {
     fn encode_sync(&mut self, frame: &Frame) -> Result<Vec<crate::encode::EncodedPacket>>;
     /// FR-148 D51 B4g — the encode, with the time the pump charges it where
     /// the in-flight budget acts (`encode::charge::Gate`; `None` elsewhere).
-    /// An encoder that does not grant by the pts it is handed has nothing to
-    /// charge: [`Self::encode_sync`], as today (the FFmpeg encoders).
+    /// The FFmpeg encoder gives the frame its share of the target by it
+    /// (#5484, `encode::frame_share`), on every session whose `frame_share` is
+    /// on. An encoder with nothing to charge: [`Self::encode_sync`].
     fn encode_charged(
         &mut self,
         frame: &Frame,
@@ -118,6 +119,11 @@ pub trait EncoderOps: Send + 'static {
         self.encode_sync(frame)
     }
     fn set_bitrate(&mut self, bps: u32);
+    /// #5484 — the rate controller's target moved to the rate the encoder runs
+    /// at already, so no [`Self::set_bitrate`] follows.
+    fn note_target(&mut self, bps: u32) {
+        let _ = bps;
+    }
     fn request_keyframe(&mut self);
     /// `true` = adopted (the previous encoder is gone); `false` = refused
     /// (dims/backend no longer match) and `self` is untouched.

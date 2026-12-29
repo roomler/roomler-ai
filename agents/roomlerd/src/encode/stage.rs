@@ -63,6 +63,7 @@ use std::time::{Duration, Instant};
 
 use roomler_ai_remote_control::models::ChromaFormat;
 
+use super::charge::{Gate, GateClock};
 use super::kf_policy::{KeyframeGate, RebuildVerdict};
 use super::plan::{FrameFacts, FrameStep, Plan, PlanCell, StaleBudget};
 use super::resample::Resampler;
@@ -118,12 +119,24 @@ pub(crate) trait StageBackend: Send + 'static {
     const HARDWARE: bool;
 
     /// One frame in, zero or more access units out. `force_idr`: code this
-    /// frame as a key frame.
-    fn encode(&mut self, frame: &Frame, force_idr: bool) -> anyhow::Result<Vec<EncodedPacket>>;
+    /// frame as a key frame. `gate`: the time the stage held frames back since
+    /// the last encode, for the frame's share of the target (#5484,
+    /// `encode::frame_share`); `None` with `frame_share` off.
+    fn encode(
+        &mut self,
+        frame: &Frame,
+        force_idr: bool,
+        gate: Option<Gate>,
+    ) -> anyhow::Result<Vec<EncodedPacket>>;
     /// Apply a rate. `InPlace`: applied, the same stream. `NeedsReplacement`:
     /// nothing applied; the stage opens a replacement through
     /// [`StageBackend::spec_for`], off the frame path. Never reopens inline.
     fn apply_rate(&mut self, bps: u32) -> RateApplied;
+    /// #5484 — the plan's rate is the one the encoder runs at, so no
+    /// [`Self::apply_rate`] follows ([`EncoderOps::note_target`]).
+    fn note_target(&mut self, bps: u32) {
+        let _ = bps;
+    }
     /// The spec for a replacement at these dims, frame rate and rate. `None`:
     /// this backend has no replacement, and the change opens inline.
     fn spec_for(&self, w: u32, h: u32, fps: u32, bps: u32) -> Option<Self::Spec>;
@@ -204,6 +217,9 @@ pub(crate) struct BackendStats {
     pub input_path: &'static str,
     /// The window's convert, upload, submit and drain averages, in ms.
     pub stage_ms: [f64; 4],
+    /// #5484 — the rate the window's frames were given, on average; `None`
+    /// when it encoded nothing, and from a backend that gives no frame more.
+    pub given_bps: Option<u64>,
 }
 
 /// The session's opens: the first, one the plan asks for (`reopen_epoch`),
@@ -288,11 +304,20 @@ impl<E: Rebuilds> StageBackend for Ops<E> {
     type Spec = E::RebuildSpec;
     const HARDWARE: bool = E::HARDWARE;
 
-    fn encode(&mut self, frame: &Frame, force_idr: bool) -> anyhow::Result<Vec<EncodedPacket>> {
+    fn encode(
+        &mut self,
+        frame: &Frame,
+        force_idr: bool,
+        gate: Option<Gate>,
+    ) -> anyhow::Result<Vec<EncodedPacket>> {
         if force_idr {
             self.encoder.request_keyframe();
         }
-        self.encoder.encode_sync(frame)
+        self.encoder.encode_charged(frame, gate)
+    }
+
+    fn note_target(&mut self, bps: u32) {
+        self.encoder.note_target(bps);
     }
 
     fn apply_rate(&mut self, bps: u32) -> RateApplied {
@@ -808,6 +833,8 @@ pub(crate) struct Parts<O: StageOpener, S, F, L> {
     pub kf_gate: KeyframeGate,
     pub stall_watch: (bool, Duration),
     pub capture_backend: &'static str,
+    /// #5484 — hand each encode the time it is worth (`frame_share`).
+    pub frame_share: bool,
 }
 
 /// A replacement on the builder thread.
@@ -884,6 +911,9 @@ pub(crate) struct EncodeStage<O: StageOpener, S, F, L> {
     err_ladder: EncodeErrorLadder,
     rebuild_after_error: bool,
     gate_send_wait: crate::media_inflight::SendWaitSince,
+    /// #5484 — the time the gate and the drain held frames back since the last
+    /// encode.
+    gate_clock: GateClock,
     wait_ema_ms: f64,
     watch: PassWatch,
     phases: PhaseAccum,
@@ -957,6 +987,7 @@ where
             err_ladder: EncodeErrorLadder::default(),
             rebuild_after_error: false,
             gate_send_wait: crate::media_inflight::SendWaitSince::default(),
+            gate_clock: GateClock::default(),
             wait_ema_ms: 0.0,
             watch,
             phases: PhaseAccum::default(),
@@ -1202,6 +1233,7 @@ where
         let gate = self.gate(&plan, gate_from, stalled);
         self.phases.gate_us += us_since(gate_from);
         if let Some(skip) = gate {
+            self.gate_clock.skipped(gate_from);
             self.p.source.hold();
             // #5008 review M5: the plan's rate applies on a shut pass too. The
             // old loop started a wanted swap at its loop top, before its gate,
@@ -1218,6 +1250,7 @@ where
             self.phases.gate_us += us_since(t);
             return Pass::Next;
         }
+        self.gate_clock.passed(gate_from);
         let capacity_at_gate = self.p.sink.capacity();
         let inflight_at_gate = self.p.sink.inflight();
 
@@ -1238,6 +1271,7 @@ where
             // FR-59 P4. The old pump took a frame and then slept; the stage
             // drains BEFORE its take, so the slot (which keeps only the newest)
             // hands the freshest frame once the drain ends.
+            self.gate_clock.paused();
             if !self.dropped(DropWhy::Drain, false) {
                 return Pass::Exit(ExitWhy::Stopped);
             }
@@ -1416,7 +1450,11 @@ where
             return Pass::Next;
         };
         let encode_from = Instant::now();
-        let packets = match enc.encode(&frame, force_idr) {
+        let gate = self.p.frame_share.then(|| Gate {
+            gated: self.gate_clock.take(),
+            interval: Duration::from_secs(1) / plan.fps.max(1),
+        });
+        let packets = match enc.encode(&frame, force_idr, gate) {
             Ok(p) => {
                 self.err_ladder.on_success();
                 p
@@ -1828,6 +1866,7 @@ where
         // Already running at it (an open or an adoption landed there): no
         // call, so no reconfigure and no IDR.
         if enc.facts().maxrate_bps == bps {
+            enc.note_target(bps);
             self.asked_bps = Some(bps);
             return;
         }
@@ -2086,6 +2125,10 @@ mod tests {
     struct Log {
         /// `force_idr` of each encode.
         encodes: Vec<bool>,
+        /// What each encode was told of its time (#5484).
+        gates: Vec<Option<Gate>>,
+        /// Plan rates the encoder ran at already.
+        noted: Vec<u32>,
         applies: Vec<u32>,
         opens: Vec<OpenAt>,
         specs: Vec<Shape>,
@@ -2108,8 +2151,14 @@ mod tests {
         type Spec = Shape;
         const HARDWARE: bool = false;
 
-        fn encode(&mut self, _: &Frame, force_idr: bool) -> anyhow::Result<Vec<EncodedPacket>> {
+        fn encode(
+            &mut self,
+            _: &Frame,
+            force_idr: bool,
+            gate: Option<Gate>,
+        ) -> anyhow::Result<Vec<EncodedPacket>> {
             self.log.lock().unwrap().encodes.push(force_idr);
+            self.log.lock().unwrap().gates.push(gate);
             let key = force_idr || self.fresh;
             self.fresh = false;
             Ok(vec![EncodedPacket {
@@ -2128,6 +2177,9 @@ mod tests {
             } else {
                 RateApplied::NeedsReplacement
             }
+        }
+        fn note_target(&mut self, bps: u32) {
+            self.log.lock().unwrap().noted.push(bps);
         }
         fn spec_for(&self, w: u32, h: u32, fps: u32, bps: u32) -> Option<Shape> {
             let spec = ((w, h), fps, bps);
@@ -2340,6 +2392,7 @@ mod tests {
                 kf_gate: KeyframeGate::new(false),
                 stall_watch: (false, Duration::from_secs(1)),
                 capture_backend: "fake",
+                frame_share: true,
             });
             Rig {
                 stage,
@@ -2529,6 +2582,62 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn an_encode_is_told_what_the_gate_and_the_drain_held() {
+        let mut r = Rig::new(true);
+        r.open_at(2_000_000);
+        r.log.lock().unwrap().gates.clear();
+        r.pass();
+        let told = |r: &Rig| r.log.lock().unwrap().gates.last().copied().flatten();
+        let g = told(&r).expect("on");
+        assert_eq!(g.gated, Duration::ZERO, "nothing was held");
+        assert_eq!(g.interval, Duration::from_secs(1) / r.plan.fps);
+        // The gate shut for 20 ms.
+        r.sink.capacity.store(0, Ordering::Relaxed);
+        let from = Instant::now();
+        while from.elapsed() < Duration::from_millis(20) {
+            r.pass();
+        }
+        r.sink.capacity.store(8, Ordering::Relaxed);
+        r.pass();
+        let held = told(&r).expect("on").gated;
+        assert!(held >= Duration::from_millis(20), "{held:?}");
+        r.pass();
+        assert_eq!(told(&r).expect("on").gated, Duration::ZERO, "told once");
+        // The drain is held time too.
+        r.publish(|p| p.stage.drain_until = Some(Instant::now() + Duration::from_millis(20)));
+        let encodes = |r: &Rig| r.log.lock().unwrap().gates.len();
+        let before = encodes(&r);
+        while encodes(&r) == before {
+            r.pass();
+        }
+        let held = told(&r).expect("on").gated;
+        assert!(held >= Duration::from_millis(15), "{held:?}");
+        // On the session's old code an encode is told nothing.
+        r.stage.p.frame_share = false;
+        r.pass();
+        assert_eq!(told(&r), None);
+    }
+
+    /// #5484 — a plan rate the encoder runs at already makes no rate call, but
+    /// the encoder hears it: a frame's share is a share of the target.
+    #[test]
+    fn a_plan_rate_the_encoder_runs_at_is_noted_and_not_applied() {
+        let mut r = Rig::new(true);
+        r.open_at(2_000_000);
+        let applies = r.log.lock().unwrap().applies.len();
+        // The last ask, 2.46 Mbit/s, stood on the 2.0 rung.
+        r.stage.asked_bps = Some(2_460_000);
+        r.publish(|p| {
+            p.stage.encoder_seq = 1;
+            p.bitrate_bps = 2_000_000;
+        });
+        r.pass();
+        let log = r.log.lock().unwrap();
+        assert_eq!(log.applies.len(), applies);
+        assert_eq!(log.noted.last(), Some(&2_000_000));
     }
 
     #[test]

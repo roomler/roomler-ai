@@ -25,7 +25,7 @@
 //! entry whose requirement is on the old path is refused. The session's
 //! `rc:media-plan` names both, so a reader sees what the keys did.
 //!
-//! ⚠️ The vocabulary is the spec's, all seventeen names, though only the paths
+//! ⚠️ The vocabulary is the spec's, all eighteen names, though only the paths
 //! [`MediaPath::built`] says exist have new code to choose. A name stays on the
 //! list until its phase's delete gate retires the old code (§7.1), and is never
 //! reused.
@@ -92,6 +92,12 @@ pub enum MediaPath {
     /// code: `dc_sink`'s park, which ends once nothing is queued, one frame
     /// still on the wire.
     FreshPark,
+    /// FR-148 (#5484) — a frame of an encoder that is short of bits is given
+    /// the target over the time since the last frame, where the encoder moves
+    /// its rate in place at no key frame (NVENC, `encode::frame_share`). Old
+    /// code: every frame at the encoder's own share, its maxrate over the frame
+    /// rate it was opened at.
+    FrameShare,
 }
 
 use MediaPath::*;
@@ -100,7 +106,7 @@ impl MediaPath {
     /// Every path, in §7.1's order. A path comes after every path it stands
     /// on, which [`resolve`] relies on: it decides each one after its
     /// requirements.
-    pub const ALL: [MediaPath; 17] = [
+    pub const ALL: [MediaPath; 18] = [
         Stats,
         MediaPlan,
         CaptureWait,
@@ -118,6 +124,7 @@ impl MediaPath {
         CopyReadback,
         DcPacket,
         FreshPark,
+        FrameShare,
     ];
 
     /// The entry the two keys take, and the name `rc:media-plan` reports.
@@ -140,6 +147,7 @@ impl MediaPath {
             CopyReadback => "copy_readback",
             DcPacket => "dc_packet",
             FreshPark => "fresh_park",
+            FrameShare => "frame_share",
         }
     }
 
@@ -189,7 +197,7 @@ impl MediaPath {
 
     /// Sixteen names filled a `u16` (FR-167 D36); the seventeenth, D37's
     /// `fresh_park`, widened this, [`Rules`] and [`MediaPaths`]' `old` to `u32`,
-    /// which has room for fifteen more.
+    /// which has room for fourteen more beside #5484's `frame_share`.
     const fn bit(self) -> u32 {
         1 << self as u32
     }
@@ -295,6 +303,13 @@ impl Rules {
     /// sink is unsent (`crate::media_sink::DcSink::wire_empty`). It stands on
     /// `dc_sink`, so its canary is `rc_media_canary=dc_sink,fresh_park`, and
     /// `rc_media_legacy=dc_sink` sends it back too. Nothing stands on it.
+    ///
+    /// FR-148 (#5484) — `frame_share` is built and ON by default: an NVENC
+    /// frame that follows a short one is given its share of the target by the
+    /// time since the last frame (`encode::frame_share`), on the FFmpeg pump and
+    /// on its encode stage, on every path. It stands on nothing and nothing
+    /// stands on it. `rc_media_legacy=frame_share` sends a session back to
+    /// the encoder's own share, and is pushable: it only takes bits away.
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
@@ -309,8 +324,9 @@ impl Rules {
             | CrossAdapter.bit()
             | CopyReadback.bit()
             | DcPacket.bit()
-            | FreshPark.bit(),
-        new_by_default: Stats.bit() | MediaPlan.bit() | DcPacket.bit(),
+            | FreshPark.bit()
+            | FrameShare.bit(),
+        new_by_default: Stats.bit() | MediaPlan.bit() | DcPacket.bit() | FrameShare.bit(),
     };
 }
 
@@ -899,7 +915,13 @@ mod tests {
         );
         assert_eq!(
             s.new_wire(),
-            vec!["stats", "capture_wait", "copy_readback", "dc_packet"]
+            vec![
+                "stats",
+                "capture_wait",
+                "copy_readback",
+                "dc_packet",
+                "frame_share"
+            ]
         );
     }
 
@@ -1026,6 +1048,28 @@ mod tests {
         assert_eq!(s.canary, vec![DcSink]);
         assert_eq!(s.refused_wire(), vec!["fresh_park:legacy"]);
         assert!(s.implied.is_empty(), "nothing stands on fresh_park");
+    }
+
+    /// FR-148 (#5484) — `frame_share` is built and ON by default, stands on
+    /// nothing, and a pushed `rc_media_legacy=frame_share` sends a session back
+    /// to the encoder's own share and takes nothing else with it. Its name is
+    /// whole: no prefix of it, and no longer one, reads as it.
+    #[test]
+    fn frame_share_is_on_and_a_push_sends_it_back_alone() {
+        assert!(FrameShare.built() && FrameShare.new_by_default());
+        assert!(MediaPaths::default().is_new(FrameShare));
+        assert_eq!(MediaPath::from_wire("frame_share"), Some(FrameShare));
+        for not_it in ["frame", "share", "frame_share_v2", "FRAME_SHARE"] {
+            assert_eq!(MediaPath::from_wire(not_it), None, "{not_it}");
+        }
+        assert_eq!(FrameShare.requires().count(), 0);
+        assert!(FrameShare.needed_by().is_empty());
+
+        let s = resolve(&entries(&[FrameShare]), &Entries::default());
+        assert!(!s.is_new(FrameShare));
+        assert_eq!(s.legacy_wire(), vec!["frame_share"]);
+        assert!(s.implied.is_empty(), "nothing stands on it");
+        assert!(s.is_new(DcPacket) && s.is_new(MediaPlan) && s.is_new(Stats));
     }
 
     /// FR-167 R5 PR 2 (#4987, the hub's condition 5) — `zero_copy_shared` is
@@ -1389,6 +1433,7 @@ mod tests {
                 "one_clock",
                 "high_refresh",
                 "dc_packet",
+                "frame_share",
             ]
         );
 

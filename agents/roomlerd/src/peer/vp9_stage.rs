@@ -1055,6 +1055,8 @@ pub(super) async fn run(s: Session) {
             Duration::from_millis(crate::encode::pump_stall_warn_ms()),
         ),
         capture_backend,
+        // libvpx grants by its pts; the backend reads no gate.
+        frame_share: false,
     });
     if started.is_none() {
         warn!(
@@ -1591,6 +1593,7 @@ mod tests {
             &mut self,
             frame: &Frame,
             force_idr: bool,
+            _: Option<crate::encode::charge::Gate>,
         ) -> anyhow::Result<Vec<crate::encode::EncodedPacket>> {
             let mut coded = self.coded.lock().unwrap();
             let key = force_idr || coded.is_empty();
