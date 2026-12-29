@@ -42,7 +42,7 @@ struct Told {
     inner: Arc<Endpoint>,
     who: String,
     sent: std::sync::atomic::AtomicUsize,
-    lose: Option<usize>,
+    lose: Vec<usize>,
 }
 
 pub fn t5450_ms() -> u128 {
@@ -83,7 +83,7 @@ impl Conn for Told {
             return self.inner.send(buf).await;
         }
         let nth = self.sent.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.lose == Some(nth) {
+        if self.lose.contains(&nth) {
             eprintln!("{} {} LOST #{nth}{}", t5450_ms(), self.who, records(buf));
             return Ok(buf.len());
         }
@@ -454,8 +454,8 @@ impl RTCDtlsTransport {
             let who = format!("{role}[{}]", NTH.fetch_add(1, Ordering::SeqCst) / 2 + 1);
             let lose = std::env::var("T5450_LOSE").ok().and_then(|l| {
                 let (r, n) = l.split_once(':')?;
-                (r == role.to_string()).then(|| n.parse().unwrap())
-            });
+                (r == role.to_string()).then(|| n.split(',').map(|n| n.parse().unwrap()).collect::<Vec<usize>>())
+            }).unwrap_or_default();
             eprintln!("{} {who} dtls starts, pair {:?}", t5450_ms(), self.ice_transport.get_selected_candidate_pair().await.map(|p| p.to_string()));
             let dtls_endpoint = Arc::new(Told { inner: dtls_endpoint, who: who.clone(), sent: Default::default(), lose });
             // Connect as DTLS Client/Server, function is blocking and we
