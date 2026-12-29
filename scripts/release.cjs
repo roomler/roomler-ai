@@ -52,7 +52,7 @@ const FULL_CHECK = [
 // that road, so they ask for one of their own, beside the full one.
 const MACHINE_CHECK = [
   /^agents\/roomlerd\/wix-perMachine\//,
-  /^agents\/roomlerd\/src\/(service|win_service|system_context|updater|update_holds|update_push|post_install|install_detect|held_files|held_release|replaced_binary)(\.rs$|\/)/,
+  /^agents\/roomlerd\/src\/(service|win_service|system_context|supervision|install_cleanup|updater|update_holds|update_push|post_install|install_detect|held_files|held_release|replaced_binary)(\.rs$|\/)/,
   /^agents\/(roomler-msi-ca|roomlerdw)\//,
   /^crates\/boot-ops\//,
 ];
@@ -244,10 +244,11 @@ const baseChecks = (base) => [masterCheck('ci.yml', base, true), masterCheck('in
 
 // A test build on a branch is harmless once its workflow file gives it a lane of its own.
 const hasOwnLane = (sha) => { const r = sys.git(['show', `${sha}:.github/workflows/release-agent.yml`], { soft: true }); return r.ok && r.out.includes('agent-test-build-'); };
-function inFlight(stage) {
+// own: the commit of a cut that goes on, whose own runs are no obstacle to it.
+function inFlight(stage, own) {
   const bad = [];
   for (const w of ['release-agent.yml', 'release-setup.yml', ...(stage === 'tag' ? ['release-tunnel.yml', 'promote.yml'] : [])]) {
-    for (const r of allRuns(w, 20).filter((x) => x.status !== 'completed')) {
+    for (const r of allRuns(w, 20).filter((x) => x.status !== 'completed' && !(own && x.headSha === own))) {
       if (w === 'release-agent.yml' && r.event === 'workflow_dispatch' && r.headBranch !== 'master' && !r.headBranch.startsWith('bump-') && hasOwnLane(r.headSha)) continue;
       // The reseed after a release: a rehearsal takes its place in the same concurrency group.
       if (stage === 'cut' && w === 'release-agent.yml' && r.headBranch === 'master' && r.event !== 'push') continue;
@@ -374,8 +375,9 @@ async function cut(o) {
   const c = context(o.base, o.version);
   const half = halfCut(c.version);
   if (half) {
-    const login = loginGate(half.prevCommit);
-    if (login) stop(login);
+    // Since it broke, somebody else can have started a run: ours would cancel it, or be cancelled by it.
+    const bad = [loginGate(half.prevCommit), ...inFlight('cut', half.commit), ...openBumpPrs()].filter(Boolean);
+    if (bad.length) stop(`the unfinished cut of ${half.version} cannot go on: ${bad[0]}`);
     say(`the cut of ${half.version} at ${half.commit.slice(0, 10)} is not finished`);
     if (o.go) return rehearse(half);
     say('(dry run: --go finishes it)');

@@ -255,7 +255,13 @@ const tests = {
     sys.gh = (a, o) => { if (a[0] === 'workflow' && a[2] === 'release-setup.yml') throw new rel.Stop('gh: HTTP 502'); return gh(a, o); };
     await refuses(main(['cut', '--go']), /502/); const { commit } = w.state(); assert.equal(w.state().setupRun, undefined);
     sys.gh = gh; await main(['cut']); assert.deepEqual(w.dispatched, ['release-agent.yml'], 'a dry run starts nothing');
-    await main(['cut', '--go']);
+    const own = w.runs['release-agent.yml'][0]; own.status = 'in_progress'; // its own run is no obstacle; somebody else's is
+    const theirs = w.run('release-agent.yml', { status: 'in_progress', event: 'workflow_dispatch', headBranch: 'bump-0.4.3' });
+    await refuses(main(['cut', '--go']), /unfinished cut of 0\.4\.2 cannot go on: .*bump-0\.4\.3/); theirs.status = 'completed';
+    w.prs = [{ number: 9, title: 'chore: bump workspace version to 0.4.3' }]; await refuses(main(['cut', '--go']), /cannot go on: bump PR #9/); w.prs = [];
+    const { login } = w; w.login = 'somebody'; await refuses(main(['cut', '--go']), /cannot go on: gh is logged in as another account/); w.login = login;
+    assert.deepEqual(w.dispatched, ['release-agent.yml'], 'and nothing was started');
+    await main(['cut', '--go']); own.status = 'completed';
     assert.deepEqual(w.dispatched, ['release-agent.yml', 'release-setup.yml']);
     assert.equal(w.state().commit, commit); assert.ok(w.state().agentRun && w.state().setupRun);
     await refuses(main(['cut', '--go']), /on the remote already/); await main(['tag', 'setup']);

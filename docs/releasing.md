@@ -28,6 +28,7 @@ that takes over a round needs that file.
 - **To hold a release**, write a file `HOLD` into that folder, with the reason as its first line. No tag is
   pushed while it is there, and `run` waits for its end.
 - **A cut that broke half way** goes on with the same `cut --go`: it takes the commit and the runs that are there.
+  It stops if somebody else's release run or bump PR has come up meanwhile.
 - **After the publication** the self-host images are dispatched for the new tag; the script does not do that.
 
 ## The order
