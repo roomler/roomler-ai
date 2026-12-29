@@ -2,7 +2,8 @@
 // Copyright (C) 2026 G ROX EOOD
 
 //! #5465 — a scroll that ends, and typing after it, over the vendored SCTP on
-//! `media_delivery`'s shaped link, in real time.
+//! `media_delivery`'s shaped link, in real time; and the watch's wiring to an
+//! association and to a live peer connection.
 //!
 //! The pass is a data-channel pump's, in its order: the delivery sampler's
 //! gate, again every 2 ms while the send channel is full; the frame's
@@ -24,7 +25,8 @@ use webrtc::sctp::chunk::chunk_payload_data::PayloadProtocolIdentifier;
 use crate::encode::governor::{GovernorFlags, RateGovernor};
 use crate::encode::rate_profile::{SETTLE_KF_MIN_BURST, SETTLE_KF_MIN_GAP, SettleKeyframeGate};
 use crate::media_delivery::DeliverySampler;
-use crate::media_delivery::shaped_link::{OpenPath, pair_opened, shaped};
+use crate::media_delivery::shaped_link::{OpenPath, ShapedConn, pair_opened, shaped};
+use crate::media_paths::MediaPaths;
 
 /// The pumps' send channel and message (`peer.rs`).
 const DEPTH: usize = 2;
@@ -46,16 +48,52 @@ struct Pump {
     /// The settle key frames that went, and those the path held back.
     sent: u32,
     withheld: u32,
+    /// The key frame on its way: when it was handed, and the count that ends it.
+    going: Option<(Instant, u64)>,
+    /// How long each took to be acknowledged, and whether the settle key
+    /// frames were withheld then.
+    keys: Vec<(Duration, bool)>,
 }
 
 impl Pump {
+    /// The gate's look, and whether the key frame on its way has arrived.
+    fn look(&mut self) {
+        self.delivery
+            .gate_with(&mut self.governor, &self.clock, &self.gauges, false, false);
+        if let Some((_, all)) = self.going
+            && self.clock.read().acked_bytes >= all
+            && let Some((at, _)) = self.going.take()
+        {
+            let holds = self.delivery.holds_settle(false, true);
+            self.keys.push((at.elapsed(), holds));
+        }
+    }
+
+    /// The screen moves for 45 passes, a frame of [`SCROLLED`] bytes each.
+    async fn scroll(&mut self, gap: Duration) {
+        for _ in 0..45 {
+            self.pass(true, SCROLLED).await;
+            tokio::time::sleep(gap).await;
+        }
+    }
+
+    /// Nothing moves until `end`: a pass each 60 ms, and a look between them.
+    async fn still(&mut self, end: Instant) {
+        while Instant::now() < end {
+            self.pass(false, 200).await;
+            for _ in 0..12 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                self.look();
+            }
+        }
+    }
+
     /// One pass: the screen changed (`real`), or stands still and the last
     /// frame goes again. Returns when it began and what was handed with it.
     async fn pass(&mut self, real: bool, len: usize) -> (Instant, u64) {
         let at = Instant::now();
         loop {
-            self.delivery
-                .gate_with(&mut self.governor, &self.clock, &self.gauges, false, false);
+            self.look();
             if self.tx.capacity() > 0 {
                 break;
             }
@@ -81,6 +119,7 @@ impl Pump {
         self.delivery.on_handed(len as u64);
         if key {
             self.delivery.note_key_frame();
+            self.going = Some((at, self.total));
         }
         (at, self.total)
     }
@@ -106,22 +145,22 @@ struct Seen {
     withheld: u32,
 }
 
-/// Connect; scroll for a second and a half; stop; type. Twice, five seconds
-/// and more apart (`SETTLE_KF_MIN_GAP`).
-async fn scroll_then_type(bps: u64) -> Seen {
-    let queue = Duration::from_millis(300);
-    let (a, b) = shaped(bps, Duration::from_millis(10), queue);
-    // Under the link's queue, so the link drops nothing.
-    let rwnd = u32::try_from(bps / 8 * 300 / 1_000 * 7 / 8).unwrap_or(u32::MAX);
+/// Connects over `link`, whose peer reads through a window of `rwnd` bytes,
+/// runs `session` on the pump, and closes.
+async fn on_link<T>(
+    link: (ShapedConn, ShapedConn),
+    rwnd: u32,
+    open: OpenPath,
+    session: impl AsyncFnOnce(&mut Pump) -> T,
+) -> T {
     let taken = Arc::new(AtomicU64::new(0));
-    let (agent, viewer) =
-        pair_opened(Arc::new(a), Arc::new(b), rwnd, OpenPath::InitAck, taken).await;
+    let (agent, viewer) = pair_opened(Arc::new(link.0), Arc::new(link.1), rwnd, open, taken).await;
     let video = agent
         .open_stream(1, PayloadProtocolIdentifier::Binary)
         .await
         .unwrap();
     let (tx, mut rx) = mpsc::channel::<Bytes>(DEPTH);
-    let delivery = DeliverySampler::for_paths(&crate::media_paths::MediaPaths::default());
+    let delivery = DeliverySampler::for_paths(&MediaPaths::default());
     let count = delivery.pump_count();
     let sender = tokio::spawn(async move {
         while let Some(wire) = rx.recv().await {
@@ -137,7 +176,7 @@ async fn scroll_then_type(bps: u64) -> Seen {
     });
     let mut pump = Pump {
         delivery,
-        governor: RateGovernor::new(60, DEPTH, GovernorFlags::default(), 0, None, Instant::now()),
+        governor: governor(),
         clock: agent.delivery_clock(),
         gauges: agent.gauges(),
         settle: SettleKeyframeGate::new(SETTLE_KF_MIN_BURST, SETTLE_KF_MIN_GAP),
@@ -145,44 +184,60 @@ async fn scroll_then_type(bps: u64) -> Seen {
         total: 0,
         sent: 0,
         withheld: 0,
+        going: None,
+        keys: Vec::new(),
     };
-    let mut typed = Duration::ZERO;
-    for _ in 0..2 {
-        // The opening key frame, or a screen nothing moves on.
-        let began = Instant::now();
-        pump.pass(false, 200).await;
-        pump.rest().await;
-        tokio::time::sleep(
-            (SETTLE_KF_MIN_GAP + Duration::from_millis(100)).saturating_sub(began.elapsed()),
-        )
-        .await;
-        for _ in 0..45 {
-            pump.pass(true, SCROLLED).await;
-            tokio::time::sleep(Duration::from_millis(33)).await;
-        }
-        for _ in 0..3 {
-            pump.pass(false, 200).await;
-            tokio::time::sleep(Duration::from_millis(60)).await;
-        }
-        for _ in 0..5 {
-            let (at, all) = pump.pass(true, TYPED).await;
-            while pump.clock.read().acked_bytes < all {
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-            typed = typed.max(at.elapsed());
-            tokio::time::sleep(Duration::from_millis(80)).await;
-        }
-    }
-    let seen = Seen {
-        typed,
-        sent: pump.sent,
-        withheld: pump.withheld,
-    };
+    let seen = session(&mut pump).await;
     drop(pump);
     let _ = sender.await;
     let _ = agent.close().await;
     let _ = viewer.close().await;
     seen
+}
+
+fn governor() -> RateGovernor {
+    RateGovernor::new(60, DEPTH, GovernorFlags::default(), 0, None, Instant::now())
+}
+
+/// Connect; scroll for a second and a half; stop; type. Twice, five seconds
+/// and more apart (`SETTLE_KF_MIN_GAP`).
+async fn scroll_then_type(bps: u64) -> Seen {
+    let queue = Duration::from_millis(300);
+    let link = shaped(bps, Duration::from_millis(10), queue);
+    // Under the link's queue, so the link drops nothing.
+    let rwnd = u32::try_from(bps / 8 * 300 / 1_000 * 7 / 8).unwrap_or(u32::MAX);
+    on_link(link, rwnd, OpenPath::InitAck, async |pump| {
+        let mut typed = Duration::ZERO;
+        for _ in 0..2 {
+            // The opening key frame, or a screen nothing moves on.
+            let began = Instant::now();
+            pump.pass(false, 200).await;
+            pump.rest().await;
+            tokio::time::sleep(
+                (SETTLE_KF_MIN_GAP + Duration::from_millis(100)).saturating_sub(began.elapsed()),
+            )
+            .await;
+            pump.scroll(Duration::from_millis(33)).await;
+            for _ in 0..3 {
+                pump.pass(false, 200).await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+            for _ in 0..5 {
+                let (at, all) = pump.pass(true, TYPED).await;
+                while pump.clock.read().acked_bytes < all {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                typed = typed.max(at.elapsed());
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        }
+        Seen {
+            typed,
+            sent: pump.sent,
+            withheld: pump.withheld,
+        }
+    })
+    .await
 }
 
 /// The reported fault: a direct path of 4 Mbit/s. The opening key frame took
@@ -198,4 +253,153 @@ async fn typing_after_a_scroll_does_not_wait_for_a_settle_key_frame() {
         "a typed letter waited behind a key frame: {seen:?}"
     );
     assert_eq!((seen.sent, seen.withheld), (0, 2), "{seen:?}");
+}
+
+/// Connects on 100 Mbit/s and 20 ms, and scrolls three times: two that end
+/// inside the first hold of the opening key frame's word, and one after it.
+/// Each key frame's time and whether the settle key frames were withheld then,
+/// and the settle key frames that went and that did not.
+async fn three_scrolls(open: OpenPath) -> (Vec<(Duration, bool)>, u32, u32) {
+    let ms = Duration::from_millis;
+    let link = shaped(100_000_000, ms(10), ms(300));
+    // A browser's own window.
+    on_link(link, 4_700_000, open, async |pump| {
+        let began = Instant::now();
+        for end in [5_200, 11_500, 26_000] {
+            pump.still(began + ms(end)).await;
+            pump.scroll(ms(16)).await;
+        }
+        pump.still(Instant::now() + ms(2_000)).await;
+        (std::mem::take(&mut pump.keys), pump.sent, pump.withheld)
+    })
+    .await
+}
+
+/// A fast direct path keeps its settle key frames where it carries one in the
+/// bound, and how it was opened decides that (100 Mbit/s, 20 ms). Opened by the
+/// peer's INIT ACK, SCTP starts slow: the first key frame waits for the window,
+/// which is no word against the path, and each later one takes about 90 ms.
+/// Every one goes. Opened by the peer's COOKIE ECHO there is no slow start, so
+/// the window creeps: the first takes over a second, and the next, once the
+/// hold is up, about 350 ms still. A letter would wait for it, so it is
+/// withheld again. A time the runner made long is judged as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fast_path_keeps_them_where_its_window_carries_one() {
+    const PATH: Duration = Duration::from_millis(20);
+    let (slow_start, creeping) = tokio::join!(
+        three_scrolls(OpenPath::InitAck),
+        three_scrolls(OpenPath::CookieEcho)
+    );
+    println!("INIT ACK: {slow_start:?}");
+    println!("COOKIE ECHO: {creeping:?}");
+    let (keys, sent, withheld) = slow_start;
+    if keys[0].0 < Duration::from_millis(400) {
+        assert!(!keys[0].1, "the window's opening is not the path's doing");
+    }
+    if keys.iter().skip(1).all(|k| k.0 < super::NOTICED) {
+        assert_eq!((sent, withheld), (3, 0), "{keys:?}");
+    }
+    let (keys, sent, withheld) = creeping;
+    assert!(keys[0].0 > Duration::from_millis(600), "{keys:?}");
+    assert_eq!((sent, withheld), (1, 2), "{keys:?}");
+    for (took, holds) in &keys {
+        // Within a look or two of the bound either is right.
+        if took.abs_diff(super::NOTICED + PATH) > Duration::from_millis(60) {
+            assert_eq!(*holds, *took > super::NOTICED, "{keys:?}");
+        }
+    }
+}
+
+/// A new association carries the session: the pump's next pass finds its
+/// clock, and the old one's verdict goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_association_lets_go() {
+    let link = || {
+        shaped(
+            100_000_000,
+            Duration::from_millis(1),
+            Duration::from_millis(300),
+        )
+    };
+    on_link(link(), 0, OpenPath::InitAck, async |old| {
+        old.look();
+        old.delivery.settle.as_mut().unwrap().fit.slow = Some((Instant::now(), super::HOLD_MOST));
+        old.look();
+        assert!(old.delivery.holds_settle(false, true));
+        on_link(link(), 0, OpenPath::InitAck, async |new| {
+            old.clock = new.clock.clone();
+            old.gauges = new.gauges.clone();
+            old.look();
+            assert!(!old.delivery.holds_settle(false, true));
+        })
+        .await;
+    })
+    .await;
+}
+
+/// The encode stage's order: its send task has given a frame to SCTP, and the
+/// viewer has it, before the pump hears of the frame. The pump's count is below
+/// 0 then. The pump looks, counts the frame, and nothing is out: no load of
+/// 2^64 bytes, and in a debug build no overflow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_released_before_the_pump_counts_it_is_no_load() {
+    let link = shaped(
+        100_000_000,
+        Duration::from_millis(1),
+        Duration::from_millis(300),
+    );
+    on_link(link, 0, OpenPath::InitAck, async |pump| {
+        let count = pump.delivery.pump_count();
+        let now = |pump: &mut Pump| {
+            let settle = pump.delivery.settle.as_mut().unwrap();
+            settle.read().unwrap()
+        };
+        pump.look();
+        drop(count.unsent(8_000));
+        assert_eq!(now(pump).out, 0, "counted after its release");
+        pump.look();
+        // Two such: the pump counts the first, and the second is below 0 still.
+        drop(count.unsent(5_000));
+        pump.delivery.on_handed(8_000);
+        assert_eq!(now(pump).out, 0);
+        let last = pump.delivery.settle.as_ref().unwrap().fit.last.unwrap();
+        assert_eq!(last.bytes, 8_000, "its own bytes and nothing ahead of them");
+        pump.delivery.on_handed(5_000);
+        assert_eq!(now(pump).out, 0);
+        // And one out as it is counted is out.
+        pump.delivery.on_handed(3_000);
+        assert_eq!(now(pump).out, 3_000);
+    })
+    .await;
+}
+
+/// The pumps' own calls on a live peer connection: `gate` at each pass is what
+/// feeds the rule. A key frame is handed and never arrives, so the next passes
+/// find it slow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pumps_gate_feeds_the_rule() {
+    let (viewer, device, _opened) = crate::media_probe::tests::connected().await;
+    // One acknowledgement on the device's association, for a first delay.
+    let dc = device
+        .create_data_channel("video-bytes", None)
+        .await
+        .unwrap();
+    let mut delivery = DeliverySampler::for_paths(&MediaPaths::default());
+    let mut governor = governor();
+    let session = bson::oid::ObjectId::new();
+    let mut pass = |delivery: &mut DeliverySampler| {
+        delivery.gate(&device, &mut governor, session, false, false);
+        delivery.holds_settle(false, true)
+    };
+    assert!(!pass(&mut delivery));
+    delivery.on_handed(KEY as u64);
+    delivery.note_key_frame();
+    let by = Instant::now() + Duration::from_secs(20);
+    while !pass(&mut delivery) {
+        assert!(Instant::now() < by, "the pump's gate never said so");
+        tokio::time::sleep(Duration::from_millis(16)).await;
+    }
+    drop(dc);
+    let _ = viewer.close().await;
+    let _ = device.close().await;
 }
