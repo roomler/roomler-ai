@@ -317,9 +317,9 @@ The mechanism reuses what's already there — **zero new wire or model fields**:
   Per `systemd-resolved(8)`, an explicit `~.` routing domain is the
   best-matching route and wins over a `DefaultRoute=yes` physical link — so we
   do **not** need to demote the physical link. A write replaces what the link
-  had, and the MagicDNS zone is on the same link: both steers go through
-  `set_link` (`crates/tunnel-core/src/overlay/dns.rs`), which writes the whole,
-  so neither takes the other out, whichever comes last.
+  had, and the MagicDNS zone is on the same link: both steers go through one
+  place (`crates/tunnel-core/src/overlay/dns/link.rs`), which writes the whole, so
+  neither takes the other out, and [writes it again](#linux-the-links-settings-are-written-again-5363).
 - **Windows**: a `.`-root NRPT rule tagged `roomler-exit-dns` (idempotent
   pre-add clear; the tag scopes purges so we never clobber foreign NRPT rules).
 - **macOS** (FR-97 P1c): a dictionary in the SCDynamicStore,
@@ -355,6 +355,58 @@ flowchart LR
 Steering is gated on the local resolver having **actually bound** its socket —
 we never point `"."` at a dead resolver (which would black-hole all DNS). Status
 shows in `roomler status` (`… DNS steered` / `DNS NOT steered`).
+
+### Linux: the link's settings are written again (#5363)
+
+systemd-resolved keeps a DNS server and some domains for each link, and anybody
+with root can change them. The daemon wrote its own once, so what another program
+took off the overlay's link stayed away until the daemon's next start, while
+`roomler status` went on saying `DNS steered`. The names of the zone were not
+found then, and every other name was asked over the usual link while the
+connections went through the exit.
+
+`Asked` (`crates/tunnel-core/src/overlay/dns/link.rs`) is now the one place that
+says what the daemon wants on a link: the MagicDNS zone's part, and the exit's. The
+first write, a revert and a write behind a loss all take its lock, and each writes
+what is wanted at that moment. A part that is let go leaves it before the program
+that takes its settings off starts, so nothing comes behind a revert.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Ours: first write
+    Ours --> Gone: another program or a person took it off
+    Gone --> Ours: written again (2 s after it was seen)
+    Gone --> Hourly: 5 writes within about a minute
+    Hourly --> Ours: a write stands
+    Hourly --> GivenUp: 24 more, one an hour
+    Ours --> Away: systemd-resolved stops
+    Away --> Ours: it is back, and is told once if it kept nothing
+    GivenUp --> Ours: the daemon, or systemd-resolved, starts again
+```
+
+| Question | Answer |
+|---|---|
+| When does it look? | Every 5 s, a thread for each link compares the bytes of `/run/systemd/resolve/netif/<index>`, systemd-resolved's own file of the link, with those of the last look. The file is private data, so only when it is another one does `resolvectl` say what stands. Nothing runs for a packet or on the control connection |
+| What counts as a loss? | Our server, or one of our domains, is not among what the link has. What somebody **added** is left there |
+| How often is it written again? | Five times, the first about 2 s after the loss was seen and then 4, 8, 16 and 32 s apart; then once an hour for a day; then not any more. An hour of standing makes all of that whole again. Two programs never write against each other without end |
+| What does the log say? | One INFO for each write, under `tunnel_core::overlay::route_guard`. One WARN when the five are used up and one when the day is over, with the number of tries and of foreign servers and domains, never their names |
+| systemd-resolved stops or restarts | No loss and no try. It is known by the processes of its service (`cgroup.procs`), and nothing asks it while it is away: a call over the bus would start it, and so would a connection to its socket since systemd 258. It keeps its links' settings over a restart by itself; where it did not, it is told once |
+| Our own resolver does not answer | Nothing is written: the OS is never pointed at a dead resolver |
+| Another interface | Never written to. A write behind a loss names the interface by its number, and an interface that took our name without us is somebody else's |
+| The daemon stops | A write that is under way gives way, and none starts any more |
+
+⚠️ **An administrator's `resolvectl revert roomler0` is written again too.** Nothing
+here tells a person from a program. To keep the settings away, switch MagicDNS or
+the exit off, or set `ROOMLERD_DNS_LINK_KEEP=0` for the daemon: it goes on looking,
+so the status stays true, and writes nothing again.
+
+While they are gone, `roomler status` says `DNS NOT steered` for the exit, and the
+`magicdns` line says `resolver up, OS steer not in effect` with the reason
+([its table](magicdns.md#what-roomler-status-says)). That is read as the status is
+asked for (`as_they_stand` in `dns.rs`), so it is true before the next look too. The `overlay ip6` line says
+`not on the interface` on Linux where the interface does not hold the address,
+which is worked out from the IPv4 one. On Windows and macOS nothing looks at either,
+and neither line claims it.
 
 ## Crash-safety
 

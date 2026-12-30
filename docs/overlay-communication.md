@@ -2321,7 +2321,10 @@ prefix is still honoured.
 
 One DERP knob sits outside that prefix: the queue's age bound,
 `ROOMLERD_DERP_QUEUE_MAX_AGE_MS`, default 100, where `0` turns the check off
-(FR-18, §6). The `/derp` socket's send-buffer cap has no switch.
+(FR-18, §6). The `/derp` socket's send-buffer cap has no switch. Another is Linux'
+`ROOMLERD_DNS_LINK_KEEP`, **on** (#5363): the DNS settings of the overlay's link are
+[written again](overlay-exit-nodes.md#linux-the-links-settings-are-written-again-5363)
+when something takes them away; off = they are only looked at.
 
 Joining the mesh at all additionally requires `overlay_enabled = true` in the
 node config and a build carrying the `overlay-l3` (or `overlay-netstack`)
