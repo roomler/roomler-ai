@@ -6743,8 +6743,8 @@ flowchart TD
 ⚠️ **Typed in a session of the daemon that goes, it goes on outside of it** (#5457).
 What the daemon's own sessions run ends with it: a command or a terminal of Roomler
 SSH, a `roomler exec`, a terminal on the desktop that the daemon itself draws. Up to
-now the script was cut there at step 1, on every system: the service was off, and the
-programs and the config with the device's credential stayed. So before it stops
+now the script was cut there, on every system: the service was off, and the config
+with the device's credential stayed, mostly with the programs. So before it stops
 anything it asks where it runs (`inside_the_daemon`: a process named `roomlerd` above
 it, or, on Linux, its cgroup in `roomlerd.service` or `roomler.service`):
 
