@@ -940,8 +940,9 @@ export function refusedBrowserMessage(limit: unknown, thisBrowser: string | null
     case 'peer_auth_absent':
       return (
         'This device lets in only the browsers on its list, and this browser did not say which ' +
-        'one it is. A private window, blocked site data or a page without https can cause that. ' +
-        'Connect from a normal window of a browser the device knows.'
+        'one it is. Reload the page and connect again. If that does not help: blocked site data, some ' +
+        'private windows and a page without https cause it too. Then connect from a normal window ' +
+        'of a browser the device knows.'
       )
     case 'peer_auth_mismatch':
       return (
