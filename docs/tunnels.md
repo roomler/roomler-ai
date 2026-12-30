@@ -750,7 +750,7 @@ association went on retransmitting into the dead link once a minute
 **The stall:** a session's video rides a data channel, written by a send task of its own. When
 the path dies, no SACK comes back, SCTP's 128 KiB send queue fills, and the send task parks in
 flow control. The peer's close then waited behind it, before the SCTP stop
-(`crates/vendored/webrtc/src/peer_connection/mod.rs:1969-1977`), and never got any further.
+(`crates/vendored/webrtc/src/peer_connection/mod.rs:1971-1979`), and never got any further.
 
 ```mermaid
 sequenceDiagram
@@ -836,12 +836,12 @@ runtime of its own, what the receiver gets):
 
 | Test | Holds | Before the fix |
 |---|---|---|
-| `a_dead_path_under_a_data_channel_writer_does_not_stall_the_close` (`:358`) | the wire is cut under a 16 KiB-message writer, then the agent's close runs inline under the budget: it ends within 2 s, lets the writer go, leaves no task, and from 250 ms after it (`IN_FLIGHT`, `:77`) sends nothing for 2 s | took 5.01 s, `stuck at data channel closing, sctp connected, dtls connected, ice disconnected` |
-| `a_healthy_close_still_takes_milliseconds` (`:426`) | the same close with the path alive | passes, 1 ms here |
-| `a_close_its_caller_stopped_waiting_for_still_finishes` (`:522`) | the caller polls `peer_close::close` once and drops it while the close is held at its first step, then lets the close go on; nothing is left | an inline close cut the same way leaves 14 tasks alive, in 10 runs of 10 |
-| `many_writers_share_one_ordered_channel` (`:652`) | eight writers send 60 messages each at once on one ordered channel to a webrtc-rs receiver, every other one big enough to fragment: every message arrives whole, once, and in its writer's order | with the slot lock taken off `send` and nothing in its place, 1 of 480 arrived in 15 s and the other 479 never did |
+| `a_dead_path_under_a_data_channel_writer_does_not_stall_the_close` (`:382`) | the wire is cut under a 16 KiB-message writer, then the agent's close runs inline under the budget: it ends within 2 s, lets the writer go, leaves no task, and from 250 ms after it (`IN_FLIGHT`, `:79`) sends nothing for 2 s | took 5.01 s, `stuck at data channel closing, sctp connected, dtls connected, ice disconnected` |
+| `a_healthy_close_still_takes_milliseconds` (`:450`) | the same close with the path alive | passes, 1 ms here |
+| `a_close_its_caller_stopped_waiting_for_still_finishes` (`:546`) | the caller polls `peer_close::close` once and drops it while the close is held at its first step, then lets the close go on; nothing is left | an inline close cut the same way leaves 14 tasks alive, in 10 runs of 10 |
+| `many_writers_share_one_ordered_channel` (`:676`) | eight writers send 60 messages each at once on one ordered channel to a webrtc-rs receiver, every other one big enough to fragment: every message arrives whole, once, and in its writer's order | with the slot lock taken off `send` and nothing in its place, 1 of 480 arrived in 15 s and the other 479 never did |
 
-The stand-in viewer runs on a runtime of its own (`on_viewer`, `:95`), so the agent's runtime
+The stand-in viewer runs on a runtime of its own (`on_viewer`, `:97`), so the agent's runtime
 counts the agent's tasks alone. The viewer's peer, the one that offers, now and then keeps two
 tasks alive after its close: in 6 runs of 60 with the agent closing first, and 3 of 30 with the
 viewer first. On a runtime both peers shared, the healthy-close test read them as the agent's
@@ -867,7 +867,7 @@ CPUs, left a task.
 
 | Test | Holds | Before the fix |
 |---|---|---|
-| `a_close_while_a_channel_is_being_accepted_leaves_nothing` (`peer_close_tests.rs:777`) | the viewer opens a second channel, and the agent's handler for it waits at a gate (`AcceptGate`, `:733`) while the agent's close (`peer_close::close`) runs to its end; then the gate opens, and nothing is left | `3 tasks alive after both closes, 1 before the peers`, in 12 runs of 12 |
+| `a_close_while_a_channel_is_being_accepted_leaves_nothing` (`peer_close_tests.rs:801`) | the viewer opens a second channel, and the agent's handler for it waits at a gate (`AcceptGate`, `:757`) while the agent's close (`peer_close::close`) runs to its end; then the gate opens, and nothing is left | `3 tasks alive after both closes, 1 before the peers`, in 12 runs of 12 |
 
 **The same loss one layer down (#4116).** Every data-channel read ends in the SCTP stream's
 `read_sctp` (`crates/vendored/webrtc-sctp/src/stream/mod.rs:202`). A stream is shut down two
@@ -922,6 +922,42 @@ the same shape: its read checks the flag, lets its lock go, and only then makes 
 (webrtc-util 0.10.0, `src/buffer/mod.rs:250-261`). A read that misses both ends at the
 agent's abort.
 
+**A close during the DTLS handshake (#5467).** `RTCDtlsTransport::start` waits for the whole
+handshake and stores its connection once that is over, and upstream's `stop` closes the
+connection it finds stored. During the handshake it found none, stored Closed and returned, and
+nothing else ended the wait. What followed depended on the role. The client sends its first packet
+again each second, so the next one failed on the closed ICE conn and the handshake ended. The
+server sends nothing before it has heard something. When the far end's first packet never came, it
+waited for good, and held the closed peer and the UDP sockets of its ICE pair: 10 closes of 10, the
+port still in use 120 s later. A far end that goes away between ICE and DTLS is enough for it.
+
+The stop is a `watch` value here too, which `stop` sets first and keeps
+(`crates/vendored/webrtc/src/dtls_transport/mod.rs:546`), so `start` sees it whenever it came:
+
+| The stop comes | What `start` does | Where |
+|---|---|---|
+| before it, or while it prepares | no state is stored and no handler fires (`start_state_change`); it returns `ErrConnectionClosed` | `:140` |
+| during the handshake | the value ends the wait, and the handshake is dropped. It holds the only senders its two tasks wait on (webrtc-dtls 0.11.0, `src/conn/mod.rs:324` and `:355`), so both end and let go of the ICE conn | `:436-447` |
+| as the handshake ends | the value is read again under the lock of the connection's slot. The connection is closed, which tells the far end, and neither it nor Connected is stored | `:528-533` |
+| before the SRTP sessions are stored | the same read under each session's slot, and none is stored: a task that accepts on one stored after the stop would never end | `:241`, `:285` |
+
+After a stop, Closed stays the transport's last state, where a client's failed handshake used to
+store Failed over it. In the peer connection, a start that the peer's own close ended is not
+logged as `Failed to start manager dtls`, which any other failure still is
+(`crates/vendored/webrtc/src/peer_connection/peer_connection_internal.rs:711`), and a peer closed
+meanwhile does not go on to start its RTP and SCTP (`peer_connection/mod.rs:1614`). A peer that is
+dropped without `close()` still keeps its sockets: this repair does not change that rule.
+
+| Test | Holds | Before the fix |
+|---|---|---|
+| `test_peers_closed_in_the_handshake_free_their_ports` (`dtls_transport_test.rs:282`) | two peers whose ICE is up and which are both the DTLS server, so neither speaks, close; four pairs, and 5 s later every port they gathered on can be bound | 16 of 16 ports still in use |
+| `test_a_stop_ends_the_handshake` (`:455`) | the far end's DTLS never starts; the stop ends `start`, as the server and as the client, four times each | `start` waited on |
+| `test_start_sees_a_stop_that_came_before_it` (`:498`) | a stop that has ended, and one that stands at its first step because the test holds that slot | `start` went on to Connected |
+| `test_a_handshake_that_ends_as_the_stop_comes_is_closed` (`:556`) | the test holds the far certificate's slot, where `start` stands with its handshake over and nothing stored; the stop comes, and the far end reads the close | the connection was stored over the stop |
+| `test_no_srtp_session_is_stored_over_a_stop` (`:624`) | `start` stands between the stored connection and the SRTP sessions | both sessions were stored |
+| `test_invalid_fingerprint_causes_failed` (`:56`) | a start that fails still says so in the log | passes: it guards the line |
+| `a_close_during_the_dtls_handshake_leaves_nothing` (`peer_close_tests.rs:863`) | the agent's own close, with the DTLS packets of both ends lost on the wire, in either role | `4 tasks alive after both closes, 1 before the peers`, as the server |
+
 **How the dead-path test reads the wire.** The vnet router counts a packet on a task of its own,
 after the send that queued it has returned. On a loaded CI runner that task started late, and
 the close's own DTLS close_notify, sent before `close()` returned, was counted inside the 2 s
@@ -931,9 +967,9 @@ a probe:
 
 | Piece | What it does |
 |---|---|
-| `ROUTER_LAG` (`:64`) | the test's router holds every packet 20 ms, so the counting lag is there on every run, not one run in three: without the probe the test fails 12 runs of 12 |
-| `Wire::sent_by_agent` (`:138`) | a third host on the wire (`PROBE_IP`, `:47`) sends a marker; the router's queue is first in, first out, so once the marker is counted, so is everything the agent sent before it |
-| `IN_FLIGHT` (`:77`) | the count starts 250 ms after the close. After `close()` the ICE agent's conn refuses every write, so only the ICE connectivity loop can still send: it sees the close between two passes, and a pass under way still sends its STUN check, within 1 ms of the close (3 runs of 120 that closed while the keepalive checks ran) |
+| `ROUTER_LAG` (`:66`) | the test's router holds every packet 20 ms, so the counting lag is there on every run, not one run in three: without the probe the test fails 12 runs of 12 |
+| `Wire::sent_by_agent` (`:142`) | a third host on the wire (`PROBE_IP`, `:49`) sends a marker; the router's queue is first in, first out, so once the marker is counted, so is everything the agent sent before it |
+| `IN_FLIGHT` (`:79`) | the count starts 250 ms after the close. After `close()` the ICE agent's conn refuses every write, so only the ICE connectivity loop can still send: it sees the close between two passes, and a pass under way still sends its STUN check, within 1 ms of the close (3 runs of 120 that closed while the keepalive checks ran) |
 
 The task count is asserted before the wire. When packets went out, it says whether the close
 left something running (a leak) or a last send landed late.
@@ -942,9 +978,9 @@ left something running (a leak) or a last send landed late.
 stops waiting proves nothing, and the test's own guard says so. Before #4086 the test took that
 precondition from one poll: `peer_close::close` spawns `pc.close()`, and the runtime's other
 worker could run the whole close before the poll, about one CI run in 100. Now the agent's peer
-has one test interceptor ahead of the session's (`CloseGate`, `:466`), whose close waits until
+has one test interceptor ahead of the session's (`CloseGate`, `:490`), whose close waits until
 the test opens the gate. `RTCPeerConnection::close` closes its interceptors before it stops
-anything else (`crates/vendored/webrtc/src/peer_connection/mod.rs:1950`). So a close held at the
+anything else (`crates/vendored/webrtc/src/peer_connection/mod.rs:1952`). So a close held at the
 gate has stopped nothing yet, its first poll is Pending on any scheduler, and the test opens the
 gate only after it has dropped the close. Exactly two tasks over the baseline at the end was
 another failure, #4103's: a closed peer could keep two of its tasks for good, with the gate or
@@ -3687,8 +3723,8 @@ no route writes its `status` after that: only a write to the database sets
 60 s check. Whether the client is connected is derived on
 every read from its live tunnel socket, the way an agent's presence is derived from
 its hub registration (Phase A-1). ONE function does it,
-`derive_tunnel_client_presence` (`crates/modules/fleet/src/agent.rs:3037`), beside
-`derive_agent_presence` (`:2782`), and every list that shows a tunnel client calls
+`derive_tunnel_client_presence` (`crates/modules/fleet/src/agent.rs:3020`), beside
+`derive_agent_presence` (`:2851`), and every list that shows a tunnel client calls
 it: the unified device list and a device's own listing
 (`crates/api/src/routes/device.rs:226`, `crates/api/src/routes/agent_self.rs`), and
 `GET …/tunnel-client` with the PUT's answer
@@ -3709,8 +3745,8 @@ flowchart TD
 
 | What the read finds | `presence` | `is_online` |
 |---|---|---|
-| a socket of the client is live on this pod (`TunnelClientSockets`, `agent.rs:2875`) | `online` | `true` |
-| else, a fresh record of it from any pod (`tunnel_client_presence_batch`, `agent.rs:3003`) | `online` | `true` |
+| a socket of the client is live on this pod (`TunnelClientSockets`, `agent.rs:2891`) | `online` | `true` |
+| else, a fresh record of it from any pod (`tunnel_client_presence_batch`, `agent.rs:3019`) | `online` | `true` |
 | else, the directory answered | `offline` | `false` |
 | else (no Redis, an error, or the 200 ms budget spent), and `last_seen_at` is fresh | `stale` | `false` |
 | else | `offline` | `false` |
@@ -3724,7 +3760,7 @@ after a clean close, so read on its own it would show every client that just clo
 or just enrolled, as `stale`. A directory that answered knows the sockets; the trail
 stands in only for one that did not, and then it is never green: with Redis down, a
 pod reads a client connected to the other pod as `stale` (`tunnel_client_presence`,
-`agent.rs:3067`, and its table test).
+`agent.rs:3083`, and its table test).
 
 ### The record its sockets write
 
@@ -3743,12 +3779,12 @@ live client nor its trail.
 | pod shutdown | every token this pod holds is taken, so no refresh writes it back, then released | `NetworkState::shutdown` (`crates/modules/network/src/lib.rs:1058`) |
 
 - ⚠️ **The client's sockets on one pod share one token**, as an agent's hub slot holds
-  one (`TunnelClientSockets::sit`, `agent.rs:2893`). Two `roomler` processes on one
+  one (`TunnelClientSockets::sit`, `agent.rs:2909`). Two `roomler` processes on one
   machine hold two sockets, and the newer one often closes first (a short `roomler
   ssh` beside a long-lived forward). With a token per socket, that close would delete
   the record the other socket stands behind, and every other pod would read the client
   offline until the next refresh, up to 60 s. Shared, the first close releases nothing;
-  the last one releases the record (`leave`, `:2900`).
+  the last one releases the record (`leave`, `:2969`).
 - ⚠️ **The release waits for the check.** `refresh_if_mine` writes a missing key back:
   that is how a record lost to a Redis blip heals within one check. A refresh still in
   flight after the release would bring the record back for its whole TTL, so the
