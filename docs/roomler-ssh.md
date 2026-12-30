@@ -881,8 +881,8 @@ one-shot whose shell had exited while a background program held it open,
 beside what a finished one-shot had left running. On macOS the `nohup` job never started,
 so no row there names it; a job beside it that ignores the hang-up by itself,
 `(trap '' HUP; exec cmd) &`, stayed in every row. **The row of a stop is from before
-#5457**, which changed it in the two columns on the right; what it changed is read by
-the tests, and not yet on a device.
+#5457**, which changed it in the two columns on the right:
+[read before and after](#a-stop-ends-what-the-open-sessions-run-5457).
 
 | Event | Linux, system unit | Linux, per-user unit | Linux, nothing supervises the daemon | macOS, launchd |
 |---|---|---|---|---|
@@ -897,7 +897,12 @@ the tests, and not yet on a device.
 reaches every process of every session on a stop and on a crash, also one that had left
 its process group. The unit asks with `SIGTERM` and gives them 90 s, but the reader of their
 output is the daemon, which has gone by then: a program that still writes to it ends by
-that (`SIGPIPE`), a shell script too that says `Terminated` about its own child.
+that (`SIGPIPE`), a shell script too that says `Terminated` about its own child. The
+one-shot's own shell, or the lone command that it gives its place to, is the daemon's
+child and has less than that: it is killed as the daemon goes (`kill_on_drop`). Read on
+Ubuntu 24.04, on 0.4.268 and with #5457 alike: such a shell ended after 0.2 s without
+the half second it needed to put its work away, the same script behind another shell had
+that half second, and a program deaf to `SIGTERM` was killed after 90.2 s.
 
 **Where no cgroup holds them, a stop and a crash differ**: under launchd, in a container,
 and under a daemon started by hand. On a stop the daemon ends them itself (the next
@@ -910,6 +915,14 @@ land on a group the kernel has handed to someone else since. `virtual_desktop.rs
 teardown keeps the same rule. A stop of the daemon asks the kernel once more before each
 signal whether the shell is still such a child of its own, and sends none otherwise
 (`a_number_that_is_somebody_elses_by_now_is_never_signalled`).
+
+The group's id is the shell's pid from the spawn on, and nobody is asked for it. macOS'
+`getpgid` does not know a process that has ended, so until #5457 a session whose shell
+had left at once (`ssh node 'sleep 600 & exit'`) could be found in no group at all.
+Neither a stop nor a client that left ended what it had started, and its run waited for
+as long as that lived. Read on macOS 15 with the clients killed: on 0.4.268 the program
+ran on in 8 of 112 sessions, with #5457 in none of 96. Linux answers for such a process,
+and has never had the gap.
 
 #### A stop ends what the open sessions run (#5457)
 
@@ -939,6 +952,21 @@ flowchart TD
 | **A client that goes during the stop** | takes nothing of that second away. On any other day it ends the group at once |
 | **How the daemon knows its unit** | by its own cgroup, and by the pid that systemd started (`SYSTEMD_EXEC_PID`; before systemd 248, by its parent at the start). A daemon somebody started from a shell of the unit has the unit's cgroup and environment too, and the unit does not end with it, so it ends its sessions itself (`supervision::systemd_ends_the_rest`) |
 
+**Read before and after**, on GitHub's runners on 2026-12-30: macOS 15 under launchd
+(`launchctl bootout`, `kickstart -k`, `roomler restart`) and a Debian 12 container with
+nothing over the daemon (`SIGTERM`), with every shape open at the same time and the
+process list looked at every 0.1 s (on the Mac about every 0.3 s, at worst 1.3 s):
+
+| At a stop | 0.4.268 | With #5457 |
+|---|---|---|
+| the program of a one-shot and of a `-tt` script, what a one-shot had put in the background, a job that ignores the hang-up, a `nohup` job (Linux) | **run on** | end within 0.3 s |
+| a plain `&` job at a prompt | ends with its shell; once in ten reads on the Mac it ran on | ends within 0.3 s |
+| a one-shot that needs 0.5 s after `SIGTERM` | its shell is killed with the daemon, its work not put away | ends after 0.5 to 0.7 s, its work put away |
+| a one-shot deaf to `SIGTERM` and `SIGHUP` | **runs on** | killed after 1.0 to 1.2 s |
+| what an ended one-shot had left, and a program in a session of its own | stay | stay |
+| the daemon's own exit | after 0.2 to 0.8 s | after 0.3 to 1.0 s, with a deaf program 1.1 to 1.5 s |
+| the same with no session open | after 0.2 to 0.5 s | after 0.3 to 0.5 s |
+
 What it cannot reach is in the list below. The `ssh` client is not told why, as before: a
 stopping daemon sends no disconnect.
 
@@ -959,7 +987,7 @@ that nobody supervises, ends with it. What it was for is done all the same:
 | `roomlerd self-update` | Linux: the package is installed before it asks for the restart. A Mac: the root helper's own job, or with `sudo` the `installer` it starts. That one and the watcher that reports the outcome lead sessions of their own (`in_its_own_session`) |
 | `sudo roomlerd one-row`, `sudo roomlerd service install --as-service` and `service uninstall --as-service` on a Mac | a copy of the command in a session of its own. The first one waits for it and leaves with its exit code |
 | `sudo apt install ./<deb>` | nobody has to: no script of the package stops the daemon (`no_script_of_the_linux_package_stops_the_daemon`) |
-| `install.sh --uninstall` | ⚠️ **nobody.** The script stops the daemon first and removes the files after it, so it is cut in the middle, under systemd too: the service is off, and the files and the config with the device's credential stay. Read on Ubuntu 24.04 and 26.04 and macOS 15 and 26, with a stand-in for the daemon. Run it from a login that is not Roomler's |
+| `install.sh --uninstall` | a copy of the script, as root: under systemd in a unit of its own, elsewhere in a session of its own ([Uninstalling](installation.md#uninstall-every-platform)). Where it has no way out it refuses before it stops anything. An older copy of the script is cut in the middle: the service is off, and the config with the device's credential stays. The same script once more, from a login that is not Roomler's, finishes |
 
 **What a group cannot promise.**
 - A process that left the session's group is out of its reach: `setsid`, a
@@ -980,10 +1008,8 @@ that nobody supervises, ends with it. What it was for is done all the same:
   heard by the run and by its final wait there too (#4612, the kill switch in
   § [One-shot commands stream](#one-shot-commands-stream-fr-89)).
 
-**Not read on a device:** a program that ignores `SIGTERM` under systemd (its own rule
-gives such a program 90 s; one that needs 2 s has them in
-`a_program_keeps_the_time_systemd_gives_it`), a Mac with the per-user LaunchAgent alone, a Mac session with a person's
-account mode, and a lost network path outside the system unit.
+**Not read on a device:** a Mac with the per-user LaunchAgent alone, a Mac session with a
+person's account mode, and a lost network path outside the system unit.
 
 **Upgrading from inside a session, on Linux.** Read under the system unit, 0.4.261 to
 0.4.262:
