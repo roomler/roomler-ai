@@ -2113,6 +2113,7 @@ mod tests {
     use super::*;
     use crate::capture::{Damage, FrameData};
     use crate::encode::plan::StageFields;
+    use crate::encode::thread::stand_in::Counting;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
 
@@ -2126,8 +2127,10 @@ mod tests {
     struct Log {
         /// `force_idr` of each encode.
         encodes: Vec<bool>,
-        /// What each encode was told of its time (#5484).
+        /// What each encode was told of its time (#5484), and how much of its
+        /// frame changed.
         gates: Vec<Option<Gate>>,
+        changed: Vec<Option<u32>>,
         /// Plan rates the encoder ran at already.
         noted: Vec<u32>,
         applies: Vec<u32>,
@@ -2154,12 +2157,16 @@ mod tests {
 
         fn encode(
             &mut self,
-            _: &Frame,
+            frame: &Frame,
             force_idr: bool,
             gate: Option<Gate>,
         ) -> anyhow::Result<Vec<EncodedPacket>> {
-            self.log.lock().unwrap().encodes.push(force_idr);
-            self.log.lock().unwrap().gates.push(gate);
+            let changed = frame.damage.union_permille(frame.width, frame.height);
+            let mut log = self.log.lock().unwrap();
+            log.encodes.push(force_idr);
+            log.gates.push(gate);
+            log.changed.push(changed);
+            drop(log);
             let key = force_idr || self.fresh;
             self.fresh = false;
             Ok(vec![EncodedPacket {
@@ -2302,6 +2309,8 @@ mod tests {
         dims: Arc<AtomicU64>,
         takes: Arc<AtomicUsize>,
         holds: Arc<AtomicUsize>,
+        /// What its next frames say changed; none, and they do not say.
+        changed: Arc<Mutex<Option<crate::capture::DirtyRect>>>,
     }
 
     fn frame_of(w: u32, h: u32) -> Frame {
@@ -2324,7 +2333,11 @@ mod tests {
             let d = self.dims.load(Ordering::Relaxed);
             let w = u32::try_from(d >> 32).unwrap();
             let h = u32::try_from(d & 0xffff_ffff).unwrap();
-            Taken::Frame(frame_of(w, h), Some(Instant::now()), Vec::new())
+            let mut frame = frame_of(w, h);
+            if let Some(rect) = *self.changed.lock().unwrap() {
+                frame.damage = Damage::Tracked(vec![rect]);
+            }
+            Taken::Frame(frame, Some(Instant::now()), Vec::new())
         }
         fn set_output_cap(&mut self, _: Option<(u32, u32)>) {}
         fn waiting(&self) -> bool {
@@ -2634,6 +2647,48 @@ mod tests {
         r.stage.p.frame_share = false;
         r.pass();
         assert_eq!(told(&r), None);
+    }
+
+    /// #5484 — and with its frame goes what the capture says changed of it.
+    #[test]
+    fn an_encode_is_told_what_changed_of_its_frame() {
+        let mut r = Rig::new(true);
+        r.open_at(2_000_000);
+        r.pass();
+        let (w, h) = (FHD.0, FHD.1 / 2);
+        let half = crate::capture::DirtyRect { x: 0, y: 0, w, h };
+        *r.source.changed.lock().unwrap() = Some(half);
+        r.pass();
+        let told = r.log.lock().unwrap().changed.clone();
+        assert_eq!(told[told.len() - 2..], [None, Some(500)]);
+    }
+
+    impl Rebuilds for Counting {
+        fn open_rebuilt((): ()) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn rebuilt_shape((): &()) -> ((u32, u32), u32) {
+            (FHD, 60)
+        }
+        fn window_stats((): &(), (): &()) -> BackendStats {
+            BackendStats::default()
+        }
+    }
+
+    /// #5484 — the stage's adapter hands its encoder both: the encode's time
+    /// and the target.
+    #[test]
+    fn the_adapter_hands_on_the_time_and_the_target() {
+        let mut ops = Ops::new(Counting::default(), FHD, 60);
+        let gate = Gate {
+            gated: Duration::from_millis(7),
+            interval: Duration::from_micros(16_667),
+        };
+        ops.encode(&frame_of(FHD.0, FHD.1), false, Some(gate))
+            .unwrap();
+        ops.note_target(1_800_000);
+        assert_eq!(ops.encoder.gates, [Some(gate)]);
+        assert_eq!(ops.encoder.targets, [1_800_000]);
     }
 
     /// #5484 — a plan rate the encoder runs at already makes no rate call, but

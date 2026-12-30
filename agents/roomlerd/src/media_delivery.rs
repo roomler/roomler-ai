@@ -3993,6 +3993,8 @@ mod tests {
     #[test]
     fn the_ffmpeg_pump_hands_the_encode_its_time() {
         const PEER_RS: &str = include_str!("peer.rs");
+        const RESAMPLED: &str = "let frame =
+            crate::encode::resample::apply_target_resolution(&mut resampler, frame, frame_target);";
         let src = PEER_RS.replace("\r\n", "\n");
         let rest = &src[src
             .find("async fn media_pump_ffmpeg_dc(")
@@ -4015,6 +4017,17 @@ mod tests {
                 "frame_share: media_paths.is_new(crate::media_paths::MediaPath::FrameShare)",
                 1,
             ),
+            // The frame encoded is the one captured, or its resample, and says
+            // what changed of it as the capture said it.
+            ("let frame: ", 1),
+            (
+                "let frame: std::sync::Arc<crate::capture::Frame> = match next {",
+                1,
+            ),
+            ("let frame =", 1),
+            (RESAMPLED, 1),
+            ("Damage::Unknown", 0),
+            (".damage =", 0),
         ] {
             assert_eq!(pump.matches(call).count(), n, "{call}");
         }
@@ -4072,6 +4085,26 @@ mod tests {
             None,
             "the VP9-444 pump's"
         );
+    }
+
+    /// #5484 — the pass the gate lets through ends at the pump's own step what
+    /// the gate held: without that no hold is ever counted.
+    #[tokio::test]
+    async fn the_pumps_step_ends_what_the_gate_held() {
+        let pc = crate::test_net::api()
+            .new_peer_connection(Default::default())
+            .await
+            .expect("a peer connection");
+        let flags = crate::encode::governor::GovernorFlags::default();
+        let mut governor = RateGovernor::new(30, 2, flags, 8_000_000, None, Instant::now());
+        let paths = crate::media_paths::resolve(&Default::default(), &Default::default());
+        let mut s = DeliverySampler::new(false).sharing(&paths);
+        s.note_gate(true, false);
+        std::thread::sleep(Duration::from_millis(20));
+        s.on_frame::<crate::encode::thread::stand_in::Counting>(&pc, &mut governor, None);
+        let held = s.share(60).expect("on by default").gated;
+        assert!(held >= Duration::from_millis(20), "{held:?}");
+        pc.close().await.expect("closes");
     }
 
     /// FR-148 D51 B4g — the VP9-444 pump times its capacity gate and hands

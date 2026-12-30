@@ -136,6 +136,173 @@ enum Changed {
     Page,
 }
 
+/// A codec context nobody opened: what an encoder's fields are written into,
+/// without a driver.
+fn unopened() -> Opened {
+    let context = codec::Context::new().encoder().video().expect("a context");
+    Opened {
+        encoder: codec::encoder::video::Encoder(context),
+        hw: None,
+        #[cfg(all(
+            target_os = "windows",
+            any(feature = "mf-encoder", feature = "wgc-capture")
+        ))]
+        gpu: None,
+        #[cfg(all(target_os = "macos", feature = "scrap-capture"))]
+        vt: None,
+        input: super::super::gpu_hint::InputForm::cpu("no driver"),
+    }
+}
+
+/// An AV1 encoder of NVENC's at 60 frames a second, on the 2.0 rung, over a
+/// context nobody opened. It has taken a frame, so the next is no first one.
+fn without_a_driver() -> FfmpegEncoder {
+    let opened = unopened();
+    let rung = 2_000_000;
+    FfmpegEncoder {
+        encoder_name: "av1_nvenc",
+        width: 64,
+        height: 64,
+        encoder: opened.encoder,
+        frame_count: 1,
+        spent: false,
+        force_keyframe: false,
+        plane_y: Vec::new(),
+        plane_u: Vec::new(),
+        plane_v: Vec::new(),
+        chroma444: false,
+        packed444: false,
+        frame_pool: Vec::new(),
+        hw: opened.hw,
+        #[cfg(all(
+            target_os = "windows",
+            any(feature = "mf-encoder", feature = "wgc-capture")
+        ))]
+        gpu: opened.gpu,
+        #[cfg(all(
+            target_os = "windows",
+            any(feature = "mf-encoder", feature = "wgc-capture")
+        ))]
+        refused_device: None,
+        #[cfg(all(target_os = "macos", feature = "scrap-capture"))]
+        vt: opened.vt,
+        input: opened.input,
+        fps: 60,
+        cq: 23,
+        maxrate_bps: rung,
+        rate_mode: RateReconfig::InPlaceVbr,
+        hrd_pct: 100,
+        inplace_rate: false,
+        given: Given::at(rung, RateReconfig::InPlaceVbr),
+        constrained: false,
+        high_refresh: false,
+        rate_moves: 0,
+        rebuilds: 0,
+        swaps: 0,
+        idr_count: 0,
+        stage: StageTimes::for_new_encoder(),
+        gop_override: None,
+        counter_pts: false,
+    }
+}
+
+/// What a pump tells the encoder through its handle reaches the encoder's own
+/// fields: the target, the time held, what changed, a key frame, a rate move
+/// and a replacement. On no driver, so CI runs it; each frame is refused for
+/// its size, after its rate is written.
+#[test]
+fn what_a_pump_tells_reaches_the_encoders_fields() {
+    use crate::encode::thread::EncoderOps;
+    const GAP: u64 = 34_000;
+    let written = |e: &mut FfmpegEncoder| {
+        // SAFETY: the context is the encoder's, and this test's alone.
+        unsafe {
+            let context = e.encoder.as_mut_ptr();
+            ((*context).rc_max_rate, (*context).rc_buffer_size)
+        }
+    };
+    let mut t = 0;
+    // One more frame, of a movement whose last was short: `changed` of its ten
+    // rows changed, and the gate held it for `held` ms of its gap.
+    let mut frame = |e: &mut FfmpegEncoder, changed: u32, held: u64| {
+        t += GAP;
+        let frame = Frame {
+            width: 10,
+            height: 10,
+            stride: 40,
+            pixel_format: PixelFormat::Bgra,
+            data: Vec::new().into(),
+            monotonic_us: t,
+            monitor: 0,
+            damage: crate::capture::Damage::Tracked(vec![DirtyRect {
+                x: 0,
+                y: 0,
+                w: 10,
+                h: changed,
+            }]),
+            source: None,
+        };
+        let gate = Gate {
+            gated: Duration::from_millis(held),
+            interval: Duration::from_micros(16_667),
+        };
+        assert!(EncoderOps::encode_charged(e, &frame, Some(gate)).is_err());
+        e.given.share.spent(1_000, true);
+        written(e)
+    };
+    let e = &mut without_a_driver();
+    // On the rung already: only the target is heard.
+    EncoderOps::set_bitrate(e, TARGET);
+    for _ in 0..7 {
+        frame(e, 4, 0);
+    }
+    // 34 ms of 2.5 Mbit/s in a sixtieth of a second, whole halves of the rung.
+    let lifted = (5_000_000, 200_000);
+    assert_eq!(frame(e, 4, 0), lifted, "the target `set_bitrate` heard");
+    let rung = (2_000_000, 2_000_000);
+    assert_eq!(frame(e, 4, 30), rung, "held for 30 of its 34 ms");
+    assert_eq!(frame(e, 4, 0), lifted);
+    assert_eq!(frame(e, 10, 0), (2_000_000, 16_000), "all of it changed");
+    assert_eq!(frame(e, 4, 0), lifted);
+    EncoderOps::request_keyframe(e);
+    assert_eq!(frame(e, 4, 0), rung, "a key frame asked for");
+    e.force_keyframe = false;
+    assert_eq!(frame(e, 4, 0), lifted);
+    e.frame_count = 0;
+    assert_eq!(frame(e, 4, 0), rung, "an encoder's first frame");
+    e.frame_count = 1;
+    EncoderOps::note_target(e, 1_600_000);
+    assert_eq!(frame(e, 4, 0), (3_000_000, 200_000), "a target noted");
+
+    // A rate move and a replacement write the fields themselves: what is
+    // compared with next is theirs.
+    let given = |e: &FfmpegEncoder| (e.given.bps, e.given.reservoir);
+    EncoderOps::set_bitrate(e, 4_500_000);
+    assert_eq!(written(e), (4_500_000, 4_500_000));
+    assert_eq!(given(e), (4_500_000, None), "a rate move");
+    assert_eq!(frame(e, 4, 0), (9_000_000, 450_000));
+    let new = unopened();
+    let rebuilt = RebuiltEncoder {
+        spec: EncoderOps::rebuild_spec_at(e, 64, 64, 60, 3_000_000).expect("a spec"),
+        inner: new.encoder,
+        hw: new.hw,
+        #[cfg(all(
+            target_os = "windows",
+            any(feature = "mf-encoder", feature = "wgc-capture")
+        ))]
+        gpu: new.gpu,
+        #[cfg(all(target_os = "macos", feature = "scrap-capture"))]
+        vt: new.vt,
+        input: new.input,
+    };
+    assert!(EncoderOps::adopt_rebuilt(e, rebuilt));
+    assert_eq!(given(e), (e.maxrate_bps, None), "a replacement");
+    (e.frame_count, e.force_keyframe) = (1, false);
+    assert_ne!(frame(e, 4, 0).0, 0, "written into the replacement");
+    e.adopt_opened(unopened());
+    assert_eq!(given(e), (e.maxrate_bps, None), "a reopened one");
+}
+
 /// `name` as a session at 60 frames a second opens it, at `target`. `None`:
 /// this host has no such encoder.
 fn open(name: &str, target: u32) -> Option<FfmpegEncoder> {

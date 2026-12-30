@@ -678,6 +678,9 @@ pub(crate) mod stand_in {
     pub(crate) struct Counting {
         /// Frames taken since the open or the last adoption.
         pub(crate) frames: u64,
+        /// The time each encode came with, and the targets it heard (#5484).
+        pub(crate) gates: Vec<Option<super::Gate>>,
+        pub(crate) targets: Vec<u32>,
     }
 
     impl EncoderOps for Counting {
@@ -698,6 +701,17 @@ pub(crate) mod stand_in {
                 qp: None,
                 discardable: false,
             }])
+        }
+        fn encode_charged(
+            &mut self,
+            frame: &Frame,
+            gate: Option<super::Gate>,
+        ) -> anyhow::Result<Vec<EncodedPacket>> {
+            self.gates.push(gate);
+            self.encode_sync(frame)
+        }
+        fn note_target(&mut self, bps: u32) {
+            self.targets.push(bps);
         }
         fn set_bitrate(&mut self, _bps: u32) {}
         fn request_keyframe(&mut self) {}
@@ -762,6 +776,9 @@ mod tests {
         })
     }
 
+    /// Of an encode: its time, and how much of its frame changed (#5484).
+    type Told = (Option<Gate>, Option<u32>);
+
     /// Records every call in order, on whatever thread it ran.
     struct Fake {
         log: Arc<Mutex<Vec<String>>>,
@@ -773,6 +790,7 @@ mod tests {
         frames: u64,
         /// A rate move rebuilds it, as a rebuild-bound backend's does.
         rebuild_on_rate: bool,
+        told: Arc<Mutex<Vec<Told>>>,
     }
 
     impl Drop for Fake {
@@ -807,6 +825,15 @@ mod tests {
                 qp: None,
                 discardable: false,
             }])
+        }
+        fn encode_charged(
+            &mut self,
+            frame: &Frame,
+            gate: Option<Gate>,
+        ) -> Result<Vec<crate::encode::EncodedPacket>> {
+            let changed = frame.damage.union_permille(frame.width, frame.height);
+            self.told.lock().unwrap().push((gate, changed));
+            self.encode_sync(frame)
         }
         fn set_bitrate(&mut self, bps: u32) {
             self.maxrate = bps;
@@ -858,7 +885,49 @@ mod tests {
             panic_on_encode: false,
             frames: 0,
             rebuild_on_rate: false,
+            told: Arc::default(),
         }
+    }
+
+    /// #5484 — what a pump hands an encode reaches the encoder, inline and on
+    /// its thread: the time, and what the capture says changed of the frame.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn an_encode_takes_its_time_and_its_damage_to_the_encoder() {
+        let gate = Gate {
+            gated: Duration::from_millis(7),
+            interval: Duration::from_micros(16_667),
+        };
+        let mut half = Arc::unwrap_or_clone(frame(3));
+        half.damage = Damage::Tracked(vec![crate::capture::DirtyRect {
+            x: 0,
+            y: 0,
+            w: 2,
+            h: 1,
+        }]);
+        let half = Arc::new(half);
+        for threaded in [false, true] {
+            let fake = fake(&Arc::default(), &Arc::default());
+            let told = fake.told.clone();
+            let mut enc = if threaded {
+                EncoderHandle::Threaded(EncoderThread::spawn(fake, "told").ok().expect("spawn"))
+            } else {
+                EncoderHandle::Inline(fake)
+            };
+            enc.encode_charged(&half, Some(gate)).await.unwrap();
+            enc.encode(&frame(4)).await.unwrap();
+            assert_eq!(
+                *told.lock().unwrap(),
+                [(Some(gate), Some(500)), (None, None)],
+                "threaded: {threaded}"
+            );
+        }
+        // An encoder whose inline encode is a plain call, as libvpx's is.
+        let mut enc = EncoderHandle::Inline(super::stand_in::Counting::default());
+        enc.encode_charged(&half, Some(gate)).await.unwrap();
+        let EncoderHandle::Inline(plain) = enc else {
+            unreachable!("it was made inline");
+        };
+        assert_eq!(plain.gates, [Some(gate)]);
     }
 
     #[tokio::test]

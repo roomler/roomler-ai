@@ -4594,7 +4594,14 @@ mod tests {
         use crate::encode::thread::stand_in::Counting;
         let start = Instant::now();
         let fresh = EncoderHandle::new(Counting::default(), false, "gate");
-        let used = EncoderHandle::new(Counting { frames: 1 }, false, "gate");
+        let used = EncoderHandle::new(
+            Counting {
+                frames: 1,
+                ..Default::default()
+            },
+            false,
+            "gate",
+        );
         let none: Option<&EncoderHandle<Counting>> = None;
         let mut fresh_counter = at_divisor_3(start);
         let a_fresh_counter: Vec<bool> = (0..3)
@@ -4646,7 +4653,10 @@ mod tests {
         use crate::encode::thread::stand_in::{Counting, frame};
         for threaded in [false, true] {
             let mut g = at_divisor_3(Instant::now());
-            let long_open = Counting { frames: 90 };
+            let long_open = Counting {
+                frames: 90,
+                ..Default::default()
+            };
             let mut encoder = Some(EncoderHandle::new(long_open, threaded, "done"));
             let (mut encoded, mut keys) = (Vec::new(), Vec::new());
             for pass in 0..12 {
