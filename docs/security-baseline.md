@@ -352,10 +352,10 @@ admitted ends with it, on every pod.** The spec is
 
 | Gate | The rule | Where |
 |---|---|---|
-| a remote-control request, and a resume (the device's claim, the viewer's rejoin) | the owner is admitted only while a member of the device's org; an owner who is not one is answered as any non-member is | `owner_admitted`, `crates/modules/remote/src/access.rs:67`; the request, `crates/modules/remote/src/controller.rs:924`; the resume, `:1247` |
+| a remote-control request, and a resume (the device's claim, the viewer's rejoin) | the owner is admitted only while a member of the device's org; an owner who is not one is answered as any non-member is | `owner_admitted`, `crates/modules/remote/src/access.rs:67`; the request, `crates/modules/remote/src/controller.rs:927`; the resume, `:1250` |
 | the owner's consent (`email`, `push`, the email of `prompt_then_email`) | the owner is asked only while a member; otherwise the device's on-host prompt asks. Nothing is sent to an owner who is not a member, and their link answers 404 whatever its state and decides nothing | `consent_route`, `crates/modules/remote/src/access.rs:79`; `crates/modules/fleet/src/consent_consumer.rs:127`; `crates/modules/fleet/src/consent.rs:52` |
 | a tunnel grant that names a person (`UserId`) | the originator's owner matches only while a member of the org whose policies decide, read on each forward | `forward_subject`, `crates/modules/network/src/tunnel.rs:1591` |
-| an overlay rule that names a person (`UserId`) | a node matches through its owner only while the owner is a member of the compile's org | `counted`, `crates/modules/network/src/overlay.rs:3912` |
+| an overlay rule that names a person (`UserId`) | a node matches through its owner only while the owner is a member of the compile's org | `counted`, `crates/modules/network/src/overlay.rs:4094` |
 | a tunnel client, on every path that asks | admitted only while its owner is a member of its org, read at each call | `tunnel_admission::admission`, `crates/modules/network/src/tunnel_admission.rs:91` ([below](#a-tunnel-client-ends-with-its-owners-membership)) |
 
 - **Read where it decides, with no switch.** Each gate reads the membership at its
@@ -409,10 +409,10 @@ admitted ends with it, on every pod.** The spec is
   call, an SSH grant or a forward's flow as it is until the next pass; a request whose
   membership or role read fails is refused as one whose access could not be checked,
   never as a person without the right (`member_bits`,
-  `crates/modules/remote/src/controller.rs:1370`); a
+  `crates/modules/remote/src/controller.rs:1373`); a
   tunnel client's is answered as a row read that fails. A session
   request is refused when its device's row is gone or cannot be read (`device_read`,
-  `crates/modules/remote/src/controller.rs:1350`). An owner's consent keeps the device's
+  `crates/modules/remote/src/controller.rs:1353`). An owner's consent keeps the device's
   mode when the owner's membership could not be read (`consent_route`,
   `crates/modules/remote/src/access.rs:79`).
 - **The lines.** Every refusal and every end writes one INFO line, `rc access refused`
@@ -420,9 +420,9 @@ admitted ends with it, on every pod.** The spec is
   `exec_request`; an SSH grant's: `ssh_grant`; a forward's flow: `session`, `flow`,
   `proto` and `dst`), `cause` (`member_removed`, `right_removed` or `recheck`) and
   `why`.
-- **Kill switches:** `rc.access_ends` (`crates/config/src/settings.rs:1262`, default
+- **Kill switches:** `rc.access_ends` (`crates/config/src/settings.rs:1289`, default
   `true`) turns off the ends of sessions at a change and the re-check, and
-  `rc.device_access_ends` (`:1291`, default `true`) those of Fleet RPC calls, roomler
+  `rc.device_access_ends` (`:1318`, default `true`) those of Fleet RPC calls, roomler
   SSH sessions and tunnel forwards' flows; neither turns off a gate's rule.
 - **The devices a removed person owns stay in the org**, their rows unchanged
   (FR-163 D3): removing one stays a device manager's decision.

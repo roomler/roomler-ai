@@ -205,7 +205,7 @@ its roles. `authorize` and the decision share the two rules, `the_right`
 Gate 1, the device's mode and shells, the device a command came from and
 `exec_require_system` are not decided again. Each parked call holds the device's
 org and the person who asked (`ExecCall`,
-[`hub.rs:4048`](../crates/modules/fleet/src/hub.rs#L4048)), so the pod that
+[`hub.rs:4157`](../crates/modules/fleet/src/hub.rs#L4157)), so the pod that
 holds it lists its calls without a read (`exec_holders`,
 [`hub/access.rs:111`](../crates/modules/fleet/src/hub/access.rs#L111)).
 
@@ -219,11 +219,11 @@ A pass reads the person's membership and roles and the device's row from the
 database (`decision_for`, [`access.rs:313`](../crates/modules/fleet/src/access.rs#L313)),
 each on the primary, whatever the connection string prefers
 (`get_member_permissions_on_the_primary`,
-[`tenant.rs:808`](../crates/services/src/dao/tenant.rs#L808);
+[`tenant.rs:928`](../crates/services/src/dao/tenant.rs#L928);
 `member_live_role_ids_on_the_primary`,
-[`:879`](../crates/services/src/dao/tenant.rs#L879);
+[`:999`](../crates/services/src/dao/tenant.rs#L999);
 `find_live_in_tenant_on_the_primary`,
-[`agent.rs:562`](../crates/services/src/dao/agent.rs#L562)). A unit cell for
+[`agent.rs:565`](../crates/services/src/dao/agent.rs#L565)). A unit cell for
 each read shows it does not go by a preference the connection string names
 (`dao::tenant::tests::an_access_pass_reads_a_members_permissions_on_the_primary`,
 `an_access_pass_reads_a_members_roles_on_the_primary`,
@@ -268,10 +268,10 @@ An end (`end_call`, [`access.rs:356`](../crates/modules/fleet/src/access.rs#L356
    connection on the pod that holds the call, as the caller's own cancel route
    sends it. A device that is away at that moment, or connected to another pod,
    runs the command to its own limit (at most 5 min, `exec_limits::MAX_TIMEOUT_MS`,
-   [`models.rs:1956`](../crates/remote_control/src/models.rs#L1956)), and its
+   [`models.rs:2009`](../crates/remote_control/src/models.rs#L2009)), and its
    late result is dropped. The waiter is parked just before the call is sent
-   (`exec_on_agent`, [`hub.rs:3444-3453`](../crates/modules/fleet/src/hub.rs#L3444);
-   `start_exec`, [`hub.rs:3494-3501`](../crates/modules/fleet/src/hub.rs#L3494)),
+   (`exec_on_agent`, [`hub.rs:3510-3519`](../crates/modules/fleet/src/hub.rs#L3510);
+   `start_exec`, [`hub.rs:3560-3567`](../crates/modules/fleet/src/hub.rs#L3560)),
    so an end that lands in that instant can send its cancel first. A worker that
    does not hold the request then runs the command to its own limit. On the
    SYSTEM service path the row's withdrawal comes first (item 2), so the claim
