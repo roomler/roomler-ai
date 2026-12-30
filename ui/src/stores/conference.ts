@@ -192,8 +192,8 @@ export const useConferenceStore = defineStore('conference', () => {
       }
     }
   }
-  /** #5280 — the leave (its `callEpoch`) a failed rejoin made and told the
-   *  person about: a join that it ends says nothing more. */
+  /** The leave (its `callEpoch`) that needs no word: the person's own, or one a
+   *  failed rejoin told them about (#5280). A join that it ends says nothing more. */
   let leaveSaid = -1
   /** The page's join that runs, by the room it is for: one at a time, the newest. */
   let pageJoin: { room: string } | null = null
@@ -944,10 +944,10 @@ export const useConferenceStore = defineStore('conference', () => {
     isScreenSharing.value = false
   }
 
-  /** Leave the call — on an explicit hangup or the session's end, NOT on unmount */
-  function leaveRoom() {
-    // #5041 — a rejoin in flight sees this and stops.
-    callEpoch += 1
+  /** Leave the call — on an explicit hangup (`by` the person) or the session's end, NOT on unmount */
+  function leaveRoom(by?: 'person') {
+    callEpoch += 1 // #5041 — a rejoin in flight sees this and stops.
+    if (by === 'person') leaveSaid = callEpoch
     rejoining = null // nor does the next call wait for it: a request of it can hang
     answered?.getTracks().forEach((t) => t.stop())
     dropMedia(true)
