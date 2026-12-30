@@ -2717,10 +2717,15 @@ rung of 3 Mbit/s, with a pane of text that scrolls
 |---|---|
 | `rc_max_rate` written before a frame | acts on that frame, up and down: ×3 and ×1 in turn give every second frame three shares. A key frame right after the return was 40 KB on HEVC against 34, and the same on AV1; still at ×3 it was 99, which is why a key frame is never given more |
 | the cost of a write | none that `submit_us` shows, at every frame |
-| `rc_buffer_size` under about a third of a second of the rate given | `cq` stops binding: the encoder spends all it is given, down to quantizer 0. So a short reservoir goes only with a frame that was short of bits |
-| `rc_buffer_size` of about two frames at the rate given, on a frame that is short | HEVC and H.264 leave their coarsest quantizer, under the rung too: at half the rung with 8 ms a movement on H.264 starts with 17 KB, at three rungs with 100 ms with 56. AV1 does not follow it: it gains from the rate, and from 50 ms up |
+| `rc_buffer_size` under about a third of a second of the rate given | `cq` stops binding: the encoder spends all it is given, down to quantizer 0. So with more than the rung it goes only to a frame that was short of bits. A frame after a sharp one has it with the rung at most, where it bounds the first large change |
+| `rc_buffer_size` of about two frames at the rate given, on a frame that is short | HEVC and H.264 leave their coarsest quantizer, under the rung too: at half the rung with 8 ms a movement on H.264 starts with 17 KB, at three rungs with 100 ms with 56. AV1 does not follow it: it gains from the rate, and from 50 ms up. H.264 follows nothing else: with the higher rate alone it stays at 49. That is how this driver takes a reservoir that changes; another one may differ |
 | `rc_buffer_size` of a second, with ×3 | a page turned in the middle of a scroll takes the reservoir: 69 KB on AV1 and 61 on HEVC, against 37 and 39 without the lift |
 | a hard picture | overshoots its share, today as well: AV1 has no quantizer above 255 to go to |
+
+⚠️ A rate the driver refuses is not seen. FFmpeg writes the new values into its own
+configuration before the call (`nvenc.c`, 9.0.1), so on a failure it logs, takes the frame, and
+does not try that value again. `given_bps` in the heartbeat is what was asked. No such failure
+was seen here.
 
 AMF opens again for a rate (41 to 55 ms and a key frame), so none of this is read on it.
 

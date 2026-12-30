@@ -9310,13 +9310,19 @@ encode, less what the frames before it cost beyond their own time.
 | Bound | Value | What it keeps |
 |---|---|---|
 | the time counted | the frame's own gap (`charge::charge`), never a mean | a jump from 20 to 60 frames is at 60's share on its first frame |
-| one frame | 50 ms of the target (`FRAME_MOST`) and 25 KB (`FRAME_ENOUGH`) | the time one frame is allowed on the path; and from 12 Mbit/s up nothing changes, since a sixtieth of that is 25 KB |
+| one frame | it is **given** at most 50 ms of the target (`FRAME_MOST`) and 25 KB (`FRAME_ENOUGH`) | the time one frame is allowed on the path; and from 12 Mbit/s up nothing changes, since a sixtieth of that is 25 KB |
 | the encoder | at most 3 times its rung, in halves (`STEPS`), and led there in steps over the movement's pictures (`Manner`, [below](#the-steps-of-a-movement-and-a-page)) | the first sharp picture has the whole pane to code: at three rungs at once it was a burst |
 | what came before | bytes beyond the target since, at most 250 ms of it (`BEHIND_MOST`) | a key frame, or an overshoot, is paid back first |
-| when | only after a frame that was short (`short`: its quantizer above 64 of 255 on AV1, 26 of 51 on HEVC and H.264, and a quarter of the encoder's share spent) | a sharp picture is given nothing more |
-| never | a key frame; the first picture of a movement, 250 ms or more after the last (`STILL`) | the two frames a viewer waits for are as large as before |
+| when | only after a frame that was short (`short`: its quantizer above 64 of 255 on AV1, 26 of 51 on HEVC and H.264, and a quarter of the encoder's share spent) | a frame after a sharp picture is given no higher rate; inside a slow movement it has the step's reservoir |
+| never | a key frame; the first picture of a movement, 250 ms or more after the last (`STILL`) | a key frame and the first picture of a movement are as large as before. The pictures after the first follow the steps |
 | time held | the gate's holds, the drain pause, the pump's wait at the channel's lock and the parks on the sink count for nothing (`GateClock`, as D51 B4g) | a hold buys no larger frame, and a path slower than the target keeps its frame rate |
-| the reservoir | the step's own, 8 to 100 ms, for a frame that comes slowly inside a movement; the usual second for every other | how large the first sharp picture is, and the first large change after a sharp one |
+| the reservoir | the step's own, 8 to 100 ms, for a frame that comes slowly inside a movement; a second of the rung for every other. An encoder opens with two seconds, and the first step leaves it at one for good, as every rate move does | how large the first sharp picture is, and the first large change after a sharp one |
+
+**Given, not spent.** The rule bounds what the encoder is told. What a frame costs is the
+encoder's: NVENC overshoots a hard picture, with and without the rule, so most scenes hold
+frames of more than 25 KB. The largest in the tables below is 79 KB, a page turned on AV1 at
+5 Mbit/s, where the same run had 95 without the rule. What a frame cost beyond its time is taken
+from the ones after it.
 
 ### The steps of a movement, and a page
 
@@ -9372,12 +9378,12 @@ falls takes the next frame with it, on the same rung too.
 | `av1_nvenc`, `hevc_nvenc`, `h264_nvenc` | in place, no key frame | yes |
 | the same under `ROOMLERD_ENCODER_NVENC_ASSUME_IDR=1` | taken to cost a key frame | no |
 | AMF, QSV, VAAPI, D3D12, Vulkan, VideoToolbox | opens again, with a key frame ([encoders.md](encoders.md#rate-control)) | no: they still spend by the frame rate they were opened at. Open |
-| libvpx VP9 | in place | its own, by the pts |
+| libvpx VP9 | in place | its own, by the pts. ⚠️ Open: where the in-flight budget acts, its pump charges a frame its gap less the time held, and does not count its wait at the channel's lock as held (`agents/roomlerd/src/peer.rs:5419`), as the FFmpeg pump now does: after a write that filled the path the next frame is worth that wait too |
 | the RTP track (Media Foundation, OpenH264) | — | not looked at |
 
 **Measured** on an RTX NVENC, 1920x1200, a pane of made-up text that scrolls, the target
 2.5 Mbit/s on the 2.0 rung, the path 1.15 of the target. The cells reckon the time, so a busy
-host changes no number (`agents/roomlerd/src/encode/ffmpeg/encoder/frame_share_cells.rs:376`).
+host changes no number (`agents/roomlerd/src/encode/ffmpeg/encoder/frame_share_cells.rs:543`).
 
 Moving text at an even 20 frames a second, 40 rows a frame, a pane of 900x600
 (quantizer: 0 to 255 on AV1, 0 to 51 on the others, lower is sharper):
@@ -9387,6 +9393,9 @@ Moving text at an even 20 frames a second, 40 rows a frame, a pane of 900x600
 | `av1_nvenc` | 168 → 52 | 21 → 26 % |
 | `hevc_nvenc` | 36 → 26 | 22 → 26 % |
 | `h264_nvenc` | 49 → 33 | 9 → 50 % |
+
+⚠️ #5484 asked that most of the target is spent. On AV1 and HEVC it is not, here: the text is
+sharp at a quarter of it, and the rule gives a sharp picture no more.
 
 The field's rhythm: 8.4 captured pictures a second and the last one again each 60 ms
 between them. **What a person sees move is the captured picture**, so the two are read apart:
@@ -9403,6 +9412,26 @@ between them. **What a person sees move is the captured picture**, so the two ar
 A pane of 1400x800 is past what 2.5 Mbit/s can carry on AV1 at this pace, with or without
 the rule: nearly every byte is spent and the captured pictures hardly gain.
 
+**The words a person can read.** The share of the page's words that the text recognition of
+Windows reads from the decoded pictures, at 2.5 Mbit/s: in the new picture itself, and in
+brackets just before the next one, where the frames fed again have made it better. Six pictures
+a cell, so about ±10 points. *Whole* is a pane of 1400x1120:
+
+| Scene | AV1, without → with | HEVC | H.264 |
+|---|---|---|---|
+| 900x600, even 20 a second | 75 → 95 % | 45 → 94 % | 1 → 60 % |
+| 1400x800, even 20 | 11 → 95 % | 19 → 90 % | 0 → 85 % |
+| whole, even 20 | 41 → 84 % | 8 → 90 % | 0 → 83 % |
+| 600x400, the field's rhythm | 20 → 43 % (31 → 75) | 30 → 60 % (35 → 77) | 0 → 31 % (0 → 34) |
+| 900x600, the field's rhythm | 5 → 15 % (5 → 45) | 13 → 42 % (15 → 65) | 0 → 25 % (0 → 30) |
+| whole, the field's rhythm | 2 → 4 % (2 → 7) | not read → 42 % (45) | 0 → 44 % (0 → 47) |
+
+So 60 to 95 % of the words are read while text scrolls evenly, where it was 0 to 45 % and, on AV1
+in the 900x600 pane, 75. In the field's rhythm HEVC is read in about half its words while it
+moves, H.264 in a quarter to a half; AV1 turns readable between two steps rather than in them,
+and in a large window not at all. Typing on H.264 is not helped: its pictures are too small to
+count as short.
+
 The jump, 20 frames a second to 60 and back, a pane of 1400x800. `queue` is what a frame
 meets on the path at the most:
 
@@ -9415,7 +9444,8 @@ meets on the path at the most:
 
 At 60 no frame is given more. The one row that costs is H.264's return to 20: it spent 11 % of
 the target before and spends 59 now, and a frame meets up to 30 ms of queue, about half the gap
-between two frames.
+between two frames. ⚠️ The cell is a weak guard there: at 20 frames a second it passes
+anything up to 100 ms.
 
 The first half second of a movement, in five scrolls (panes of 600x400, 900x600 and 1400x800,
 at 20 a second and in the field's rhythm). The longest frame on the path, and the most any of
@@ -9451,15 +9481,26 @@ and 112 ms at 2.5 Mbit/s, where the largest frame of the same run was 36.7 KB be
 lossy path a frame takes 24 to 32 ms longer on average; the longest one from 2 ms less to 43 ms
 more, and the longest gap between two frames from 35 ms less to 25 more.
 
+**The limits, and what a person sees of each:**
+
+| Where | Read | What a person sees |
+|---|---|---|
+| a page turned inside a pane that is less than six tenths of the screen, right after a scroll: it counts as a step of the scroll | the longest frame on the path at 2.5 Mbit/s: AV1 71 → 132 ms in 1400x800 and 44 → 113 in 900x600, H.264 47 → 76 and 24 → 64 | the new page stands there 60 to 70 ms later on AV1, 30 to 40 on H.264, once for each turn |
+| a capture that does not say what changed: every new picture counts as a page | words read in a whole-screen scroll at an even 20: AV1 about 50 %, where it is 84 with the rectangles and 41 without the rule; H.264 about 36, where it is 83 and 0 | on AV1 text that scrolls is hardly sharper than before, on H.264 a third of the words is readable. HEVC has no step for a page, so it loses nothing |
+| 15 % loss, 60 ms round trip | a frame 24 to 32 ms longer on average; the longest one from 2 ms less to 43 more; the longest gap between two frames from 35 ms less to 25 more | sharper text about 30 ms later; it stands still for about as long as before when packets are lost |
+| a path that drops what comes in one burst | a larger frame has more packets in its burst, so more of them are lost | without even sending (#5485) sharper text can cost short stalls |
+
 **The switch**: `frame_share` in `rc_media_legacy`, from the next session, on by default
 ([rc-media-pipeline.md](rc-media-pipeline.md#2-the-switches-rc_media_legacy-and-rc_media_canary)).
 
 | Test | What it holds |
 |---|---|
 | `encode::frame_share::tests` | each bound above, by the arithmetic |
-| `frame_share_cells` (`#[ignore]`: a hardware encoder) | the numbers above; a jump from 20 to 60 and back; not a byte changed at 60 and on a fast path; AMF and QSV left alone |
-| `the_ffmpeg_pump_hands_the_encode_its_time`, `a_share_carries_what_the_gate_held_since_the_last_encode` | the pump's wiring |
-| `an_encode_is_told_what_the_gate_and_the_drain_held`, `a_plan_rate_the_encoder_runs_at_is_noted_and_not_applied` | the encode stage's |
+| `frame_share_cells` (`#[ignore]`: a hardware encoder) | the numbers above; a jump from 20 to 60 and back; not a byte changed at 60 and on a fast path; AMF left alone. QSV was not on the host that ran them, so its cell skipped it |
+| `the_ffmpeg_pump_hands_the_encode_its_time`, `a_share_carries_what_the_gate_held_since_the_last_encode`, `the_pumps_step_ends_what_the_gate_held` | the pump's wiring |
+| `an_encode_is_told_what_the_gate_and_the_drain_held`, `an_encode_is_told_what_changed_of_its_frame`, `a_plan_rate_the_encoder_runs_at_is_noted_and_not_applied`, `the_adapter_hands_on_the_time_and_the_target` | the encode stage's |
+| `an_encode_takes_its_time_and_its_damage_to_the_encoder`, `a_resampled_frame_says_what_changed_as_before` | the way of both to the encoder: inline, on its thread, and through a resample |
+| `what_a_pump_tells_reaches_the_encoders_fields` | the encoder's: target, time held, what changed, key frame, rate move, replacement, read from a codec context with no driver, so CI runs it |
 
 ⚠️ **What a field session has to read**: `given_bps` against `maxrate_bps` in windows where
 `avg_qp` is high, and that `idr_count` does not climb with it, that `srtt` and the queue stay
