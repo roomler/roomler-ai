@@ -356,7 +356,7 @@ impl Cell {
 }
 
 /// What the issue is about: the program of an open command, one that command put in
-/// the background, and one behind another shell.
+/// the background, one behind another shell, and one whose shell left at once.
 #[test]
 fn a_stop_ends_what_an_open_command_runs() {
     let mut cell = cell("a_stop_ends_what_an_open_command_runs", |d| {
@@ -365,10 +365,11 @@ fn a_stop_ends_what_an_open_command_runs() {
         d.command(format!(
             "{back} > /dev/null 2>&1 & sh -c '{deep}; :' & {runs}"
         ));
-        assert!(d.has(&["runs", "back", "deep"], STARTS_WITHIN));
+        d.command(format!("{} & exit", d.program(PLAIN, "left")));
+        assert!(d.has(&["runs", "back", "deep", "left"], STARTS_WITHIN));
         d.stops();
     });
-    let procs = ["runs", "back", "deep"].map(|name| (name, cell.sees(name)));
+    let procs = ["runs", "back", "deep", "left"].map(|name| (name, cell.sees(name)));
     cell.stops();
     for (name, proc) in procs {
         assert!(proc.gone_within(GONE_WITHIN), "{name} runs on after a stop");

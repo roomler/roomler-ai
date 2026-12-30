@@ -4970,9 +4970,6 @@ mod session_job {
 
     use crate::session_stop::{self, Open};
 
-    /// Worded as Windows' `NO_JOB`, so a fleet log search finds both.
-    const NO_GROUP: &str = "ssh: the session's command does not lead its own process group — descendants may outlive it";
-
     /// How long the output may take to reach its end once the group is ended.
     /// What was in the group is gone within milliseconds of a SIGKILL. A
     /// process that left it (`setsid`) may hold the pipes for as long as it
@@ -4986,21 +4983,15 @@ mod session_job {
         open: Open,
     }
 
-    /// The group the command leads. `process_group(0)` made it at the spawn; a
-    /// command in any other group runs without the guarantee, as a Windows
-    /// command whose job could not be made does, and says so.
+    /// The group the command leads. `process_group(0)` made it at the spawn, or
+    /// the spawn failed. Its shell may have ended by now. Never `None`: that is
+    /// Windows' shape, where a job may not be made.
     pub(super) fn start(child: &tokio::process::Child) -> Result<Option<Group>, String> {
         let Some(pid) = child.id() else {
             return Err("the process is gone before it ran".to_string());
         };
-        let pid = pid as i32;
-        // SAFETY: `getpgid(2)` only reads, on our own child, not yet collected.
-        let pgid = unsafe { libc::getpgid(pid) };
-        // A group that is not the command's own is the daemon's, and nobody signals that.
-        let Some(open) = session_stop::open_group(pid) else {
-            warn!(pid, pgid, "{NO_GROUP}");
-            return Ok(None);
-        };
+        let pgid = pid as i32;
+        let open = session_stop::open_group(pgid);
         Ok(Some(Group { pgid, open }))
     }
 
@@ -5103,6 +5094,45 @@ mod session_job {
                 T::default()
             }
         }
+    }
+}
+
+/// #5457 — a session's group is its command's from the spawn on, whatever its shell has
+/// done since. On macOS too, where CI's lane takes these by their name (`session_stop`).
+#[cfg(all(test, unix))]
+mod session_stop_group_tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    use super::session_job;
+
+    /// `ssh node 'sleep 600 & exit'`, with a shell that has ended before the engine
+    /// writes its group down. A client that goes ends what it left, and a stop of the
+    /// daemon does: both go by this group. macOS' `getpgid` does not know such a shell.
+    #[tokio::test]
+    async fn the_group_of_a_shell_that_left_at_once_is_ended() {
+        let mut shell = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 60 & echo started"])
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(shell.stdout.take().unwrap());
+        let mut said = String::new();
+        out.read_line(&mut said).await.unwrap();
+        assert_eq!(said, "started\n");
+        let leader = shell.id().unwrap() as i32;
+        crate::session_stop::exited(leader).await.unwrap();
+
+        let job = session_job::start(&shell).unwrap();
+        session_job::end(job.as_ref());
+        // The program has the pipe alone by now, so this ends when it does.
+        tokio::time::timeout(Duration::from_secs(10), out.read_to_string(&mut said))
+            .await
+            .expect("what the shell left runs on")
+            .unwrap();
+        shell.wait().await.unwrap();
     }
 }
 

@@ -907,7 +907,9 @@ A shell at a terminal ends there too, because its terminal closes with the daemo
 The shell is not collected while its group may still be signalled: an unreaped
 zombie keeps its pid, and with it the group's id, reserved, so the `killpg` cannot
 land on a group the kernel has handed to someone else since. `virtual_desktop.rs`'s
-teardown keeps the same rule.
+teardown keeps the same rule. A stop of the daemon asks the kernel once more before each
+signal whether the shell is still such a child of its own, and sends none otherwise
+(`a_number_that_is_somebody_elses_by_now_is_never_signalled`).
 
 #### A stop ends what the open sessions run (#5457)
 
@@ -968,9 +970,6 @@ that nobody supervises, ends with it. What it was for is done all the same:
   reads that output after that, so the holder's next write to it fails (`SIGPIPE`),
   as when an OpenSSH session's reader goes. What the buffered path had collected by
   then is not sent.
-- A command found outside a group of its own runs without the guarantee, and the
-  daemon's log says `ssh: the session's command does not lead its own process group
-  — descendants may outlive it`.
 - A terminal is reached by its session id where its access ends and on a stop, so a job
   with a group of its own ends there; what called `setsid` does not.
 - A daemon that is not root cannot signal what became root by `sudo`; neither can a user's

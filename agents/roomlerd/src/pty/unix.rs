@@ -301,7 +301,7 @@ impl PtyProcess {
 
         debug!(%shell, pgid = child.id(), cols = size.cols, rows = size.rows, "ssh: pty session started");
         let leader = child.id().and_then(|pid| pid.try_into().ok());
-        let open = leader.and_then(session_stop::open_session);
+        let open = leader.map(session_stop::open_session);
         Ok(Self {
             master,
             child,

@@ -22,7 +22,7 @@
 //! process keeps its pid, and with it the id of its group and of its session, so no
 //! signal here reaches a group that the kernel gave to somebody else since. Every
 //! signal goes out under the register's lock, and [`Open::leave`] waits while a stop
-//! runs.
+//! runs. Each one asks the kernel first whether that still holds ([`Held::is_ours`]).
 //!
 //! What a Fleet RPC command runs is never in it: such a command may be what stops,
 //! updates or repairs this daemon, with nobody at the device
@@ -58,19 +58,22 @@ enum Held {
 }
 
 impl Held {
-    /// The group `leader` leads. `None` for any other: the daemon's own above all.
-    fn group(leader: pid_t) -> Option<Self> {
-        // SAFETY: both only read.
-        let (its, own) = unsafe { (libc::getpgid(leader), libc::getpgrp()) };
-        (leader > 1 && its == leader && its != own).then_some(Self::Group(leader))
+    /// The process that leads it.
+    fn leader(self) -> pid_t {
+        match self {
+            Self::Group(leader) => leader,
+            #[cfg(feature = "ssh-server")]
+            Self::Session(leader) => leader,
+        }
     }
 
-    /// The session `leader` leads. `None` for any other: the daemon's own above all.
-    #[cfg(feature = "ssh-server")]
-    fn session(leader: pid_t) -> Option<Self> {
-        // SAFETY: both only read.
-        let (its, own) = unsafe { (libc::getsid(leader), libc::getsid(0)) };
-        (leader > 1 && its == leader && its != own).then_some(Self::Session(leader))
+    /// Whether its leader is a child of ours that nobody has collected, ended or not. Its
+    /// pid is nobody else's for so long, nor is the id of its group or of its session.
+    ///
+    /// Any doubt is a no: nothing is signalled then, and [`runs`](Self::runs) reads as
+    /// nothing left, so no stop waits for what it may not end.
+    fn is_ours(self) -> bool {
+        self.leader() > 1 && is_uncollected(self.leader())
     }
 
     /// The polite signals. A command is told as systemd tells it. A terminal is hung up
@@ -85,7 +88,11 @@ impl Held {
         self.signal(libc::SIGCONT);
     }
 
+    /// To an id that is not ours any more it sends nothing.
     fn signal(self, signal: libc::c_int) {
+        if !self.is_ours() {
+            return;
+        }
         match self {
             Self::Group(leader) => {
                 // SAFETY: `killpg(2)` on a group whose leader is not collected.
@@ -108,7 +115,7 @@ impl Held {
             // SAFETY: it only reads.
             Self::Session(leader) => unsafe { libc::getsid(*pid) == leader },
         };
-        pids().into_iter().filter(of_it).any(runs)
+        self.is_ours() && pids().into_iter().filter(of_it).any(runs)
     }
 }
 
@@ -352,16 +359,21 @@ impl Drop for Open {
 }
 
 /// A command's process group enters the register, led by `leader`, a child of ours that
-/// is not collected. `None` when it leads none of its own: it is never signalled then.
-pub(crate) fn open_group(leader: pid_t) -> Option<Open> {
-    Held::group(leader).map(|held| STOP.open(held))
+/// is not collected and was started with `process_group(0)`.
+///
+/// Its id is its leader's pid since the start, which fails when the group cannot be made.
+/// So nobody is asked for it: macOS has no answer for a process that has ended, which the
+/// shell of `sleep 600 & exit` may have by now. The daemon's own group can never be meant:
+/// its id is taken, so it is no child's pid.
+pub(crate) fn open_group(leader: pid_t) -> Open {
+    STOP.open(Held::Group(leader))
 }
 
 /// A terminal's session enters the register, led by `leader`, a child of ours that is not
-/// collected. `None` when it leads none of its own: it is never signalled then.
+/// collected and called `setsid` before it ran: its id is known as a group's is.
 #[cfg(feature = "ssh-server")]
-pub(crate) fn open_session(leader: pid_t) -> Option<Open> {
-    Held::session(leader).map(|held| STOP.open(held))
+pub(crate) fn open_session(leader: pid_t) -> Open {
+    STOP.open(Held::Session(leader))
 }
 
 /// A deliberate end of the daemon has begun. Only the first call counts.
@@ -394,12 +406,24 @@ pub(crate) async fn exited(pid: pid_t) -> std::io::Result<()> {
         .map_err(std::io::Error::other)?
 }
 
+/// Blocks until `pid`, a child of ours, has exited, and leaves it to be collected.
 fn wait_exit(pid: pid_t) -> std::io::Result<()> {
+    wait_id(pid, 0)
+}
+
+/// Whether `pid` is a child of ours that nobody has collected. It does not wait.
+fn is_uncollected(pid: pid_t) -> bool {
+    wait_id(pid, libc::WNOHANG).is_ok()
+}
+
+/// `waitid(2)` for the exit of `pid`, which it never collects. An error says that `pid` is
+/// no child of ours, or has been collected.
+fn wait_id(pid: pid_t, flag: libc::c_int) -> std::io::Result<()> {
     loop {
         // SAFETY: `siginfo_t` is plain data that `waitid` fills in; all-zero is a valid
         // value for it.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let how = libc::WEXITED | libc::WNOWAIT;
+        let how = libc::WEXITED | libc::WNOWAIT | flag;
         // SAFETY: `waitid(2)` on our own child, with a live out-pointer.
         let rc = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, how) };
         if rc == 0 {
@@ -484,22 +508,118 @@ mod tests {
         Box::leak(Box::new(Stop::new()))
     }
 
-    /// The daemon is in its own group and session, and so are its helpers: none of them is
-    /// ever in the register, whatever a session's program reads as.
+    /// Both kinds of an entry, with `leader` for the id.
+    fn both(leader: pid_t) -> Vec<Held> {
+        vec![
+            Held::Group(leader),
+            #[cfg(feature = "ssh-server")]
+            Held::Session(leader),
+        ]
+    }
+
+    /// The daemon's own group and session are none of a session's, nor is an id that means
+    /// more than one group to `kill(2)`. A helper in the daemon's group leads none, so its
+    /// pid names no group.
     #[test]
-    fn the_daemons_own_group_never_enters() {
+    fn the_daemons_own_group_is_never_signalled() {
         // SAFETY: they only read.
         let (own, group) = unsafe { (libc::getpid(), libc::getpgrp()) };
-        let mut helper = Command::new("sleep").arg("300").spawn().unwrap();
-        for pid in [own, group, helper.id() as pid_t, 0, 1, -1] {
-            assert_eq!(Held::group(pid), None, "{pid}");
-            #[cfg(feature = "ssh-server")]
-            assert_eq!(Held::session(pid), None, "{pid}");
+        for held in [own, group, 0, 1, -1].into_iter().flat_map(both) {
+            assert!(!held.is_ours(), "{held:?}");
         }
+        let mut helper = Command::new("sleep").arg("300").spawn().unwrap();
+        Held::Group(helper.id() as pid_t).signal(libc::SIGKILL);
+        assert!(runs(helper.id() as pid_t), "a group nobody leads was ended");
         helper.kill().unwrap();
         helper.wait().unwrap();
-        let program = Deaf::starts();
-        assert_eq!(Held::group(program.pid()), Some(Held::Group(program.pid())));
+    }
+
+    /// A program that leads a group and a session of its own and is no child of ours. Its
+    /// parent, which is one, has been collected.
+    struct Stranger(pid_t);
+
+    impl Stranger {
+        fn starts() -> Self {
+            // macOS has no `setsid` command, and both systems have perl.
+            let script = r#"exit if fork; POSIX::setsid() > 0 or die; $| = 1; print "$$\n";
+                open STDOUT, ">", "/dev/null"; exec "sleep", "300""#;
+            let said = Command::new("perl")
+                .args(["-MPOSIX", "-e", script])
+                .stderr(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let pid = String::from_utf8(said.stdout).unwrap();
+            let it = Self(pid.trim().parse().unwrap());
+            // SAFETY: they only read.
+            let (session, group) = unsafe { (libc::getsid(it.0), libc::getpgid(it.0)) };
+            assert_eq!((session, group), (it.0, it.0));
+            it
+        }
+    }
+
+    impl Drop for Stranger {
+        fn drop(&mut self) {
+            // SAFETY: the first only reads. While it answers so, it is still that program.
+            unsafe {
+                if self.0 > 1 && libc::getsid(self.0) == self.0 {
+                    libc::kill(self.0, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    /// The kernel gives a number out again once its process is collected and its group is
+    /// empty. An entry that names somebody else's group or session by then ends nothing,
+    /// and holds no stop up.
+    #[test]
+    fn a_number_that_is_somebody_elses_by_now_is_never_signalled() {
+        let stranger = Stranger::starts();
+        for held in both(stranger.0) {
+            let stop = a_stop();
+            let open = stop.open(held);
+            let begun = Instant::now();
+            stop.begin();
+            let late = stop.open(held);
+            drop(open);
+            stop.finish();
+            assert!(begun.elapsed() < GRACE / 2, "{held:?} was waited for");
+            drop(late);
+            std::thread::sleep(LOOK_EVERY * 4);
+            assert!(runs(stranger.0), "{held:?}: a stop ended a stranger");
+        }
+    }
+
+    /// `ssh node 'sleep 600 & exit'`: the shell may have ended before the daemon has
+    /// written down whom it started. What it left is still the open session's.
+    #[tokio::test]
+    async fn a_shell_that_left_at_once_is_in_reach() {
+        let mut shell = Command::new("sh")
+            .args(["-c", "sleep 300 & echo $!"])
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        let mut out = std::io::BufReader::new(shell.stdout.take().unwrap());
+        std::io::BufRead::read_line(&mut out, &mut said).unwrap();
+        let (leader, left) = (shell.id() as pid_t, said.trim().parse().unwrap());
+        exited(leader).await.unwrap();
+        let held = Held::Group(leader);
+        assert!(
+            held.is_ours() && held.runs(),
+            "it has ended, and its group is ours"
+        );
+        let stop = a_stop();
+        let open = stop.open(held);
+        stop.begin();
+        stop.finish();
+        assert!(!runs(left), "what the shell left runs on after a stop");
+        open.leave().await;
+        shell.wait().unwrap();
+        assert!(
+            !held.is_ours(),
+            "collected, and nobody signals its number again"
+        );
     }
 
     /// One that ends while the stop runs stays in reach until that is over, so its leader
@@ -507,7 +627,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_leaves_once_the_stop_is_over() {
         let (stop, program) = (a_stop(), Deaf::starts());
-        let open = stop.open(Held::group(program.pid()).unwrap());
+        let open = stop.open(Held::Group(program.pid()));
         assert!(!stop.settled().await, "no stop runs");
         stop.begin();
         let left = tokio::time::timeout(GRACE / 4, open.leave()).await;
@@ -525,7 +645,7 @@ mod tests {
     #[test]
     fn a_session_that_is_dropped_during_the_stop_is_killed() {
         let (stop, mut program) = (a_stop(), Deaf::starts());
-        let open = stop.open(Held::group(program.pid()).unwrap());
+        let open = stop.open(Held::Group(program.pid()));
         stop.begin();
         drop(open);
         program.0.wait().unwrap();
@@ -544,7 +664,7 @@ mod tests {
         stop.finish();
         assert!(begun.elapsed() < GRACE / 2, "{:?}", begun.elapsed());
         let mut late = Deaf::starts();
-        let _open = stop.open(Held::group(late.pid()).unwrap());
+        let _open = stop.open(Held::Group(late.pid()));
         late.0.wait().unwrap();
     }
 
