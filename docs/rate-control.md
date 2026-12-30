@@ -42,7 +42,7 @@ four direct sessions on the MacBook:
   (which only runs on a direct path) read capacity claims nothing had gated.
   On a direct window the classifier does not run, so its state is `Unknown`
   with no predecessor, and only the agent's own stall and the opening apply
-  (`governor.rs:1658`).
+  (`governor.rs:1697`).
 - **`Reason::Opening`.** The opening keyframe meeting a transport that is
   still ramping blocked sends for 43–82 ms, and the drain rate folded as a
   capacity of 14–22 Mbps against a 104 Mbps ceiling, which held for its 60 s.
@@ -89,7 +89,7 @@ are read as before.
 
 ```mermaid
 flowchart TB
-    W["viewer window closes<br/>governor.rs:1554 — every window;<br/>the classifier on constrained ones only"] --> A{"a pump pass overran<br/>its stall budget?"}
+    W["viewer window closes<br/>governor.rs:1593 — every window;<br/>the classifier on constrained ones only"] --> A{"a pump pass overran<br/>its stall budget?"}
     A -- yes --> RA["Reason::AgentStalled"]
     A -- no --> O{"inside the transport's<br/>opening?"}
     O -- yes --> RO["Reason::Opening"]
@@ -138,7 +138,7 @@ no switch — it unit-tests on the default build and runs inside the B0 simulato
 
 ```mermaid
 flowchart TB
-    W["a constrained viewer window closes<br/>governor.rs:1584 — WindowSignals from the<br/>summed pass stats and the viewer's reports"] --> O{"the sender pushing back?<br/>inflight ≥ budget · a byte-gate skip ·<br/>a blocked send · a wait ≥ 100 ms"}
+    W["a constrained viewer window closes<br/>governor.rs:1623 — WindowSignals from the<br/>summed pass stats and the viewer's reports"] --> O{"the sender pushing back?<br/>inflight ≥ budget · a byte-gate skip ·<br/>a blocked send · a wait ≥ 100 ms"}
     O -- yes --> OP["Overproduced<br/>the sender is the limiter"]
     O -- no --> SP{"an age split<br/>this window?"}
     SP -- "no report, frames sent,<br/>and the viewer has reported before" --> GAP["TransitStalled (gap)<br/>pipe_gap_stalls += 1"]
@@ -157,16 +157,16 @@ flowchart TB
 | `TransitStalled` | the path is the limiter | the transit share sits `TRANSIT_SLACK_MS` (200 ms, `:63`) or more over its learned floor while the browser's share is under its own slack (both over: the larger excess names the limiter); **or a report gap** — no report this window, frames were sent, and the viewer has reported at least once this session (`:193`) | rejected (`Reason::TransitStalled`), and the window after it too (`StallShadow`); under V5 it is also the transport pushing back — the rate-limited ×0.85 fires only while `desired > 1.2 × measured_bps` |
 | `ViewerLate` | the browser is the limiter | the viewer share sits `VIEWER_SLACK_MS` (100 ms, `:65`) or more over its floor, or the viewer reports `struggling` (`rc:decodestat`) | evidence (an open decision in FR-79); the viewer-rate cap sheds frames, nothing cuts the bitrate |
 | `Clear` | none of the above | | evidence |
-| `Unknown` | nothing to classify | no split and no gap: a pre-M0 viewer, a report without an age, silence **before** the first report, or a window the sender was idle in — and every direct window, because the classifier runs on constrained windows only (`governor.rs:1619`) | evidence; the loops behave as they did before FR-71 |
+| `Unknown` | nothing to classify | no split and no gap: a pre-M0 viewer, a report without an age, silence **before** the first report, or a window the sender was idle in — and every direct window, because the classifier runs on constrained windows only (`governor.rs:1658`) | evidence; the loops behave as they did before FR-71 |
 
 Its inputs are `WindowSignals` (`pipe_state.rs:112`), assembled once at the
-window fold (`governor.rs:1607`):
+window fold (`governor.rs:1646`):
 
 | input | where it comes from | note |
 |---|---|---|
-| `split` — sender / transit / viewer ms | `split_age` over the window's average age, the viewer's arrival stamp and the window's average send wait (`governor.rs:1591`) | `None` = no split this window |
-| `reported` | any report this window — an age, a link report, or the raw count (`governor.rs:1609`) | the gap rule's subject |
-| `inflight_bytes`, `budget_bytes`, `gate_skips`, `send_wait_max_ms`, `frames_sent` | `WindowSenderStats` (`governor.rs:488`), handed over by the pump on every pass and **summed per window** since FR-119 P2b-8 (`absorb`, `:519`) | ⚠️ until P2b-8 (2026-10-23) the governor kept only the last pass, so `frames_sent` and `gate_skips` read 0–2 where a window held 30–120, and a gate skip outside the final pass never made the window `overproduced`; every test fed whole windows, so the tests describe the classifier the field runs from then on |
+| `split` — sender / transit / viewer ms | `split_age` over the window's average age, the viewer's arrival stamp and the window's average send wait (`governor.rs:1630`) | `None` = no split this window |
+| `reported` | any report this window — an age, a link report, or the raw count (`governor.rs:1648`) | the gap rule's subject |
+| `inflight_bytes`, `budget_bytes`, `gate_skips`, `send_wait_max_ms`, `frames_sent` | `WindowSenderStats` (`governor.rs:490`), handed over by the pump on every pass and **summed per window** since FR-119 P2b-8 (`absorb`, `:521`) | ⚠️ until P2b-8 (2026-10-23) the governor kept only the last pass, so `frames_sent` and `gate_skips` read 0–2 where a window held 30–120, and a gate skip outside the final pass never made the window `overproduced`; every test fed whole windows, so the tests describe the classifier the field runs from then on |
 | `blocked_sends` | the goodput sink's samples, drained at the fold | the same samples the fold then accepts or drops |
 | `struggling` | the viewer's decode-backlog bit | |
 
@@ -227,20 +227,20 @@ FR-79 V1 **deleted** both the day the gate was built on the verdict. A
 
 ### What each consumer does with the verdict
 
-All of it is in one function, `RateGovernor`'s window fold (`governor.rs:1577`
+All of it is in one function, `RateGovernor`'s window fold (`governor.rs:1616`
 onward). `valid` is the gate's `None`; `stall_is_ours` is V5's exception, below.
 
 | consumer | on a valid window | on a rejected window | site |
 |---|---|---|---|
-| goodput fold (`GoodputEstimator::observe_window`) | folds the window's blocked sends | samples **dropped**, not quarantined; the next valid window is measured on its own merits | `governor.rs:1748` |
-| FR-35 hard ×0.5 (a send blocked ≥ `HARD_STALL` = 1 s, `ceiling_learn.rs:71`) | `apply_hard_md` | nothing — only the window boundary knows whether the block was the pipe (12:15: 2.9 s and 7.4 s blocked sends inside stalled passes, on a path that carried 6.6 M twenty seconds later) | `governor.rs:1765` |
-| FR-63 opener ramp | doubles on a clean window, ends on congestion | neither — unless `stall_is_ours`, which ENDS it | `governor.rs:1771` |
-| FR-15 age loop | fires on a streak over the learned floor; always learns the floor | learns, does not fire, and the streak resets — unless `stall_is_ours`, which keeps both | `governor.rs:1816` |
-| FR-59 P3 arrival-rate clamp | armed by a growing queue the sender offered (V5b rule (b)), released by the viewer's report | **neither armed nor released** — whatever it held, it still holds (14:52: the report *for* the stall set 834,800 on a path that had just carried 7.45 M) | `governor.rs:1860` |
-| the rate-limited ×0.85 (`aimd.rs:366`, ≥ 500 ms apart, `aimd.rs:93`) | on `age_over` or `link_over` | on `stall_is_ours` | `governor.rs:1975` |
-| FR-70 P1 prior | re-anchors on a live measurement, decays on a clean window | does not move. V5b: a stall carries no number, so it no longer walks it either | `governor.rs:1998` |
-| the refutation (V5b rule q2) | a delivery that raised the floor takes out a reading it beats by 2× | nothing: a stall's shadow is its backlog draining | `governor.rs:1938` |
-| FR-79 V3b belief (shadow) | a delivery every window; a capacity when the fold accepted, or the viewer's queue grew | the delivery is still recorded; no capacity | `governor.rs:1685`, `:1751`, `:1892` |
+| goodput fold (`GoodputEstimator::observe_window`) | folds the window's blocked sends | samples **dropped**, not quarantined; the next valid window is measured on its own merits | `governor.rs:1787` |
+| FR-35 hard ×0.5 (a send blocked ≥ `HARD_STALL` = 1 s, `ceiling_learn.rs:71`) | `apply_hard_md` | nothing — only the window boundary knows whether the block was the pipe (12:15: 2.9 s and 7.4 s blocked sends inside stalled passes, on a path that carried 6.6 M twenty seconds later) | `governor.rs:1804` |
+| FR-63 opener ramp | doubles on a clean window, ends on congestion | neither — unless `stall_is_ours`, which ENDS it | `governor.rs:1810` |
+| FR-15 age loop | fires on a streak over the learned floor; always learns the floor | learns, does not fire, and the streak resets — unless `stall_is_ours`, which keeps both | `governor.rs:1855` |
+| FR-59 P3 arrival-rate clamp | armed by a growing queue the sender offered (V5b rule (b)), released by the viewer's report | **neither armed nor released** — whatever it held, it still holds (14:52: the report *for* the stall set 834,800 on a path that had just carried 7.45 M) | `governor.rs:1899` |
+| the rate-limited ×0.85 (`aimd.rs:369`, ≥ 500 ms apart, `aimd.rs:93`) | on `age_over` or `link_over` | on `stall_is_ours` | `governor.rs:2014` |
+| FR-70 P1 prior | re-anchors on a live measurement, decays on a clean window | does not move. V5b: a stall carries no number, so it no longer walks it either | `governor.rs:2037` |
+| the refutation (V5b rule q2) | a delivery that raised the floor takes out a reading it beats by 2× | nothing: a stall's shadow is its backlog draining | `governor.rs:1977` |
+| FR-79 V3b belief (shadow) | a delivery every window; a capacity when the fold accepted, or the viewer's queue grew | the delivery is still recorded; no capacity | `governor.rs:1724`, `:1790`, `:1931` |
 | pair-memory write-back (V2 + V4 + V5b) | a carried hold, else a reading, else the opener's measurement | nothing measured ⇒ nothing written | `media_pair_memory.rs:255` |
 
 ### V5 — a rejected window is not a measurement, but a stall is still push-back
@@ -263,9 +263,9 @@ downstream of the agent, it is the only push-back there is.
 | half | rule | anchor |
 |---|---|---|
 | which rejection also speaks about the rate | `Reason::is_congestion()` is true **only** for `TransitStalled`. `AgentStalled` would re-create the 12:15 defect, `StallShadow` double-counts one stall, `CarrierChanged` cuts for a path the session has left, `Opening` cuts for the opener draining into a transport still ramping | `evidence.rs:143` |
-| whose fault the stall is | `stall_is_ours` = congestion **and** `desired > measured_bps × 1.2`. Above the measured pipe the stall is the rate's doing; at or below it, the transport's (FR-71's finding 4: an 8 Mbps leg head-of-line-blocked for 4.9 s with 1485 bytes queued, where a cut costs quality for an event the sender did not cause); **with nothing measured there is no claim to contradict, so no cut** | `governor.rs:1731` |
-| what it reaches | only the rate-limited ×0.85, the ramp's end and the age streak. **Never `apply_hard_md`** — it has no spacing and would halve once per stalled window. Everything that sets a *number* still reads `valid` | `governor.rs:1771`, `:1816`, `:1975` |
-| which estimate | since V5b, `measured_bps` (`governor.rs:913`: blocked-send goodput, the viewer's arrival rate inside its 15 s TTL, the lower of the two) and never the prior; before it, `pipe_bps` (`:765`), and **never** `blocked_send_bps` (`:707`). `0.4.96` shipped on the wrong accessor: the agent's sends block only when the queue is LOCAL, and CORPLAP-3 read `goodput_bps=None` with `goodput_samples=(0, 5)` for a whole relay session — V5 inert on that host. Fixed in **V5a, `agent-v0.4.97`** | `governor.rs:1709`–`1635` |
+| whose fault the stall is | `stall_is_ours` = congestion **and** `desired > measured_bps × 1.2`. Above the measured pipe the stall is the rate's doing; at or below it, the transport's (FR-71's finding 4: an 8 Mbps leg head-of-line-blocked for 4.9 s with 1485 bytes queued, where a cut costs quality for an event the sender did not cause); **with nothing measured there is no claim to contradict, so no cut** | `governor.rs:1770` |
+| what it reaches | only the rate-limited ×0.85, the ramp's end and the age streak. **Never `apply_hard_md`** — it has no spacing and would halve once per stalled window. Everything that sets a *number* still reads `valid` | `governor.rs:1810`, `:1855`, `:2014` |
+| which estimate | since V5b, `measured_bps` (`governor.rs:930`: blocked-send goodput, the viewer's arrival rate inside its 15 s TTL, the lower of the two) and never the prior; before it, `pipe_bps` (`:768`), and **never** `blocked_send_bps` (`:710`). `0.4.96` shipped on the wrong accessor: the agent's sends block only when the queue is LOCAL, and CORPLAP-3 read `goodput_bps=None` with `goodput_samples=(0, 5)` for a whole relay session — V5 inert on that host. Fixed in **V5a, `agent-v0.4.97`** | `governor.rs:1748`–`1635` |
 
 ⚠️ The control that must stay green is
 `finding_4_keeps_the_rate_with_the_validity_gate`. Its field twin is every
@@ -291,7 +291,7 @@ floor. The weak point is the reading it converges to (the A/B below).
 transit stall on a session with no pipe estimate was held 433 times out of
 482 — but 49 clean stall episodes cut, every one on a session whose prior stood
 at 0.02–0.8 M: `stall_is_ours` compares against `pipe_bps`, whose last source
-is the prior's stand-in (`governor.rs:799`), and pushes that prior back without
+is the prior's stand-in (`governor.rs:802`), and pushes that prior back without
 a measurement on every window it fires on (`:1692`), so each cut lowers the
 number the next stall is judged against. One 25-minute HEVC session over DERP
 went 3.63 → 0.94 M on 24 gap windows with 0 B in flight. A second edge: the
@@ -311,7 +311,7 @@ second edge, the onset, stays FR-71's: there the sender really is offering.
 ⚠️ That prior's size did not come from the walk. The session's stand-in moved on
 the measured ×11/10 ladder (`prior.rs:80`, `:167`) above a base of at most 17,799
 bps, so a live reading anchored it, and the walk only moved it between rungs. A
-congested viewer report stores the arrival rate with no floor (`governor.rs:1893`),
+congested viewer report stores the arrival rate with no floor (`governor.rs:1932`),
 and the same window re-anchors the prior on it (`:2017`). V5b stops the cuts, but
 the anchor stays in `pipe_bps` until it climbs back or a delivery takes it out.
 
@@ -338,11 +338,11 @@ the chain they break to the unit, is in
 
 | rule | what it says | anchor |
 |---|---|---|
-| **q1** a stall needs a reading | `stall_is_ours` reads `measured_bps`: the goodput, or the viewer's arrival rate inside its TTL, the lower of the two, and never the stand-in. With neither there is no claim to contradict, so nothing cuts, and a stall no longer walks the prior | `governor.rs:1726`, `:913` |
-| **q2** a delivery can refute a reading | in a VALID constrained window whose delivery raised the demonstrated floor, every reading that delivery beats by `CONTRADICTION_FACTOR` (2×) stops counting: the goodput is forgotten, the arrival-rate clamp lifts, and with no reading left the prior re-anchors on the delivery | `governor.rs:988`, `:1938` |
-| **q3** a hold must be carried | a hold reaches `stable_bps` only if a valid window sent at least 70 % of it | `ceiling_learn.rs:147`, `governor.rs:2043` |
-| **(a)** the write-back records a reading or nothing | `session_evidence_bps`: a carried hold, else a live reading, else the last reading the session took. Never the stand-in. A session with none of them leaves the entry's value and age alone | `governor.rs:956` |
-| **(b)** a growing queue must be offered | a congested verdict counts only once two windows running each offered more than arrived: `sent > 1.1 × rx`, or the classifier called the window `Overproduced` | `governor.rs:1848`, `viewer_rate.rs:676` |
+| **q1** a stall needs a reading | `stall_is_ours` reads `measured_bps`: the goodput, or the viewer's arrival rate inside its TTL, the lower of the two, and never the stand-in. With neither there is no claim to contradict, so nothing cuts, and a stall no longer walks the prior | `governor.rs:1765`, `:930` |
+| **q2** a delivery can refute a reading | in a VALID constrained window whose delivery raised the demonstrated floor, every reading that delivery beats by `CONTRADICTION_FACTOR` (2×) stops counting: the goodput is forgotten, the arrival-rate clamp lifts, and with no reading left the prior re-anchors on the delivery | `governor.rs:1005`, `:1977` |
+| **q3** a hold must be carried | a hold reaches `stable_bps` only if a valid window sent at least 70 % of it | `ceiling_learn.rs:147`, `governor.rs:2082` |
+| **(a)** the write-back records a reading or nothing | `session_evidence_bps`: a carried hold, else a live reading, else the last reading the session took. Never the stand-in. A session with none of them leaves the entry's value and age alone | `governor.rs:973` |
+| **(b)** a growing queue must be offered | a congested verdict counts only once two windows running each offered more than arrived: `sent > 1.1 × rx`, or the classifier called the window `Overproduced` | `governor.rs:1887`, `viewer_rate.rs:676` |
 
 ```mermaid
 flowchart TB
@@ -409,16 +409,16 @@ the picture (FR-31) — within a session it may only ever **climb**.
 
 `encode::ceiling_learn::CeilingLearner` (`ceiling_learn.rs:96`) sits between the
 plan's nominal ceiling and the AIMD. `RateGovernor::effective_ceiling`
-(`governor.rs:816`) returns `plan.max(learned.min(hi))` on a constrained
+(`governor.rs:819`) returns `plan.max(learned.min(hi))` on a constrained
 session, so the learned ceiling only ever RAISES the plan's, never past `hi`
 (`relay_max_hi_bps` = 8 Mbps, `mod.rs:1018`). Once per viewer window the governor
-hands the learner that window's evidence (`governor.rs:2037` → `on_window`,
+hands the learner that window's evidence (`governor.rs:2076` → `on_window`,
 `ceiling_learn.rs:220`), and it steps the ceiling up only when **all five** gates
 pass:
 
 ```mermaid
 flowchart TB
-    WIN["viewer window (1 s)<br/>governor.rs:2009 → on_window"] --> G{"all five gates?"}
+    WIN["viewer window (1 s)<br/>governor.rs:2048 → on_window"] --> G{"all five gates?"}
     G --> P["PINNED — AIMD target ≥ 90 % of the ceiling<br/>(it wants more)"]
     G --> CAR["CARRIED — the window WROTE ≥ 70 % of the ceiling to the<br/>data channel (you cannot measure capacity you are not using)"]
     G --> CL["CLEAN — no decrease and no stall in the last 10 s"]
@@ -439,26 +439,26 @@ flowchart TB
 | age | `AGE_FLOOR_FACTOR_PCT` 200 — was 150, until the first field run's 66–80 ms over a 43 ms floor turned out to BE the evidence | `ceiling_learn.rs:69` |
 | spaced | `GROW_INTERVAL` 5 s | `ceiling_learn.rs:60` |
 | step | `max(ceiling / 16, 150 kbps)`, capped at `hi` | `ceiling_learn.rs:76`, `:267` |
-| hard stall | `HARD_STALL` 1 s ⇒ ×0.5, applied at the window boundary (FR-79: only there is it known the block was the pipe, not a pass the runtime stalled under) | `ceiling_learn.rs:71`, `governor.rs:1765` |
+| hard stall | `HARD_STALL` 1 s ⇒ ×0.5, applied at the window boundary (FR-79: only there is it known the block was the pipe, not a pass the runtime stalled under) | `ceiling_learn.rs:71`, `governor.rs:1804` |
 | contradiction | learned > 2 × a held measurement ⇒ abandon to the nominal, exactly once | `ceiling_learn.rs:202`, `:86` |
 
 Two things the gates measure that read differently from their names, both found
 in the 2026-10-27/28 field reads below:
 
 - **CARRIED counts bytes the send task WROTE to the data channel in the window**
-  (`governor.rs:1530`, the send task's running byte total over the elapsed
+  (`governor.rs:1569`, the send task's running byte total over the elapsed
   window), not bytes the pipe delivered, and `on_window` runs on **every**
-  constrained window — it does not read the FR-79 verdict (`governor.rs:2037`).
+  constrained window — it does not read the FR-79 verdict (`governor.rs:2076`).
   So an opening burst the socket absorbs is "carried": on 2026-10-28 07:57:43 the
   first step landed 0.36 s *before* the opener grace ended, inside a 697 KB
   opener that had blocked a send for 164 ms — the very `Opening` window V4
   refuses as write-back evidence. The exposure is one step (+1/16) per session,
   capped by `hi`; the later steps need windows that really carry.
 - **DECREASE means an AIMD decrease** — `AimdController::decreases` ticking
-  (`aimd.rs:452`, `:467`; read at `governor.rs:1398`). The FR-59 P3 viewer bound
-  (`governor.rs:1221`: the ceiling capped at 90 % of the viewer's reported arrival
+  (`aimd.rs:455`, `:470`; read at `governor.rs:1437`). The FR-59 P3 viewer bound
+  (`governor.rs:1260`: the ceiling capped at 90 % of the viewer's reported arrival
   rate while its queue grows) lowers the AIMD's ceiling through `set_ceiling`,
-  which clamps `desired` **without** counting a decrease (`aimd.rs:374`). The
+  which clamps `desired` **without** counting a decrease (`aimd.rs:377`). The
   learner neither follows that bound down nor restarts its 10 s clean window on
   it — by the P3 ordering's own argument ("a live report that the receiver is
   falling behind outranks" the learner), but a reader of the heartbeat sees
@@ -475,7 +475,7 @@ V5b's q3 a hold counts only if a valid window carried at least 70 % of it.
 Kill switches: `relay_ceiling_learn` (tribool, default on; off ⇒ `hi` = 0 ⇒ the
 plan ceiling verbatim and no memory) and `relay_max_hi_kbps`
 (`crates/agent-core/src/config_surface.rs:1178`, `:1290`; `mod.rs:1018`). Direct
-sessions never touch the learner (`governor.rs:816` gates on `constrained`).
+sessions never touch the learner (`governor.rs:819` gates on `constrained`).
 
 ⚠️ **Only the FFmpeg DC pump runs the learner.** `relay_max_hi_bps()` has one
 caller (`peer.rs:7019`, `media_pump_ffmpeg_dc`), the VP9-444 pump builds its
@@ -555,7 +555,7 @@ flowchart LR
 | the key | `remote_addr\|carrier` — `direct`, `tunnel`, `relay:<kind>/<transport>` from the LocalAPI peer record; a mid-churn carrier (`blocked` / `offline`) leaves the bare pre-FR-79 key. DERP-over-TLS and a UDP relay are different pipes on the same address, four times apart in capacity | `rate_memory.rs:42`, `:65`; `media_pair_memory.rs:186`, `:163` |
 | the provenance | FR-148 P1. Every entry written carries `"provenance": "measured"`. An entry with no provenance, which is every entry written before this release, or with a value this agent does not know, is **assumed**. An assumed entry seeds nothing, so the pair opens as one never seen: no slow-link profile and no opening below the floor. It is no base for `damp`, so the first measurement replaces it outright. The next write for any pair drops it, because the file is written whole and an assumed value is never stored (FR-148 §4.1). A session that measured nothing leaves it as it is, unread, until it ages out. At the open, a fresh assumed entry logs `FR-148 P1 rate memory: … read as assumed …` with `assumed_bps` and `age_s`. **Rollback:** an older agent ignores the field and reads every entry again. Its whole-file write drops the field, so after a re-upgrade those entries are assumed: one session of learning per pair and carrier | `rate_memory.rs:107`, `:164`, `:173`, `:192`; `media_pair_memory.rs:588` |
 | the opener | measured by the goodput estimator (bytes over blocked time) for a burst that queued; `None` for one the socket absorbed. The old `bytes × 8 / longest_single_wait × 75 %` recorded 6–8 M against a 1.8–3.4 M pipe | `peer.rs:10128` (`opener_measured_bps`) |
-| the evidence | `RateGovernor::session_evidence_bps`: first `stable_bps()`, the highest AIMD target that held 10 s with no decrease, when above the nominal and, since V5b, carried by a valid window; then a live reading; then the last reading the session took; else 0 = nothing. ⚠️ Before V5b the first was a hold of the *target*, not a measurement: an idle session held the opener's seed for its whole length and wrote 0.85 × the memory back as evidence, and the second was `pipe_bps`, whose last source is the prior's stand-in, so a prior that stood low was written back too (field rows below) | `media_pair_memory.rs:725`; `governor.rs:956` |
+| the evidence | `RateGovernor::session_evidence_bps`: first `stable_bps()`, the highest AIMD target that held 10 s with no decrease, when above the nominal and, since V5b, carried by a valid window; then a live reading; then the last reading the session took; else 0 = nothing. ⚠️ Before V5b the first was a hold of the *target*, not a measurement: an idle session held the opener's seed for its whole length and wrote 0.85 × the memory back as evidence, and the second was `pipe_bps`, whose last source is the prior's stand-in, so a prior that stood low was written back too (field rows below) | `media_pair_memory.rs:725`; `governor.rs:973` |
 | the write | `record_session(peer, evidence, now)`: `None` or 0 ⇒ **no write**; first evidence, or the first after an assumed entry ⇒ adopted outright; otherwise `damp` with the goodput estimator's own asymmetry (`ALPHA_DOWN` 0.50 / `ALPHA_UP` 0.10, `goodput.rs:94`, `:98`). The maximum rule, `had_decrease`, the unqueued ×1.5 step and its constants are gone | `rate_memory.rs:230`, `:79`; `media_pair_memory.rs:255` |
 | the file | `rate_memory.json` in the daemon's data dir (`appdirs::project_dirs().data_dir()` — on a Windows SYSTEM service `…\config\systemprofile\AppData\Roaming\roomler\roomler\data\`); whole-file atomic write; a missing or corrupt file is an empty memory; an entry older than 7 days, or an assumed one, never seeds and is pruned on the next write | `rate_memory.rs:269`, `:22` |
 | the log line | `FR-79 V4 rate memory: … peer=… evidence_bps=… kept_bps=…` at every session end that had a key. **`kept` lies between the old value and the evidence**, so `kept > evidence` on one line proves the entry moved DOWN — no old value needed | `media_pair_memory.rs:264` |
@@ -669,8 +669,8 @@ evidence the old `min(goodput, link_rx)` averaged together:
 
 | evidence | meaning | source | accessor |
 |---|---|---|---|
-| a **delivery** | *"the path carried at least X"* — a lower bound, available every window on every carrier | the viewer's arrival rate (`governor.rs:1626`) | `floor_bps` — a MAX for the session, lowered only by contrary evidence, never by time |
-| a **push-back** | *"the path refused above X"* — a limit | an accepted goodput fold (`governor.rs:1745`), or the arrival rate while the viewer's queue grows (`:1892`) | `capacity_bps` (`pipe.rs:745`), 60 s TTL |
+| a **delivery** | *"the path carried at least X"* — a lower bound, available every window on every carrier | the viewer's arrival rate (`governor.rs:1665`) | `floor_bps` — a MAX for the session, lowered only by contrary evidence, never by time |
+| a **push-back** | *"the path refused above X"* — a limit | an accepted goodput fold (`governor.rs:1784`), or the arrival rate while the viewer's queue grows (`:1931`) | `capacity_bps` (`pipe.rs:745`), 60 s TTL |
 | the anchor a ceiling may be built on | `max(capacity, floor)` — never `min` | — | `ceiling_anchor_bps` (`pipe.rs:771`) |
 
 ⚠️ **It is a shadow, with one exception.** The heartbeat prints `pipe_belief=(anchor,
@@ -802,9 +802,9 @@ desktop spends almost nothing and only motion approaches the bound.
 
 `policy::rate_plan` (`encode/policy.rs:237`) finishes the chain: × the dial
 (`dial_rate_factor_pct` — 70 / 85 / 100, clamped to [30, 100]) × the
-encode-pressure factor (`governor.encode_factor()`, `governor.rs:2260`),
+encode-pressure factor (`governor.encode_factor()`, `governor.rs:2299`),
 floored at `MIN_BITRATE_BPS` (1.5 M, `encode/mod.rs:317`). On a direct
-transport `effective_ceiling` is the plan's value unchanged (`governor.rs:816`
+transport `effective_ceiling` is the plan's value unchanged (`governor.rs:819`
 — the learner lifts it on constrained sessions only); the shared-pipeline split
 divides it by the follower count; and the result is both the AIMD's ceiling
 and the gate's reference rate (`last_ceiling_bps`, `peer.rs:7578`).
@@ -1112,7 +1112,7 @@ before its tick at the drain, and the build's rate then waits for that frame.
 The decode-pressure skip does not end it: since #4513 it passes the first
 frame of an encoder that has taken none since it was opened, adopted or
 rebuilt, as it passes a forced key frame (`RateGovernor::should_skip_frame`,
-`encode/governor.rs:2188`). A move the controller made since the rate was
+`encode/governor.rs:2227`). A move the controller made since the rate was
 decided, within the frame's ceiling, is a stale tick, for an inline open that
 consulted the controller as for a replacement, and every build replaces the
 record of the one before, a stale adoption too. The AC10 week read on
@@ -1288,7 +1288,7 @@ asks for too little.** Pinned at its floor, the shadow scores 100 %:
 | clause | why it cannot catch a shadow asking for too little |
 |---|---|
 | sessions | counts sessions, whatever the shadow asked for |
-| agreement | `shadow ≤ live`, and the floor is one the live AIMD holds too: both take the same `floor_bps` (`governor.rs:1372`, `:1389`), and on a constrained path the shadow's 200 k (`ratectl.rs:293-294`) is the live floor's default stop (`encode/mod.rs:435-440`). The shadow also shares the live ceiling (`ratectl.rs:298`, `:318`) |
+| agreement | `shadow ≤ live`, and the floor is one the live AIMD holds too: both take the same `floor_bps` (`governor.rs:1411`, `:1428`), and on a constrained path the shadow's 200 k (`ratectl.rs:293-294`) is the live floor's default stop (`encode/mod.rs:435-440`). The shadow also shares the live ceiling (`ratectl.rs:298`, `:318`) |
 | fixtures | the four fixtures run the shipped laws. `RatectlLaw`'s three tests (`sim.rs:1848-1911`) assert a domain, an upper bound and no pause on direct, and a shadow pinned at its floor passes all three |
 
 The self-test pins the result: pinned at its floor, with the encoder spending 20 Mbps,
@@ -1482,14 +1482,14 @@ of the vendored webrtc-sctp keeps where the events happen:
 
 | Counter | Counted in | Means |
 |---|---|---|
-| acknowledged bytes | the SACK handler (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:1698`) | user data the peer acknowledged it received, each chunk once, over every stream of the association: by a gap block, or by the cumulative point. A partially reliable chunk is left out when a SACK reported it missing, or when it was outstanding as the retransmission timer expired, and the cumulative point then passed it: a FORWARD TSN skipped it (`DeliveryCounters::loss_mark`, `crates/vendored/webrtc-sctp/src/association/delivery.rs:87`) |
-| fills and empties | the pending queue (`crates/vendored/webrtc-sctp/src/queue/pending_queue.rs:159`, `:583`) | how many times the queue of written, not yet sent chunks went from empty to holding bytes, and back |
-| SACKs, and the instant of the last | the SACK handler's last act (`association_internal.rs:1797`, `DeliveryCounters::on_sack`, `delivery.rs:67`) | FR-148 P0 step 4b-5b: the SACKs the handler accepted and finished, and when the last one did, on tokio's clock, which the association's timers run on. A SACK dropped before the association is established or as older than the cumulative point, and one whose processing fails, is not counted, so the association's own SACK statistic (`association_stats.rs:7`), which counts those too, is not it. Read by `DeliveryClock::acks` (`delivery.rs:181`) |
+| acknowledged bytes | the SACK handler (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:1712`) | user data the peer acknowledged it received, each chunk once, over every stream of the association: by a gap block, or by the cumulative point. A partially reliable chunk is left out when a SACK reported it missing, or when it was outstanding as the retransmission timer expired, and the cumulative point then passed it: a FORWARD TSN skipped it (`DeliveryCounters::loss_mark`, `crates/vendored/webrtc-sctp/src/association/delivery.rs:87`) |
+| fills and empties | the pending queue (`crates/vendored/webrtc-sctp/src/queue/pending_queue.rs:166`, `:621`) | how many times the queue of written, not yet sent chunks went from empty to holding bytes, and back |
+| SACKs, and the instant of the last | the SACK handler's last act (`association_internal.rs:1811`, `DeliveryCounters::on_sack`, `delivery.rs:67`) | FR-148 P0 step 4b-5b: the SACKs the handler accepted and finished, and when the last one did, on tokio's clock, which the association's timers run on. A SACK dropped before the association is established or as older than the cumulative point, and one whose processing fails, is not counted, so the association's own SACK statistic (`association_stats.rs:7`), which counts those too, is not it. Read by `DeliveryClock::acks` (`delivery.rs:181`) |
 
 **The count moves after the windows.** The handler stores the windows a SACK moved in the gauges
-(`store_gauges`, `association_internal.rs:1794`, the peer's window a `Relaxed` store,
-`crates/vendored/webrtc-sctp/src/association/gauges.rs:112`), then runs `postprocess_sack`
-(`association_internal.rs:1796`), which stores none, and only then stores the SACK's instant and adds to the count,
+(`store_gauges`, `association_internal.rs:1808`, the peer's window a `Relaxed` store,
+`crates/vendored/webrtc-sctp/src/association/gauges.rs:127`), then runs `postprocess_sack`
+(`association_internal.rs:1810`), which stores none, and only then stores the SACK's instant and adds to the count,
 both `SeqCst` (`delivery.rs:67-72`). `DeliveryClock::acks` loads the count first and the instant
 after it. The add releases what the handler stored before it, so a reader that loads the count,
 then the gauges, reads for every SACK the count includes that SACK's windows or later ones, never
@@ -1502,9 +1502,9 @@ session"). The fork's cells hold it: a reader thread that reads the count, then 
 before the window store failed the first in each of six runs.
 
 The agent reads both without the association's lock (`Association::delivery_clock`,
-`crates/vendored/webrtc-sctp/src/association/mod.rs:681`), through the peer
+`crates/vendored/webrtc-sctp/src/association/mod.rs:682`), through the peer
 connection's SCTP transport (`RTCSctpTransport::delivery_clock`,
-`crates/vendored/webrtc/src/sctp_transport/mod.rs:483`, a patch of the vendored
+`crates/vendored/webrtc/src/sctp_transport/mod.rs:487`, a patch of the vendored
 webrtc). That accessor never waits: `stop()` holds the transport's slot across the
 association's close, so a held slot answers `None` and the sampler keeps the clock it
 already has.
@@ -1542,7 +1542,7 @@ Calling a sample application-limited when in doubt is the safe direction: such a
 sample can only raise a floor.
 
 **The line** is `path delivery (FR-148 P0, shadow, ≈10s)`, at INFO, written by
-`media_delivery::emit` (`agents/roomlerd/src/media_delivery.rs:1958`) at the first
+`media_delivery::emit` (`agents/roomlerd/src/media_delivery.rs:1968`) at the first
 heartbeat 10 s after the last line (`LINE_EVERY`), and once more when the pump ends with
 samples not yet written. A test pins its field names (`the_line_names_its_fields`):
 
@@ -1564,6 +1564,8 @@ samples not yet written. A test pins its field names (`the_line_names_its_fields
 | `rwnd_low` | the lowest peer receive window at a sample's close, bytes |
 | `pending_high` | the most bytes waiting in SCTP's pending queue at a sample's close |
 | `loss` | `(fast retransmissions, T3-rtx expiries)` over the line's samples |
+| `recovery` | what the recovery by time did, or `None` ([§ Loss recovery by time](#loss-recovery-by-time-5424--a-direct-path-that-loses-packets)) |
+| `limit` | the rate that loss limits SCTP to, or `None` ([§ The limit by loss](#the-limit-by-loss-5485--a-direct-path-that-drops-what-comes-too-fast)) |
 
 The fields from `ack_ms` on are the standing queue's, from SCTP's gauges. They follow
 when a sample of the line was read with the gauges, and are left out when none was:
@@ -1634,9 +1636,9 @@ FR-148 P1 it reads three values, `off`, `shadow` (the default) and `on`
 
 | Where | Anchor |
 |---|---|
-| the sampler: readings, samples, the line | `agents/roomlerd/src/media_delivery.rs:724` (`DeliverySampler`), `:1040` (`heartbeat`), `:1303` (`on_reading_with`), `:1382` (`take_line`) |
-| the standing queue: the rule, the one take, the reading, the fold | `agents/roomlerd/src/media_delivery.rs:101` (`QUEUED_OVER_MS`), `:123` (`counts`), `:1273-1285` (`DeliverySampler::observe`, the one take), `:1344` (`judge`), `:638` (`Fold::add_queue`) |
-| the gauges | `crates/vendored/webrtc-sctp/src/association/gauges.rs:281` (`Gauges`), `:354` (`take`), `:362` (`peek`); through the transport, `crates/vendored/webrtc/src/sctp_transport/mod.rs:491` (`RTCSctpTransport::gauges`) |
+| the sampler: readings, samples, the line | `agents/roomlerd/src/media_delivery.rs:730` (`DeliverySampler`), `:1046` (`heartbeat`), `:1309` (`on_reading_with`), `:1388` (`take_line`) |
+| the standing queue: the rule, the one take, the reading, the fold | `agents/roomlerd/src/media_delivery.rs:101` (`QUEUED_OVER_MS`), `:123` (`counts`), `:1279-1291` (`DeliverySampler::observe`, the one take), `:1350` (`judge`), `:643` (`Fold::add_queue`) |
+| the gauges | `crates/vendored/webrtc-sctp/src/association/gauges.rs:346` (`Gauges`), `:422` (`take`), `:430` (`peek`); through the transport, `crates/vendored/webrtc/src/sctp_transport/mod.rs:495` (`RTCSctpTransport::gauges`) |
 | the VP9-444 pump | `agents/roomlerd/src/peer.rs:4156` (made), `:5670` (drained, after the heartbeat line) |
 | the FFmpeg pump | `agents/roomlerd/src/peer.rs:6959` (made), `:11134` (drained, after the heartbeat line) |
 | the clock | `crates/vendored/webrtc-sctp/src/association/delivery.rs:153` (`DeliveryClock`), `:161` (`read`), `:181` (`acks`, 4b-5b) |
@@ -1683,13 +1685,13 @@ carry yet and loses nothing. So SCTP's congestion window grows past what the lin
 carries, the bytes wait in the carrier, and the queue of unsent chunks keeps running
 empty: every sample reads application-limited while seconds of bytes stand on the link.
 The shaped link's TCP cells showed it (`shaped_link::tcp_shape`,
-`agents/roomlerd/src/media_delivery.rs:7519`), and so did the lab: on TURN over TCP 443
+`agents/roomlerd/src/media_delivery.rs:7555`), and so did the lab: on TURN over TCP 443
 at 2 Mbit/s the viewer's round trip ended at 1,262 ms, against 154 ms on TURN over UDP at
 the same rate.
 
 SCTP's acknowledgement delay holds that wait. The vendored webrtc-sctp stamps a chunk
 when it leaves SCTP's queue for the wire
-(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:2174`), and the
+(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:2188`), and the
 SACK handler stores the delay of the newest chunk sent once that a SACK acknowledges
 (`:1485-1487`). The carrier's queue is in that delay; SCTP's own queue is not. The
 association's gauges keep the least of those delays since the last take, beside the
@@ -1727,7 +1729,7 @@ backlog too.
 reads covers the SACKs since the take before it. The delivery sampler is the one reader
 that takes. It fetches the gauges with the clock, from the same slot, and takes them
 only where a sample starts and where it closes, beside the clock's reading
-(`DeliverySampler::observe`, `agents/roomlerd/src/media_delivery.rs:1273-1285`). So a
+(`DeliverySampler::observe`, `agents/roomlerd/src/media_delivery.rs:1279-1291`). So a
 sample's least is the least of its own SACKs. A second reader that took would split a
 sample's SACKs with the sampler, and each would read a least too high. A reader that
 only looks peeks (`GaugeReader::peek`), which resets nothing, as FR-148 O10's open line
@@ -1834,7 +1836,7 @@ load, a 2 s still screen and the drain.
 
 **The mesh relay's writer** (FR-148 P4b-3, D55). The relay writer's cells put a model of
 the agent's /derp writer between SCTP and the shaped link (`RelayWriter`,
-`agents/roomlerd/src/media_delivery.rs:13566`). Its mux queues each frame without waiting,
+`agents/roomlerd/src/media_delivery.rs:13602`). Its mux queues each frame without waiting,
 in a channel of 512 frames that drops a frame when full
 (`crates/tunnel-core/src/transport/derp.rs:55`, `:290-318`). Its owner task drops a frame
 that waited longer than the age bound and otherwise waits for the write
@@ -1846,7 +1848,7 @@ handed, so the socket and the 200 ms queue are one first hop of 262,992 bytes
 (`Shaper::hop`) in front of a queue that drops nothing: the writer is the path's only
 loss. A packet over the mesh's MTU of 1,280 bytes, as a full one's 1,293 are, leaves as two
 IPv4 fragments, and so as two frames (D20). The age check is per frame, and the viewer's
-end passes a pair on only whole (`RelayReader`, `agents/roomlerd/src/media_delivery.rs:13808`). The load is the deep 2 Mbit/s
+end passes a pair on only whole (`RelayReader`, `agents/roomlerd/src/media_delivery.rs:13844`). The load is the deep 2 Mbit/s
 cell's, frames at 1.5 times the link under the pump's skip over 256 KiB, for 10 s. Then
 the screen goes still, one 200-byte message a second for 2 s, so that a later SACK
 reports a loss among the load's last packets. Without it only a T3 found one: in one of
@@ -1877,7 +1879,7 @@ channel, and the deadline stream is built to need none. Both take one here. On r
 slow start's first overflow drops a burst of packets within a few hundred ms, and fast
 recovery repairs it one packet a round trip: the vendored SCTP sends one packet of chunks
 each time it is asked
-(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:533-602`), and in
+(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:543-612`), and in
 recovery it is asked only when the cumulative point advances (`:1644-1646`). A T3 ends the
 repair when the episode reaches its exit point (`:1621`, `:1382-1384`) while holes remain
 past it whose miss indications already stopped at 3 (`:1614`), so that none starts another
@@ -1888,7 +1890,7 @@ them. On d, a hole holds the cumulative point until its FORWARD TSN lands
 the writer drops the FORWARD TSN too. The T3-rtx timer runs from the point's last advance,
 with an RTO of srtt + 4 rttvar (`crates/vendored/webrtc-sctp/src/timer/rtx_timer.rs:56`),
 barely longer while the queue stands still. On d the T3 abandons what is out
-(`association_internal.rs:2748-2754`), and on either it cuts the window to one MTU
+(`association_internal.rs:2793-2799`), and on either it cuts the window to one MTU
 (`:2729-2730`).
 
 **The carrier's relay transport.** The carrier line (`session carrier recorded (FR-102
@@ -1958,17 +1960,17 @@ needs to know why the sender sent what it did, so the vendored webrtc-sctp keeps
 association's congestion state as gauges: one relaxed store, add or min each, where the
 association already holds its lock or where the pending queue counts its own bytes. A
 reader takes them without the lock (`Association::gauges`,
-`crates/vendored/webrtc-sctp/src/association/mod.rs:690`; the reading is `Gauges`,
-`crates/vendored/webrtc-sctp/src/association/gauges.rs:281`), and nothing in the
+`crates/vendored/webrtc-sctp/src/association/mod.rs:691`; the reading is `Gauges`,
+`crates/vendored/webrtc-sctp/src/association/gauges.rs:346`), and nothing in the
 association reads them back.
 
 | Gauge | Stored | Means |
 |---|---|---|
-| `max_payload` | once, when the association is made (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:237`) | the user data one DATA chunk carries, 1,200 bytes at SCTP's MTU of 1,228: the train's message length |
-| `cwnd`, `ssthresh`, `rwnd`, `inflight_bytes` | by `store_gauges` (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:409`) when the association is made (`:242`), at the INIT ACK (`:885`), after every SACK (`:1794`) and every send (`:2306`), and at a T3-rtx expiry (`:2736`) | the windows and the bytes in flight |
-| `pending_bytes` | where the pending queue adds and pops bytes (`crates/vendored/webrtc-sctp/src/queue/pending_queue.rs:163`, `:585`) | bytes written and not yet sent, over every stream |
-| `fast_retransmits`, `t3_expiries` | where the association's stats count them (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:575`, `:2735`) | loss events since the association began; the train counts only those after its first step |
-| `ack_delay`, `ack_delay_min` | in the SACK handler (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:1487`) | how long the newest chunk a SACK newly acknowledged took from its send to that SACK, among the chunks sent once (Karn), and the least of those since the reader's last take |
+| `max_payload` | once, when the association is made (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:242`) | the user data one DATA chunk carries, 1,200 bytes at SCTP's MTU of 1,228: the train's message length |
+| `cwnd`, `ssthresh`, `rwnd`, `inflight_bytes` | by `store_gauges` (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:419`) when the association is made (`:247`), at the INIT ACK (`:896`), after every SACK (`:1808`) and every send (`:2340`), and at a T3-rtx expiry (`:2781`) | the windows and the bytes in flight |
+| `pending_bytes` | where the pending queue adds and pops bytes (`crates/vendored/webrtc-sctp/src/queue/pending_queue.rs:170`, `:623`) | bytes written and not yet sent, over every stream |
+| `fast_retransmits`, `t3_expiries` | where the association's stats count them (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:585`, `:2780`) | loss events since the association began; the train counts only those after its first step |
+| `ack_delay`, `ack_delay_min` | in the SACK handler (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:1498`) | how long the newest chunk a SACK newly acknowledged took from its send to that SACK, among the chunks sent once (Karn), and the least of those since the reader's last take |
 
 **The twin test** shows that a reader changes nothing the association sends.
 `test_gauges_a_reader_changes_nothing_the_association_sends`
@@ -2023,7 +2025,7 @@ flowchart TD
 within the budget (`:661`). SCTP sends the window at once, and the extra message is
 waiting when the first SACK comes, because the vendored SCTP grows its window only
 while bytes wait
-(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:1533`). Every
+(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:1544`). Every
 later step writes enough that bytes keep waiting until the next step: twice the most one
 step saw acknowledged, and a message (`agents/roomlerd/src/media_train.rs:785`). Three
 limits hold it back. Until the first round ends, what is in flight and waiting stays
@@ -2061,7 +2063,7 @@ carried the link (the shallow buffer, below). So while a train runs, the associa
 its own sends, and slow start stays the step law. The pacer sits in the vendored
 webrtc-sctp (`crates/vendored/webrtc-sctp/src/association/pacer.rs`), not in the train,
 because SCTP grows its window only while chunks are pending
-(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:1533`): the train has
+(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:1544`): the train has
 to keep bytes waiting, and only the association can time when each one leaves. It times the
 move of new data from the pending queue into flight (`pop_pending_data_chunks_to_send`,
 `:2210`):
@@ -2082,12 +2084,12 @@ flowchart TD
 
 | Rule | Anchor (`crates/vendored/webrtc-sctp/src/association/`) | Why |
 |---|---|---|
-| Off unless a writer turns it on. Off, it keeps no state, gates nothing, and the write loop arms no timer for it | `PaceSwitch::set`, `pacer.rs:90`; `Pacer::begin`, `:187`; `until`, `:267`; the write loop's third wait, `mod.rs:662` | every other association, a tunnel's among them, sends every byte and arms every timer as before |
+| Off unless a writer turns it on. Off, it keeps no state, gates nothing, and the write loop arms no timer for it | `PaceSwitch::set`, `pacer.rs:90`; `Pacer::begin`, `:187`; `until`, `:267`; the write loop's third wait, `mod.rs:663` | every other association, a tunnel's among them, sends every byte and arms every timer as before |
 | The rate is the steered share of the window over the least round trip while cwnd is at most ssthresh (the growth rule's own test), and the whole window above it | `pace_rate`, `pacer.rs:279` | above the threshold a SACK frees only what it acknowledges |
-| The least round trip is the least acknowledgement delay since the pacer was turned on: the gauges' own sample, the newest chunk sent once that a SACK newly acknowledged. Before the first, nothing is paced | `Pacer::on_rtt`, `pacer.rs:256`; `association_internal.rs:1493` | the first flight leaves as it always did |
+| The least round trip is the least acknowledgement delay since the pacer was turned on: the gauges' own sample, the newest chunk sent once that a SACK newly acknowledged. Before the first, nothing is paced | `Pacer::on_rtt`, `pacer.rs:256`; `association_internal.rs:1504` | the first flight leaves as it always did |
 | A pause saves up 2 ms of the rate, and a late wake lets out up to 17 ms of it | `IDLE_SPAN`, `LATE_SPAN`, `pacer.rs:48`, `:54` | a burst after an empty queue or a full window stays short, and a coarse timer (Windows' default tick is 15.6 ms) costs no rate |
-| New data waits while in flight is at or above the cap its writer set | `Pacer::admit`, `pacer.rs:222`; the gate, `association_internal.rs:2266` | the train's cap binds the association (below) |
-| A retransmission never waits, and the zero-window probe leaves and spends its bytes | `Pacer::spend`, `pacer.rs:242`; `association_internal.rs:2297` | the pacer changes no window, threshold, growth rule or retransmission |
+| New data waits while in flight is at or above the cap its writer set | `Pacer::admit`, `pacer.rs:222`; the gate, `association_internal.rs:2297` | the train's cap binds the association (below) |
+| A retransmission never waits, and the zero-window probe leaves and spends its bytes | `Pacer::spend`, `pacer.rs:242`; `association_internal.rs:2331` | the pacer changes no window, threshold, growth rule or retransmission |
 | Turning it off, and a cap that rises or goes, wakes the write loop | `PaceSwitch::set`, `steer`, `pacer.rs:90`, `:102` | what it held leaves at once, as the windows allow |
 
 The train's writer holds the switch while the train runs. `Pacing::on` turns it on
@@ -2205,7 +2207,7 @@ leave SCTP in different states:
 
 | Path | The agent's end is established by | Its slow start threshold at the first write | So the train climbs by |
 |---|---|---|---|
-| **I** | the peer's INIT ACK, which sets the threshold to the peer's window (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:884`) | the peer's window: 1 MiB by default, 64 KiB in the window cell | slow start: each SACK adds what it acknowledged to the window while bytes wait (`:1534`), so a SACK of two packets releases four |
+| **I** | the peer's INIT ACK, which sets the threshold to the peer's window (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:895`) | the peer's window: 1 MiB by default, 64 KiB in the window cell | slow start: each SACK adds what it acknowledged to the window while bytes wait (`:1545`), so a SACK of two packets releases four |
 | **C** | the peer's COOKIE ECHO (`handle_cookie_echo`, `:926`), which sets neither | 0, the constructor's (`:183`); the peer's window is 0 until the first SACK | congestion avoidance from the first byte: one MTU more a round trip (`:1495`) |
 
 On path C the train comes within 20 % of the link only where congestion avoidance
@@ -2231,24 +2233,24 @@ of 1 MiB holds either path under 34 Mbit/s.
 
 **Which path a session took (O10).** How often each path wins on the fleet is not known,
 so each data-channel pump writes one line at its first media write:
-`path open (FR-148 P0, O10)` (`OPEN_LINE`, `agents/roomlerd/src/media_delivery.rs:2156`).
+`path open (FR-148 P0, O10)` (`OPEN_LINE`, `agents/roomlerd/src/media_delivery.rs:2167`).
 The call sits where the pump hands each media message to its send task
 (`agents/roomlerd/src/peer.rs:5501` in the VP9 4:4:4 pump, `:10652` in the FFmpeg one),
 and only its first call reads anything (`DeliverySampler::on_first_write`,
-`agents/roomlerd/src/media_delivery.rs:1455`). It reads the gauges through
-`RTCSctpTransport::gauges` (`crates/vendored/webrtc/src/sctp_transport/mod.rs:491`),
+`agents/roomlerd/src/media_delivery.rs:1461`). It reads the gauges through
+`RTCSctpTransport::gauges` (`crates/vendored/webrtc/src/sctp_transport/mod.rs:495`),
 which never waits for the transport's slot, with `GaugeReader::peek`
-(`crates/vendored/webrtc-sctp/src/association/gauges.rs:362`), which resets nothing, so
+(`crates/vendored/webrtc-sctp/src/association/gauges.rs:430`), which resets nothing, so
 the least acknowledgement delay stays for the reader that takes it (the fork's test,
 `crates/vendored/webrtc-sctp/src/association/association_internal/association_internal_test.rs:1201`).
 The answer is a pure function of the gauges (`OpenedBy::of`,
-`agents/roomlerd/src/media_delivery.rs:2198`):
+`agents/roomlerd/src/media_delivery.rs:2209`):
 
 | `open_path` | When |
 |---|---|
 | `init_ack` | the slow start threshold is above 0, and no loss came first |
-| `cookie_echo` | the threshold is 0, and no loss came first. An INIT ACK that arrives after the COOKIE ECHO is discarded (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:852`), so it cannot set the threshold later |
-| `unknown` | a fast retransmission or a T3-rtx expiry came first: either sets the threshold, on both paths (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:1622`, `:2731`) |
+| `cookie_echo` | the threshold is 0, and no loss came first. An INIT ACK that arrives after the COOKIE ECHO is discarded (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:863`), so it cannot set the threshold later |
+| `unknown` | a fast retransmission or a T3-rtx expiry came first: either sets the threshold, on both paths (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:1633`, `:2776`) |
 | `unread` | no gauges: no association, or the transport's slot was held at that moment |
 
 The threshold tells the paths apart and the peer's window does not, since any SACK sets
@@ -2260,18 +2262,18 @@ written at INFO, like the other P0 lines, so the default filter ships it
 follower of a shared pipeline runs no pump and writes no line, and a pump that starts
 again for the same session writes its own. The cells open a pair by each path over the
 shaped link and read `init_ack` and `cookie_echo` at the first write
-(`agents/roomlerd/src/media_delivery.rs:5544`, `:5563`). The path report counts one
+(`agents/roomlerd/src/media_delivery.rs:5561`, `:5580`). The path report counts one
 device's sessions by answer (`docs/production-mongo-reads.md` §8a).
 
 **The properties and their cells.** Each cell opens two in-process associations of the
 vendored SCTP over `media_delivery`'s shaped link (`shaped`,
-`agents/roomlerd/src/media_delivery.rs:6643`; `pair_opened`, `:6996`, by either path,
+`agents/roomlerd/src/media_delivery.rs:6679`; `pair_opened`, `:7032`, by either path,
 `OpenPath`, `:6981`), steps the machine every millisecond, writes what it asks, and
 after the stop waits for every byte written to be acknowledged. A grid cell's link
 serialises each direction at its rate, adds half the round trip to every packet, and
 queues up to a second, deeper than anything the train can fill (`Cell::grid`,
 `agents/roomlerd/src/media_train.rs:1363`). The shaper records the longest any packet of
-the agent's waited for the wire (`peak_wait`, `agents/roomlerd/src/media_delivery.rs:6387`)
+the agent's waited for the wire (`peak_wait`, `agents/roomlerd/src/media_delivery.rs:6410`)
 and its tail drops (`:6392`). `broken` (`agents/roomlerd/src/media_train.rs:1700`) checks
 every cell; it also checks that `floor_only` matches the stop, and that the slow start
 threshold at the first write is 0 on path C and not 0 on path I.
@@ -2510,7 +2512,7 @@ engages it, with the same bound, pace and write budget, so the queue at the cap 
 go on under the share, and the cap that engages next is the law's.
 
 **The stall cells.** The cells' harness stalls the daemon's side of the link (`HostStall`,
-`agents/roomlerd/src/media_delivery.rs:6708`; `shaped_stalled`, `:6738`): from a chosen
+`agents/roomlerd/src/media_delivery.rs:6744`; `shaped_stalled`, `:6774`): from a chosen
 moment, for 40 ms, nothing the link delivers reaches the train, and then the first packet
 held arrives at the stall's end and the rest 5 ms after it, as a scheduler that was busy
 reads them. The link's own queue never moves. That is what the production run's traces
@@ -3034,7 +3036,7 @@ held it:
 
 The shaped link now adds a busy runner's scheduling noise on request, seeded so that a
 cell meets the same draws on every run (`Noise`,
-`agents/roomlerd/src/media_delivery.rs:6469`; `Draws`, `:6489`; `shaped_noisy`,
+`agents/roomlerd/src/media_delivery.rs:6505`; `Draws`, `:6525`; `shaped_noisy`,
 `:6691`). Every wake-up of a task comes up to the jitter late, and about once a period
 the scheduler takes the task's core away for up to the stall, so that a wake-up due then
 comes when it returns. On the link a wake-up is a packet's delivery, and the packets
@@ -3086,7 +3088,7 @@ and they stand as found.
 be armed only while its `close_tx` is empty (`AckTimer::start`,
 `crates/vendored/webrtc-sctp/src/timer/ack_timer.rs:36`), and only `stop` empties it
 (`:65`). A timer that fires calls `on_ack_timeout`
-(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:2646`), which
+(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:2691`), which
 sends the SACK. Upstream it left `close_tx` set, so after one delayed acknowledgement
 timed out, the next lone packet was acknowledged only when another packet arrived and
 the immediate acknowledgement called `stop` (`:2497`), or when the sender's T3-rtx sent
@@ -3230,7 +3232,7 @@ reads (D31), inside 100 ms (`PAIR_READ`, `:116`; `PeerLink::pair`, `:506`). The 
 control slot is a `Weak` too (4b-8), read at the train's start and at each step until it holds a channel (4b-10),
 itself a `Weak`, upgraded for one read of its buffered amount at a time (C3;
 `PeerLink::with_control_slot`, `:437`). Each handle comes from the transport's accessors, which never wait
-(`crates/vendored/webrtc/src/sctp_transport/mod.rs:483`, `:491`, `:539`, `:550`): they answer
+(`crates/vendored/webrtc/src/sctp_transport/mod.rs:487`, `:495`, `:543`, `:554`): they answer
 `None` before the association exists or while `stop()` holds its slot, and the task asks again
 every tick, within `no_association`'s bound. The task never closes `rc-probe` and sets no handler
 on it: it stays open until the connection closes (ruling Q12).
@@ -3301,7 +3303,7 @@ first frame waits behind what the train has out, and the task reads the hand-off
 step, which stops `ready`, and leaves through the exit within a tick. A hand-off that comes
 while a write waits ends that wait at once, and the message is never queued: SCTP queues a
 small message at its last step, with no await after it
-(`crates/vendored/webrtc-sctp/src/queue/pending_queue.rs:355`). Called with the pacer off, after
+(`crates/vendored/webrtc-sctp/src/queue/pending_queue.rs:362`). Called with the pacer off, after
 the exit or before the pacer went on, the seam writes nothing to it; called again, it writes
 nothing either. With the pacer off the frame is released at the seam, and the same read of the
 gauges gives the window it meets (`cwnd_at_handoff`, below).
@@ -3492,7 +3494,7 @@ here counts them a second way.
 | `…::a_busy_lowering_is_tried_each_tick_within_its_bound` | a lock held three ticks: written at the fourth, the pacer off at once, `lowered`; held throughout: eleven tries, the pacer off at 10 ms with nothing written, `skipped_busy`, `busy`; a session's end: one try |
 | `…::the_snapshot_is_bounded` | a lock held throughout ends `no_snapshot` at 100 ms; a gone association `gone`; a hand-off in the wait `first_frame_first`; a session's end `session_end`, at once; none turns the pacer on or writes. A snapshot that comes is taken once, before the first write |
 | `…::the_window_at_the_release_is_recorded` | `cwnd_at_handoff` at the off with the pacer on, the seam's read with it off, none without a hand-off before the end; `losses_after_stop` and `span` beside it |
-| `…::beside_4a::a_ready_stop_with_bytes_out_is_lowered` | on `shaped_link`, the first frame at 300 ms with the viewer's acknowledgements held from 30 ms before it. On every run that stops `ready`, from the exit's own records: the lowering never raised and never under the snapshot's window, a window at the off, `lowered`, no restore. Where the link's record shows the agent's reader waiting from before the stop to the cell's read (`ShapedConn::parked_since`, `media_delivery.rs:6456`), so that no acknowledgement reached the association since: the window lowered to what was in flight at the stop, the same window at the read and at the off, and, where that flight was past the snapshot's window, nothing acknowledged or sent since. A run that ends other than `ready`, or whose reader the record does not show waiting, prints why and returns |
+| `…::beside_4a::a_ready_stop_with_bytes_out_is_lowered` | on `shaped_link`, the first frame at 300 ms with the viewer's acknowledgements held from 30 ms before it. On every run that stops `ready`, from the exit's own records: the lowering never raised and never under the snapshot's window, a window at the off, `lowered`, no restore. Where the link's record shows the agent's reader waiting from before the stop to the cell's read (`ShapedConn::parked_since`, `media_delivery.rs:6492`), so that no acknowledgement reached the association since: the window lowered to what was in flight at the stop, the same window at the read and at the off, and, where that flight was past the snapshot's window, nothing acknowledged or sent since. A run that ends other than `ready`, or whose reader the record does not show waiting, prints why and returns |
 | `…::beside_4a::a_train_that_ends_first_and_drains_is_restored`, `…::a_budget_stop_with_a_window_out_is_restored_after_it_drains` | ignored, measurements (D44), below |
 
 **Measured (D44).** Each measurement runs the task on `shaped_link`, hands the first frame over
@@ -3552,7 +3554,7 @@ their order live.
 | `low_bps`, `high_bps`, `floor_only`, `unit` | the reading | `unit` is `sctp_payload_bps` (D42; `Unit::word`, `agents/roomlerd/src/media_train.rs:1294`) |
 | `provenance` | the word `probe` | D39: a provenance of its own, and never the floor |
 | `carrier` | the context, `CarrierClass::word` | D31, D42 |
-| `open_path` | O10's classifier (`OpenedBy::of`, `agents/roomlerd/src/media_delivery.rs:2198`) on the gauges read with the snapshot, before the train's first write | `cookie_echo`, `init_ack`, `unknown` or `unread`. Read before the train, it keeps O10's count right: a train that stops on `loss` makes the first media write read `unknown` |
+| `open_path` | O10's classifier (`OpenedBy::of`, `agents/roomlerd/src/media_delivery.rs:2209`) on the gauges read with the snapshot, before the train's first write | `cookie_echo`, `init_ack`, `unknown` or `unread`. Read before the train, it keeps O10's count right: a train that stops on `loss` makes the first media write read `unknown` |
 | `ssthresh_at_start` | the snapshot's threshold | exact: nothing of the train's was sent yet |
 | `rwnd_start` | the gauges read with the snapshot, kept only where the SACK count read just before them was above 0 (4b-5b) | `none` where no SACK had come: one side of a new association holds the peer's window at 0 until its first SACK |
 | `rwnd_min` | the least of the gauges' `rwnd` over the train's steps (4b-5), each read after the step's SACK count and kept only where that count was above 0 (4b-5b) | literal once a SACK has said the window: a 0 the peer advertised, or what is outstanding reaching its window, counts. A reading before the first SACK does not |
@@ -3678,7 +3680,7 @@ agent's direction is the one read.
 | Policer | a token bucket filled at 2 Mbit/s and 32,000 bytes deep, ahead of a 50 Mbit/s wire whose queue (1 s) never fills | `shaped(50 Mbit/s, 40 ms, 1 s)` and `ShapedConn::with_policer(2 Mbit/s, 32,000)` |
 | Deep | 8 Mbit/s, 40 ms one way, a queue of 1 s: nothing drops | `shaped(8 Mbit/s, 40 ms, 1 s)`, `Cell::ready_early(80, …)`'s link |
 
-**The policer** (`Policer`, `agents/roomlerd/src/media_delivery.rs:6023`;
+**The policer** (`Policer`, `agents/roomlerd/src/media_delivery.rs:6040`;
 `ShapedConn::with_policer`, `:6405`). Its shape is the queue's. The `Shaper` has no task and no
 timer: at each packet it reads one instant and its state under one lock, in integer nanoseconds
 (`Shaper::send`, `:6320`). So the bucket is filled at each packet for the time since the one
@@ -3690,7 +3692,7 @@ debt. It counts the packet's bytes, as the queue's wire time does. It sits ahead
 after a lossy carrier's drops, and its drops are counted apart from the queue's tail drops
 (`ShapedConn::policed`, `:6427`).
 
-**The first gather** (`ShapedConn::mark`, `media_delivery.rs:6437`; `FromMark`, `:6272`). From
+**The first gather** (`ShapedConn::mark`, `media_delivery.rs:6473`; `FromMark`, `:6295`). From
 a mark the test sets at the release, the agent's end records each packet it puts on the link, its
 instant and its bytes (`ShapedConn::send`, `:6919`). The first gather is the most bytes in any
 1 ms of that record (`GATHER`, `:6066`). Beside it, *at once*: the bytes put on the link before
@@ -3804,7 +3806,7 @@ train left 95 KB of window over 28 KB in flight, and with the window left alone 
 went before anything came back (65 KB at once): the queue filled and dropped 34 packets from its
 tail. Nothing followed the lost tail to report a gap, so no fast retransmit came. A T3 did, and
 then a chunk a round trip, because the vendored slow start grows the window only while something
-is pending (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:1533`), and the
+is pending (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:1544`), and the
 whole frame was already out: 8.3 s. Lowered to its flight, the window let nothing go at once and
 the frame left on the acknowledgement clock, four packets a SACK. That still overran a queue that
 held the train's own, and 7 packets dropped, repaired by fast retransmit and, in 8 runs of 9, a
@@ -3865,7 +3867,7 @@ each: every run stopped `ready` and read quiet, and the premise broke in exactly
 three chunks out. The cell now holds the viewer's acknowledgements from 30 ms before the
 hand-off, and checks on every `ready` run what the exit's own records prove. It makes the exact
 checks, from the stop's own gauges, only where the link's record shows the agent's reader waiting
-from before the stop to the read (`ShapedConn::parked_since`, `media_delivery.rs:6456`); where
+from before the stop to the read (`ShapedConn::parked_since`, `media_delivery.rs:6492`); where
 the stop had no more out than the snapshot's window, it makes every exact check but the in-flight
 one, and says so. A train that does not stop `ready` prints why and returns. It passed 30 runs of
 30, one of them the three-chunk case.
@@ -3898,7 +3900,7 @@ window, the threshold, the bytes in flight, the acknowledgement delays and the l
 the path's and the cap's. The acknowledged bytes are exact: the SACK handler lowers each
 stream's buffered amount by what that SACK newly acknowledged of it, gap blocks included, as
 the clock counts the association's
-(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:1698`, `:1715-1719`). The
+(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:1712`, `:1729-1733`). The
 pending bytes are exact while no other stream has bytes pending, and otherwise read high by at
 most theirs, which the yield bounds in time. With only the train writing, both equal the
 association's, so 4a's cells read what they read.
@@ -3913,7 +3915,7 @@ write's bound, what is left of D38's 2.5 s, and a read past it ends the train `s
 (C8).
 
 **2. A stuck control message (C3, ruling 3).** One ordered queue serves control, `rc-probe` and
-`video-bytes` (`crates/vendored/webrtc-sctp/src/queue/pending_queue.rs:483-525`), and the pacer
+`video-bytes` (`crates/vendored/webrtc-sctp/src/queue/pending_queue.rs:520-562`), and the pacer
 holds every stream's new data while it is on, so a control message waits behind every chunk of
 the probe's queued before it, and a cap on trial can hold it about 900 ms (D68). Neither the
 pacer nor the queue lets control pass: the task times it instead. At each step, once it holds control's channel, it reads
@@ -3968,7 +3970,7 @@ passed) keeps the last: no change. The line then prints the stop's own end, so a
 before the exit, so it can hold the exit, and a first frame handed over meanwhile, up to 100 ms.
 
 **4. The open path, read before the first write (O10).** The line's `open_path` is O10's
-classifier (`OpenedBy::of`, `agents/roomlerd/src/media_delivery.rs:2198`) on the gauges the task
+classifier (`OpenedBy::of`, `agents/roomlerd/src/media_delivery.rs:2209`) on the gauges the task
 reads with the window's snapshot (`agents/roomlerd/src/media_probe.rs:1499`), before the pacer
 goes on and before the train's first write. A train that stops on `loss` would make the first
 media write read `unknown`, so reading before the train keeps O10's count right. 4b-4 placed the
@@ -3977,7 +3979,7 @@ read; 4b-5's cell proves it on a real association, on both paths.
 **5. The gaps.** `rwnd_min` is the least of the gauges' `rwnd` over the train's steps
 (`Tally::step`, `agents/roomlerd/src/media_probe.rs:1886`): the peer's window as SCTP calculates
 it, its last advertised window less what is outstanding
-(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:1721-1733`). Until the
+(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:1735-1747`). Until the
 association's first SACK that window is not the peer's word: a path C association that no SACK
 has reached yet holds it at 0. So a step keeps its reading only where the SACK count it read just
 before the gauges was above 0 (4b-5b), and `rwnd_start`, read with the snapshot, likewise
@@ -3994,7 +3996,7 @@ handler accepted and the instant of the last (`DeliveryClock::acks`,
 `crates/vendored/webrtc-sctp/src/association/delivery.rs:181`). The count is the fork's own,
 beside the clock, and not the association's statistics
 (`crates/vendored/webrtc-sctp/src/association/association_stats.rs:7`), which count a SACK
-(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:1667`) before the handler
+(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:1678`) before the handler
 drops one older than the cumulative point. `acks` is how far the count moved from the train's
 first write to its stop (`Tally::acks`, `agents/roomlerd/src/media_probe.rs:1944`), over every
 stream. `ack_gap_max_ms` is the longest interval between two consecutive SACKs inside that span,
@@ -4135,7 +4137,7 @@ read while the span is open is the train's, and the window after a `lowered` or 
 reset holds the first frame's burst. The train's bytes are the probe's provenance and never the
 session's floor (R53, D39). 4b-6 keeps them apart. **Since 4b-8 the leader pump hands the
 sampler the train's state** where it starts one (`DeliverySampler::hold_probe`,
-`agents/roomlerd/src/media_delivery.rs:913`, from `media_probe::start`). With no probe state,
+`agents/roomlerd/src/media_delivery.rs:919`, from `media_probe::start`). With no probe state,
 every session under `off` and every session that runs no train, every output is master's
 (below).
 
@@ -4150,7 +4152,7 @@ before the reader looked. The governor and the budget never import the train's m
 sampler hands each of them plain values.
 
 **1. The sampler takes nothing while the span is open (C1).** `observe`'s guard
-(`DeliverySampler::spanned`, `agents/roomlerd/src/media_delivery.rs:928`, called at `:1253`) comes
+(`DeliverySampler::spanned`, `agents/roomlerd/src/media_delivery.rs:934`, called at `:1259`) comes
 before its read of the clock. Inside the span it drops the sample in progress, its base, and
 returns. It asks for neither the clock nor the gauges, so it takes nothing, and it starts and
 closes no sample. After the span a base taken before the span's end is dropped the same way, so
@@ -4160,11 +4162,11 @@ first heartbeat after it, because its report reads the gauges.
 
 **2. The governor fences the span out of the shadow model and the pair memory (C5).** At every
 pass, every frame and every heartbeat, the sampler hands the governor the span
-(`DeliverySampler::beside_train`, `media_delivery.rs:970`). It calls
-`RateGovernor::note_path_probe` (`agents/roomlerd/src/encode/governor.rs:2438`), the plain-values
+(`DeliverySampler::beside_train`, `media_delivery.rs:976`). It calls
+`RateGovernor::note_path_probe` (`agents/roomlerd/src/encode/governor.rs:2477`), the plain-values
 sibling of `note_path_stall`. A pass's call comes before the window's close in the same pass, so
 the governor never holds an open span older than the pass. At each viewer window's close, before
-any of the window's readings (`tick_viewer_window`, `governor.rs:1514`), `Pipe::fence_window`
+any of the window's readings (`tick_viewer_window`, `governor.rs:1553`), `Pipe::fence_window`
 (`agents/roomlerd/src/encode/pipe.rs:611`) fences the window when any part of it lies inside the
 span: it starts before the span's end (an open span has none yet) and closes after the first
 write.
@@ -4181,7 +4183,7 @@ its windows apart (`Pipe::probe_windows`, `:631`) and adds no field to the `path
 
 **3. The budget counts its verdicts inside the span apart (C6).** Before each step the sampler
 tells the budget whether the step is inside the span (`DeliverySampler::train_at`,
-`media_delivery.rs:952`; `Budget::note_train`, `agents/roomlerd/src/media_inflight.rs:920`). A
+`media_delivery.rs:958`; `Budget::note_train`, `agents/roomlerd/src/media_inflight.rs:920`). A
 verdict reached inside it is counted in `train_held`, as (held, asked), and nowhere else
 (`media_inflight.rs:791-825`). It goes to neither `held` nor `still_admitted`, and its hold is
 neither one of the ramp's holds nor `held_lately`'s. The hold stays in `holds` for the rate's
@@ -4190,7 +4192,7 @@ law, marked as the train's, so B2's held share (`Over::held`) leaves it out (`he
 `media_inflight.rs:1938`; `Shadow::shut`, `media_inflight.rs:1961`). The verdicts are the rate
 law's, the same as with no train; only where they are counted differs. `take_window` reports
 `train_held` from the sampler's first word on (`media_inflight.rs:1202`), and `emit` writes it
-right after `budget_held` (`media_delivery.rs:1994`) when it is there, and writes nothing in its
+right after `budget_held` (`media_delivery.rs:2005`) when it is there, and writes nothing in its
 place when it is not.
 
 **4. Whether the train and the first frame met (D35, R18).** `ProbeState::overlapped`
@@ -4251,12 +4253,12 @@ it passed.
 
 | Test | Shows | Red against |
 |---|---|---|
-| `media_delivery::fences::with_no_train_the_sampler_and_budget_write_masters_lines` (`media_delivery.rs:14022`) | with no probe state the line is master's to the byte in each of its eight forms, against a copy of master's `emit` the cell keeps; beside a train the one change is `train_held` after `budget_held`; a sampler with a budget and no probe state reports no `train_held`, and one that holds a probe state reports `(0, 0)` | an `emit` that writes the field with no value: `train_held=None` on a line with no train |
-| `media_delivery::fences::the_sampler_takes_nothing_while_the_span_is_open` (`media_delivery.rs:14124`) | on a shaped association, where a take shows as the least's reset: inside the span `observe` asks for neither the clock nor the gauges, and the least stands; the first reading after the span takes a new base, and the next sample is its own; a span between two readings drops the sample over it, which a sampler with no probe state closes | a guard that never reads the span: the clock asked for inside the span, at its first write |
-| `media_delivery::fences::the_budgets_span_verdicts_are_counted_apart` (`media_delivery.rs:14219`) | eight seconds at 30 fps with a megabyte in flight, the span from 3 s to 5 s: in the windows inside it every verdict is `train_held`'s, the same verdicts the twin with no train counts in `held`, and `held` and `still_admitted` read 0; outside it the reverse; at the span's last frame neither `held_lately` nor B2's held share reads a hold, and after it both read the budget's | a budget that never reads its word: the span's verdicts counted in `held` |
-| `media_delivery::fences::the_one_take_comment_names_the_trains_span` (`media_delivery.rs:14297`) | a source pin: the guard comes before the clock's read in `observe`, and the comment over the one take names the train's span | the comment before 4b-6 put back |
-| `encode::governor::tests::fences::the_governor_keeps_the_span_out_of_the_model_and_the_memory` (`governor.rs:8702`) | six spans against one window: one that overlaps it by 1 ms at either edge, lies inside it or is open across it fences it (the model's floor and the memory's best stay at the calm 1.2 Mbit/s, `Pipe`'s own floor takes the 6 Mbit/s, the rule reads `probe`, one window counted); a window that ends at the first write, or starts at the span's end, is not fenced | a span test that fences a window ending at the first write |
-| `encode::governor::tests::fences::a_skipped_busy_fences_the_next_stall_windows` (`governor.rs:8763`) | after `skipped_busy` and after `lowered`, the first window that delivers after the span's is fenced too, and an empty window between them uses none of the count; after `restored`, none is; the window after that reaches both; a reset known after the span arms the count when it comes, once a span | a burst armed with no windows: the window after a `skipped_busy` span taught the model |
+| `media_delivery::fences::with_no_train_the_sampler_and_budget_write_masters_lines` (`media_delivery.rs:14059`) | with no probe state the line is master's to the byte in each of its eight forms, against a copy of master's `emit` the cell keeps; beside a train the one change is `train_held` after `budget_held`; a sampler with a budget and no probe state reports no `train_held`, and one that holds a probe state reports `(0, 0)` | an `emit` that writes the field with no value: `train_held=None` on a line with no train |
+| `media_delivery::fences::the_sampler_takes_nothing_while_the_span_is_open` (`media_delivery.rs:14161`) | on a shaped association, where a take shows as the least's reset: inside the span `observe` asks for neither the clock nor the gauges, and the least stands; the first reading after the span takes a new base, and the next sample is its own; a span between two readings drops the sample over it, which a sampler with no probe state closes | a guard that never reads the span: the clock asked for inside the span, at its first write |
+| `media_delivery::fences::the_budgets_span_verdicts_are_counted_apart` (`media_delivery.rs:14256`) | eight seconds at 30 fps with a megabyte in flight, the span from 3 s to 5 s: in the windows inside it every verdict is `train_held`'s, the same verdicts the twin with no train counts in `held`, and `held` and `still_admitted` read 0; outside it the reverse; at the span's last frame neither `held_lately` nor B2's held share reads a hold, and after it both read the budget's | a budget that never reads its word: the span's verdicts counted in `held` |
+| `media_delivery::fences::the_one_take_comment_names_the_trains_span` (`media_delivery.rs:14334`) | a source pin: the guard comes before the clock's read in `observe`, and the comment over the one take names the train's span | the comment before 4b-6 put back |
+| `encode::governor::tests::fences::the_governor_keeps_the_span_out_of_the_model_and_the_memory` (`governor.rs:8771`) | six spans against one window: one that overlaps it by 1 ms at either edge, lies inside it or is open across it fences it (the model's floor and the memory's best stay at the calm 1.2 Mbit/s, `Pipe`'s own floor takes the 6 Mbit/s, the rule reads `probe`, one window counted); a window that ends at the first write, or starts at the span's end, is not fenced | a span test that fences a window ending at the first write |
+| `encode::governor::tests::fences::a_skipped_busy_fences_the_next_stall_windows` (`governor.rs:8832`) | after `skipped_busy` and after `lowered`, the first window that delivers after the span's is fenced too, and an empty window between them uses none of the count; after `restored`, none is; the window after that reaches both; a reset known after the span arms the count when it comes, once a span | a burst armed with no windows: the window after a `skipped_busy` span taught the model |
 | `media_probe::tests::fences::overlapped_is_true_for_ready_and_skipped_busy` (`media_probe.rs:8544`) | sixteen rows, each read from a task the stand-in ran to its end: true for `ready` with `lowered` or `skipped_busy`, `yield` with `restored`, and `budget` with `lowered` or `skipped_busy`; false for `budget`, `deadline`, `loss` and `stall` with `restored`, for `gave_up`, for `path_changed` after a `budget` stop with `restored`, for the three `not_tried` ends, `first_frame_first` and `no_channel` | an `overlapped` that wants no first write: every true row read false; one that reads `path_changed` as a meeting, as `yield` is: its row read true |
 | `media_probe::tests::fences::the_train_reaches_no_model_and_no_memory` (`media_probe.rs:8811`) | a whole session on the stand-in: the train runs from the open, the sampler holds its state and hands the span to the governor at every pass, and the windows the span overlaps and the burst's after it deliver 9.6 Mbit/s, the others 1.2; the shadow model and the pair memory read 1.2, `Pipe`'s own floor 9.6, the rule `probe`, and the fence counts the span's windows and the burst's; with no probe state the same session teaches both 9.6. Two trains: a `ready` stop whose `lowered` reset is known at the span's bound, and a `budget` stop whose frame comes after the drain | a sampler that never hands the governor the span: the model at 9.6 Mbit/s and no window fenced |
 
@@ -4286,7 +4288,7 @@ first frame, the session's probes on both data-channel pumps
 reads through `node_env` (`crates/tunnel-core/src/env.rs:254`): `ROOMLERD_PATH_PROBE`, then
 `ROOMLER_NODE_PATH_PROBE`, then the config key, so a set variable wins over the key. A pump reads
 it once, beside `ROOMLERD_PATH_MODEL` (`DeliverySampler::from_env`,
-`agents/roomlerd/src/media_delivery.rs:817`), and an entry point reads it each time it may write a
+`agents/roomlerd/src/media_delivery.rs:823`), and an entry point reads it each time it may write a
 skip line. The key is built as `video_deadline`'s: the field, its env fallback, the key's metadata,
 its echo and its check (`crates/agent-core/src/config.rs:1280`, `:3716`;
 `crates/agent-core/src/config_surface.rs:1500`, `:2231`, `:2835`). `config set` stores `off` or
@@ -4297,7 +4299,7 @@ The read is inside the FR-135 ratchet's media path, so the ratchet counts it (le
 which retires with FR-148 P5).
 
 **`PATH_MODEL=off` forces it off (ruling Q8).** The pump answers the switch beside the path
-model's (`DeliverySampler::path_probe`, `media_delivery.rs:854`, through `Mode::beside`,
+model's (`DeliverySampler::path_probe`, `media_delivery.rs:860`, through `Mode::beside`,
 `media_probe.rs:2459`): `off` under `ROOMLERD_PATH_MODEL=off`, P0's kill switch, whatever
 `ROOMLERD_PATH_PROBE` says, and otherwise as read, so `shadow` and `on` never turn it on. The
 sampler keeps the switch as read beside that answer, since where the path model forced an `open`
@@ -4342,7 +4344,7 @@ passed.
 | Test | Shows | Red against |
 |---|---|---|
 | `media_probe::switch::mode_of_reads_only_off_open_and_session` (`media_probe.rs:8885`) | `open` reads `open` and `session` reads `session`; unset, `off`, `train`, `on`, `shadow`, `OPEN`, `Open`, `open` with a space beside it, `SESSION`, `session` with a space after it, `follow`, a blank and `1` read `off`; each word reads back as itself, and only `session` probes | a `mode_of` that ignores case: `OPEN` read `open` |
-| `media_delivery::probe_switch::path_model_off_forces_the_probe_off` (`media_delivery.rs:14338`) | over the three path models and the two words, the pump's answer is `open` only for `open` beside `shadow` or `on`; a sampler not built from the environment reads `off`; and `from_env` reads the switch once, after the path model's own read | a `beside` that keeps the switch under `PATH_MODEL=off` |
+| `media_delivery::probe_switch::path_model_off_forces_the_probe_off` (`media_delivery.rs:14375`) | over the three path models and the two words, the pump's answer is `open` only for `open` beside `shadow` or `on`; a sampler not built from the environment reads `off`; and `from_env` reads the switch once, after the path model's own read | a `beside` that keeps the switch under `PATH_MODEL=off` |
 | `media_probe::switch::every_entry_point_reads_the_switch` (`media_probe.rs:8973`) | a source pin over both wrappers as compiled, so it runs in every lane: one call each; the FFmpeg wrapper's where `try_join` hands it a guard and before the guard's wait, with `redispatch` set before the re-dispatch's `continue`; the VP9-444 wrapper's before its loop; and the helper returns at `off` before it reads the two switches or writes | the re-dispatch's entry left out: a follower that joined again said `open` |
 | `media_probe::switch::the_skip_helper_names_each_why` (`media_probe.rs:9036`) | each of the ten words and each end before the first write, at each wrapper's pump and entry: under `off` no line, and under `open` one INFO line whose fields, in order, are the session, the pump, the entry, `ran=false`, that `why`, `carrier=unknown` and the two switches | a helper that writes `follower` whatever it is handed |
 | `config_surface::path_probe_surface_tests::path_probe_sets_echoes_refuses_and_clears` (`crates/agent-core/src/config_surface.rs:6433`) | `config set` stores ` Open ` as `open`, echoes it and registers `PATH_PROBE=open` as the env fallback; keeps `off`; clears the key and its fallback on a blank; refuses `train`, `on`, `shadow`, `1`, `true`, `open,off` and `opened`, each leaving the key unset; the key takes a restart and declares `off` and `open` | a kind that declares `train` too |
@@ -4371,14 +4373,14 @@ train.
 
 | Read | Where | What follows |
 |---|---|---|
-| the switch as the pump read it | `DeliverySampler::path_probe_as_read` (`agents/roomlerd/src/media_delivery.rs:862`) | `off`: it returns, and reads nothing more |
-| the switch beside the path model | `DeliverySampler::path_probe` (`media_delivery.rs:854`) | `off`, which is what `PATH_MODEL=off` makes of an `open`: the skip line `path_model_off`, with `carrier=unknown`, since under P0's kill switch it reads no carrier |
+| the switch as the pump read it | `DeliverySampler::path_probe_as_read` (`agents/roomlerd/src/media_delivery.rs:868`) | `off`: it returns, and reads nothing more |
+| the switch beside the path model | `DeliverySampler::path_probe` (`media_delivery.rs:860`) | `off`, which is what `PATH_MODEL=off` makes of an `open`: the skip line `path_model_off`, with `carrier=unknown`, since under P0's kill switch it reads no carrier |
 | the selected pair's carrier, once | `media_deadline::class_now` (`agents/roomlerd/src/media_deadline.rs:421`) | the carrier every line of this start prints |
 | the leader's skips | `leader_skip` (`media_probe.rs:2632`) | the first that holds writes its skip line (below) |
 
 The leader's skips, first to last. Each line carries the carrier `start` read, and the in-flight
 budget's and the deadline lane's switches as this pump read them
-(`DeliverySampler::budget_switch`, `media_delivery.rs:869`; `Counters::mode`,
+(`DeliverySampler::budget_switch`, `media_delivery.rs:875`; `Counters::mode`,
 `media_deadline.rs:1014`):
 
 | `why` | When | Read from |
@@ -4407,7 +4409,7 @@ and hands it the session's control slot (`PeerLink::with_control_slot`, `media_p
 which it does not read itself. It makes the task's lifetime a child of the session's end
 (`Lifetime::new`, `:2608`), spawns the task (`train_then_line`, `:2667`: `run`, then the
 train's line once `run` has returned, D72), hands the train's state to the sampler
-(`DeliverySampler::hold_probe`, `media_delivery.rs:913`, from `media_probe.rs:2617`), and gives
+(`DeliverySampler::hold_probe`, `media_delivery.rs:919`, from `media_probe.rs:2617`), and gives
 the pump a `Probe` (`:2752`): the state, which the opener reads, and a guard the pump holds to
 its own end. `start` waits only for the carrier's read, and the pump goes on to open capture
 while the task runs.
@@ -4423,7 +4425,7 @@ above). The ratchet counts what 4b-8 adds to the two pumps: five lines in `media
 `p0:PROBE-3`, baseline 1317) and four in the FFmpeg pump (`p0:PROBE-2`, 3914: the `Entry`, the
 start's two lines and the opener's field), both retiring with FR-148 P5.
 
-**The seam.** Where a train started, the sampler's `on_media_write` (`media_delivery.rs:1446`)
+**The seam.** Where a train started, the sampler's `on_media_write` (`media_delivery.rs:1452`)
 calls the state's `handoff` first (`media_probe.rs:781`, "The hand-off" above), so the first
 frame is handed over before it reaches the send task: the FFmpeg pump's seam is the statement
 before its `try_send` (`peer.rs:10652`). With no state, under `off` or after a skip line, the
@@ -4594,7 +4596,7 @@ model whose writer steps every `tick` ms.
 **The shaped-link cells** (`media_train/beside/cells.rs`, real time, not CI gates, each `#[ignore]`d
 and run alone). A synthetic stream at half the link (a quarter on the shallow queue), 30 frames a
 second (10 under 1 Mbit/s), runs beside the machine over the vendored SCTP and `shaped_link`, whose
-`with_step` (`media_delivery.rs:6413`), `shaped_lossy` (`:6650`) and `shaped_outaged` (`:6662`)
+`with_step` (`media_delivery.rs:6449`), `shaped_lossy` (`:6686`) and `shaped_outaged` (`:6698`)
 P3-2 adds. A pump ticks a `RateGovernor` as the pumps do. One run each, on a Windows host:
 
 | Cell | End | Low edge (of the link) | Padding / budget | Time | Exit |
@@ -4673,7 +4675,7 @@ every round, before any stop fires.
 | Part | As built | Where |
 |---|---|---|
 | The pipe | What the padding keeps in flight within. The cap is the pipe, room for the stream's next frame, and `SACK_PACKETS` messages for the acknowledgement clock's grain | `Beside::pipe`, `media_train/beside.rs:667`; `cap` `:642`; `pad` `:1157` |
-| The sample (R1‴) | One packet's delay s and the bytes in flight when it left, lo, its own included. The association records lo when it stamps the chunk's first transmission. The SACK that finds the chunk the newest one sent once reports both as one pair. The gauges keep the pair with the least delay since the last take | `crates/vendored/webrtc-sctp/src/association/association_internal.rs:2183`, `:1294`, `:1490`; `gauges.rs:191`, `Gauges::ack_sample_min` `gauges.rs:335` |
+| The sample (R1‴) | One packet's delay s and the bytes in flight when it left, lo, its own included. The association records lo when it stamps the chunk's first transmission. The SACK that finds the chunk the newest one sent once reports both as one pair. The gauges keep the pair with the least delay since the last take | `crates/vendored/webrtc-sctp/src/association/association_internal.rs:2197`, `:1305`, `:1501`; `gauges.rs:228`, `Gauges::ack_sample_min` `gauges.rs:403` |
 | The proof | J = lo − 2·msg ≤ C·s, whatever the sample stood (below) | `Beside::judge`, `beside.rs:825`, `:831` |
 | Growth | The pipe grows to a message plus F·J where that is more, with F = (least + `STANDING`)/s and never more than `GROWTH`; since D97 F = (least + `STANDING`)/(s + N), N the path's noise (D96, below). So it stands at most C·(least + `STANDING`) plus a message | `factor_of` `:922`; `:568` |
 | The plateau | A full judgement is `ROUND_SAMPLES` samples over the slack, all of packets within the pipe, spanning max(least/2, `EARLY_SPAN`). Any clean sample starts it again. `PLATEAU_ROUNDS` full judgements in a row end the probe on `plateau`, since D97 only while the closed rounds show the link full (below), a push-back: low is J's best carried rate (since D97 the most of J/(s + N)'s best and the path's shown delivery, at every end), high the full pipe's offered rate. The open train's 10 % rule is not used | `:578`, `:592` |
@@ -4686,7 +4688,7 @@ marked for retransmission included), plus P's own. Each of those bytes left by t
 acknowledged by t₀ + s. So each crossed the bottleneck by t₀ + s − r, where r is the return from the
 bottleneck to the sender. Each crossed after t₀ − r, or its SACK would have been back by t₀, with one
 exception: h, the packet the receiver holds unacknowledged. The receiver acknowledges every second
-packet (`association_internal.rs:1128-1140`), and a packet carries one message's chunk at most. That
+packet (`association_internal.rs:1139-1151`), and a packet carries one message's chunk at most. That
 window is s long. A FIFO bottleneck at C finishes at most C·s bytes in it, plus b, the packet it
 began before the window. So J = lo − 2·msg ≤ lo − h − b ≤ C·s, and C ≥ J/s.
 
@@ -4763,7 +4765,7 @@ other. At each heartbeat the sampler reads its budget, its last closed sample, t
 view and windows, and the pump's facts (`Plan`, `agents/roomlerd/src/media_probe/session.rs:710`), into
 `Terms` (`agents/roomlerd/src/media_probe/session.rs:153`; `Watch::terms`,
 `agents/roomlerd/src/media_probe/session.rs:835`; `publish_terms`,
-`agents/roomlerd/src/media_delivery.rs:1134`). Every 250 ms the task asks `Schedule::decide`
+`agents/roomlerd/src/media_delivery.rs:1140`). Every 250 ms the task asks `Schedule::decide`
 (`agents/roomlerd/src/media_probe/session.rs:497`), a pure function of those values:
 
 | Term | Stands when | Its source |
@@ -4786,13 +4788,13 @@ latches a still span between two heartbeats (R6: `Budget::take_stalled`,
 a heartbeat's interval still holds a probe out.
 
 **Pinned is counted in heartbeats.** The terms are read at the pump's heartbeat (`publish_terms`,
-`agents/roomlerd/src/media_delivery.rs:1134`), so W-rate's pinned is two heartbeats in a row with the
+`agents/roomlerd/src/media_delivery.rs:1140`), so W-rate's pinned is two heartbeats in a row with the
 applied rate at 90 % of the resolved ceiling or more (`agents/roomlerd/src/media_probe/session.rs:851`),
 not two of the governor's windows. The VP9 4:4:4 pump beats every 30 encoded frames, about 1 s at
 30 fps (`agents/roomlerd/src/peer.rs:5546`), and the FFmpeg pump every 2 s
 (`HEARTBEAT_INTERVAL`, `agents/roomlerd/src/peer.rs:7482`, read at
 `agents/roomlerd/src/peer.rs:10743`). The governor's viewer window is
-1 s (`VIEWER_WINDOW`, `agents/roomlerd/src/encode/governor.rs:558`).
+1 s (`VIEWER_WINDOW`, `agents/roomlerd/src/encode/governor.rs:560`).
 
 **On a direct path P3-3 probes only for W-open, and never on the VP9 4:4:4 pump's.** The content's
 bound there is the plan's ceiling (`agents/roomlerd/src/media_probe/session.rs:862`),
@@ -4822,12 +4824,12 @@ latest span, a probe's once one wrote (`agents/roomlerd/src/media_probe.rs:878`)
 and C1, C5 and C6 fence it unchanged. A span starts only after two viewer windows closed whole after
 the last span's end, the train's or a probe's (`Watch::clear`,
 `agents/roomlerd/src/media_probe/session.rs:905`; the governor's count,
-`RateGovernor::viewer_windows`, `agents/roomlerd/src/encode/governor.rs:2456`).
+`RateGovernor::viewer_windows`, `agents/roomlerd/src/encode/governor.rs:2495`).
 
 **The lending rule (D94, the merge gate).** While a probe's span is open it lends its target to
 the in-flight budget, which is sized at the most of its rate and the target
 (`Budget::lend`, `lent_to`, `agents/roomlerd/src/media_inflight.rs:949`; the sampler,
-`agents/roomlerd/src/media_delivery.rs:959`), and a hold inside the span is no capacity fact: the
+`agents/roomlerd/src/media_delivery.rs:965`), and a hold inside the span is no capacity fact: the
 pass carries `lent` and `hears_hold` is false (`agents/roomlerd/src/media_inflight.rs:1695`). The hold is
 counted apart (`train_held`) and the governor never hears it, so the opener's ramp does not end on
 it. Only a session probe lends: the open-time train never runs where the budget acts, and under
@@ -4854,7 +4856,7 @@ state for the sampler, which classes it (`beside_reading`,
 `agents/roomlerd/src/media_delivery.rs:405`: `delay` and `plateau` pushed back, `loss` after a
 standing queue pushed back, `loss` with none is the policer's row, other stops and events a
 floor, a void reading nothing, and a floor from no closed round nothing, R3) and folds it into the bracket
-(`fold_session`, `agents/roomlerd/src/media_delivery.rs:1108`), then hands the task the edges' verdict.
+(`fold_session`, `agents/roomlerd/src/media_delivery.rs:1114`), then hands the task the edges' verdict.
 
 **R3's gap, closed.** The train's reading and `Beside`'s carry the rate offered in the round that
 lost (`lost_at_bps`); the policer row sets the high edge to that rate, as the push-back row's high
@@ -4896,7 +4898,7 @@ data-channel pump as `peer.rs` runs it on a relay, with no train (D36): the samp
 skips the full channel or the budget makes, the frame's reading, the viewer window, the governor's
 tick sizing each frame, the watermark, a send channel two deep, and every 30 frames the plan's
 facts and the heartbeat (`DeliverySampler::heartbeat_with`, a test seam,
-`agents/roomlerd/src/media_delivery.rs:1558`). The probe task is `run` itself on the
+`agents/roomlerd/src/media_delivery.rs:1564`). The probe task is `run` itself on the
 association. Two things are not the pump's own. The frames are the governor's rate in bytes, not
 an encoder's. The send task is a copy of the pumps' (16 KiB messages): the pumps' own is inline in
 `media_pump_vp9_444_dc` and needs a peer connection, a capture and an encoder.
@@ -4909,7 +4911,7 @@ host, each alone, with the 1 ms timer held as the agent holds it.
 
 **A frame is dated from its own chunks (R7).** The association runs over the shaped link with no
 DTLS beneath it, so SCTP crosses the link in the clear. Each end's link keeps a tap (`Tap`,
-`agents/roomlerd/src/media_delivery.rs:6107`): every packet the end put on the link, with when
+`agents/roomlerd/src/media_delivery.rs:6130`): every packet the end put on the link, with when
 the bottleneck began and finished serialising it, and every packet the end's reader was handed,
 each read down to its DATA chunks (TSN, stream, sequence number, B and E bits, length) and its
 SACK (the cumulative TSN and the gap blocks). When a run ends, `Chunks`
@@ -5034,10 +5036,10 @@ the slack (`Beside::edge`, `agents/roomlerd/src/media_train/beside.rs:682`).
 
 **N's source: the gauges' span word.** The vendored gauges keep a second word beside
 `ack_sample_min`: `span_sample_min`, packed the same way and fed by the same SACKs, with one more
-`fetch_min` a sample (`on_ack_sample`, `crates/vendored/webrtc-sctp/src/association/gauges.rs:191`,
-`:195`, called at `crates/vendored/webrtc-sctp/src/association/association_internal.rs:1490`).
+`fetch_min` a sample (`on_ack_sample`, `crates/vendored/webrtc-sctp/src/association/gauges.rs:228`,
+`:195`, called at `crates/vendored/webrtc-sctp/src/association/association_internal.rs:1501`).
 Only its own take resets it (`GaugeReader::take_span`,
-`crates/vendored/webrtc-sctp/src/association/gauges.rs:372`; the agent's `Meters::take_span`,
+`crates/vendored/webrtc-sctp/src/association/gauges.rs:440`; the agent's `Meters::take_span`,
 `agents/roomlerd/src/media_probe.rs:225`). `take` and `peek` never touch it, and its take touches
 nothing else, so the delivery sampler's take stays the one take of the gauges' least ("One reader
 takes", above), and a probe's takes in its span are of that least, as before. Its one taker is the
@@ -5537,7 +5539,7 @@ rate noted the two part at a fall ([D50](#the-pace-of-a-real-fall-d50)), where `
 keeps damping.
 
 **The line** is `path model (FR-148 P0, shadow, ≈10s)`, at INFO, written by
-`media_delivery::emit_model` (`agents/roomlerd/src/media_delivery.rs:2099`). The delivery
+`media_delivery::emit_model` (`agents/roomlerd/src/media_delivery.rs:2110`). The delivery
 sampler takes the numbers at every pump heartbeat (`on_view`, `:1414`) and writes them
 at the first heartbeat 10 s after the last line; the first heartbeat starts the count,
 and a pump that ends between two lines writes its last numbers as it drops. Each value
@@ -5630,8 +5632,8 @@ the base (`peer.rs:3511`).
 | Where | Anchor |
 |---|---|
 | the tags and the model | `agents/roomlerd/src/encode/pipe.rs:874` (`Basis`), `:915` (`PathNumber`), `:1022` (`PathModel`), `:1564` (`PathView`); `Pipe` takes the class at `:340` (`observe_delivered`) and `:437` (`observe_capacity`) |
-| the governor's tags and the view | `agents/roomlerd/src/encode/governor.rs:1685` (a delivery, classed), `:1892` (an arrival-rate push-back, classed), `:2365` (`path_view`), `:2690` (`PathTags`) |
-| the line and the seed's age | `agents/roomlerd/src/media_delivery.rs:1414` (`on_view`), `:2099` (`emit_model`), `:2143` (`seed_at_open`) |
+| the governor's tags and the view | `agents/roomlerd/src/encode/governor.rs:1724` (a delivery, classed), `:1931` (an arrival-rate push-back, classed), `:2404` (`path_view`), `:2729` (`PathTags`) |
+| the line and the seed's age | `agents/roomlerd/src/media_delivery.rs:1420` (`on_view`), `:2110` (`emit_model`), `:2154` (`seed_at_open`) |
 | the pumps | `agents/roomlerd/src/peer.rs:5670` (VP9-444), `:11134` (FFmpeg), `:7033` (the FFmpeg pump's seed and its age) |
 
 **The tests** (`cargo test -p roomlerd --lib -- pipe:: governor:: media_delivery`):
@@ -5734,9 +5736,9 @@ each reset.
 outcome, the delivery sampler classes the train's reading (`probe_reading`,
 `agents/roomlerd/src/media_delivery.rs:374`) and hands it to the governor
 (`DeliverySampler::fold_reading`, `:1183`, called at `:1071`; `RateGovernor::on_path_reading`,
-`agents/roomlerd/src/encode/governor.rs:2448`; `Pipe::observe_probe`,
+`agents/roomlerd/src/encode/governor.rs:2487`; `Pipe::observe_probe`,
 `agents/roomlerd/src/encode/pipe.rs:833`). It does so once a probe state (`folded`,
-`agents/roomlerd/src/media_delivery.rs:788`); a new state, from `hold_probe` (`:913`), folds its
+`agents/roomlerd/src/media_delivery.rs:794`); a new state, from `hold_probe` (`:919`), folds its
 own. An end that is no stop carries no reading and folds nothing, and `path_changed` folds
 nothing: its reading is the old pair's (D31, C11). The edges take the heartbeat's instant, at
 most a heartbeat after the stop. The seed never enters the bracket: it is another
@@ -5758,19 +5760,19 @@ train's own stops and outputs are as before.
 
 **The pair watch is the delivery's (R4).** At their 5 s re-check of the transport, both
 data-channel pumps call `DeliverySampler::on_pair_check`
-(`agents/roomlerd/src/media_delivery.rs:1615`; `agents/roomlerd/src/peer.rs:4620`, `:8326`).
+(`agents/roomlerd/src/media_delivery.rs:1621`; `agents/roomlerd/src/peer.rs:4620`, `:8326`).
 It reads the selected candidate pair once, whatever the in-flight budget's mode, and hands it
-to `on_pair` (`media_delivery.rs:1631`), which gives it to two readers:
-- the sampler's own `PairWatch` (`agents/roomlerd/src/media_delivery.rs:792`), whose change
+to `on_pair` (`media_delivery.rs:1637`), which gives it to two readers:
+- the sampler's own `PairWatch` (`agents/roomlerd/src/media_delivery.rs:798`), whose change
   resets the bracket (`RateGovernor::note_path_moved`,
-  `agents/roomlerd/src/encode/governor.rs:2467`);
+  `agents/roomlerd/src/encode/governor.rs:2506`);
 - where a budget exists, the budget's `Shadow::on_pair`
   (`agents/roomlerd/src/media_inflight.rs:1996`), which starts its least over as before. The
   budget no longer reads the pair itself.
 
 A first pair is no change, and a read that finds none keeps the last. A new association
 resets the bracket too: `observe` marks a change of the delivery clock, never the first clock
-(`media_delivery.rs:1262`), and the heartbeat hands the mark on after the push-backs that are
+(`media_delivery.rs:1268`), and the heartbeat hands the mark on after the push-backs that are
 due (`:1093-1098`).
 
 **What the read costs.** `RTCIceTransport::get_selected_candidate_pair`
@@ -5786,14 +5788,14 @@ path too. Before P3-1 the budget made the same read, but only while it existed (
 
 **The line.** The `path model` line gains `model_low_bps` and `model_high_bps`, after
 `model_fell`, in its own form: `<bps>/<provenance>/<age>ms`, or `-` while there is none
-(`EdgeShown`, `media_delivery.rs:2085`; the fields, `:2134-2135`; `PathView::model_low` and
+(`EdgeShown`, `media_delivery.rs:2096`; the fields, `:2145-2146`; `PathView::model_low` and
 `model_high`, `agents/roomlerd/src/encode/pipe.rs:1604-1605`; `path_view`,
-`agents/roomlerd/src/encode/governor.rs:2402-2403`). A busy line now ends
+`agents/roomlerd/src/encode/governor.rs:2441-2442`). A busy line now ends
 `model_fell=2131000->1162000/61300ms model_low_bps=1162000/backlogged/800ms model_high_bps=1162000/backlogged/800ms`
 and an idle one `model_fell=- model_low_bps=- model_high_bps=-`: 79 and 33 bytes more, and the
 line's bound moved from 800 bytes to 900 with them
 ([§ Path numbers and their provenance](#path-numbers-and-their-provenance-fr-148-p0--how-each-was-obtained-and-how-old-it-is)).
-The path timeline reads the line's fields by name (`scripts/rc-path-timeline.cjs:532`) and
+The path timeline reads the line's fields by name (`scripts/rc-path-timeline.cjs:533`) and
 reads neither new one yet.
 
 **The grid's readings, replayed (D44).** The 56 readings of the train's grid cells, from the two
@@ -5822,11 +5824,11 @@ P3-1 does not re-judge AC2.
 | Where | Anchor |
 |---|---|
 | the bracket | `agents/roomlerd/src/encode/pipe.rs:887` (`Basis::Probe`), `:1035` and `:1040` (the edges), `:1046` (`Edge`), `:1068` (`ProbeRow`), `:1083` (`ProbeReading`), `:1429` (`carried`), `:1443` (`refute`), `:1454` (`lowered`), `:1467` (`pushed`), `:1497` (`probed`), `:1540` (`moved`), `:1547` (`low`), `:1553` (`high`); D39's guard: `:1370-1373` (`raise`) |
-| the inputs | `agents/roomlerd/src/encode/pipe.rs:1201` (`delivered`), `:1233` (a sample's push-back), `:1335-1342` (a window's push-back), `:833` (`Pipe::observe_probe`), `:840` (`Pipe::note_moved`); `agents/roomlerd/src/encode/governor.rs:2448` (`on_path_reading`), `:2467` (`note_path_moved`) |
-| the fold | `agents/roomlerd/src/media_delivery.rs:374` (`probe_reading`), `:1183` (`fold_reading`), `:1071` (its call, in `beat`), `:788` (`folded`), `:913` (`hold_probe`); `agents/roomlerd/src/media_probe.rs:854` (`outcome`), `:859` (`reading`), `:864` (`facts`) |
-| the pair watch and the association | `agents/roomlerd/src/media_delivery.rs:1615` (`on_pair_check`), `:1631` (`on_pair`), `:792` (`pair`), `:796` (`moved`), `:1262` (the association's mark, in `observe`), `:1093-1098` (its hand-off); `agents/roomlerd/src/media_inflight.rs:1996` (`Shadow::on_pair`); `agents/roomlerd/src/peer.rs:4620`, `:8326` (the pumps' re-check) |
+| the inputs | `agents/roomlerd/src/encode/pipe.rs:1201` (`delivered`), `:1233` (a sample's push-back), `:1335-1342` (a window's push-back), `:833` (`Pipe::observe_probe`), `:840` (`Pipe::note_moved`); `agents/roomlerd/src/encode/governor.rs:2487` (`on_path_reading`), `:2506` (`note_path_moved`) |
+| the fold | `agents/roomlerd/src/media_delivery.rs:374` (`probe_reading`), `:1189` (`fold_reading`), `:1077` (its call, in `beat`), `:794` (`folded`), `:919` (`hold_probe`); `agents/roomlerd/src/media_probe.rs:854` (`outcome`), `:859` (`reading`), `:864` (`facts`) |
+| the pair watch and the association | `agents/roomlerd/src/media_delivery.rs:1621` (`on_pair_check`), `:1637` (`on_pair`), `:798` (`pair`), `:802` (`moved`), `:1268` (the association's mark, in `observe`), `:1099-1104` (its hand-off); `agents/roomlerd/src/media_inflight.rs:1996` (`Shadow::on_pair`); `agents/roomlerd/src/peer.rs:4620`, `:8326` (the pumps' re-check) |
 | the pair memory | `agents/roomlerd/src/encode/pair_memory.rs:285` (`FloorBasis::of`), `:957` (`delivered`), `:1000` (`pushed_back_by`) |
-| the line | `agents/roomlerd/src/encode/pipe.rs:1604-1605` (`PathView`); `agents/roomlerd/src/encode/governor.rs:2402-2403` (`path_view`); `agents/roomlerd/src/media_delivery.rs:2085` (`EdgeShown`), `:2134-2135` (the fields) |
+| the line | `agents/roomlerd/src/encode/pipe.rs:1604-1605` (`PathView`); `agents/roomlerd/src/encode/governor.rs:2441-2442` (`path_view`); `agents/roomlerd/src/media_delivery.rs:2096` (`EdgeShown`), `:2145-2146` (the fields) |
 
 ### The bracket's tests
 
@@ -5864,43 +5866,44 @@ sent 0.45, and 3 times on CORPLAP-2. Those sessions ran before this change, so t
 not read with it yet.
 
 **The causes.** `desired`, the AIMD's target, changes in these places and no others, and
-each writes one word. The ×0.85 is one code path (`apply_md`, `encode/aimd.rs:442`, at
+each writes one word. The ×0.85 is one code path (`apply_md`, `encode/aimd.rs:445`, at
 most once every 500 ms, `:93`) fed by six signals, and its word names the signal. A cause
 is recorded only where the number actually moved: a ×0.85 the spacing refuses, a ceiling
 above the target or an increase at the ceiling records nothing.
 
 | Written | What moved `desired` | Anchor |
 |---|---|---|
-| `open` | the controller's first target: the opening, clamped between floor and ceiling, when the first tick builds it | `encode/aimd.rs:331`, built at `encode/governor.rs:1387` |
-| `increase(…)` | the additive increase: 5 s after the last full channel and the AIMD's last step, with the occupancy average under 0.25; a step of ceiling ÷ 16, or of `desired` ÷ 8 below 1.5 Mbit/s | `encode/aimd.rs:347`, `:477` |
-| `decrease(full)` | ×0.85 on a full send channel: the gate's skip, or a tick with no capacity | `encode/aimd.rs:346`; `encode/governor.rs:1077`, `:1391` |
-| `decrease(overflow)` | ×0.85: an encoded frame overflowed the send channel (FFmpeg), or the DC buffer passed its high watermark (VP9-444) | `encode/aimd.rs:360`; `encode/governor.rs:1422` |
-| `decrease(stall)` | ×0.85: a send blocked for less than `HARD_STALL` (1 s) | `encode/governor.rs:1461` |
-| `decrease(age)` | ×0.85: FR-15's age loop found the window over-rate | `encode/governor.rs:1975-1985` |
-| `decrease(link)` | ×0.85: FR-59 P3, the viewer's transit queue grew while the sender offered more than arrived | `encode/governor.rs:1975-1985` |
-| `decrease(transit-stall)` | ×0.85: FR-79 V5, a stalled window while the target sat above the measured pipe | `encode/governor.rs:1975-1985` |
-| `hard-decrease` | ×0.5: a send blocked 1 s or more, applied at a window the validity gate accepted | `encode/aimd.rs:461`; `encode/governor.rs:1765` |
-| `ceiling(source)` | a lower ceiling pulled `desired` down to it | `encode/aimd.rs:379`; `encode/governor.rs:1390` |
-| `floor(source)` | a higher floor pulled `desired` up to it | `encode/aimd.rs:400`; `encode/governor.rs:1389` |
-| `reapply` | after an encoder rebuild, the same target handed out again | `encode/aimd.rs:432`; `encode/governor.rs:1481` |
+| `open` | the controller's first target: the opening, clamped between floor and ceiling, when the first tick builds it | `encode/aimd.rs:334`, built at `encode/governor.rs:1426` |
+| `increase(…)` | the additive increase: 5 s after the last full channel and the AIMD's last step, with the occupancy average under 0.25; a step of ceiling ÷ 16, or of `desired` ÷ 8 below 1.5 Mbit/s | `encode/aimd.rs:350`, `:480` |
+| `decrease(full)` | ×0.85 on a full send channel: the gate's skip, or a tick with no capacity | `encode/aimd.rs:349`; `encode/governor.rs:1094`, `:1430` |
+| `decrease(overflow)` | ×0.85: an encoded frame overflowed the send channel (FFmpeg), or the DC buffer passed its high watermark (VP9-444) | `encode/aimd.rs:363`; `encode/governor.rs:1461` |
+| `decrease(stall)` | ×0.85: a send blocked for less than `HARD_STALL` (1 s) | `encode/governor.rs:1500` |
+| `decrease(age)` | ×0.85: FR-15's age loop found the window over-rate | `encode/governor.rs:2014-2024` |
+| `decrease(link)` | ×0.85: FR-59 P3, the viewer's transit queue grew while the sender offered more than arrived | `encode/governor.rs:2014-2024` |
+| `decrease(transit-stall)` | ×0.85: FR-79 V5, a stalled window while the target sat above the measured pipe | `encode/governor.rs:2014-2024` |
+| `hard-decrease` | ×0.5: a send blocked 1 s or more, applied at a window the validity gate accepted | `encode/aimd.rs:464`; `encode/governor.rs:1804` |
+| `ceiling(source)` | a lower ceiling pulled `desired` down to it | `encode/aimd.rs:382`; `encode/governor.rs:1429` |
+| `floor(source)` | a higher floor pulled `desired` up to it | `encode/aimd.rs:403`; `encode/governor.rs:1428` |
+| `reapply` | after an encoder rebuild, the same target handed out again | `encode/aimd.rs:435`; `encode/governor.rs:1520` |
 
 The window's ×0.85 fires once for `age_over || link_over || stall_is_ours`, and when more
 than one holds the word names the first of them in that order.
 
 **The sources.** A ceiling or a floor names the stage of `pre_encode_tick`'s chain whose
 number is in force: each stage that changes the bound becomes its source (`retag`,
-`encode/governor.rs:576`), so the source is the last stage that changed it.
+`encode/governor.rs:578`), so the source is the last stage that changed it.
 
 | Bound | Source | The number in force | Anchor |
 |---|---|---|---|
-| ceiling | `plan` | the pump's own: the quality preference × the relay clamp, ÷ viewers when shared (VP9-444, `peer.rs:5246-5259`); the rate plan's maxrate ceiling, FR-35-lifted, ÷ viewers (FFmpeg, `peer.rs:9626-9661`) | `encode/governor.rs:1148` |
-| ceiling | `pipe` | stage 1, the measured clamp from the blocked-send goodput, direct only | `encode/governor.rs:1157` |
-| ceiling | `learned` | FR-35's learned ceiling, constrained only. It is `learned` whenever the ceiling equals the learner's lift, so the FFmpeg pump's own lift of its plan reads `learned` too | `encode/governor.rs:1212` |
-| ceiling | `arrival` | FR-59 P3, 90 % of the viewer's arrival rate while its queue grows | `encode/governor.rs:1227` |
-| ceiling | `opener` | FR-63's slow-start cap while the ramp runs | `encode/governor.rs:1296` |
-| floor | `area` | the pump's area-scaled legibility minimum (`area_min_bitrate_bps`, a flat 1.5 Mbit/s on a constrained transport) | `encode/governor.rs:1313` |
-| floor | `relief` | FR-59 P1, the floor relieved toward a measured pipe | `encode/governor.rs:1322` |
-| floor | `ramp` | FR-63's ramp floor while slow start runs | `encode/governor.rs:1357` |
+| ceiling | `plan` | the pump's own: the quality preference × the relay clamp, ÷ viewers when shared (VP9-444, `peer.rs:5246-5259`); the rate plan's maxrate ceiling, FR-35-lifted, ÷ viewers (FFmpeg, `peer.rs:9626-9661`) | `encode/governor.rs:1165` |
+| ceiling | `limit` | #5485, 85 % of the rate that loss limits SCTP to, direct only ([§ The limit by loss](#the-limit-by-loss-5485--a-direct-path-that-drops-what-comes-too-fast)) | `encode/governor.rs:1177` |
+| ceiling | `pipe` | stage 1, the measured clamp from the blocked-send goodput, direct only | `encode/governor.rs:1191` |
+| ceiling | `learned` | FR-35's learned ceiling, constrained only. It is `learned` whenever the ceiling equals the learner's lift, so the FFmpeg pump's own lift of its plan reads `learned` too | `encode/governor.rs:1251` |
+| ceiling | `arrival` | FR-59 P3, 90 % of the viewer's arrival rate while its queue grows | `encode/governor.rs:1266` |
+| ceiling | `opener` | FR-63's slow-start cap while the ramp runs | `encode/governor.rs:1335` |
+| floor | `area` | the pump's area-scaled legibility minimum (`area_min_bitrate_bps`, a flat 1.5 Mbit/s on a constrained transport) | `encode/governor.rs:1352` |
+| floor | `relief` | FR-59 P1, the floor relieved toward a measured pipe | `encode/governor.rs:1361` |
+| floor | `ramp` | FR-63's ramp floor while slow start runs | `encode/governor.rs:1396` |
 
 The quality preference and the relay clamp reach the governor as one number, so both read
 `plan`. Telling them apart would take a new argument at both pumps' tick call and grow
@@ -5920,11 +5923,11 @@ flowchart LR
 
 **How a cause travels.** The controller keeps the causes since the last take, in the order
 they happened. A cause that repeats is kept once, at its first place; eight are kept, and
-a ninth is written `+more`. `take_move` (`encode/aimd.rs:419`) hands out the target with its
+a ninth is written `+more`. `take_move` (`encode/aimd.rs:422`) hands out the target with its
 causes when it differs from the last one handed out, and clears them either way, so a
 move that netted to nothing leaves no cause for the next one. `take_pending`, the same
 without the causes, stays for the controller's tests. The governor
-turns the causes into a `Why` in `record_applied` (`encode/governor.rs:2342`), carries it
+turns the causes into a `Why` in `record_applied` (`encode/governor.rs:2381`), carries it
 on `AppliedBitrate`, and counts the move by its `why` for the heartbeat.
 
 **A folded move.** Several causes can land between two takes: the window's ×0.85 is taken
@@ -5936,7 +5939,7 @@ move unexplained. The heartbeat counts a folded move once, under its whole `why`
 counts add up to the moves.
 
 **An increase says what the sender was doing.** At every viewer window the governor keeps
-R3's verdict on that window (`encode/governor.rs:1677`), the test the pair memory already
+R3's verdict on that window (`encode/governor.rs:1716`), the test the pair memory already
 uses (`pushing_against_plan`, `encode/pair_memory.rs:751`): what the send task wrote in the
 window against the target the window ran with, whatever the gate said.
 
@@ -6010,8 +6013,8 @@ target lines beside the heartbeats' `target_moves` ([production-mongo-reads.md](
 
 | Where | Anchor |
 |---|---|
-| the causes | `agents/roomlerd/src/encode/aimd.rs:108` (`Congestion`), `:140` (`CeilingSource`), `:172` (`FloorSource`), `:193` (`Cause`), `:234` (`Causes`), `:419` (`take_move`) |
-| the `why` and the count | `agents/roomlerd/src/encode/governor.rs:84` (`Why`), `:124` (`Moves`), `:576` (`retag`), `:1677` (the window's R3 verdict), `:2279` (`take_moves`), `:2342` (`record_applied`) |
+| the causes | `agents/roomlerd/src/encode/aimd.rs:108` (`Congestion`), `:140` (`CeilingSource`), `:175` (`FloorSource`), `:196` (`Cause`), `:237` (`Causes`), `:422` (`take_move`) |
+| the `why` and the count | `agents/roomlerd/src/encode/governor.rs:84` (`Why`), `:124` (`Moves`), `:578` (`retag`), `:1716` (the window's R3 verdict), `:2318` (`take_moves`), `:2381` (`record_applied`) |
 | the pumps | `agents/roomlerd/src/peer.rs:5274`, `:5463`, `:5600` (VP9-444); `:10289`, `:10330`, `:10343`, `:10916` (FFmpeg); `:7694` (the held target) |
 
 **The tests** (`cargo test -p roomlerd --lib encode:: -- --skip clipboard::`):
@@ -6137,7 +6140,7 @@ no such file opens every pair at the nominal
 ### What a session measures (D24, D25)
 
 The governor folds a window's delivery after FR-79's gate has ruled
-(`agents/roomlerd/src/encode/governor.rs:1685`). `Pipe` takes it whatever the verdict,
+(`agents/roomlerd/src/encode/governor.rs:1724`). `Pipe` takes it whatever the verdict,
 as before. P0's shadow model and the session's memory take it only from a valid window.
 So the opener's burst, the drain after a stall, and a rejected window set no stored
 floor (`the_opener_burst_and_a_stall_drain_set_no_stored_floor`,
@@ -6349,7 +6352,7 @@ open (`PumpMemory::decide`, `agents/roomlerd/src/media_pair_memory.rs:633`):
 Today's rule is FR-35's and FR-59 P8's: the measured seed of `rate_memory.json`, so an
 entry written before #3374 is read as assumed and seeds nothing (AC7). How each consumer
 of the opening takes it (`OpenPlan`, `pair_memory.rs:601`; `RateGovernor::new_with`,
-`agents/roomlerd/src/encode/governor.rs:601`):
+`agents/roomlerd/src/encode/governor.rs:603`):
 
 | What the session acts on | Today's rule, seed `s` | The model, floor `D` |
 |---|---|---|
@@ -6477,9 +6480,9 @@ in `media_delivery`, so the env-read count of the FR-135 ratchet does not move.
 | the key, the file, the session, the close, the opening | `agents/roomlerd/src/encode/pair_memory.rs:248` (`pair_key`), `:226` (`viewer_net`), `:417` (`PathMemory`), `:516` (`PathMemory::update`, the lock), `:389` (the entry's check), `:829` (`SessionMemory`), `:1254` (`close`), `:564` (`model_opening`), `:601` (`OpenPlan`), `:686` (`Taken::decide`) |
 | counted evidence (D29) | `agents/roomlerd/src/encode/pair_memory.rs:730` (`window_read`), `:751` (`pushing_against_plan`), `:797` (`Take::of`); `viewer_rate::age_is_plausible` at `agents/roomlerd/src/encode/viewer_rate.rs:709` |
 | the glue: facts, guards, the lines | `agents/roomlerd/src/media_pair_memory.rs:61` (`PairFacts`), `:227` (`RateMemoryGuard`), `:279` (`ModelGuard`), `:343` (the open line), `:398` (the write and the close line), `:535` (`open`), `:633` (`decide`), `:677` (`plan`), `:689` (`at_open`), `:722` (`window`) |
-| the governor's opening | `agents/roomlerd/src/encode/governor.rs:601` (`new_with`), `:715` (`open_at_bps`), `:724` (`opening_of`) |
-| the gate's verdict before the fold | `agents/roomlerd/src/encode/governor.rs:1685`; `Pipe` at `agents/roomlerd/src/encode/pipe.rs:358` (`observe_delivered_in`), `:1423` (`PathModel::offer`) |
-| the samples' push-backs (D46 B2) | `agents/roomlerd/src/encode/governor.rs:1673` (the take they are filed under), `:2413` (`on_sample_push_back`), `:2424` (`note_path_stall`); `agents/roomlerd/src/encode/pipe.rs:557` (`observe_sample_capacity`), `:576` (`note_stall`), `:1213` (`PathModel::sample_pushed_back`); `agents/roomlerd/src/encode/pair_memory.rs:1074` (`sample_pushed_back_in`) |
+| the governor's opening | `agents/roomlerd/src/encode/governor.rs:603` (`new_with`), `:718` (`open_at_bps`), `:727` (`opening_of`) |
+| the gate's verdict before the fold | `agents/roomlerd/src/encode/governor.rs:1724`; `Pipe` at `agents/roomlerd/src/encode/pipe.rs:358` (`observe_delivered_in`), `:1423` (`PathModel::offer`) |
+| the samples' push-backs (D46 B2) | `agents/roomlerd/src/encode/governor.rs:1712` (the take they are filed under), `:2452` (`on_sample_push_back`), `:2463` (`note_path_stall`); `agents/roomlerd/src/encode/pipe.rs:557` (`observe_sample_capacity`), `:576` (`note_stall`), `:1213` (`PathModel::sample_pushed_back`); `agents/roomlerd/src/encode/pair_memory.rs:1074` (`sample_pushed_back_in`) |
 | the FFmpeg pump | `agents/roomlerd/src/peer.rs:7020` (open), `:7644` (`new_with`), `:7664` (`at_open`), `:10056` (`window`), `:10144` (`opener_measured`) |
 
 **The tests** (`cargo test -p roomlerd --lib -- pair_memory governor:: media_delivery`):
@@ -6725,7 +6728,7 @@ The RTP pump has no SCTP association and no budget.
 instant through the send channel, and the send task records the frame's wait, from that
 hand-off to the moment SCTP took its last chunk, in the delivery sampler's `SendWait`
 (`agents/roomlerd/src/media_inflight.rs:1513`; the sampler's handle,
-`agents/roomlerd/src/media_delivery.rs:1848`), whatever the budget's mode. A frame records
+`agents/roomlerd/src/media_delivery.rs:1858`), whatever the budget's mode. A frame records
 only once it reached the wire, after its last chunk (the VP9-444 send task,
 `agents/roomlerd/src/peer.rs:4576`; the FFmpeg one, `:7869`): a failed send, a stale frame
 or one dropped on a closed channel records nothing. Each reader drains its own window. A
@@ -6752,7 +6755,7 @@ verdict reaches the line's counters and nothing else.
 `ROOMLERD_INFLIGHT_BUDGET`, or the config key `inflight_budget`, read once per pump
 beside `ROOMLERD_PATH_MODEL` (`media_inflight::mode`,
 `agents/roomlerd/src/media_inflight.rs:160`, from `DeliverySampler::from_env`,
-`agents/roomlerd/src/media_delivery.rs:807`):
+`agents/roomlerd/src/media_delivery.rs:813`):
 
 | Value | The pumps |
 |---|---|
@@ -7270,7 +7273,7 @@ times the link, and under 0.95 on each of those, in each run: 0.797 to 0.799 on 
 deep queue (both writers), 0.56 to 0.68 through the outages and the stalls (today's
 skip). P0's window push-backs set it: each valid viewer window hands the model the
 goodput estimate as a capacity (`GoodputEstimator`,
-`agents/roomlerd/src/encode/goodput.rs:211`). On path C SCTP's window is about 13 KB a
+`agents/roomlerd/src/encode/goodput.rs:217`). On path C SCTP's window is about 13 KB a
 second in, growing in congestion avoidance (`ssthresh` 0), so the writer blocks from the
 first second, and the estimator adopts that second's reading outright, 0.45 times the
 link (0.53 once). It rises by `ALPHA_UP` of the gap a window (0.10, "down fast, up
@@ -7666,7 +7669,7 @@ the larger of its own rate and the budget's rate at its close (`Over::rate`;
 `media_delivery::sample_read_of`,
 `agents/roomlerd/src/media_delivery.rs:517`). With a loss in it the
 sample's two-second mean reads SCTP's recovery as well as the path: a T3 cuts the window to
-one packet (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:2729-2730`),
+one packet (`crates/vendored/webrtc-sctp/src/association/association_internal.rs:2774-2775`),
 which then regrows in slow start, and a fast retransmit halves it (`:1620-1621`), each lost
 chunk crossing the link twice and counted once. The budget's rate is the most of the same
 clock's one-second figures, and the clock counts what a gap block says the peer holds
@@ -7716,9 +7719,9 @@ windows back: over the window, or over the window's length before it, since a ho
 reaches the viewer a round trip or so after the retransmission the count counts (39 of 43
 over-link windows had it in their own span; the look-back caught the rest). The governor
 hears the budget's last step beside its stall mark (`DeliverySampler::note_path_rate`,
-`agents/roomlerd/src/media_delivery.rs:1592`, after each
+`agents/roomlerd/src/media_delivery.rs:1598`, after each
 step in shadow and after the gate's under `on`; `RateGovernor::note_path_rate`,
-`agents/roomlerd/src/encode/governor.rs:2497`): the rate, whether this
+`agents/roomlerd/src/encode/governor.rs:2536`): the rate, whether this
 association's figures gave it, and SCTP's fast retransmits and T3 expiries, summed over the
 budget's associations so that the count never runs back (`PathRate`,
 `agents/roomlerd/src/encode/pipe.rs:214`; `Budget::loss`,
@@ -7734,7 +7737,7 @@ included (`WindowRule::Bound` and `Out`, `:254`; read in
 `observe_delivered_in`, `:319`, `observe_capacity_in`,
 `:404`, and `observe_link_capacity_in`,
 `:422`, which the governor's link loop now calls,
-`agents/roomlerd/src/encode/governor.rs:1892`).
+`agents/roomlerd/src/encode/governor.rs:1931`).
 Why: a hole's release reads 1.05 to 1.78 times the link at the viewer, and the damped fall
 then needs four push-backs, six to eight seconds, to undo it, while the rate read 0.93 to
 1.03 times the link at those closes. A stand-in is a guess, and a guess bounds nothing.
@@ -7756,7 +7759,7 @@ reading out of the shadow model, re-read it or bounded it, and how long ago: `st
 stall gate, which had no field of its own), `reread` (rule 1), `ramp` (rule 4), `bound` (rule
 2) or `hole` (rule 3), as `<word>/<age>ms`, or `-` while none has (`Pipe::note_ruled`,
 `agents/roomlerd/src/encode/pipe.rs:689`; the line's field,
-`agents/roomlerd/src/media_delivery.rs:2126`). A sample's rule is
+`agents/roomlerd/src/media_delivery.rs:2137`). A sample's rule is
 named at the heartbeat that hands it, and only where the push-back would have reached the
 model: after a window the gate rejected B2 files none, so no rule acted on one
 (`RateGovernor::on_sample_ruled`). A rule 4 sample still takes the sampler's slot as B2's P3
@@ -7868,7 +7871,7 @@ The 200 ms round trip's two misses on path I and the slow viewer's seven are bel
   window behind its full buffer fails D24's transit check (about 1.1 s over), and the
   governor files no sample's push-back after a window the gate rejected
   (`RateGovernor::on_sample_push_back`,
-  `agents/roomlerd/src/encode/governor.rs:2413`), so the bracket
+  `agents/roomlerd/src/encode/governor.rs:2452`), so the bracket
   keeps the opening's reading. Path C ended on AC2's bar in 5 of its 6 runs (the sixth's
   floor at 0.793 of the viewer's rate, from a window inside the opening), path I in none
   (its floor 0.337 to 0.660 and no capacity, or nothing at all). Its P3s after the opening
@@ -7924,7 +7927,7 @@ after each of which B2 files no sample's push-back. D50 reads a real fall as an 
 the model: **the second backlogged push-back under the floor, with the in-flight budget's
 measured rate under the floor too, restarts the floor at the present.** The model is still
 read by the `path model` line alone (`RateGovernor::path_view`,
-`agents/roomlerd/src/encode/governor.rs:2365`): nothing a session sends, gates or opens
+`agents/roomlerd/src/encode/governor.rs:2404`): nothing a session sends, gates or opens
 moves, and the pair memory, `Pipe`'s own law, B2's filing rule, FR-79's gate and D48's rules
 are as they were.
 
@@ -8000,8 +8003,8 @@ whether it reads a fall waits for the field read (below) and a ruling of its own
 grammar: `<from_bps>-><to_bps>/<age>ms`, the floor before and after the last fall and how
 long ago, or `-` while there has been none (`PathModel::fell`,
 `agents/roomlerd/src/encode/pipe.rs:1280`; `PathView::model_fell`, `:1599`; `path_view`,
-`agents/roomlerd/src/encode/governor.rs:2401`; the field,
-`agents/roomlerd/src/media_delivery.rs:2129`). A busy line now ends
+`agents/roomlerd/src/encode/governor.rs:2440`; the field,
+`agents/roomlerd/src/media_delivery.rs:2140`). A busy line now ends
 `model_rule=hole/3400ms model_fell=2131000->1162000/61300ms` and an idle one
 `model_rule=- model_fell=-`, 36 and 13 bytes more
 ([§ Path numbers and their provenance](#path-numbers-and-their-provenance-fr-148-p0--how-each-was-obtained-and-how-old-it-is)).
@@ -8022,7 +8025,7 @@ word (`d50`), beside the law before D50 (`d48`: the same `Pipe` passed no clock,
 `Pipe::set_unclocked`, `agents/roomlerd/src/encode/pipe.rs:683`), B2 as built (`c`) and rules
 1 to 3 alone (`rr+bm0+u90+l`), and prints each fall of the product's fold: its time, the
 push-back, and the floor before and after (`print_drop`,
-`agents/roomlerd/src/media_delivery.rs:8978`). Every fold reads the same run, so each
+`agents/roomlerd/src/media_delivery.rs:9014`). Every fold reads the same run, so each
 comparison with `d48` is paired: "fixed" is a run off the bar under `d48` and on it under
 `d50`, "broke" the reverse, "moved" any change of the end floor or capacity. The bar and its
 count are D48's ([above](#a-path-that-drops-who-bound-the-sample-d48)): the budget writers
@@ -8163,7 +8166,7 @@ flowchart LR
 ```
 
 **The closed loop (B4c).** `media_delivery::shaped_link::tcp_shape::closed_loop`
-(`agents/roomlerd/src/media_delivery.rs:11151`) runs the VP9-444 pump's own loop on a relay
+(`agents/roomlerd/src/media_delivery.rs:11187`) runs the VP9-444 pump's own loop on a relay
 session: the pump's gate and its 2 ms retry, a 30 fps capture, the real governor (its
 AIMD, fps cap, age loop, link loop and drain), and an encoder that spends its target over
 the gap between the pts it is handed (`encode::charge`), as libvpx's one-pass CBR does,
@@ -8203,10 +8206,10 @@ the lab's 0.84-1.16 MB on TCP; that gap is the harness's, and it does not change
 
 | Step | What changed | Where |
 |---|---|---|
-| B4a-1 | A hold that shut the pass by itself is no AIMD event. The pass hears it (`Pass::hears_hold`), and the governor keeps the hold's capacity facts (the opener's `slow_start_congested`, FR-63's shadow sample) without the full-channel sample. A pass the send channel or a follower shut still decreases. A hold in a still span is neither (D46). | `agents/roomlerd/src/media_inflight.rs:1683` (`Pass::decreases`), `:1695` (`Pass::hears_hold`); `agents/roomlerd/src/media_delivery.rs:1764` (`DeliverySampler::on_skip`); `agents/roomlerd/src/encode/governor.rs:69` (`GateSkip`), `:1086` (`on_gate_skip`), `:1103` (`on_budget_hold`); `agents/roomlerd/src/peer.rs:4749` (the VP9-444 pump), `:8825` (the FFmpeg pump) |
-| B4b | While the budget held a frame in the last second outside a still span (`Budget::held_lately`), its measured rate bounds the target's ceiling, at gain 1.0, in a stage after FR-59 P3's arrival bound. The moves name it `ceiling(budget)`. | `agents/roomlerd/src/media_inflight.rs:861` (`Budget::held_lately`), `:632` (`open_hold`); `agents/roomlerd/src/encode/pipe.rs:227` (`PathRate::acts`), `:232` (`PathRate::held`); `agents/roomlerd/src/media_delivery.rs:1592` (`DeliverySampler::note_path_rate`); `agents/roomlerd/src/encode/governor.rs:2512` (`budget_held_bps`), `:1238` (the stage in `pre_encode_tick`); `agents/roomlerd/src/encode/aimd.rs:152` (`CeilingSource::Budget`) |
-| B4b-2 | The same rate is what the sender measured: `measured_bps` reads it where the blocked-send goodput stood (`sent_bps`). It re-anchors the prior (FR-70), and FR-59's relief and its learner stand on it. While the budget acts and has not held lately, the sender has no reading, and the opening's goodput is never read. | `agents/roomlerd/src/encode/governor.rs:2549` (`sent_bps`), `:2559` (`sent_tagged`), `:913` (`measured_bps`), `:2007` (the prior's reading in `tick_viewer_window`), `:2505` (`budget_acts`) |
-| B4a-2 | The envelope: S + the window's largest frame ÷ the budget's rate, the frame term at most 100 ms, carried on `PathRate::envelope_ms`. Both of the age loop's thresholds and the prior's `age_elevated` move up by it. | `agents/roomlerd/src/media_delivery.rs:434` (`envelope_ms`), `:428` (`ENVELOPE_FRAME_MAX_MS`), `:447` (`Largest`), `:1828` (`on_handed`, which notes each frame); `agents/roomlerd/src/encode/pipe.rs:236` (`PathRate::envelope_ms`); `agents/roomlerd/src/encode/viewer_rate.rs:779` (`AgeLoop::observe_within`); `agents/roomlerd/src/encode/governor.rs:1807` (the envelope in `tick_viewer_window`), `:2522` (`budget_envelope_ms`) |
+| B4a-1 | A hold that shut the pass by itself is no AIMD event. The pass hears it (`Pass::hears_hold`), and the governor keeps the hold's capacity facts (the opener's `slow_start_congested`, FR-63's shadow sample) without the full-channel sample. A pass the send channel or a follower shut still decreases. A hold in a still span is neither (D46). | `agents/roomlerd/src/media_inflight.rs:1683` (`Pass::decreases`), `:1695` (`Pass::hears_hold`); `agents/roomlerd/src/media_delivery.rs:1774` (`DeliverySampler::on_skip`); `agents/roomlerd/src/encode/governor.rs:69` (`GateSkip`), `:1103` (`on_gate_skip`), `:1120` (`on_budget_hold`); `agents/roomlerd/src/peer.rs:4749` (the VP9-444 pump), `:8825` (the FFmpeg pump) |
+| B4b | While the budget held a frame in the last second outside a still span (`Budget::held_lately`), its measured rate bounds the target's ceiling, at gain 1.0, in a stage after FR-59 P3's arrival bound. The moves name it `ceiling(budget)`. | `agents/roomlerd/src/media_inflight.rs:861` (`Budget::held_lately`), `:632` (`open_hold`); `agents/roomlerd/src/encode/pipe.rs:227` (`PathRate::acts`), `:232` (`PathRate::held`); `agents/roomlerd/src/media_delivery.rs:1598` (`DeliverySampler::note_path_rate`); `agents/roomlerd/src/encode/governor.rs:2551` (`budget_held_bps`), `:1277` (the stage in `pre_encode_tick`); `agents/roomlerd/src/encode/aimd.rs:152` (`CeilingSource::Budget`) |
+| B4b-2 | The same rate is what the sender measured: `measured_bps` reads it where the blocked-send goodput stood (`sent_bps`). It re-anchors the prior (FR-70), and FR-59's relief and its learner stand on it. While the budget acts and has not held lately, the sender has no reading, and the opening's goodput is never read. | `agents/roomlerd/src/encode/governor.rs:2588` (`sent_bps`), `:2598` (`sent_tagged`), `:930` (`measured_bps`), `:2046` (the prior's reading in `tick_viewer_window`), `:2544` (`budget_acts`) |
+| B4a-2 | The envelope: S + the window's largest frame ÷ the budget's rate, the frame term at most 100 ms, carried on `PathRate::envelope_ms`. Both of the age loop's thresholds and the prior's `age_elevated` move up by it. | `agents/roomlerd/src/media_delivery.rs:434` (`envelope_ms`), `:428` (`ENVELOPE_FRAME_MAX_MS`), `:447` (`Largest`), `:1838` (`on_handed`, which notes each frame); `agents/roomlerd/src/encode/pipe.rs:236` (`PathRate::envelope_ms`); `agents/roomlerd/src/encode/viewer_rate.rs:779` (`AgeLoop::observe_within`); `agents/roomlerd/src/encode/governor.rs:1846` (the envelope in `tick_viewer_window`), `:2561` (`budget_envelope_ms`) |
 
 What stays:
 
@@ -8546,36 +8549,36 @@ encoder is never handed.
 | Where | Anchor |
 |---|---|
 | the core | `agents/roomlerd/src/media_inflight.rs:551` (`Budget`), `:753` (`step`), `:1422` (`size`), `:1241` (`rate_at`), `:1343` (`held_throughout`), `:1218` (`fold_least`), `:1362` (`watch_still`), `:1195` (`take_window`), `:1077` (`reset_least`), `:1086` (`on_new_association`) |
-| the stall classifier | `agents/roomlerd/src/media_inflight.rs:115` (`BURST_PERMILLE`), `:121` (`BURST_WITHIN`), `:125` (`HOL_RELEASES`), `:235` (`Classifier`), `:1150` (`read_release`), `:1137` (`through`), `:1127` (`still_age`), `:1118` (`forget_releases`), `:784` (the write-through's verdict in `step`), `:1271` (the rate's start in `rate_at`); its fields: `agents/roomlerd/src/media_delivery.rs:2005` (`budget_released`) |
+| the stall classifier | `agents/roomlerd/src/media_inflight.rs:115` (`BURST_PERMILLE`), `:121` (`BURST_WITHIN`), `:125` (`HOL_RELEASES`), `:235` (`Classifier`), `:1150` (`read_release`), `:1137` (`through`), `:1127` (`still_age`), `:1118` (`forget_releases`), `:784` (the write-through's verdict in `step`), `:1271` (the rate's start in `rate_at`); its fields: `agents/roomlerd/src/media_delivery.rs:2016` (`budget_released`) |
 | the pump's side | `agents/roomlerd/src/media_inflight.rs:1732` (`Shadow`), `:1764` (`for_pump`), `:1801` (`on_frame`), `:1814` (`on_frame_with`), `:1996` (`on_pair`, fed by the sampler's read); the count: `:1437` (`PumpBytes`), `:1456` (`PumpCount`), `:1476` (`Unsent`) |
-| the sampler and the line | `agents/roomlerd/src/media_delivery.rs:749` (the field), `:1486` (`on_frame`), `:1615` (`on_pair_check`), `:1631` (`on_pair`), `:1647` (`note_gate`), `:1828` (`on_handed`), `:1837` (`pump_count`), `:1400` (`report`), `:1958` (`emit`) |
+| the sampler and the line | `agents/roomlerd/src/media_delivery.rs:755` (the field), `:1492` (`on_frame`), `:1621` (`on_pair_check`), `:1637` (`on_pair`), `:1653` (`note_gate`), `:1838` (`on_handed`), `:1847` (`pump_count`), `:1406` (`report`), `:1968` (`emit`) |
 | the VP9-444 pump | `agents/roomlerd/src/peer.rs:4523` (the send task's count), `:4537` and `:4565` (each frame taken, each chunk released), `:4620` (the pair), `:4739` (the gate's count), `:4758` (the step), `:5470` (the watermark), `:5505` (`on_handed`), `:5523` (a full channel) |
 | the FFmpeg pump | `agents/roomlerd/src/peer.rs:7747` (the send task's count), `:7797` and `:7852` (each frame taken, each chunk released), `:8326` (the pair), `:8774` (the gate's count, the ledger beside the channel), `:8854` (the step), `:10663` (`on_handed`), `:10681` (a full channel) |
 | the config key | `crates/agent-core/src/config.rs:1261` (the field), `:3708` (the env fallback); `crates/agent-core/src/config_surface.rs:1484` (the key), `:2229` (its echo), `:2831` (its check) |
-| the harness's outages and reads | `agents/roomlerd/src/media_delivery.rs:6298` (`Outages`), `:6594` (`out_direction`), `:9329` (`outaged`), `:10481` (`print_releases`), `:10541` (`recoveries`), `:10697` (`stalls_against_today`), `:10926` (`outages_against_today`) |
+| the harness's outages and reads | `agents/roomlerd/src/media_delivery.rs:6321` (`Outages`), `:6630` (`out_direction`), `:9365` (`outaged`), `:10517` (`print_releases`), `:10577` (`recoveries`), `:10733` (`stalls_against_today`), `:10962` (`outages_against_today`) |
 | B2's view of the budget | `agents/roomlerd/src/media_inflight.rs:655` (`Over`), `:981` (`over`), `:1038` (`held_each`), `:870` (`still_after`), `:883` (`take_mark`), `:773` (the mark in `step`), `:2017` (`Shadow::take_mark`); the opening: `:674` (`Over::opening`), `:1010` (its reading in `over`), `:769` (the first measured rate, in `step`), `:1295` (the rate's provenance, in `rate_at`), `:1102` (a new association's opening, in `on_new_association`) |
-| B2's push-backs | `agents/roomlerd/src/media_delivery.rs:268` (`SamplePushBack`), `:290` (`Burst`), `:334` (`BURST`), `:344` (`settle`), `:487` (`push_back_of`), `:529` (P3, with the opening's), `:1328` (`Budget::over` at a sample's close), `:1040` (`heartbeat`), `:1082` (the hand-off, in `beat`), `:1205` (`due_read`), `:1215` (`on_mark`), `:1486` (`on_frame`, the mark) |
-| the shadow model and the memory | `agents/roomlerd/src/encode/pipe.rs:321` (`STALL_WINDOWS`), `:557` (`observe_sample_capacity`), `:576` (`note_stall`), `:1130` (`PushedBy`), `:1213` (`PathModel::sample_pushed_back`); `agents/roomlerd/src/encode/governor.rs:1673` (the window's take), `:2413` (`on_sample_push_back`), `:2424` (`note_path_stall`); `agents/roomlerd/src/encode/pair_memory.rs:1074` (`sample_pushed_back_in`) |
-| the harness's B2 | `agents/roomlerd/src/media_delivery.rs:8302` (`handed`), `:8344` (`model_fold`), `:8619` (`print_b2`); the opening rules: `:8152` (`Open`), `:8170` (`OPENS`), `:8195` (`holds_over`), `:8220` (`opening_of`) |
+| B2's push-backs | `agents/roomlerd/src/media_delivery.rs:268` (`SamplePushBack`), `:290` (`Burst`), `:334` (`BURST`), `:344` (`settle`), `:487` (`push_back_of`), `:529` (P3, with the opening's), `:1334` (`Budget::over` at a sample's close), `:1046` (`heartbeat`), `:1088` (the hand-off, in `beat`), `:1211` (`due_read`), `:1221` (`on_mark`), `:1492` (`on_frame`, the mark) |
+| the shadow model and the memory | `agents/roomlerd/src/encode/pipe.rs:321` (`STALL_WINDOWS`), `:557` (`observe_sample_capacity`), `:576` (`note_stall`), `:1130` (`PushedBy`), `:1213` (`PathModel::sample_pushed_back`); `agents/roomlerd/src/encode/governor.rs:1712` (the window's take), `:2452` (`on_sample_push_back`), `:2463` (`note_path_stall`); `agents/roomlerd/src/encode/pair_memory.rs:1074` (`sample_pushed_back_in`) |
+| the harness's B2 | `agents/roomlerd/src/media_delivery.rs:8338` (`handed`), `:8380` (`model_fold`), `:8655` (`print_b2`); the opening rules: `:8188` (`Open`), `:8206` (`OPENS`), `:8231` (`holds_over`), `:8256` (`opening_of`) |
 | B3's gate | `agents/roomlerd/src/media_inflight.rs:1628` (`Pass`), `:1660` (`Pass::shuts`), `:1683` (`decreases`), `:1707` (`sheds`), `:1872` (`Shadow::gate`), `:1895` (`gate_with`), `:1931` (`acts_on`), `:1938` (`acting`), `:1961` (`shut`), `:1985` (`shed`), `:1764` (`for_pump`, with no warning), `:889` (`Budget::stalled`), `:964` (`note_acted_hold`), `:303` (`WindowReport::acted`) |
-| B3's sampler | `agents/roomlerd/src/media_delivery.rs:1666` (`DeliverySampler::gate`), `:1730` (`gated`: the stall mark and the mode line), `:1750` (`shuts`), `:1764` (`on_skip`), `:1796` (`sheds`), `:1486` (`on_frame`, which reads nothing while the budget acts), `:1647` (`note_gate`), `:1929` (`say_budget_mode`), `:2007` (the fields) |
+| B3's sampler | `agents/roomlerd/src/media_delivery.rs:1672` (`DeliverySampler::gate`), `:1740` (`gated`: the stall mark and the mode line), `:1760` (`shuts`), `:1774` (`on_skip`), `:1806` (`sheds`), `:1492` (`on_frame`, which reads nothing while the budget acts), `:1653` (`note_gate`), `:1939` (`say_budget_mode`), `:2018` (the fields) |
 | B3 in the pumps | the VP9-444 pump: `agents/roomlerd/src/peer.rs:4735` (the budget's gate), `:4736` (the capacity gate), `:4749` (the decrease), `:4754` (the 2 ms sleep), `:5457` (the watermark arm); the FFmpeg pump: `:8718` (today's byte gate), `:8745` (FR-70's check of it), `:8759` (the budget's gate), `:8760` (the capacity gate), `:8778` (the fps pause), `:8805` (FR-35's stuck timer), `:8823` (the grace), `:8825` (the decrease) |
-| the harness's B3 | `agents/roomlerd/src/media_delivery.rs:7593` (`Budgeted::On`), `:7736` (`Core::On`), `:9542` (its writer), `:9235` (`TcpRun::acted`), `:10642` (`turned_on`), `:11071` (`print_b3`), `:11112` (the cell) |
-| D48's sample rules | `agents/roomlerd/src/media_delivery.rs:517` (`sample_read_of`: rule 1's re-read, rule 4's ramp), `:277` (`SampleRead`), `:487` (`push_back_of`), `:1205` (`due_read`), `:1090` (the heartbeat's hand-off); `agents/roomlerd/src/media_inflight.rs:681` (`Over::ramp`), `:685` (`Over::rate`), `:1068` (`ramp_sized`), `:803` (the mask, in `step`), `:536` (`whole_grains`), `:1038` (`held_each`), `:104` (`HELD_SHARE_PERCENT`); `agents/roomlerd/src/encode/governor.rs:2484` (`on_sample_ruled`) |
-| D48's window rules | `agents/roomlerd/src/media_delivery.rs:355` (`path_rate`), `:1592` (`DeliverySampler::note_path_rate`); `agents/roomlerd/src/media_inflight.rs:1026` (`Budget::loss`), `:1094` (its sum across associations); `agents/roomlerd/src/encode/governor.rs:2497` (`note_path_rate`), `:1892` (the link loop's push-back); `agents/roomlerd/src/encode/pipe.rs:214` (`PathRate`), `:293` (`WindowRule`), `:310` (`HOLE_TENTHS`), `:709` (`close_window`), `:358` (`observe_delivered_in`), `:454` (`observe_capacity_in`), `:472` (`observe_link_capacity_in`) |
-| D48's line field | `agents/roomlerd/src/encode/pipe.rs:243` (`Ruled`), `:689` (`note_ruled`), `:695` (`ruled`), `:1596` (`PathView::model_ruled`); `agents/roomlerd/src/media_delivery.rs:2059` (`RuledShown`), `:2126` (the field) |
-| the harness's D48 | `agents/roomlerd/src/media_delivery.rs:8248` (`Rules`, the folds), `:8288` (`RULES`), `:8385` (`fold_with`), `:8351` (`path_rate_at`), `:7849` (`Step::ramp_held`), `:8978` (`print_drop`), `:8788` (`print_held`) |
+| the harness's B3 | `agents/roomlerd/src/media_delivery.rs:7629` (`Budgeted::On`), `:7772` (`Core::On`), `:9578` (its writer), `:9271` (`TcpRun::acted`), `:10678` (`turned_on`), `:11107` (`print_b3`), `:11148` (the cell) |
+| D48's sample rules | `agents/roomlerd/src/media_delivery.rs:517` (`sample_read_of`: rule 1's re-read, rule 4's ramp), `:277` (`SampleRead`), `:487` (`push_back_of`), `:1211` (`due_read`), `:1096` (the heartbeat's hand-off); `agents/roomlerd/src/media_inflight.rs:681` (`Over::ramp`), `:685` (`Over::rate`), `:1068` (`ramp_sized`), `:803` (the mask, in `step`), `:536` (`whole_grains`), `:1038` (`held_each`), `:104` (`HELD_SHARE_PERCENT`); `agents/roomlerd/src/encode/governor.rs:2523` (`on_sample_ruled`) |
+| D48's window rules | `agents/roomlerd/src/media_delivery.rs:355` (`path_rate`), `:1598` (`DeliverySampler::note_path_rate`); `agents/roomlerd/src/media_inflight.rs:1026` (`Budget::loss`), `:1094` (its sum across associations); `agents/roomlerd/src/encode/governor.rs:2536` (`note_path_rate`), `:1931` (the link loop's push-back); `agents/roomlerd/src/encode/pipe.rs:214` (`PathRate`), `:293` (`WindowRule`), `:310` (`HOLE_TENTHS`), `:709` (`close_window`), `:358` (`observe_delivered_in`), `:454` (`observe_capacity_in`), `:472` (`observe_link_capacity_in`) |
+| D48's line field | `agents/roomlerd/src/encode/pipe.rs:243` (`Ruled`), `:689` (`note_ruled`), `:695` (`ruled`), `:1596` (`PathView::model_ruled`); `agents/roomlerd/src/media_delivery.rs:2070` (`RuledShown`), `:2137` (the field) |
+| the harness's D48 | `agents/roomlerd/src/media_delivery.rs:8284` (`Rules`, the folds), `:8324` (`RULES`), `:8421` (`fold_with`), `:8387` (`path_rate_at`), `:7885` (`Step::ramp_held`), `:9014` (`print_drop`), `:8824` (`print_held`) |
 | D50's fall event | `agents/roomlerd/src/encode/pipe.rs:1022` (`PathModel`: `run`, `fell`), `:1257` (`under_floor`: the event, the level and the run), `:1221` (`sample_pushed_back_clocked`), `:1322` (`pushed_back_clocked`), `:1370` (`raise`, which closes a run), `:148` (`CAPACITY_TTL`); the clock: `:668` (`Pipe::clock`), `:516-517` (`capacity_in`), `:567-568` (`observe_sample_capacity`); the memory's calls, with no clock: `agents/roomlerd/src/encode/pair_memory.rs:1050-1051` |
-| D50's line field | `agents/roomlerd/src/encode/pipe.rs:1108` (`Fall`), `:1280` (`PathModel::fell`), `:1599` (`PathView::model_fell`); `agents/roomlerd/src/encode/governor.rs:2401` (`path_view`); `agents/roomlerd/src/media_delivery.rs:2072` (`FellShown`), `:2129` (the field) |
-| the harness's D50 | `agents/roomlerd/src/media_delivery.rs:8256` (`Rules::D50`, the product's fold), `:8282` (`Rules::clocked`), `:8396` (the law before D50 for the other folds: `Pipe::set_unclocked`, `agents/roomlerd/src/encode/pipe.rs:683`), `agents/roomlerd/src/media_delivery.rs:8436` and `:8540` (a fall marked at a sample's hand-off and at a window's push-back), `:8137` (`ModelFold::falls`), `:8978` (`print_drop`: the `D50 falls` and `D50 fall` lines) |
-| B4's owners (D51) | `agents/roomlerd/src/media_inflight.rs:1683` (`Pass::decreases`), `:1695` (`Pass::hears_hold`), `:861` (`Budget::held_lately`); `agents/roomlerd/src/media_delivery.rs:1764` (`on_skip`), `:1592` (`note_path_rate`), `:434` (`envelope_ms`), `:447` (`Largest`); `agents/roomlerd/src/encode/governor.rs:69` (`GateSkip`), `:1103` (`on_budget_hold`), `:1238` (the budget's ceiling), `:2549` (`sent_bps`), `:1807` (the envelope); `agents/roomlerd/src/encode/viewer_rate.rs:779` (`observe_within`); `agents/roomlerd/src/encode/aimd.rs:152` (`CeilingSource::Budget`) |
-| the harness's B4c | `agents/roomlerd/src/media_delivery.rs:11151` (`closed_loop`), `:11999` (`run_loop`), `:12110` (`read`), `:12415` (`gate`), `:12674` (`print_gate`), `:12740` (the cell) |
-| B4f's and B4g's charge (D51) | `agents/roomlerd/src/encode/charge.rs:30` (`Stamp`), `:52` (`refed_pts`, #3472's rule, moved from `encode::libvpx`), `:68` (`Gate`), `:82` (`charge`), `:115` (`GateClock`), `:125` (`skipped`), `:130` (`passed`), `:141` (`paused`, FR-148), `:149` (`take`); `agents/roomlerd/src/encode/governor.rs:2534` (`charge_interval`); `agents/roomlerd/src/encode/thread.rs:112` (`EncoderOps::encode_charged`), `:163` (`Cmd::Encode`, which carries the gate), `:339` (`EncoderThread::encode_charged`), `:428` (the encode arm of the thread's `serve`), `:550` (`EncoderHandle::encode_charged`); `agents/roomlerd/src/encode/libvpx.rs:168` (`last_pts`), `:737` (`encode_at`), `:815` (the charge in `encode_at`), `:862` (the stamp kept after an encode), `:974` (`encode_charged`); `agents/roomlerd/src/peer.rs:4222` (`gate_clock`), `:4738` (a pass the gate skipped), `:4757` (the pass it let through), `:5205` (a drain pause, FR-148), `:5285` (the hand-off before the encode), `:5290` (`encode_charged`), `:5491` (the wire's stamp, untouched) |
-| B4g's source of the measured reading | `agents/roomlerd/src/encode/pipe.rs:1158` (`MeasuredBy`), `:1179` (`word_of`), `:1572` (`PathView::measured_by`); `agents/roomlerd/src/encode/governor.rs:2579` (`measured_tagged`), `:2385` (in `path_view`); `agents/roomlerd/src/media_delivery.rs:2110` (the line's field) |
+| D50's line field | `agents/roomlerd/src/encode/pipe.rs:1108` (`Fall`), `:1280` (`PathModel::fell`), `:1599` (`PathView::model_fell`); `agents/roomlerd/src/encode/governor.rs:2440` (`path_view`); `agents/roomlerd/src/media_delivery.rs:2083` (`FellShown`), `:2140` (the field) |
+| the harness's D50 | `agents/roomlerd/src/media_delivery.rs:8292` (`Rules::D50`, the product's fold), `:8318` (`Rules::clocked`), `:8432` (the law before D50 for the other folds: `Pipe::set_unclocked`, `agents/roomlerd/src/encode/pipe.rs:683`), `agents/roomlerd/src/media_delivery.rs:8472` and `:8576` (a fall marked at a sample's hand-off and at a window's push-back), `:8173` (`ModelFold::falls`), `:9014` (`print_drop`: the `D50 falls` and `D50 fall` lines) |
+| B4's owners (D51) | `agents/roomlerd/src/media_inflight.rs:1683` (`Pass::decreases`), `:1695` (`Pass::hears_hold`), `:861` (`Budget::held_lately`); `agents/roomlerd/src/media_delivery.rs:1774` (`on_skip`), `:1598` (`note_path_rate`), `:434` (`envelope_ms`), `:447` (`Largest`); `agents/roomlerd/src/encode/governor.rs:69` (`GateSkip`), `:1120` (`on_budget_hold`), `:1277` (the budget's ceiling), `:2588` (`sent_bps`), `:1846` (the envelope); `agents/roomlerd/src/encode/viewer_rate.rs:779` (`observe_within`); `agents/roomlerd/src/encode/aimd.rs:152` (`CeilingSource::Budget`) |
+| the harness's B4c | `agents/roomlerd/src/media_delivery.rs:11187` (`closed_loop`), `:12035` (`run_loop`), `:12146` (`read`), `:12451` (`gate`), `:12710` (`print_gate`), `:12776` (the cell) |
+| B4f's and B4g's charge (D51) | `agents/roomlerd/src/encode/charge.rs:30` (`Stamp`), `:52` (`refed_pts`, #3472's rule, moved from `encode::libvpx`), `:68` (`Gate`), `:82` (`charge`), `:115` (`GateClock`), `:125` (`skipped`), `:130` (`passed`), `:141` (`paused`, FR-148), `:149` (`take`); `agents/roomlerd/src/encode/governor.rs:2573` (`charge_interval`); `agents/roomlerd/src/encode/thread.rs:112` (`EncoderOps::encode_charged`), `:163` (`Cmd::Encode`, which carries the gate), `:339` (`EncoderThread::encode_charged`), `:428` (the encode arm of the thread's `serve`), `:550` (`EncoderHandle::encode_charged`); `agents/roomlerd/src/encode/libvpx.rs:168` (`last_pts`), `:737` (`encode_at`), `:815` (the charge in `encode_at`), `:862` (the stamp kept after an encode), `:974` (`encode_charged`); `agents/roomlerd/src/peer.rs:4222` (`gate_clock`), `:4738` (a pass the gate skipped), `:4757` (the pass it let through), `:5205` (a drain pause, FR-148), `:5285` (the hand-off before the encode), `:5290` (`encode_charged`), `:5491` (the wire's stamp, untouched) |
+| B4g's source of the measured reading | `agents/roomlerd/src/encode/pipe.rs:1158` (`MeasuredBy`), `:1179` (`word_of`), `:1572` (`PathView::measured_by`); `agents/roomlerd/src/encode/governor.rs:2618` (`measured_tagged`), `:2424` (in `path_view`); `agents/roomlerd/src/media_delivery.rs:2121` (the line's field) |
 | C11's reading | `agents/roomlerd/src/media_inflight.rs:861` (`Budget::held_lately`), `:637` (`own`), `:1110` (`forget_reading`), `:1077` (`reset_least`), `:1086` (`on_new_association`), `:1300` (`own` in `rate_at`), `:385` (`Figure::from`) |
-| the harness's B4f and B4g | `agents/roomlerd/src/media_delivery.rs:11794` (the encoder model's charge), `:11623` (its gate clock), `:11640` and `:11665` (a pass skipped, a pass let through), `:11763` (a drain pause, FR-148), `:11790` (the take), `:11223` (`SLOW_CAPTURE`), `:12776` (C6s), `:11471` (the bar's marks in `Pumped`), `:11478` (each encode's gated and charged time), `:12560` (`Bar`), `:12581` (`settled_from`), `:12585` (`bar`), `:12634` (`bar_words`), `:12674` (`print_gate`, which carries the bar), `:12740` (the cell) |
-| the send wait (FR-148) | `agents/roomlerd/src/media_inflight.rs:1513` (`SendWait`), `:1523` (`sent`), `:1532` (`take`), `:1544` (`max_ms`), `:1552` (`SendWaitWindow`), `:1561` (`ms`), `:1577` (`SendWaitSince`), `:1585` (`avg_ms`); `agents/roomlerd/src/media_delivery.rs:767` (the sampler's field), `:1848` (`send_wait`); the VP9-444 pump: `agents/roomlerd/src/peer.rs:4498` (the channel, each frame with its hand-off instant), `:4524` (the send task's handle), `:4576` (a frame that reached the wire), `:5502` (the hand-off), `:5586` (the heartbeat's take); the FFmpeg pump: `:7546` and `:7573` (the sender window's and the direct gate's places), `:7739` (the send task's handle), `:7869` (a frame that reached the wire), `:8693` (the direct gate's read), `:9990` and `:9995` (the sender window's), `:10766` (the heartbeat's take) |
-| the harness's send wait | `agents/roomlerd/src/media_delivery.rs:11559` (the channel), `:11564` (the send task's handle), `:11597` (a frame that reached the wire), `:11838` (the heartbeat's take, every 30 frames), `:11481` (`Pumped::send_waits`), `:12576` (the bar's figures) |
+| the harness's B4f and B4g | `agents/roomlerd/src/media_delivery.rs:11830` (the encoder model's charge), `:11659` (its gate clock), `:11676` and `:11701` (a pass skipped, a pass let through), `:11799` (a drain pause, FR-148), `:11826` (the take), `:11259` (`SLOW_CAPTURE`), `:12812` (C6s), `:11507` (the bar's marks in `Pumped`), `:11514` (each encode's gated and charged time), `:12596` (`Bar`), `:12617` (`settled_from`), `:12621` (`bar`), `:12670` (`bar_words`), `:12710` (`print_gate`, which carries the bar), `:12776` (the cell) |
+| the send wait (FR-148) | `agents/roomlerd/src/media_inflight.rs:1513` (`SendWait`), `:1523` (`sent`), `:1532` (`take`), `:1544` (`max_ms`), `:1552` (`SendWaitWindow`), `:1561` (`ms`), `:1577` (`SendWaitSince`), `:1585` (`avg_ms`); `agents/roomlerd/src/media_delivery.rs:773` (the sampler's field), `:1858` (`send_wait`); the VP9-444 pump: `agents/roomlerd/src/peer.rs:4498` (the channel, each frame with its hand-off instant), `:4524` (the send task's handle), `:4576` (a frame that reached the wire), `:5502` (the hand-off), `:5586` (the heartbeat's take); the FFmpeg pump: `:7546` and `:7573` (the sender window's and the direct gate's places), `:7739` (the send task's handle), `:7869` (a frame that reached the wire), `:8693` (the direct gate's read), `:9990` and `:9995` (the sender window's), `:10766` (the heartbeat's take) |
+| the harness's send wait | `agents/roomlerd/src/media_delivery.rs:11595` (the channel), `:11600` (the send task's handle), `:11633` (a frame that reached the wire), `:11874` (the heartbeat's take, every 30 frames), `:11517` (`Pumped::send_waits`), `:12612` (the bar's figures) |
 
 ### The tests
 
@@ -8779,7 +8782,7 @@ only frames no frame predicts from, so neither ask has a cause: the viewer is th
 | scope | the rule acts only under `on`, while the lane's discardable frames ride `video-deadline`: the road of its newest one, which the lane hands the gate with each frame (`Lane::scope`, `media_deadline.rs:1776`). Until the layering verdict turns libvpx's layering on (6e, under `on` alone) no frame is discardable, and it acts nowhere. Under `off`, under `shadow`, while the discardable frames ride `video-bytes` and for an older viewer the gate grants what P4b-3's granted, ask for ask |
 | `shadow` | the gate also keeps the grants and the owed ask `on` would have had, from the session's first ask, and N12's split counts that world; every grant is `off`'s. Its scope is the road `on` would give the lane's discardable frames |
 | `kf_bytes` | the size of the last key frame the send task wrote, whatever asked for it, read from the record's key frame flag: the record as `frame_video_bytes` built it, its 13-byte header in, the chunks' 8-byte headers out (`Lane::route_at`, `media_deadline.rs:1699`). Before the first one there is no cost term, and the floor applies alone |
-| `rate` | the in-flight budget's rate at its last step when this association's own figures gave it (`Budget::rate_measured`), else the encoder's current target (`current_maxrate_bps`), else none and the floor alone (`kf_rate`, `media_deadline.rs:467`). Each pump hands it over at every frame past the capacity gate, in its one call to the budget's step (`DeliverySampler::on_frame`, `agents/roomlerd/src/media_delivery.rs:1486`; `peer.rs:4758`, `:8854`) |
+| `rate` | the in-flight budget's rate at its last step when this association's own figures gave it (`Budget::rate_measured`), else the encoder's current target (`current_maxrate_bps`), else none and the floor alone (`kf_rate`, `media_deadline.rs:467`). Each pump hands it over at every frame past the capacity gate, in its one call to the budget's step (`DeliverySampler::on_frame`, `agents/roomlerd/src/media_delivery.rs:1492`; `peer.rs:4758`, `:8854`) |
 | the clock | the last key frame written, or the gate's last grant when that is later. Counted from the key frame alone, a grant whose key frame is still on its way would leave the gate open to every ask after it (`GateState::verdict`, `media_deadline.rs:568`) |
 | owed asks | one at most: asks coalesce as the flag does, and the oldest is kept. Each frame the lane is handed checks it, with no timer task (`KeyframeGate::on_frame`, `media_deadline.rs:700`). An ask owed when the discardable frames leave `video-deadline` is granted under the 500 ms gap alone |
 | no new switch | the rule is `video_deadline`'s `on`: no new variable and no new environment read, and the FR-135 ratchet's baseline does not move |
@@ -8817,7 +8820,7 @@ frame asked or waited for (`Lane::mark`, `:1756`).
 
 `ROOMLERD_VIDEO_DEADLINE`, or the config key `video_deadline`, read once per pump beside
 `ROOMLERD_PATH_MODEL` (`media_deadline::mode`, `agents/roomlerd/src/media_deadline.rs:102`, from
-`DeliverySampler::from_env`, `agents/roomlerd/src/media_delivery.rs:807`):
+`DeliverySampler::from_env`, `agents/roomlerd/src/media_delivery.rs:813`):
 
 | Value | The send tasks |
 |---|---|
@@ -8920,7 +8923,7 @@ Its counts close `path delivery (FR-148 P0, shadow, ≈10s)`, after the budget's
 or after `acked_bytes`, whichever ends the line without them, and only with the switch not `off`. They
 are a pump's: each data-channel pump's line carries its own send task's (`Counters`,
 `agents/roomlerd/src/media_deadline.rs:970`; the sampler's handle, `DeliverySampler::deadline`,
-`agents/roomlerd/src/media_delivery.rs:1855`).
+`agents/roomlerd/src/media_delivery.rs:1865`).
 
 | Field | Meaning |
 |---|---|
@@ -9002,7 +9005,7 @@ A line with made-up values, the budget off, `video_deadline` at `on` (`shadow` i
 path delivery (FR-148 P0, shadow, ≈10s) session_id=… span_ms=10004 delivery_samples=(3, 2, 0) backlogged_bps=Some((1712000, 1840000, 1951000)) app_limited_bps=Some(1206000) stalled_ms=0 acked_bytes=2301441 ack_ms=Some((62, 74, 391)) standing_ms=Some((12, 329)) queued=1 inflight=(18240, 58650) cwnd=(61440, 98304) ssthresh=65536 rwnd_low=1015808 pending_high=24576 loss=(0, 0) forward_tsns=Some(41) late_dropped=3 kf_asks_viewer=2 kf_refused_gap=1 kf_refused_rule=0 kf_owed_granted=1 kf_gap_ms=Some(1280) kf_written=(19, 0) viewer_kf=(19, 0) disc_written=(0, 412) disc_stale=3 layers=on layers_toward=(0, 2)
 ```
 
-`the_video_channel_s_counts_close_the_line` (`agents/roomlerd/src/media_delivery.rs:2863`) pins their
+`the_video_channel_s_counts_close_the_line` (`agents/roomlerd/src/media_delivery.rs:2879`) pins their
 order, that they close the line with and without the gauges' and the budget's fields, and the line with
 the switch `off`, to the byte past its timestamp, against the writer as master had it, kept beside the
 test (`emit_today`, `:2752`). The writer now builds each of the line's eight shapes from one list of
@@ -9023,7 +9026,7 @@ lane write (`STILL`, `agents/roomlerd/src/media_deadline.rs:1404`, a constant, n
 end of the last frame's sends, which the send task reports (`Lane::written`, `:1664`), to the next frame
 the lane lets through. A frame whose chunks take a second to hand over is no stretch: the stack's
 pending queue holds 128 KiB and a write waits for room in it
-(`crates/vendored/webrtc-sctp/src/queue/pending_queue.rs:26`, `take_room` at `:368`), and those seconds
+(`crates/vendored/webrtc-sctp/src/queue/pending_queue.rs:26`, `take_room` at `:375`), and those seconds
 are a write.
 
 ⚠️ **On both data-channel pumps a still screen is not a still stretch.** Each re-encodes its last frame
@@ -9065,10 +9068,10 @@ path wake key (FR-148 P4b-5a, D60) session=… delay_ms=300 bytes=40000 channel=
 
 **How P4b-5 reads D60.** A T3 sets `cwnd` to one MTU, `max_payload` + 28 bytes (1,228 at the stack's
 MTU), and `ssthresh` to the larger of half the window and four MTUs, 4,912
-(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:2731-2732`). Nothing else leaves the
+(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:2776-2777`). Nothing else leaves the
 window that low: a fast recovery leaves it at `ssthresh`, the stack has no reset after an idle
 period, and the open-time train's window handle writes one MTU only from a snapshot, or onto a window,
-that a T3 left (`crates/vendored/webrtc-sctp/src/association/windows.rs:159`, `:191`; FR-148 O26). The window grows back in slow start only while data is pending (`association_internal.rs:1533`). So a wake line with
+that a T3 left (`crates/vendored/webrtc-sctp/src/association/windows.rs:159`, `:191`; FR-148 O26). The window grows back in slow start only while data is pending (`association_internal.rs:1544`). So a wake line with
 `t3_in_stretch` of 1 or more and `cwnd` at `max_payload` + 28 is D60's case: a T3 found the stretch's
 tail loss, and the frames after it start from one packet. The `path wake key` line reads the window
 again where D60 asks, at the first key frame after the stretch, and `t3_since_wake` says whether another
@@ -9201,7 +9204,7 @@ toward off read at every line, not only at a change. The VP9-444 heartbeat is as
 
 | Cell | What it pins | Where |
 |---|---|---|
-| `loss_on_an_all_udp_carrier_turns_layering_on` | two windows of loss at the bar turn it on, on `direct`, `turn_udp` and `mesh_direct`, `why=loss`; one does not. Under D55's pick the class decided, and UDP kept every frame on `video-bytes` | `media_deadline.rs:5778` |
+| `loss_on_an_all_udp_carrier_turns_layering_on` | two windows of loss at the bar turn it on, on `direct`, `turn_udp` and `mesh_direct`, `why=loss`; one does not. Under D55's pick the class decided, and UDP kept every frame on `video-bytes` | `media_deadline.rs:5779` |
 | `a_tcp_leg_with_no_loss_and_no_queueing_keeps_layering_off` | a TCP leg at either end, with no loss and a low age, keeps it off for 20 windows. Under the pick a TCP leg moved the stream | `:5716` |
 | `one_window_s_burst_turns_nothing_on_two_do` | a window over a bar, then one between the bars or a quiet one, starts the count again; two in a row turn it on | `:5741` |
 | `age_alone_over_the_bar_turns_it_on_and_quiet_for_30_s_turns_it_off_not_sooner` | age alone turns it on, `why=age`; five quiet windows keep it on and the sixth turns it off, and a window at 50 ms on the way starts the 30 s again | `:5761` |
@@ -9212,7 +9215,7 @@ toward off read at every line, not only at a change. The VP9-444 heartbeat is as
 | `the_change_lands_on_a_key_frame` (`vp9-444`) | the change reaches 6d's encoder, whose next packet is a key frame and the one after it a TL1; the lane writes that key frame on `video-bytes`, and the ledger counts it | `:6084` |
 | `the_line_names_its_fields_in_order_and_carries_no_string` | the line as a value: its fields in order, over every `why`, class and end, and no `String` or `str` in its types | `:6165` |
 | `the_refused_error_resilience_leaves_cfg_as_libvpx_holds_it` (`vp9-444`) | on a refusing stand-in: the cached config keeps libvpx's value, so a later rate change carries no refused value, in both chroma forms, and the refusal turns the switch off | `libvpx.rs:3017` |
-| `the_loss_is_read_over_the_chunks_on_video_bytes_alone` | with layering on and every second frame on `video-deadline`, gauges that lose 1 % of `video-bytes`' chunks read 1 %, where a count over every frame written read 0.5 % | `media_deadline.rs:6478` |
+| `the_loss_is_read_over_the_chunks_on_video_bytes_alone` | with layering on and every second frame on `video-deadline`, gauges that lose 1 % of `video-bytes`' chunks read 1 %, where a count over every frame written read 0.5 % | `media_deadline.rs:6479` |
 | `a_path_that_still_loses_keeps_layering_on` | a path that loses 0.15 % of `video-bytes`' chunks, over the quiet bar, keeps layering on for eight windows; over every frame written it read 0.075 %, under the bar, and 30 s of it turned layering off while the path lost | `:6542` |
 | `with_layering_off_the_loss_reads_as_before` | under `shadow`, and under `on` with the switch off, every frame rides `video-bytes`, and a key frame and its deltas that lose one chunk in 100 read 1 %: the count is every frame written, as before | `:6563` |
 | `a_window_on_video_deadline_alone_reads_no_loss_and_is_never_quiet` | a window whose frames all rode `video-deadline` reads its loss unread: with its age under the off bar it neither ends nor breaks a run of quiet windows, and over that bar it breaks it | `:6587` |
@@ -9269,15 +9272,15 @@ only at the next window's close: a join brought two key frames about a window ap
 were layered.
 
 **Under decode pressure.** The skip gate (#4587) decides before the encode, from the pass's forced key frame and the
-encoder's freshness (`RateGovernor::should_skip_frame`, `agents/roomlerd/src/encode/governor.rs:2188`), so it cannot
+encoder's freshness (`RateGovernor::should_skip_frame`, `agents/roomlerd/src/encode/governor.rs:2227`), so it cannot
 see the key frame that a change of the switch forces inside `encode_at`. A frame it sheds is never encoded, and
 libvpx compares the switch with its own state at every encode (`libvpx.rs:824`), so a change, on at a window's close
 or off where a fact is stored, lands on the next frame the gate passes: delayed, never lost. The gate passes one
-frame of every `skip_divisor` (`RateGovernor::should_skip_delta_frame`, `governor.rs:2169`), `ceil(capture_fps /
+frame of every `skip_divisor` (`RateGovernor::should_skip_delta_frame`, `governor.rs:2208`), `ceil(capture_fps /
 cap)` with the cap floored at 12 fps by default (`ViewerRateController::divisor`,
 `agents/roomlerd/src/encode/viewer_rate.rs:209`; `min_fps`, `:47`), so the delay is at most `skip_divisor − 1`
 frames: 4 at 60 fps, 2 at 30 fps. The pass that takes a joiner's request forces its key frame, which the gate never
-sheds; a drain pause before the gate (`RateGovernor::draining`, `governor.rs:761`) only moves the key frame to a
+sheds; a drain pause before the gate (`RateGovernor::draining`, `governor.rs:764`) only moves the key frame to a
 later pass, where the gate can delay it by that same bound.
 
 ## Loss recovery by time (#5424) — a direct path that loses packets
@@ -9315,8 +9318,8 @@ flowchart TD
 | Loss by time, in the place of three miss reports | one round trip and the reordering window after the chunk's **last** send, once a chunk sent later was delivered | RFC 8985 §6.2 (RACK) | a copy that is lost is found as its first send was |
 | The reordering window (`WINDOW_PART`, `crates/vendored/webrtc-sctp/src/association/association_internal/recovery.rs:42`) | a quarter of the least round trip in 30 to 60 s; none once three chunks above the hole came and the path was never seen to reorder; one part wider for each round trip whose SACK reports a chunk that came twice, for 16 recoveries | RFC 8985 §6.2 | the captures reorder 3 % of packets, by one or two places |
 | The cut of the window | halved for a loss that left at or after the last cut, so at most once a round trip | RFC 9260 §7.2.3, RFC 5681 §4.3, RFC 9002 §7.3.1 | a copy that a policer drops is a new sign of congestion; the same losses found one by one are not |
-| A cut is taken back (`take_back_the_cut`, `crates/vendored/webrtc-sctp/src/association/association_internal/recovery.rs:406`) | both windows as they stood before a recovery's first cut, once the viewer has reported as received twice every copy sent since, and every earlier one of a chunk that was still out at the cut. Not after a T3-rtx expiry, nor where a probe's copy repaired a loss or was not judged yet as its chunk was acknowledged, a message was given up as a chunk of it went again, the viewer reports more chunks than were sent again, or over 64 copies are out | RFC 3708 §3 and A.4; Linux does the same on a D-SACK | a packet that is only late is taken for lost once or twice a session, until the path is seen to reorder. [Without this](#a-path-that-only-reorders) each time halves the window, and a scroll that starts there queues |
-| What may be sent again at once (`room_to_send_again`, `crates/vendored/webrtc-sctp/src/association/association_internal/recovery.rs:635`) | what the window leaves beside the packets still on their way, and one packet past it at a loss, a probe and a T3-rtx expiry. A chunk that was given up is not on its way | RFC 6675's pipe, RFC 9260 §7.2.4 and §6.3.3 | webrtc-sctp's own sends a whole window of marked chunks at every wake, whatever is out. A given-up chunk stays out until the reliable one before it comes, so counted here it would hold that one back for good |
+| A cut is taken back (`take_back_the_cut`, `crates/vendored/webrtc-sctp/src/association/association_internal/recovery.rs:411`) | both windows as they stood before a recovery's first cut, once the viewer has reported as received twice every copy sent since, and every earlier one of a chunk that was still out at the cut. Not after a T3-rtx expiry, nor where a probe's copy repaired a loss or was not judged yet as its chunk was acknowledged, a message was given up as a chunk of it went again, the viewer reports more chunks than were sent again, or over 64 copies are out | RFC 3708 §3 and A.4; Linux does the same on a D-SACK | a packet that is only late is taken for lost once or twice a session, until the path is seen to reorder. [Without this](#a-path-that-only-reorders) each time halves the window, and a scroll that starts there queues |
+| What may be sent again at once (`room_to_send_again`, `crates/vendored/webrtc-sctp/src/association/association_internal/recovery.rs:641`) | what the window leaves beside the packets still on their way, and one packet past it at a loss, a probe and a T3-rtx expiry. A chunk that was given up is not on its way | RFC 6675's pipe, RFC 9260 §7.2.4 and §6.3.3 | webrtc-sctp's own sends a whole window of marked chunks at every wake, whatever is out. A given-up chunk stays out until the reliable one before it comes, so counted here it would hold that one back for good |
 | The probe (`ARMED_FOR`, `PROBE_LEAST`, `crates/vendored/webrtc-sctp/src/association/association_internal/recovery.rs:51`) | the larger of two round trips and one with four times its variation, 10 ms at least, then twice that each time while under T3-rtx's 1 s; for 60 s after a loss | RFC 8985 §7.2, RFC 9002 §6.2; the arming is ours | a loss at a burst's end is shown by nothing sent later. A path that only holds its packets never loses one, so it is never probed |
 | The I bit (`SMALL_WINDOW`, `NEAR_TAIL`, `crates/vendored/webrtc-sctp/src/association/association_internal/recovery.rs:59`) | on every packet while the window is under ten, and on a burst's last four | RFC 7053; dcSCTP does the same under a small window | a SACK the viewer holds back, up to 200 ms, reads as a loss |
 | T3-rtx's wait starts again with a copy of the first chunk out | — | RFC 9260 §7.2.4 | on a 300 ms path it expired before the copy's answer, three times a minute |
@@ -9327,8 +9330,8 @@ flowchart TD
 
 **Where.** `recovery.rs` in the vendored crate (`crates/vendored/webrtc-sctp/src/association/association_internal/recovery.rs:350`), behind
 `Config::loss_recovery` (`crates/vendored/webrtc-sctp/src/association/mod.rs:252`), which `SettingEngine::set_sctp_loss_recovery`
-(`crates/vendored/webrtc/src/api/setting_engine/mod.rs:160`) carries and `rc_transport::Policy::for_paths`
-(`agents/roomlerd/src/rc_transport.rs:138`) sets. It runs on the association's own SACKs and in its write loop, which wakes at the
+(`crates/vendored/webrtc/src/api/setting_engine/mod.rs:164`) carries and `rc_transport::Policy::for_paths`
+(`agents/roomlerd/src/rc_transport.rs:145`) sets. It runs on the association's own SACKs and in its write loop, which wakes at the
 earlier of the pacer's and the recovery's instant; with nothing in flight there is none. A tunnel's
 association never sets it: byte for byte what it was.
 
@@ -9450,6 +9453,7 @@ the worst frame.
   [FR-135 §6.8](fr/FR-135-one-rc-media-pipeline.md), dropped by S5's read,
   [FR-167 §8](fr/FR-167-rc-media-pipeline-finished.md)). #5424 measured it at 400 ms: on a path that holds its
   packets for 600 ms it sent 1,037 chunks again in 5 minutes, for none before, and held the window at one packet.
+- **It does not send slower because a path loses much.** [The limit by loss](#the-limit-by-loss-5485--a-direct-path-that-drops-what-comes-too-fast) does.
 - **It does not make the path carry more than its window allows.** At 7 % loss the window falls to four packets
   (`4 * mtu`, webrtc-sctp's least after a cut), so a 14 ms path carries about 2.7 Mbit/s and a 300 ms one 127 kbit/s;
   a scroll that wants more still queues.
@@ -9486,7 +9490,7 @@ the worst frame.
 
 | Cell | It proves |
 |---|---|
-| `shaped_link::loss_recovery::a_loss_on_a_short_path_is_repaired_within_a_few_round_trips` (`agents/roomlerd/src/media_delivery/shaped_link/loss_recovery.rs:724`) | the captures' weather, clustered, spread, and on the SACKs too: age p90 under 150 ms and p99 under 400, five T3-rtx at most in 5 min. Red on master at p90 1.0 to 2.8 s |
+| `shaped_link::loss_recovery::a_loss_on_a_short_path_is_repaired_within_a_few_round_trips` (`agents/roomlerd/src/media_delivery/shaped_link/loss_recovery.rs:729`) | the captures' weather, clustered, spread, and on the SACKs too: age p90 under 150 ms and p99 under 400, five T3-rtx at most in 5 min. Red on master at p90 1.0 to 2.8 s |
 | `…::off_a_loss_on_a_short_path_waits_for_the_timer` | the kept negative control: with the recovery off, the same path freezes |
 | `…::a_loss_on_a_long_path_leaves_the_timer_time_for_its_copy` | 300 ms: T3-rtx starts again with the copy |
 | `…::a_lost_first_flight_waits_a_second_and_not_three` | the handshake's round trip sets the first timeout |
@@ -9501,6 +9505,179 @@ the worst frame.
 | `rc_transport::tests::the_paths_give_the_loss_recovery_and_legacy_takes_it_away`, `…::legacy_sctp_recovery_leaves_the_association_its_own_recovery` | the switch, and a session's own association under each |
 | `recovery_test.rs` beside `recovery.rs` | each rule on an association alone, 45 tests: a loss and its lost copy, one cut for one flight, the probe's waits and its end, a shut peer window, a stream reset and a shutdown with a probe armed, no wake at rest, the report of a chunk that came twice; when a cut is taken back and what forbids it; what goes again beside a given-up flight. The two that cross the TSN's wrap do so in a release build only, since upstream's own arithmetic stops a debug build there, and CI's lane is debug |
 | `deadline_test.rs`'s two goldens | off, every byte is as before, at both packet sizes |
+
+## The limit by loss (#5485) — a direct path that drops what comes too fast
+
+Some paths do not hold what comes faster than they let through. They drop it: an access network with a rate limit
+that nothing announces, or a short queue that many share. SCTP answers that badly on a short path. Its congestion
+window never goes below four packets, and four packets every 14 ms are 2.7 Mbit/s whatever the loss says; what waits
+leaves back to back, a window at a time. On one such path, on 2026-12-29, bursts of 4 packets lost 0.5 % and bursts of
+16 lost 27 to 63 %, from the fifth or sixth on, where 2.85 Mbit/s of evenly spaced packets lost none. The session on
+it lost 15 to 31 % of its packets at 0.5 to 0.7 Mbit/s for an hour.
+
+So once a path loses much, the session's data-channel association spaces what it sends to a **rate that follows the
+loss**, and the encoder's ceiling follows the rate. It stands on [the recovery by time](#loss-recovery-by-time-5424--a-direct-path-that-loses-packets),
+which says what was lost.
+
+```mermaid
+stateDiagram-v2
+  state "Off: every byte and every timer as before" as Off
+  state "On: spaced to the rate" as On
+  state "Judged: 0.5 s and 50 chunks" as Judge
+  [*] --> Off
+  Off --> On: 5 % lost in 2 s, twice in 10 s,<br/>or 15 % once, while data waited
+  On --> Judge
+  Judge --> On: more lost than the path's own<br/>cut to what got through
+  Judge --> On: no more lost, and data waited<br/>climb
+  Judge --> Off: three cuts did not halve the loss<br/>it is not the rate's: rest 1, 2, 4 min
+  Judge --> Off: 20 Mbit/s and 10 s without loss,<br/>or a minute without loss at three times the need
+```
+
+| Rule | Value | Why |
+|---|---|---|
+| Starts (`START_LOSS`, `crates/vendored/webrtc-sctp/src/association/association_internal/limit.rs:47`) | 5 % of at least 100 chunks lost in 2 s while data waited, seen twice within 10 s, or 15 % seen once. The first rate is what arrived while data waited, 1 Mbit/s at least | one bad second is no limit. A path that already carries 20 Mbit/s needs none |
+| **The path's own loss** (`Run::own`, `…/limit.rs:438`) | what it lost in the last minute at rates 15 % or more below this one; 2 % until 200 chunks say so | many a path loses 1 to 3 % whatever is sent. A fixed bar under that would hold such a path down for good after one bad minute |
+| Cuts (`Run::cut`, `…/limit.rs:485`) | when more is lost than the own loss explains, chance included: to nine tenths of what the rate got through, or to what arrived while data waited, if that is less | a cut that stays over the limit cures nothing |
+| Judges a cut | over as many chunks as would have lost 16 without it; cured is halved | a lucky stretch must not read as a cure |
+| **Three cuts in a row that cure nothing** (`IN_VAIN`, `RateLimit::in_vain`, `…/limit.rs:378`) | the rate before them comes back, and as much loss counts as the path's own for a minute, then two, then four. Where they are the first, the limit goes and rests as long | the loss is not the rate's, and less data would only be slower. A path that loses a sixth for seconds and then little shows cures that were none, so the memory has to outlast them |
+| Climbs (`Run::climb`, `…/limit.rs:503`) | only while data waits for it: 2 % a step within 15 % of the rate that last lost, further off 6, 12, 24, then 25 %; to one and a half times what was asked of it, four times after 10 s without loss | near the limit a step costs a few packets; past it the limit has moved, and the rate must come back in seconds |
+| Lets go | at 20 Mbit/s after 10 s without loss, or a minute after the last loss at three times what is asked. It then starts again at the first sight | a session on a good path has no use for it |
+| Spaces | two packets at once, or 4 ms of the rate if that is more | the path took bursts of 4 |
+| Repairs | first, and they pay as new data does. T3-rtx's own packet pays and never waits | the oldest picture waits for them |
+| Small messages of another stream (`small_one_first`, `crates/vendored/webrtc-sctp/src/queue/pending_queue.rs:495`) | between two messages, one of a single chunk goes ahead, eight in a row at most | the cursor, input's echo and the control messages do not wait behind a picture, but for the rest of one 16 KB message |
+
+**The encoder follows.** While the limit is on, a direct session's ceiling is at most 85 % of it, and its floor with it
+(`RateGovernor::note_send_limit`, `agents/roomlerd/src/encode/governor.rs:840`; the ceiling's source reads `limit`). Without that the wait would only move from the
+path into the agent's own queue. The queue's budget is counted from the ceiling, so it shrinks with it. A relayed session's
+ceiling has its own bounds, and this leaves it alone.
+
+**The switch** is the media path `sctp_pace` (`agents/roomlerd/src/media_paths.rs:109`), built and **on by default**, since it does
+nothing until a path has lost much. `rc_media_legacy=sctp_pace` sends the next session back, with no restart; so does
+`sctp_recovery`, on which it stands. The session's `rc ICE: overlay` line says `sctp_pace=true` or `false`. A tunnel's
+association never asks for it.
+
+**The line.** `path delivery` carries `limit=`:
+
+| `limit=` | Reads |
+|---|---|
+| `None` | off for this session |
+| `Some((2300000, 1, 181, None))` | the rate now in bits a second, 0 while nothing is limited; how often it started; what was lost then, in thousandths; why it last went: `NotOurs` (cuts cured nothing), `Fast` (20 Mbit/s), `Quiet` (a minute without loss) |
+
+`Some(NotOurs)` there, on a session that still loses much, is the sign of a path that no rate helps: another road, a
+relay over TCP for one, is what is left there.
+
+### What the limit measured
+
+The model is [#5424's shaped link](#what-it-measured) at 14 ms, with a bucket in front that drops what comes faster than
+the path lets through and holds 6 KB, as the field's bursts read. Two contents, apart, since they do not meet the same
+path: a **busy** screen (17 to 30 frames a second of 5 to 40 KB, a scroll now and then) and a **light** one (letters
+typed on a still screen, a scroll now and then). A letter's wait is from the change's capture to its last byte at the
+viewer, p50 / p90 / p99 in ms; one typed within a scroll or right after it stands apart from the others. Five runs of
+two minutes an arm, on the paused clock, #5424's recovery on in both arms.
+
+**Busy**
+
+| Path | Lost | Behind a scroll, without | with | Else, without | with | Mbit/s made |
+|---|---|---|---|---|---|---|
+| 1.0 Mbit/s | 44.4 % → 3.3 % | 3,082 / 3,344 / 3,525 | 32 / 77 / 1,231 | 2,523 / 2,919 / 3,170 | 33 / 444 / 1,786 | 0.99 → 0.91 |
+| 1.5 Mbit/s | 31.5 % → 3.4 % | 1,998 / 2,183 / 2,293 | 39 / 65 / 246 | 1,405 / 1,680 / 1,860 | 33 / 50 / 805 | 1.47 → 1.26 |
+| 2.5 Mbit/s | 12.7 % → 3.1 % | 1,016 / 1,220 / 1,290 | 46 / 92 / 185 | 269 / 683 / 869 | 28 / 56 / 142 | 2.32 → 1.73 |
+| 3.2 Mbit/s | 8.1 % → 3.4 % | 716 / 969 / 1,066 | 54 / 128 / 213 | 69 / 317 / 575 | 25 / 59 / 94 | 2.45 → 2.02 |
+| swings between 1 and 3 Mbit/s | 21.5 % → 3.2 % | 1,534 / 2,581 / 3,014 | 42 / 99 / 385 | 915 / 1,876 / 2,556 | 31 / 55 / 853 | 1.84 → 1.44 |
+| 2.5 Mbit/s for a while, then none | 7.2 % → 2.5 % | 163 / 940 / 1,224 | 46 / 197 / 449 | 56 / 258 / 741 | 27 / 63 / 146 | 2.55 → 2.33 |
+| 3 % lost whatever is sent | 3.1 % → 3.1 % | 76 / 217 / 407 | 72 / 215 / 407 | 24 / 64 / 107 | 24 / 63 / 106 | 2.60 → 2.55 |
+| the same, and one bad minute at 2.5 Mbit/s | 8.4 % → 4.1 % | 265 / 1,188 / 1,321 | 52 / 207 / 724 | 60 / 624 / 846 | 28 / 63 / 183 | 2.46 → 2.06 |
+| 7 % lost whatever is sent | 7.4 % → 7.4 % | 534 / 856 / 1,044 | 408 / 824 / 1,015 | 45 / 163 / 507 | 43 / 153 / 512 | 2.51 → 2.34 |
+| 15 % lost for 3 s, 1 % for 5, over and over | 6.5 % → 6.6 % | 110 / 1,188 / 1,511 | 99 / 1,093 / 1,520 | 27 / 373 / 938 | 34 / 369 / 1,205 | 2.47 → 1.98 |
+| one bad second | 0.8 % → 0.6 % | 13 / 15 / 986 | 13 / 29 / 986 | 10 / 14 / 1,242 | 10 / 38 / 1,854 | 2.59 → 2.46 |
+| nothing lost | 0.0 % → 0.0 % | 13 / 15 / 16 | 13 / 15 / 16 | 10 / 13 / 15 | 10 / 13 / 15 | 2.60 → 2.60 |
+
+**Light**
+
+| Path | Lost | Behind a scroll, without | with | Else, without | with | Mbit/s made |
+|---|---|---|---|---|---|---|
+| 1.0 Mbit/s | 41.5 % → 4.2 % | 2,855 / 3,253 / 3,472 | 33 / 216 / 2,868 | 9 / 1,418 / 2,198 | 8 / 9 / 751 | 0.47 → 0.22 |
+| 1.5 Mbit/s | 29.1 % → 3.7 % | 1,833 / 2,146 / 2,307 | 38 / 179 / 1,850 | 8 / 318 / 1,060 | 8 / 9 / 10 | 0.55 → 0.31 |
+| 2.5 Mbit/s | 12.2 % → 3.4 % | 907 / 1,219 / 1,312 | 44 / 116 / 1,210 | 8 / 9 / 141 | 8 / 9 / 10 | 0.70 → 0.47 |
+| 3.2 Mbit/s | 7.8 % → 3.8 % | 621 / 961 / 1,050 | 57 / 208 / 990 | 8 / 9 / 10 | 8 / 9 / 10 | 0.78 → 0.61 |
+| swings between 1 and 3 Mbit/s | 21.3 % → 3.5 % | 1,210 / 2,299 / 2,917 | 40 / 189 / 1,856 | 8 / 10 / 1,314 | 8 / 9 / 10 | 0.63 → 0.34 |
+| 2.5 Mbit/s for a while, then none | 5.6 % → 2.8 % | 167 / 837 / 1,219 | 46 / 324 / 1,210 | 8 / 9 / 10 | 8 / 9 / 10 | 0.87 → 0.72 |
+| 3 % lost whatever is sent | 3.1 % → 3.1 % | 73 / 231 / 394 | 71 / 223 / 390 | 8 / 10 / 55 | 8 / 10 / 56 | 0.90 → 0.88 |
+| the same, and one bad minute at 2.5 Mbit/s | 7.6 % → 4.5 % | 257 / 1,192 / 1,305 | 44 / 263 / 1,236 | 8 / 10 / 134 | 8 / 10 / 56 | 0.80 → 0.53 |
+| 7 % lost whatever is sent | 7.5 % → 7.5 % | 472 / 862 / 1,146 | 255 / 784 / 920 | 8 / 10 / 115 | 8 / 25 / 166 | 0.83 → 0.66 |
+| 15 % lost for 3 s, 1 % for 5, over and over | 5.5 % → 6.1 % | 43 / 1,009 / 1,665 | 46 / 846 / 1,563 | 8 / 19 / 213 | 8 / 15 / 241 | 0.84 → 0.58 |
+| one bad second | 0.2 % → 0.2 % | 12 / 15 / 26 | 12 / 15 / 49 | 8 / 9 / 10 | 8 / 9 / 10 | 0.90 → 0.89 |
+| nothing lost | 0.0 % → 0.0 % | 12 / 15 / 16 | 12 / 15 / 16 | 8 / 9 / 10 | 8 / 9 / 10 | 0.90 → 0.90 |
+
+- **1.5 Mbit/s is what the field session read like**: 0.5 to 0.7 Mbit/s of light content, and 15 to 31 % of it lost.
+- **Most of what is left at p99 is the start**: the loss that starts the limit is met as without it.
+- **What it costs is bytes, so sharpness**: where the limit is real the encoder makes a tenth to a quarter less on a busy
+  screen and a fifth to a half less on a light one, whose scrolls want the most at once.
+- **A loss that comes and goes is where it can be wrong.** At the end of a bad stretch a cut looks like a cure. There the
+  limit costs a fifth of a busy screen's rate and a third of a light one's, and the waits stay about what they were.
+  The first version cost 45 % of the busy one's, until a loss that three cuts did not cure counted as the path's own for
+  minutes.
+- **A path that loses 7 % whatever is sent** pays 7 % of a busy screen's rate and 20 % of a light one's until three cuts have
+  shown that they cure nothing. At 3 % it pays 2 %.
+- **One bad second starts it too**, and it goes again within the minute. On a busy screen the letters of that time wait
+  longer for it: 1.9 s for 1.2 at p99.
+
+**With the real rate controller in the loop**, on the real clock, six runs of 90 s an arm; the wait is to the first
+frame at the viewer that shows the change. This is the table nearest to a session. The
+controller lowers the rate without the limit too, so the bytes differ by less than a fifth; what differs is how they
+leave. On a light screen the worst letters gain nothing: they are behind the scroll whose loss starts the limit.
+
+**Busy**
+
+| Path | Lost | Behind a scroll, without | with | Else, without | with | Mbit/s made |
+|---|---|---|---|---|---|---|
+| 1.5 Mbit/s | 21.4 % → 3.6 % | 93 / 755 / 1,864 | 49 / 59 / 81 | 61 / 692 / 1,260 | 35 / 62 / 807 | 1.24 → 1.14 |
+| 2.5 Mbit/s | 9.5 % → 3.5 % | 64 / 832 / 1,145 | 56 / 73 / 108 | 46 / 94 / 270 | 29 / 65 / 183 | 1.55 → 1.58 |
+| swings between 1 and 3 Mbit/s | 17.2 % → 3.4 % | 64 / 1,485 / 2,247 | 43 / 64 / 302 | 60 / 1,034 / 1,879 | 28 / 63 / 891 | 1.29 → 1.20 |
+| nothing lost | 0.0 % → 0.0 % | 15 / 17 / 19 | 14 / 17 / 18 | 12 / 15 / 17 | 12 / 15 / 17 | 2.49 → 2.49 |
+
+**Light**
+
+| Path | Lost | Behind a scroll, without | with | Else, without | with | Mbit/s made |
+|---|---|---|---|---|---|---|
+| 1.5 Mbit/s | 25.3 % → 5.3 % | 148 / 1,422 / 1,895 | 46 / 428 / 1,950 | 10 / 12 / 468 | 10 / 12 / 13 | 0.33 → 0.27 |
+| 2.5 Mbit/s | 10.4 % → 4.8 % | 64 / 768 / 1,193 | 51 / 193 / 1,146 | 10 / 12 / 13 | 10 / 12 / 13 | 0.43 → 0.41 |
+| swings between 1 and 3 Mbit/s | 17.8 % → 4.7 % | 61 / 1,161 / 2,593 | 40 / 681 / 2,072 | 10 / 12 / 547 | 10 / 12 / 13 | 0.34 → 0.29 |
+| nothing lost | 0.0 % → 0.0 % | 14 / 17 / 30 | 14 / 17 / 29 | 10 / 12 / 13 | 10 / 12 / 13 | 0.85 → 0.85 |
+
+**The spacing on a real clock.** Tokio's timer on Windows has a grain of a millisecond and more, so it was read on a
+Windows 11 PC with other builds beside it: 11,482 packets at 2.53 Mbit/s left 0.1 / 3.4 / 6.0 / 11.1 / 30.7 ms apart
+(p5 / p50 / p90 / p99 / most), in groups of one, two, three and four 6,959 / 3,336 / 1,119 / 68 times and never in
+larger ones. The path lost 4.6 % over the whole run, its start included.
+
+### What the limit does not do
+
+- **It does not find a path's limit before the loss does.** The first 2 to 4 s of loss are what start it, and a letter
+  typed in them waits as long as before: that is most of what is left at p99.
+- **It does not make the picture as sharp.** On such a path the encoder has less to spend, so moving content is
+  coarser. No cell measures that.
+- **A small picture still waits behind a large one.** Both are on the video's stream and stay in order: a letter right
+  behind a picture of 38 KB at 2.5 Mbit/s waits 104 / 114 / 146 ms.
+- **It cannot tell the path's own loss from the rate's where both are large.** Where a path loses 6 % whatever is sent and 4 %
+  more for the rate, no cut halves the loss, and the limit goes.
+- **It does not prove what the field session met.** A path of 1.5 Mbit/s gives the session's numbers in a model; the
+  path itself was not seen from inside.
+
+### The limit's cells
+
+| Cell | It proves |
+|---|---|
+| `shaped_link::loss_recovery::limited::a_busy_screen_on_a_limited_path_loses_little` (`agents/roomlerd/src/media_delivery/shaped_link/loss_recovery/limited.rs:515`) | the red cell: over 10 % lost without it, under 5 % with it, and a letter behind a scroll waits less than half as long |
+| `…::the_field_session_s_loss_and_its_cure` | the field's own numbers, and the same |
+| `…::it_finds_the_rate_of_any_limit`, `…::a_limit_that_lifts_gives_the_rate_back` | 1.5 and 3.2 Mbit/s, one that moves, an encoder that spends all it may; twice the rate within 15 s of a limit that lifts |
+| `…::a_loss_that_is_the_path_s_own_costs_no_rate`, `…::the_rate_comes_back_over_the_path_s_own_loss` | 7 % lost whatever is sent, and 3 % with one bad minute: at least 85 % of the rate without it |
+| `…::a_loss_that_comes_and_goes_costs_little` | #5424's captured weather: three quarters of the rate without it at least, and p90 no later |
+| `…::a_clean_path_sees_no_difference` | nothing lost, and 1 %: every packet leaves at the same instant with the same size |
+| `…::a_relay_over_tcp_is_no_worse_for_it` | the send budget's drops on a relay may start it there; no more is lost and no letter is later |
+| `…::a_small_message_passes_a_large_picture` | the small message, and the letter behind 38 KB |
+| `…::every_way_with_and_without`, `…::the_letter_with_the_controller_in_the_loop`, `…::the_spacing_on_this_host` (`#[ignore]`) | the tables above |
+| `rc_transport::tests::the_paths_give_the_limit_by_loss_and_legacy_takes_it_away`, `encode::governor::tests::a_direct_ceiling_and_its_floor_stay_under_the_limit_by_loss` | the switch, and the ceiling |
+| `limit_test.rs` beside `limit.rs` | each rule alone, 20 tests |
 
 ## Config / env reference
 
@@ -9607,9 +9784,9 @@ Each one retires through this table too, and its deletion PR cites the precondit
 | Heuristic | Anchor | Plan row | Precondition | State |
 |---|---|---|---|---|
 | Motion-defer: `deferred_bps`, `DEFER_QUIET`, `relay_deferred_apply_allowed`, `rebuild_apply_allowed` | `peer.rs:7613`, `:7620`; `encode/mod.rs:740`, `:782` | A4 row 1 | A0 passes on QSV, and the switch is ON for one release | ❌ QSV's A0 failed (2026-09-02); both recorded causes are refuted (2026-09-04). NVENC already skips the `held_increase` arm (`peer.rs:10138-10143`), because `NVENC_RECONFIG_FORCES_IDR` is `false` (`encode/ffmpeg/encoder.rs:928`, #1252) |
-| The coarsen ladder: `BITRATE_LADDER_BPS`, `coarsen_bitrate` | `encode/aimd.rs:503`, `:523` | A4 row 2 | VideoToolbox is measured, or kept on the settle rule | VideoToolbox is measured (2026-11-05): an 8–12 ms rebuild with an IDR on every move, so the ladder stays for it too. It is load-bearing for QSV, which has no cheap apply. It keeps AMF, D3D12 and Vulkan's rate IDRs rare. It is dead weight on NVENC, and it caps NVENC at the 25 Mbps rung |
+| The coarsen ladder: `BITRATE_LADDER_BPS`, `coarsen_bitrate` | `encode/aimd.rs:506`, `:526` | A4 row 2 | VideoToolbox is measured, or kept on the settle rule | VideoToolbox is measured (2026-11-05): an 8–12 ms rebuild with an IDR on every move, so the ladder stays for it too. It is load-bearing for QSV, which has no cheap apply. It keeps AMF, D3D12 and Vulkan's rate IDRs rare. It is dead weight on NVENC, and it caps NVENC at the 25 Mbps rung |
 | The background swap: `rebuild_spec`, `open_rebuilt`, `adopt_rebuilt` | `encode/ffmpeg/encoder.rs:2680`, `:2731`, `:2856` | A4 row 2 | as above, plus a cheap QSV apply | load-bearing while QSV rebuilds |
-| VP9's rebuild divergence: `on_encoder_rebuilt_mirror_only` | gone; the one hook left is `on_encoder_rebuilt` (`encode/governor.rs:1386`), called at `peer.rs:4826` | A4 row 3 | none in the plan, but the code called unifying it "a behavioral decision for the post-soak pass" | ✅ Retired by #4061 (2026-11-19), ahead of B2's soak, because #3472 measured it as a defect: a fresh libvpx encoder starts at its 8 Mbps boot target and nothing re-applied the session's, so a relay session that display match rebuilt 0.1 s in ran 6 min 18 s at 8.8 Mbps against its 3 Mbps ceiling, `target_bps=0` in every heartbeat (2026-11-04). The VP9-444 pump now calls `on_encoder_rebuilt`, as the FFmpeg pump does: the next tick hands the fresh encoder the session's target, and the heartbeat keeps the last target applied. Every rebuild reaches the call: new dims, a capture reopen (#3376) and the keyframe fallback. Pinned by `a_vp9_rebuild_hands_the_fresh_encoder_its_target` |
+| VP9's rebuild divergence: `on_encoder_rebuilt_mirror_only` | gone; the one hook left is `on_encoder_rebuilt` (`encode/governor.rs:1425`), called at `peer.rs:4826` | A4 row 3 | none in the plan, but the code called unifying it "a behavioral decision for the post-soak pass" | ✅ Retired by #4061 (2026-11-19), ahead of B2's soak, because #3472 measured it as a defect: a fresh libvpx encoder starts at its 8 Mbps boot target and nothing re-applied the session's, so a relay session that display match rebuilt 0.1 s in ran 6 min 18 s at 8.8 Mbps against its 3 Mbps ceiling, `target_bps=0` in every heartbeat (2026-11-04). The VP9-444 pump now calls `on_encoder_rebuilt`, as the FFmpeg pump does: the next tick hands the fresh encoder the session's target, and the heartbeat keeps the last target applied. Every rebuild reaches the call: new dims, a capture reopen (#3376) and the keyframe fallback. Pinned by `a_vp9_rebuild_hands_the_fresh_encoder_its_target` |
 
 ⚠️ **B3b deletes `aimd.rs` whole, and the ladder goes with it.** The plan was written
 before A0-QSV, so whatever replaces the AIMD must carry QSV's rationing forward, or
