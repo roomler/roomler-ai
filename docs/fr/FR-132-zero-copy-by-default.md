@@ -1,8 +1,8 @@
 # FR-132: Zero-copy by default — each GPU-input cell turns on for the fleet after a clean week of its own
 
 **Issue:** [#3141](https://github.com/gjovanov/roomler-ai/issues/3141) · **Status:** P1 released in 0.4.191 on 2026-10-31;
-P1b on production since 2026-11-03 and P1c released in 0.4.199 the same day; P2 built in
-[#4226](https://github.com/gjovanov/roomler-ai/pull/4226), unreleased (§4); the decisions taken 2026-10-30, 2026-10-31 and 2026-11-02 (§6); proposed 2026-10-30 · **Owner:** the agent's capture and encode path, and
+P1b on production since 2026-11-03 and P1c released in 0.4.199 the same day; P2 released in 0.4.232, its list still
+empty (§4); no cell is on by default yet; the decisions taken 2026-10-30, 2026-10-31 and 2026-11-02 (§6); proposed 2026-10-30 · **Owner:** the agent's capture and encode path, and
 remote config · **Anchors:** master `01520c8af` (§2); the as-built notes in §3a and §3b, master `ff29120ed` + P1; the §3c note, master `a91dea171` + P2 ·
 **Takes over:** [FR-118](FR-118-gpu-resident-frames.md) open decision 2 (the default) · **Builds on:**
 [FR-118](FR-118-gpu-resident-frames.md) (the GPU-input cells), [FR-77](FR-77-encoder-chroma-matrix.md) (cells, the
@@ -220,6 +220,13 @@ because an older build's `avg_readback_ms` reads 0 whatever the capture cost.
 A clean week puts the cell on the default list in the next agent release. A fleet week after that release verifies
 the flip on every host that runs the cell, canary or not.
 
+**Before the first flip: a GPU form that fails must give way.** An encoder on GPU frames that keeps failing is rebuilt
+by the error ladder (`encode::EncodeErrorLadder`), and every open of a session reads the same gates, so each rebuild
+opens in the same GPU form. Nine errors end the pump, the viewer starts a new session, and that one does the same. With
+the switch set by hand this was the owner's experiment. On the default list it is a device with no picture, and
+`zero_copy_deny` reaches only a device that opted in to remote config. So a session gives its GPU form up at the ladder's first
+rebuild and goes on with CPU frames, `input_reason` `encode_failed` ([#5515](https://github.com/roomler/roomler-ai/pull/5515), a draft for January 2027).
+
 ## 4. Phases
 
 | P | Scope | Kill switch | Status |
@@ -229,10 +236,10 @@ the flip on every host that runs the cell, canary or not.
 | P1b | 3a: a save nudges a connected device with the same frame, and one hub call sends every `rc:agent.config` | the previous image: the connect path never left, so a device still converges | **built** ([#3242](https://github.com/gjovanov/roomler-ai/pull/3242)): server and UI only, so it needs a promote and no release. **On production since 2026-11-03** (`hosted-20261103-5f12695`); AC8's field half in §8 |
 | P1c | 3a: `needs_restart` holds until the daemon runs the value | the previous agent: a reconnect reads `applied` again | **built** ([#3283](https://github.com/gjovanov/roomler-ai/pull/3283)) and **released in 0.4.199** (2026-11-03); AC9's field half is read on it |
 | P1d | 3d: `rc:session.stats` carries the encoder, the capture arm and the input form (decision 8) | absent from an older agent, and the week reads the heartbeats | **built** ([#3284](https://github.com/gjovanov/roomler-ai/pull/3284)): the server half rides a promote and the agent half the next release, and each is harmless without the other: an older agent sends no reading, and an older server ignores the field. The reading lands in `remote_sessions.video` ([`remote-control.md`](../remote-control.md) §11.12) |
-| P2 | 3c: the three-valued reading, the default list (empty), `default_off`, at both entry points | `zero_copy = off`; the list empty | **built** ([#4226](https://github.com/gjovanov/roomler-ai/pull/4226)), unreleased: the reading, the empty list and `default_off` at the probe, a session's open and a capture's open, with AC4's cells as tests; as-built note in 3c. From the release that carries it, an unset host reads `default_off` where it read `switch_off` |
-| P3 | QSV: the canary week, then the flip (if open decision 4 orders it first). `hevc_qsv` and `h264_qsv` also wait for decision 9 | `zero_copy_deny` pushed; the cell off the list in the next release | not started |
-| P4 | NVENC on the WGC arm: the same | the same | not started |
-| P5 | VideoToolbox: the same | the same | not started |
+| P2 | 3c: the three-valued reading, the default list (empty), `default_off`, at both entry points | `zero_copy = off`; the list empty | **built** ([#4226](https://github.com/gjovanov/roomler-ai/pull/4226)) and **released in 0.4.232**: the reading, the empty list and `default_off` at the probe, a session's open and a capture's open, with AC4's cells as tests; as-built note in 3c. From that release an unset host reads `default_off` where it read `switch_off` (§8, 2026-12-30) |
+| P3 | QSV: the canary week, then the flip (if open decision 4 orders it first). `hevc_qsv` and `h264_qsv` also wait for decision 9 | `zero_copy_deny` pushed; the cell off the list in the next release | **in progress.** The fall-back every flip needs (3d) is a draft, [#5515](https://github.com/roomler/roomler-ai/pull/5515). `av1_qsv`: eight weeks on CORPLAP-3 read (§8, 2026-12-30), the flip waits for a ruling on them. `hevc_qsv`: CORPLAP-1's canary week runs from 2026-12-30T23:16Z to 2027-01-06T23:16Z |
+| P4 | NVENC on the WGC arm: the same | the same | not started: no session of any length runs on that arm, and on the SYSTEM arm no host of ours gives NVENC GPU frames without FR-167's `cross_adapter` (§8, 2026-12-30) |
+| P5 | VideoToolbox: the same | the same | not started: the switch has never been on there (§8, 2026-12-30) |
 | P6 | Docs: the default per cell and each flip in `docs/encoders.md`, the pushable deny list in `docs/remote-config.md`, `docs/remote-control.md` §5.1f | — | P2's share written in [#4226](https://github.com/gjovanov/roomler-ai/pull/4226): the default list (empty) in `docs/encoders.md`, the reasons a session reports in `docs/remote-control.md` §5.1f; each flip adds its row |
 
 ## 5. Acceptance criteria
@@ -245,7 +252,8 @@ the flip on every host that runs the cell, canary or not.
   `rc:session.stats`, and a session with none reads zero.
 - [ ] **AC4 (a default per cell):** with `zero_copy` unset, a listed cell opens GPU input and an unlisted one reads
   `default_off`; `on` and `off` keep their meaning; with the list empty, every input form matches `off`'s. Tested at
-  both entry points, the probe and a session, as FR-118 AC6 was.
+  both entry points, the probe and a session, as FR-118 AC6 was. **Field so far** (§8, 2026-12-30): an unlisted cell
+  reads `default_off` across the fleet since 0.4.232; a listed cell opening GPU input waits for the first flip.
 - [ ] **AC5 (a clean week before each flip):** per cell, 7 days with the switch on, read against the CPU-path week
   on the same hosts by the table in 3d, before the release that lists the cell.
 - [ ] **AC6 (each flip, in the field):** after the release that lists a cell, a fleet week shows that cell's
@@ -263,7 +271,8 @@ the flip on every host that runs the cell, canary or not.
   `applied` only once the daemon runs the value. Tested, and seen in the field. **Red first** (§8, 2026-11-03): on
   0.4.197, the promote's reconnect turned a true `needs_restart` into `noop`.
 - [ ] **AC10 (the week's source):** a session's `rc:session.stats` names its encoder, capture arm and input form on an
-  agent that sends them, and they are absent on one that does not. Seen in the field.
+  agent that sends them, and they are absent on one that does not. Seen in the field. **Field so far** (§8,
+  2026-12-30): 3757 sessions name all three; the absent half has no proof yet.
 
 ## 6. Decisions
 
@@ -479,6 +488,50 @@ socket left on the other pod, such as a device that reconnected during a roll's 
 Cleanup: revision 7 (`none`) put the file back to the value the 0.4.198 worker runs, and the device still answered
 `needs_restart`. That is the other half of what P1c fixes, seen in the field. Revision 8 stopped managing the key,
 and the device answered `noop`.
+
+### 2026-12-30: eight weeks of sessions, read per cell
+
+One bounded read of production's `remote_sessions` (`scripts/prod-mongo-read.sh`, a week at a time, 23:11Z to 23:14Z):
+every session since agent 0.4.205 (2026-11-07) whose `video` reading is there, 3757 of them. "Moving" is the time in
+windows of at least 5 captured fps (§3d).
+
+**`av1_qsv` is the only cell that has run on GPU frames.** Nobody forced these sessions: they are CORPLAP-3's own use,
+over 34 days, with one viewer account.
+
+| Host | Input | Sessions | Video hours (moving) | Decode errors | Keyframe requests per video hour, direct paths |
+|---|---|---|---|---|---|
+| CORPLAP-3 | `gpu` | 130 | 25.9 (12.4) | 0 | 47.6; none at all in 61 % of the sessions |
+| CORPLAP-3 | `cpu`, `cpu_frames` | 6 | 0.9 (0.7) | 0 | 0 |
+| the 2880×1800 laptop | `cpu`, switch unset | 35 | 9.0 (5.7) | 0 | 357 |
+| two office desktops | `cpu`, switch unset | 44 | 3.2 (1.6) | 0 | 20 and 46 |
+
+- **What it does not show.** There is no CPU-path week on CORPLAP-3 itself: its switch was on throughout. The CPU
+  hosts beside it spread from 20 to 357 keyframe requests an hour, and the GPU sessions lie within that. The comparison
+  on one machine is FR-118's of October: `av1_qsv` with the switch on, off and on again on CORPLAP-3, and on and off on
+  the 2880×1800 laptop ([FR-118](FR-118-gpu-resident-frames.md)). Whether the two together are AC5's clean week is the
+  operator's to rule.
+- **The six `cpu_frames` sessions.** The newest (12 s) opened on a frame in memory and moved to GPU frames 0.5 s later,
+  and its row holds the first reading only. Three more lasted 15 to 17 s and may be the same. Two were long (635 s
+  and 2480 s), and their logs are gone, so why they took CPU frames is not known.
+- **Decision 9's premise has moved.** It says the office desktops advertise no `av1_qsv`. Two of them ran it, so an
+  `av1_qsv` flip reaches them.
+
+**The other cells, all on CPU frames.**
+
+| Cell | Sessions | Video hours | Read |
+|---|---|---|---|
+| `hevc_qsv` | 381 | 390 | at least seven hosts, most hours on office desktops. CORPLAP-1 has 120 sessions and 11.6 hours with no decode error: its CPU-path side for the canary |
+| NVENC, 4:2:0 | 388 | 71 | the SYSTEM arm, whose panel is on another vendor's adapter: `adapter_mismatch` with the switch on. Three sessions in eight weeks ran on WGC |
+| VideoToolbox | 47 | 9.1 | the switch was never on |
+
+**AC4, its unlisted half, met.** From the week of 2026-11-19, unset hosts read `default_off` (up to 14 hosts a week),
+and since the week of 2026-11-26 no host reads `switch_off`.
+
+**CORPLAP-1's `hevc_qsv` canary.** `zero_copy` was set on it (it was unset) and the daemon restarted, with nobody at it
+for 71 minutes and no session open. The new worker started at 23:16:09Z, and its probe proved `hevc_qsv` and
+`h264_qsv` in their GPU form at 23:16:32Z, on 0.4.271. The week ends at 2027-01-06T23:16Z. An
+agent release is due inside it, so it is read per agent version, and an update's own restart is not counted against the
+cell.
 
 ## 9. Related
 
