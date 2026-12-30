@@ -65,6 +65,7 @@ pub(crate) struct GaugeCounters {
     /// second, 0 for none; how often it started, at what loss last, in
     /// thousandths, and why it last let go ([`LetGo`]; 0 for never).
     loss_limit: AtomicBool,
+    limit_held: AtomicBool,
     limit: AtomicU64,
     limit_starts: AtomicU64,
     limit_start_loss: AtomicU32,
@@ -105,6 +106,7 @@ impl Default for GaugeCounters {
             reported_twice: AtomicU64::new(0),
             cuts_taken_back: AtomicU64::new(0),
             loss_limit: AtomicBool::new(false), // roomler (#5485)
+            limit_held: AtomicBool::new(false),
             limit: AtomicU64::new(0),
             limit_starts: AtomicU64::new(0),
             limit_start_loss: AtomicU32::new(0),
@@ -193,6 +195,12 @@ impl GaugeCounters {
     /// roomler (#5485): loss may limit this association's rate.
     pub(crate) fn set_loss_limit(&self) {
         self.loss_limit.store(true, Ordering::Relaxed);
+    }
+
+    /// roomler (#5485): whether the caller holds the limit off
+    /// ([`GaugeReader::hold_limit`]).
+    pub(crate) fn limit_held(&self) -> bool {
+        self.limit_held.load(Ordering::Relaxed)
     }
 
     /// roomler (#5485): the rate now, bytes a second; 0 for none.
@@ -439,6 +447,13 @@ impl GaugeReader {
     /// SACK gave one since.
     pub fn take_span(&self) -> Option<AckSample> {
         self.0.take_span()
+    }
+
+    /// roomler (#5485): while `held`, loss limits nothing. The caller holds it
+    /// on a path whose encoder would not follow the limit, where what waits for
+    /// the rate would only wait here.
+    pub fn hold_limit(&self, held: bool) {
+        self.0.limit_held.store(held, Ordering::Relaxed);
     }
 
     /// Whether `self` and `other` read the same association.

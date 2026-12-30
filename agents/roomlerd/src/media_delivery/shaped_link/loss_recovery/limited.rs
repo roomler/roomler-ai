@@ -175,10 +175,16 @@ struct Seen {
 async fn at_the_desk(way: &Way, ticks: Vec<(Duration, New)>, seed: u64, on: bool) -> Seen {
     let tap = Arc::new(Tap::default());
     let path = way.path(seed, &tap);
-    on_a_path(path, &tap, ticks, on).await
+    on_a_path(path, &tap, ticks, on, false).await
 }
 
-async fn on_a_path(path: Path, tap: &Tap, ticks: Vec<(Duration, New)>, on: bool) -> Seen {
+async fn on_a_path(
+    path: Path,
+    tap: &Tap,
+    ticks: Vec<(Duration, New)>,
+    on: bool,
+    relayed: bool,
+) -> Seen {
     let n = ticks.len();
     let secs = ticks.last().map_or(0.0, |t| t.0.as_secs_f64());
     // The small messages come behind the frames in one table.
@@ -202,10 +208,8 @@ async fn on_a_path(path: Path, tap: &Tap, ticks: Vec<(Duration, New)>, on: bool)
     let limit_now = {
         let gauges = gauges.clone();
         move || {
-            gauges
-                .peek()
-                .limit
-                .map_or(0, |l| u32::try_from(l.bps).unwrap_or(u32::MAX))
+            let bps = crate::media_delivery::limit_by_loss(&gauges, relayed);
+            u32::try_from(bps).unwrap_or(u32::MAX)
         }
     };
     let start = link_now();
@@ -630,6 +634,20 @@ async fn an_outage_under_the_limit_leaves_half_the_rate() {
     assert!(is <= 1.5 * was, "p99: {is} ms, without it {was}");
 }
 
+/// A relayed session's encoder does not follow the limit, so its path has none.
+#[tokio::test(start_paused = true)]
+async fn a_relayed_session_is_never_limited() {
+    for relayed in [false, true] {
+        let path = Way::limited(LIMIT).path(1, &Arc::default());
+        let ticks = desk(Screen::Busy, 1, 30);
+        let r = on_a_path(path, &Tap::default(), ticks, true, relayed).await;
+        let starts = r.end.expect("the switch is on").starts;
+        assert_eq!(starts == 0, relayed, "{starts} starts, relayed {relayed}");
+        let limited = r.limit.iter().any(|&l| l > 0.0);
+        assert_eq!(limited, !relayed, "relayed {relayed}");
+    }
+}
+
 /// And 3 % of every packet, a minute of a limit at 2.5 Mbit/s, and the limit
 /// lifted: the rate comes back over the 3 %.
 #[tokio::test(start_paused = true)]
@@ -661,14 +679,15 @@ async fn a_clean_path_sees_no_difference() {
     }
 }
 
-/// A relay over TCP drops what waited too long there. A screen that sends it
-/// more than it carries turns the limit on there too, and is no worse for it.
+/// A relay over TCP drops what waited too long there. On one that reads as a
+/// direct path, a screen that sends more than it carries turns the limit on, and
+/// is no worse for it.
 #[tokio::test(start_paused = true)]
 async fn a_relay_over_tcp_is_no_worse_for_it() {
     let mut arms = Vec::new();
     for on in [false, true] {
         let path = relay_path(Some(ms(400)), true);
-        let r = on_a_path(path, &Tap::default(), desk(Screen::Busy, 1, 60), on).await;
+        let r = on_a_path(path, &Tap::default(), desk(Screen::Busy, 1, 60), on, false).await;
         let bits = r.bytes as f64 * 8.0 / 1e6 / r.secs;
         println!(
             "V1 relay, on {on} | lost {} of {} | letter behind a scroll {} ms, else {} | {bits:.2} Mbit/s made | {:?}",

@@ -1680,7 +1680,7 @@ impl DeliverySampler {
         self.beside_train(governor, Instant::now());
         // #5485 — a slot held for a moment leaves the last rate standing.
         if let Some(g) = pc.sctp().gauges() {
-            governor.note_send_limit(g.peek().limit.map_or(0, |l| l.bps));
+            governor.note_send_limit(limit_by_loss(&g, constrained));
         }
         let pass = match self.budget.as_mut() {
             Some(b) => b.gate(
@@ -1916,6 +1916,14 @@ impl DeliverySampler {
     pub(crate) fn budget_mut(&mut self) -> Option<&mut Shadow> {
         self.budget.as_deref_mut()
     }
+}
+
+/// #5485 — the limit by loss, bits a second, for the governor; 0 for none. A
+/// relayed session's encoder does not follow it, so there is none there: what
+/// waits for the rate would only wait in this process.
+fn limit_by_loss(g: &GaugeReader, constrained: bool) -> u64 {
+    g.hold_limit(constrained);
+    g.peek().limit.map_or(0, |l| l.bps)
 }
 
 impl Drop for DeliverySampler {

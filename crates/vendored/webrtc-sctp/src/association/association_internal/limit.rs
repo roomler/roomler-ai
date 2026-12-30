@@ -102,11 +102,13 @@ pub enum LetGo {
     Fast = 2,
     /// A minute without loss, and little asked.
     Quiet = 3,
+    /// The caller holds it off.
+    Held = 4,
 }
 
 impl LetGo {
     pub(crate) fn of(v: u32) -> Option<Self> {
-        [Self::NotOurs, Self::Fast, Self::Quiet]
+        [Self::NotOurs, Self::Fast, Self::Quiet, Self::Held]
             .into_iter()
             .find(|&w| w as u32 == v)
     }
@@ -285,6 +287,15 @@ impl RateLimit {
             false => self.look(now),
             true => self.steer(now),
         }
+    }
+
+    /// The caller holds it off: what runs goes, and nothing seen now starts it
+    /// later, on what is then another path.
+    fn hold(&mut self, now: Instant) -> Option<Change> {
+        self.seen = Seen::from(now);
+        self.sighted = None;
+        self.knows = false;
+        self.run.take().map(|_| Change::LetGo(LetGo::Held))
     }
 
     /// While nothing is limited: whether the path loses much.
@@ -559,8 +570,11 @@ impl AssociationInternal {
 
     /// What the last SACK, or a chunk found overdue, says about the rate.
     pub(crate) fn judge_the_rate(&mut self, now: Instant) {
-        let change = self.limit.judge(now);
         let gauges = self.pending_queue.gauges();
+        let change = match gauges.limit_held() {
+            true => self.limit.hold(now),
+            false => self.limit.judge(now),
+        };
         gauges.store_limit(self.limit.rate().unwrap_or(0));
         match change {
             Some(Change::Started(loss)) => gauges.on_limit_started(loss),

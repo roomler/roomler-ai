@@ -508,6 +508,36 @@ async fn test_limit_hears_what_the_recovery_finds() -> Result<()> {
     Ok(())
 }
 
+/// While the caller holds it off, loss starts nothing, and what runs goes. It
+/// starts again once let.
+#[tokio::test(start_paused = true)]
+async fn test_limit_stays_off_while_the_caller_holds_it() {
+    let mut a = association(1, true);
+    a.limit_by_loss();
+    let caller = a.pending_queue.gauge_reader();
+    for (held, now) in [
+        (true, (0, 0, None)),
+        (false, (1_600_000, 1, None)),
+        (true, (0, 1, Some(LetGo::Held))),
+        (false, (1_600_000, 2, Some(LetGo::Held))),
+    ] {
+        caller.hold_limit(held);
+        // A fifth lost of a hundred while data waited.
+        pass(2_000 * MS).await;
+        a.limit.seen = Seen::from(Instant::now() - 2_000 * MS);
+        (a.limit.seen.came, a.limit.seen.lost) = (80, 20);
+        a.limit.seen.waited = true;
+        a.limit.busy = (1_000 * MS, 200_000);
+        (a.limit.knows, a.limit.sighted) = (true, Some(Instant::now()));
+        a.judge_the_rate(Instant::now());
+        let limit = caller.peek().limit.unwrap();
+        assert_eq!((limit.bps, limit.starts, limit.let_go), now, "held {held}");
+        // What it saw of the path the caller holds it on starts nothing later.
+        let kept = a.limit.knows || a.limit.sighted.is_some() || a.limit.seen.all() > 0;
+        assert!(!held || !kept, "held {held}");
+    }
+}
+
 /// Without the recovery nothing says what is lost: it stays off, and the
 /// gauges say so.
 #[tokio::test(start_paused = true)]

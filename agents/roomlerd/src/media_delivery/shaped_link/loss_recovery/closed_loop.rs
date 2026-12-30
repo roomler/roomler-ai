@@ -207,7 +207,7 @@ pub(super) async fn over(
         if let Some((len, _)) = *want {
             owed = Some(owed.map_or(len, |o| o.max(len)));
         }
-        governor.note_send_limit(gauges.peek().limit.map_or(0, |l| l.bps));
+        governor.note_send_limit(crate::media_delivery::limit_by_loss(&gauges, false));
         let ceiling = governor.effective_ceiling(CEILING, false);
         let gated = paced.is_some() && {
             let head = *head.lock().unwrap();
