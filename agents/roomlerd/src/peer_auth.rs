@@ -2794,7 +2794,7 @@ mod tests {
         assert_eq!(remove(&cfg, TENANT_A, &shared[..40]), Ok(0));
         assert_eq!(remove(&cfg, TENANT_A, ""), Ok(0));
         assert_eq!(remove(&cfg, TENANT_A, &shared), Ok(2));
-        assert_eq!(listed(&cfg), [other.clone()]);
+        assert_eq!(listed(&cfg), [other.as_str()]);
         assert_eq!(remove(&cfg, TENANT_A, &shared), Ok(0), "already gone");
         assert!(met(&cfg, TENANT_A, ana, &other), "still known");
         assert!(!met(&cfg, TENANT_A, bob, &shared), "met anew");
